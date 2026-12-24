@@ -69,6 +69,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_vector_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_vector_store_live`, `bm_vector_ann` | `blood run bs_vector_cli.main -- --self-test` (`--human`) |
 | `examples/bs_sandbox_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_sandbox_exec_live`, `bm_expr_vm` | `blood run bs_sandbox_cli.main -- --self-test` (`--human`) |
 | `examples/bs_syslog_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_syslog_live` | `blood run bs_syslog_cli.main -- --self-test` (`--human`) |
+| `examples/bs_ctrl_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_control_loop_live`, `bm_pid_mpc` | `blood run bs_ctrl_cli.main -- --self-test` (`--human`) |
+| `examples/bs_nav_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_nav_planner_live`, `bm_astar_grid` | `blood run bs_nav_cli.main -- --self-test` (`--human`) |
+| `examples/bs_arm_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_arm_servo_live` | `blood run bs_arm_cli.main -- --self-test` (`--human`) |
+| `examples/bs_slam_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_lidar_udp_live` | `blood run bs_slam_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -103,6 +107,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_tensor_file_live`, `bs_bpe_vocab_live`, `bs_vector_store_live`, and `bs_sandbox_exec_live` verify atomic on-disk `/tmp/` roundtrips, cold-start reloads, CRC32C tamper rejection, `O_NOFOLLOW` & path-traversal guards, cleaned up via `defer`.
 - Automated tests in `bs_ai_bench_cli`, `bs_vector_cli`, `bs_sandbox_cli`, and `bs_syslog_cli` exercise end-to-end `BTNS`+`BPE`, `BANN` recall@5 & vacuum, `BXVM` fuel/host-call/CRC receipts, and live UDP RFC 5424 syslog->BM25 search receipts.
 - Automated tests in `bs_control_loop_live`, `bs_nav_planner_live`, `bs_arm_servo_live`, and `bs_lidar_udp_live` verify real UDP closed-loop PID/Kalman/MPC, on-disk PGM (`P2`/`P5`) A*/LOS planning, UDP 6-DOF FK/IK/E-Stop servo safety, and UDP 2D SLAM loop-closure + atomic PGM export.
+- Automated tests in `bs_ctrl_cli`, `bs_nav_cli`, `bs_arm_cli`, and `bs_slam_cli` exercise end-to-end UDP closed-loop control, PGM A*/Dijkstra/Theta* LOS planning receipts, UDP 6-DOF FK/IK/E-Stop telemetry, and UDP 2D SLAM drift relaxation + atomic PGM roundtrips.
 
 ## License
 

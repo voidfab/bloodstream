@@ -1,0 +1,575 @@
+/// `bs_arm_cli`: runnable live OS UDP 6-DOF arm-servo CLI exercising
+/// `JointCmd` -> FK telemetry, `TargetPoseCmd` -> DLS IK convergence,
+/// cubic trajectory streaming, joint-limit rejection, slew-rate clamping,
+/// and `EmergencyStop` latch/reset over `bs_arm_servo_live`.
+namespace bs_arm_cli
+
+/// Exit code returned on success.
+pub const EXIT_OK: u8 = 0u8
+/// Exit code returned on runtime or self-test failure.
+pub const EXIT_FAIL: u8 = 1u8
+/// Exit code returned on invalid CLI flags or arguments.
+pub const EXIT_USAGE: u8 = 2u8
+
+priv const ARM_TIMEOUT_MS: u64 = 500u64
+priv const TRAJ_DURATION_S: f64 = 1.0f64
+priv const TRAJ_STEPS: u64 = 10u64
+priv const MAX_SLEW_RAD_S: f64 = 2.5f64
+priv const WATCHDOG_SLEW_RAD_S: f64 = 12.0f64
+priv const DEFAULT_DT_S: f64 = 0.1f64
+priv const FK_POS_TOL: f64 = 1.0e-9f64
+priv const JOINT_TOL: f64 = 1.0e-9f64
+priv const ESTOP_REASON_OPERATOR: u8 = 42u8
+
+/// Requested CLI execution mode.
+@derive(Copy, Eq)
+pub enum CliMode {
+    SelfTest,
+    Help,
+}
+
+/// Output rendering format for CLI results.
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line options for `bs_arm_cli`.
+@derive(Copy, Eq)
+pub struct CliArgs {
+    /// Selected command mode (`SelfTest` by default).
+    pub mode: CliMode,
+    /// Selected output format (`Json` by default).
+    pub format: OutputFormat,
+}
+
+/// Error returned when CLI argument parsing fails.
+@derive(Eq)
+pub struct CliParseError {
+    /// Process exit code (`EXIT_USAGE`).
+    pub code: u8,
+    /// Concise diagnostic message suitable for stderr.
+    pub message: str,
+}
+
+/// Structured error returned by the live arm-servo self-test.
+@derive(Eq)
+pub struct ArmCliError {
+    /// Stage where the failure occurred.
+    pub stage: str,
+    /// Concise diagnostic message.
+    pub message: str,
+}
+
+/// Structured receipt emitted by the live OS UDP 6-DOF arm self-test.
+pub struct ArmReceipt {
+    /// True when every live UDP stage and safety invariant succeeded.
+    pub ok: bool,
+    /// Degrees of freedom (`6`).
+    pub dof: u64,
+    /// Bound UDP port of the loopback arm controller socket.
+    pub node_port: u64,
+    /// Bound UDP port of the loopback client socket.
+    pub client_port: u64,
+    /// True when `JointCmd` matched exact FK end-effector telemetry.
+    pub joint_fk_ok: bool,
+    /// Position norm error (m) between UDP FK telemetry and reference FK.
+    pub fk_pos_error: f64,
+    /// True when `TargetPoseCmd` converged via damped least-squares IK.
+    pub ik_converged: bool,
+    /// Final IK position error (m).
+    pub ik_pos_error: f64,
+    /// Final IK orientation error (rad).
+    pub ik_rot_error: f64,
+    /// Number of cubic trajectory telemetry replies received (`steps + 1`).
+    pub trajectory_samples: u64,
+    /// True when streamed cubic trajectory reached its goal cleanly.
+    pub trajectory_ok: bool,
+    /// True when an out-of-range joint command was rejected and pose held.
+    pub joint_limit_rejected: bool,
+    /// True when an aggressive step was clamped to `max_slew_rad_s`.
+    pub slew_clamped: bool,
+    /// Clamped joint 0 angle (rad) observed after the slew-clamp step.
+    pub slew_clamped_q0: f64,
+    /// True when `EmergencyStop` latched, blocked motion, and reset cleanly.
+    pub estop_latch_reset_ok: bool,
+    /// Total UDP packets received by the arm controller node.
+    pub rx_packets: u64,
+    /// Total UDP packets transmitted by the arm controller node.
+    pub tx_packets: u64,
+    /// True when both OS UDP sockets were closed cleanly.
+    pub sockets_closed: bool,
+}
+
+priv fn make_err(stage: str, message: str) -> ArmCliError {
+    ArmCliError {
+        stage: stage.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn clone_q(src: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+priv fn vec3_dist(a: bm_kinematics_6dof.Vec3, b: bm_kinematics_6dof.Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn servo_cfg() -> bs_arm_servo_live.ServoConfig {
+    bs_arm_servo_live.ServoConfig {
+        max_slew_rad_s: MAX_SLEW_RAD_S,
+        watchdog_slew_rad_s: WATCHDOG_SLEW_RAD_S,
+        clamp_slew: true,
+        max_cmd_age_us: 0u64,
+        default_dt_s: DEFAULT_DT_S,
+        ik_cfg: bm_kinematics_6dof.IkConfig.default(),
+    }
+}
+
+priv fn send_and_roundtrip(
+    mut client: bs_arm_servo_live.ArmClient,
+    mut node: bs_arm_servo_live.ArmServoNode,
+    msg: bs_arm_servo_live.ArmMessage,
+) -> Result<bs_arm_servo_live.JointTelemetry, bs_arm_servo_live.ArmServoError> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let _ = client.send_msg(node.local_addr(), msg)?
+    let handled = node.poll_once(ARM_TIMEOUT_MS)?
+    if !handled {
+        return .Err(.TimedOut)
+    }
+    client.recv_telemetry(ARM_TIMEOUT_MS)
+}
+
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte(10u8)
+    try {
+        let _w = std.sys.Stdio.write_out_or_broken_pipe(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "usage: bs_arm_cli [--self-test] [--human|--json] [--help|-h]"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) for `bs_arm_cli`.
+pub fn parse_args(args: [str]) -> Result<CliArgs, CliParseError> {
+    let mode = CliMode.SelfTest
+    let format = OutputFormat.Json
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            mode = .SelfTest
+        } else if arg == "--human" {
+            format = .Human
+        } else if arg == "--json" {
+            format = .Json
+        } else if arg == "--help" || arg == "-h" {
+            mode = .Help
+        } else {
+            return .Err(CliParseError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    .Ok(CliArgs { mode: mode, format: format })
+}
+
+/// Serializes an `ArmReceipt` as deterministic JSON.
+pub fn ArmReceipt.to_json(receipt: ArmReceipt) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", receipt.ok)
+    w.field_u64("dof", receipt.dof)
+    w.field_u64("node_port", receipt.node_port)
+    w.field_u64("client_port", receipt.client_port)
+    w.field_bool("joint_fk_ok", receipt.joint_fk_ok)
+    w.field_f64("fk_pos_error", receipt.fk_pos_error)
+    w.field_bool("ik_converged", receipt.ik_converged)
+    w.field_f64("ik_pos_error", receipt.ik_pos_error)
+    w.field_f64("ik_rot_error", receipt.ik_rot_error)
+    w.field_u64("trajectory_samples", receipt.trajectory_samples)
+    w.field_bool("trajectory_ok", receipt.trajectory_ok)
+    w.field_bool("joint_limit_rejected", receipt.joint_limit_rejected)
+    w.field_bool("slew_clamped", receipt.slew_clamped)
+    w.field_f64("slew_clamped_q0", receipt.slew_clamped_q0)
+    w.field_bool("estop_latch_reset_ok", receipt.estop_latch_reset_ok)
+    w.field_u64("rx_packets", receipt.rx_packets)
+    w.field_u64("tx_packets", receipt.tx_packets)
+    w.field_bool("sockets_closed", receipt.sockets_closed)
+    w.end_object()
+    w.finish()
+}
+
+/// Renders an `ArmReceipt` as concise human-readable summary text.
+pub fn ArmReceipt.to_human(receipt: ArmReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("bs_arm_cli: ok=")
+    out.push_str(if receipt.ok { "true" } else { "false" })
+    out.push_str(" dof=")
+    out.push_u64(receipt.dof)
+    out.push_str(" node_port=")
+    out.push_u64(receipt.node_port)
+    out.push_str(" client_port=")
+    out.push_u64(receipt.client_port)
+    out.push_str("\nkinematics: joint_fk_ok=")
+    out.push_str(if receipt.joint_fk_ok { "true" } else { "false" })
+    out.push_str(" ik_converged=")
+    out.push_str(if receipt.ik_converged { "true" } else { "false" })
+    out.push_str(" trajectory_ok=")
+    out.push_str(if receipt.trajectory_ok { "true" } else { "false" })
+    out.push_str(" samples=")
+    out.push_u64(receipt.trajectory_samples)
+    out.push_str("\nsafety: joint_limit_rejected=")
+    out.push_str(if receipt.joint_limit_rejected { "true" } else { "false" })
+    out.push_str(" slew_clamped=")
+    out.push_str(if receipt.slew_clamped { "true" } else { "false" })
+    out.push_str(" estop_latch_reset_ok=")
+    out.push_str(if receipt.estop_latch_reset_ok { "true" } else { "false" })
+    out.push_str(" rx_packets=")
+    out.push_u64(receipt.rx_packets)
+    out.push_str(" tx_packets=")
+    out.push_u64(receipt.tx_packets)
+    out.push_str(" sockets_closed=")
+    out.push_str(if receipt.sockets_closed { "true" } else { "false" })
+    out.into_str_lossy()
+}
+
+/// Runs the live OS UDP `127.0.0.1:0` 6-DOF arm-servo self-test covering
+/// `JointCmd` -> FK telemetry, `TargetPoseCmd` -> DLS IK convergence, cubic
+/// trajectory streaming, joint-limit rejection, slew clamping, and
+/// `EmergencyStop` latch/reset, closing both sockets cleanly.
+pub fn run_self_test() -> Result<ArmReceipt, ArmCliError> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let node = match bs_arm_servo_live.ArmServoNode.bind_default_loopback(servo_cfg()) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(make_err("bind_node", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    defer node.close()
+
+    let client = match bs_arm_servo_live.ArmClient.bind_loopback() {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_err("bind_client", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    defer client.close()
+
+    let node_port = node.local_port().to_u64()
+    let client_port = client.port.to_u64()
+    let ref_arm = bm_kinematics_6dof.RobotArm.arm_6dof_default()
+
+    // 1. JointCmd -> exact FK telemetry.
+    let fk_q: Vec<f64> = [0.1f64, -0.15f64, 0.2f64, -0.1f64, 0.05f64, -0.12f64]
+    let expected_fk = match bm_kinematics_6dof.forward_kinematics(ref_arm, clone_q(fk_q)) {
+        .Ok(fk) => fk,
+        .Err(e) => return .Err(make_err("fk_ref", bm_kinematics_6dof.KinematicsError.as_str(e))),
+    }
+    let fk_cmd = match bs_arm_servo_live.JointCmd.new(client.next_seq, 100_000u64, clone_q(fk_q)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_err("joint_cmd", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let fk_tlm = match send_and_roundtrip(mut client, mut node, .JointCmd(fk_cmd)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("joint_fk", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let fk_pos_error = vec3_dist(fk_tlm.end_effector.position, expected_fk.end_effector.position)
+    let joint_fk_ok = fk_tlm.fk_ok
+        && !fk_tlm.slew_clamped
+        && !fk_tlm.watchdog_tripped
+        && !fk_tlm.estop_latched
+        && bs_arm_servo_live.ServoStatus.to_u8(fk_tlm.status) == bs_arm_servo_live.ServoStatus.to_u8(.Ok)
+        && fk_pos_error <= FK_POS_TOL
+    if !joint_fk_ok {
+        return .Err(make_err("joint_fk", "FK telemetry mismatch"))
+    }
+
+    // 2. Move into IK seed basin, then TargetPoseCmd -> DLS IK convergence.
+    let seed_q: Vec<f64> = [0.2f64, -0.6f64, 0.8f64, -0.3f64, 0.5f64, 0.0f64]
+    let seed_cmd = match bs_arm_servo_live.JointCmd.new(client.next_seq, 1_100_000u64, clone_q(seed_q)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_err("ik_seed", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let seed_tlm = match send_and_roundtrip(mut client, mut node, .JointCmd(seed_cmd)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("ik_seed", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    if bs_arm_servo_live.ServoStatus.to_u8(seed_tlm.status) != bs_arm_servo_live.ServoStatus.to_u8(.Ok) {
+        return .Err(make_err("ik_seed", "failed to stage IK seed pose"))
+    }
+
+    let goal_q: Vec<f64> = [0.4f64, -0.8f64, 1.1f64, -0.5f64, 0.7f64, -0.2f64]
+    let goal_fk = match bm_kinematics_6dof.forward_kinematics(
+        bm_kinematics_6dof.RobotArm.arm_6dof_default(),
+        clone_q(goal_q),
+    ) {
+        .Ok(fk) => fk,
+        .Err(e) => return .Err(make_err("ik_goal_fk", bm_kinematics_6dof.KinematicsError.as_str(e))),
+    }
+    let pose_cmd = match bs_arm_servo_live.TargetPoseCmd.new(
+        client.next_seq,
+        2_100_000u64,
+        goal_fk.end_effector.position,
+        goal_fk.end_effector.rotation,
+    ) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(make_err("target_pose", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let ik_tlm = match send_and_roundtrip(mut client, mut node, .TargetPoseCmd(pose_cmd)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("ik_solve", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let ik_converged = ik_tlm.fk_ok
+        && ik_tlm.ik_converged
+        && bs_arm_servo_live.ServoStatus.to_u8(ik_tlm.status) == bs_arm_servo_live.ServoStatus.to_u8(.IkConverged)
+        && ik_tlm.pos_error <= node.cfg.ik_cfg.pos_tol
+        && ik_tlm.rot_error <= node.cfg.ik_cfg.rot_tol
+    if !ik_converged {
+        return .Err(make_err("ik_solve", "DLS IK did not converge"))
+    }
+
+    // 3. Cubic trajectory streaming from current pose to trajectory goal.
+    let traj_q0 = clone_q(ik_tlm.q)
+    let traj_q1: Vec<f64> = [0.55f64, -0.6f64, 0.9f64, -0.35f64, 0.45f64, -0.1f64]
+    let replies = match bs_arm_servo_live.stream_cubic_trajectory_loopback(
+        mut client,
+        mut node,
+        traj_q0,
+        clone_q(traj_q1),
+        TRAJ_DURATION_S,
+        TRAJ_STEPS,
+        3_100_000u64,
+        ARM_TIMEOUT_MS,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(make_err("trajectory", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let trajectory_samples = replies.len()
+    let trajectory_ok = trajectory_samples == TRAJ_STEPS + 1u64
+    for i in 0u64..trajectory_samples {
+        if !replies[i].fk_ok || replies[i].watchdog_tripped {
+            trajectory_ok = false
+        }
+    }
+    if trajectory_ok {
+        let final_q = replies[trajectory_samples - 1u64].q
+        for j in 0u64..bs_arm_servo_live.ARM_DOF {
+            if !approx_eq(final_q[j], traj_q1[j], JOINT_TOL) {
+                trajectory_ok = false
+            }
+        }
+    }
+    if !trajectory_ok {
+        return .Err(make_err("trajectory", "cubic trajectory streaming failed"))
+    }
+
+    // 4. Joint-limit violation rejected and previous pose held.
+    let bad_q: Vec<f64> = [0.0f64, 4.5f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let bad_cmd = match bs_arm_servo_live.JointCmd.new(client.next_seq, 4_200_000u64, bad_q) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_err("joint_limit", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let lim_tlm = match send_and_roundtrip(mut client, mut node, .JointCmd(bad_cmd)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("joint_limit", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let joint_limit_rejected = bs_arm_servo_live.ServoStatus.to_u8(lim_tlm.status)
+        == bs_arm_servo_live.ServoStatus.to_u8(.JointLimitRejected)
+        && node.stats.limit_rejects == 1u64
+        && approx_eq(lim_tlm.q[0u64], traj_q1[0u64], JOINT_TOL)
+        && approx_eq(lim_tlm.q[1u64], traj_q1[1u64], JOINT_TOL)
+    if !joint_limit_rejected {
+        return .Err(make_err("joint_limit", "joint limit violation was not rejected"))
+    }
+
+    // 5. Slew clamp limits +0.5 rad jump in 0.1s (5.0 rad/s) to +0.25 rad (2.5 rad/s).
+    let jump_q = clone_q(traj_q1)
+    jump_q[0u64] = traj_q1[0u64] + 0.5f64
+    let expected_clamped_q0 = traj_q1[0u64] + MAX_SLEW_RAD_S * DEFAULT_DT_S
+    let slew_cmd = match bs_arm_servo_live.JointCmd.new(client.next_seq, 4_200_000u64, jump_q) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_err("slew_clamp", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let slew_tlm = match send_and_roundtrip(mut client, mut node, .JointCmd(slew_cmd)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("slew_clamp", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let slew_clamped_q0 = slew_tlm.q[0u64]
+    let slew_clamped = slew_tlm.slew_clamped
+        && !slew_tlm.watchdog_tripped
+        && bs_arm_servo_live.ServoStatus.to_u8(slew_tlm.status)
+            == bs_arm_servo_live.ServoStatus.to_u8(.SlewClamped)
+        && approx_eq(slew_clamped_q0, expected_clamped_q0, JOINT_TOL)
+        && node.stats.slew_clamps == 1u64
+    if !slew_clamped {
+        return .Err(make_err("slew_clamp", "slew clamp did not enforce max_slew_rad_s"))
+    }
+
+    // 6. EmergencyStop latch blocks motion, reset clears latch and restores motion.
+    let es_on = bs_arm_servo_live.EmergencyStop {
+        seq: client.next_seq,
+        ts_us: 4_300_000u64,
+        latch: true,
+        reason_code: ESTOP_REASON_OPERATOR,
+    }
+    let es_on_tlm = match send_and_roundtrip(mut client, mut node, .EmergencyStop(es_on)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("estop_latch", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let blocked_q = clone_q(slew_tlm.q)
+    blocked_q[0u64] = slew_clamped_q0 + 0.1f64
+    let blocked_cmd = match bs_arm_servo_live.JointCmd.new(client.next_seq, 4_400_000u64, clone_q(blocked_q)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_err("estop_block", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let blocked_tlm = match send_and_roundtrip(mut client, mut node, .JointCmd(blocked_cmd)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("estop_block", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let es_off = bs_arm_servo_live.EmergencyStop {
+        seq: client.next_seq,
+        ts_us: 4_500_000u64,
+        latch: false,
+        reason_code: 0u8,
+    }
+    let es_off_tlm = match send_and_roundtrip(mut client, mut node, .EmergencyStop(es_off)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("estop_reset", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let resume_cmd = match bs_arm_servo_live.JointCmd.new(client.next_seq, 4_600_000u64, clone_q(blocked_q)) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_err("estop_resume", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let resume_tlm = match send_and_roundtrip(mut client, mut node, .JointCmd(resume_cmd)) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_err("estop_resume", bs_arm_servo_live.ArmServoError.label(e))),
+    }
+    let estop_latch_reset_ok = es_on_tlm.estop_latched
+        && bs_arm_servo_live.ServoStatus.to_u8(es_on_tlm.status)
+            == bs_arm_servo_live.ServoStatus.to_u8(.EmergencyStopLatched)
+        && blocked_tlm.estop_latched
+        && approx_eq(blocked_tlm.q[0u64], slew_clamped_q0, JOINT_TOL)
+        && !es_off_tlm.estop_latched
+        && bs_arm_servo_live.ServoStatus.to_u8(es_off_tlm.status)
+            == bs_arm_servo_live.ServoStatus.to_u8(.EmergencyStopReset)
+        && !resume_tlm.estop_latched
+        && !resume_tlm.watchdog_tripped
+        && bs_arm_servo_live.ServoStatus.to_u8(resume_tlm.status)
+            == bs_arm_servo_live.ServoStatus.to_u8(.Ok)
+        && approx_eq(resume_tlm.q[0u64], blocked_q[0u64], JOINT_TOL)
+    if !estop_latch_reset_ok {
+        return .Err(make_err("estop", "EmergencyStop latch/reset verification failed"))
+    }
+
+    let rx_packets = node.stats.rx_packets
+    let tx_packets = node.stats.tx_packets
+    client.close()
+    node.close()
+    let sockets_closed = client.closed && node.closed
+
+    let ok = joint_fk_ok
+        && ik_converged
+        && trajectory_ok
+        && joint_limit_rejected
+        && slew_clamped
+        && estop_latch_reset_ok
+        && sockets_closed
+    if !ok {
+        return .Err(make_err("invariants", "post-run invariants failed"))
+    }
+
+    .Ok(ArmReceipt {
+        ok: ok,
+        dof: bs_arm_servo_live.ARM_DOF,
+        node_port: node_port,
+        client_port: client_port,
+        joint_fk_ok: joint_fk_ok,
+        fk_pos_error: fk_pos_error,
+        ik_converged: ik_converged,
+        ik_pos_error: ik_tlm.pos_error,
+        ik_rot_error: ik_tlm.rot_error,
+        trajectory_samples: trajectory_samples,
+        trajectory_ok: trajectory_ok,
+        joint_limit_rejected: joint_limit_rejected,
+        slew_clamped: slew_clamped,
+        slew_clamped_q0: slew_clamped_q0,
+        estop_latch_reset_ok: estop_latch_reset_ok,
+        rx_packets: rx_packets,
+        tx_packets: tx_packets,
+        sockets_closed: sockets_closed,
+    })
+}
+
+/// Executes the CLI against `args` and returns the process exit code.
+pub fn run_cli(args: [str]) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let parsed = match parse_args(args) {
+        .Ok(a) => a,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bs_arm_cli: ${err.message}")
+            std.sys.Stdio.eprintln(usage_text())
+            return err.code
+        },
+    }
+    match parsed.mode {
+        .Help => {
+            if write_stdout_line(usage_text()) { EXIT_OK } else { EXIT_FAIL }
+        },
+        .SelfTest => {
+            match run_self_test() {
+                .Ok(receipt) => {
+                    let rendered = match parsed.format {
+                        .Json => ArmReceipt.to_json(receipt),
+                        .Human => ArmReceipt.to_human(receipt),
+                    }
+                    if write_stdout_line(rendered) { EXIT_OK } else { EXIT_FAIL }
+                },
+                .Err(err) => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_bool("ok", false)
+                    w.field_str("stage", err.stage)
+                    w.field_str("error", err.message)
+                    w.end_object()
+                    std.sys.Stdio.eprintln(w.finish())
+                    EXIT_FAIL
+                },
+            }
+        },
+    }
+}
+
+/// Program entry point for `bs_arm_cli`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
