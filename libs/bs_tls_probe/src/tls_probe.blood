@@ -1,0 +1,1170 @@
+//! Real OS non-blocking TCP TLS 1.3 record/handshake wire probe and loopback
+//! inspector server (`127.0.0.1:0` loopback verified).
+//!
+//! IMPORTANT: This module performs TLS wire framing, ClientHello/ServerHello
+//! negotiation inspection, and RFC 8446 §4.1.3 downgrade-sentinel checks ONLY.
+//! It does NOT provide cryptographic TLS security, key agreement, AEAD
+//! encryption, transcript authentication, or X.509 certificate validation.
+
+namespace bs_tls_probe
+
+/// Hard maximum TLS record fragment length accepted on the wire (RFC 8446 §5.2).
+pub const DEFAULT_MAX_RECORD_BYTES: u64 = 16640u64
+/// Maximum TLSPlaintext fragment length (RFC 8446 §5.1).
+pub const DEFAULT_MAX_PLAINTEXT_BYTES: u64 = 16384u64
+/// Maximum length of a single SNI hostname in bytes.
+pub const DEFAULT_MAX_SNI_LEN: u64 = 255u64
+/// Default poll timeout in milliseconds for live socket operations.
+pub const DEFAULT_POLL_TIMEOUT_MS: u64 = 2000u64
+/// Default per-syscall read chunk size in bytes.
+pub const DEFAULT_IO_CHUNK_BYTES: u64 = 4096u64
+
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const B_NUL: u8 = 0u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_DEL: u8 = 127u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Errors returned by live TCP TLS wire probe and loopback responder operations.
+@derive(Copy)
+pub enum ProbeError {
+    IoFailed { code: i32 },
+    TimedOut,
+    Eof,
+    PollFailed,
+    TruncatedHeader,
+    TruncatedBody,
+    RecordTooLarge,
+    InvalidServerName,
+    DuplicateExtension,
+    UnexpectedContentType,
+    TlsCodec { err: bm_tls_record.TlsError },
+}
+
+/// Returns a short diagnostic label for a `ProbeError`.
+pub fn ProbeError.label(err: ProbeError) -> str {
+    match err {
+        .IoFailed { code: _ } => "io_failed",
+        .TimedOut => "timed_out",
+        .Eof => "eof",
+        .PollFailed => "poll_failed",
+        .TruncatedHeader => "truncated_header",
+        .TruncatedBody => "truncated_body",
+        .RecordTooLarge => "record_too_large",
+        .InvalidServerName => "invalid_server_name",
+        .DuplicateExtension => "duplicate_extension",
+        .UnexpectedContentType => "unexpected_content_type",
+        .TlsCodec { err: tls_err } => bm_tls_record.TlsError.label(tls_err),
+    }
+}
+
+/// Bounds and timeouts enforced on live TCP TLS record framing.
+@derive(Copy)
+pub struct ProbeLimits {
+    pub max_record_bytes: u64,
+    pub is_ciphertext: bool,
+    pub poll_timeout_ms: u64,
+    pub io_chunk_bytes: u64,
+}
+
+/// Returns conservative default bounds and timeouts for `bs_tls_probe`.
+pub fn ProbeLimits.default_limits() -> ProbeLimits {
+    ProbeLimits {
+        max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
+        is_ciphertext: true,
+        poll_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
+        io_chunk_bytes: DEFAULT_IO_CHUNK_BYTES,
+    }
+}
+
+/// Non-blocking live OS TCP stream connection.
+pub linear struct TcpConn {
+    priv fd: i32,
+}
+
+/// Configuration for building and sending a TLS 1.3 `ClientHello` wire probe.
+pub struct ClientProbeConfig {
+    pub sni: str,
+    pub alpn_protocols: Vec<str>,
+    pub cipher_suites: Vec<u16>,
+    pub supported_groups: Vec<u16>,
+    pub signature_algorithms: Vec<u16>,
+    pub key_shares: Vec<bm_tls_record.KeyShareMeta>,
+    pub random: [u8; 32],
+    pub legacy_session_id: Vec<u8>,
+}
+
+/// Returns a standard TLS 1.3 `ClientProbeConfig` with metadata-only key shares.
+pub fn ClientProbeConfig.default_tls13(sni: str, alpn_protocols: [str]) -> ClientProbeConfig {
+    let alpn: Vec<str> = []
+    for i in 0u64..alpn_protocols.len() {
+        alpn.push(alpn_protocols[i].clone())
+    }
+    let random: [u8; 32] = [0x42u8; 32]
+    let sid: Vec<u8> = []
+    for i in 0u64..32u64 {
+        sid.push((i.wrapping_add(1u64)).to_u8())
+    }
+    ClientProbeConfig {
+        sni: sni.clone(),
+        alpn_protocols: alpn,
+        cipher_suites: [
+            bm_tls_record.TLS_AES_128_GCM_SHA256,
+            bm_tls_record.TLS_AES_256_GCM_SHA384,
+            bm_tls_record.TLS_CHACHA20_POLY1305_SHA256,
+        ],
+        supported_groups: [
+            bm_tls_record.GROUP_X25519,
+            bm_tls_record.GROUP_SECP256R1,
+            bm_tls_record.GROUP_SECP384R1,
+        ],
+        signature_algorithms: [
+            bm_tls_record.SIG_ECDSA_SECP256R1_SHA256,
+            bm_tls_record.SIG_ED25519,
+            bm_tls_record.SIG_RSA_PSS_RSAE_SHA256,
+        ],
+        key_shares: [
+            bm_tls_record.KeyShareMeta { group: bm_tls_record.GROUP_X25519, key_len: 32u16 },
+        ],
+        random: random,
+        legacy_session_id: sid,
+    }
+}
+
+/// Configurable reply mode for the loopback TLS inspector responder server.
+@derive(Copy)
+pub enum ServerReplyMode {
+    NormalTls13,
+    HelloRetryRequest { group: u16 },
+    DowngradeTls12,
+    DowngradeTls11,
+    Alert { level: bm_tls_record.AlertLevel, description: bm_tls_record.AlertDescription },
+}
+
+/// Configuration for `TlsProbeServer` responses.
+pub struct ServerResponderConfig {
+    pub mode: ServerReplyMode,
+    pub cipher_prefs: Vec<u16>,
+    pub alpn_prefs: Vec<str>,
+    pub selected_group: u16,
+    pub selected_key_len: u16,
+    pub random: [u8; 32],
+}
+
+/// Default loopback responder configuration negotiating TLS 1.3.
+pub fn ServerResponderConfig.default_tls13() -> ServerResponderConfig {
+    ServerResponderConfig {
+        mode: .NormalTls13,
+        cipher_prefs: [
+            bm_tls_record.TLS_AES_256_GCM_SHA384,
+            bm_tls_record.TLS_CHACHA20_POLY1305_SHA256,
+            bm_tls_record.TLS_AES_128_GCM_SHA256,
+        ],
+        alpn_prefs: ["h2", "http/1.1"],
+        selected_group: bm_tls_record.GROUP_X25519,
+        selected_key_len: 32u16,
+        random: [0x24u8; 32],
+    }
+}
+
+/// Loopback responder configuration returning a `HelloRetryRequest` sentinel.
+pub fn ServerResponderConfig.hello_retry_request(group: u16) -> ServerResponderConfig {
+    let cfg = ServerResponderConfig.default_tls13()
+    cfg.mode = .HelloRetryRequest { group: group }
+    cfg
+}
+
+/// Loopback responder configuration returning an RFC 8446 §4.1.3 TLS 1.2 downgrade sentinel.
+pub fn ServerResponderConfig.downgrade_tls12() -> ServerResponderConfig {
+    let cfg = ServerResponderConfig.default_tls13()
+    cfg.mode = .DowngradeTls12
+    cfg
+}
+
+/// Loopback responder configuration returning an RFC 8446 §4.1.3 TLS 1.1 downgrade sentinel.
+pub fn ServerResponderConfig.downgrade_tls11() -> ServerResponderConfig {
+    let cfg = ServerResponderConfig.default_tls13()
+    cfg.mode = .DowngradeTls11
+    cfg
+}
+
+/// Loopback responder configuration returning a fatal `handshake_failure` TLS Alert.
+pub fn ServerResponderConfig.handshake_failure_alert() -> ServerResponderConfig {
+    let cfg = ServerResponderConfig.default_tls13()
+    cfg.mode = .Alert { level: .Fatal, description: .HandshakeFailure }
+    cfg
+}
+
+/// Parsed outcome of inspecting a server TLS record reply.
+pub enum ProbeOutcome {
+    ServerHelloResult {
+        is_tls13: bool,
+        is_hrr: bool,
+        downgrade_sentinel: bm_tls_record.DowngradeSentinel,
+        selected_version: Option<u16>,
+        cipher_suite: u16,
+        cipher_suite_label: str,
+        alpn: Option<str>,
+        key_share_group: Option<u16>,
+        server_hello: bm_tls_record.ServerHello,
+    },
+    AlertResult {
+        alert: bm_tls_record.TlsAlert,
+    },
+}
+
+/// Summary report emitted by a TLS wire probe.
+pub struct ProbeReport {
+    pub sni: str,
+    pub offered_alpn: Vec<str>,
+    pub outcome: ProbeOutcome,
+}
+
+/// Live non-blocking loopback TLS record/handshake inspector responder server.
+pub linear struct TlsProbeServer {
+    priv listener_fd: i32,
+    pub port: u16,
+    pub config: ServerResponderConfig,
+    pub limits: ProbeLimits,
+}
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other(code) => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => -2i32,
+        .BrokenPipe => -3i32,
+        .UnexpectedEof => -4i32,
+        .Denied => -5i32,
+        .NotFound => -6i32,
+        _ => -1i32,
+    }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn map_tls_err(err: bm_tls_record.TlsError) -> ProbeError {
+    match err {
+        .DuplicateExtension => .DuplicateExtension,
+        .InvalidServerName => .InvalidServerName,
+        .RecordTooLarge => .RecordTooLarge,
+        .Truncated => .TruncatedBody,
+        other => .TlsCodec { err: other },
+    }
+}
+
+priv fn effective_record_cap(limits: ProbeLimits) -> u64 {
+    let proto_cap = if limits.is_ciphertext {
+        bm_tls_record.TLS_MAX_CIPHERTEXT_LEN
+    } else {
+        bm_tls_record.TLS_MAX_PLAINTEXT_LEN
+    }
+    if limits.max_record_bytes < proto_cap {
+        limits.max_record_bytes
+    } else {
+        proto_cap
+    }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    if MAX_U64 - now < delta { MAX_U64 } else { now + delta }
+}
+
+priv fn remaining_ms(deadline: u64) -> Result<u64, ProbeError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        .Err(.TimedOut)
+    } else {
+        .Ok((deadline - now + NS_PER_MS - 1u64) / NS_PER_MS)
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+/// Closes a live `TcpConn` cleanly.
+pub fn TcpConn.close(move conn: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd: raw } = move conn
+    close_raw_fd(raw)
+}
+
+priv fn poll_fd_ready(fd: i32, want_write: bool, timeout_ms: u64) -> Result<bool, ProbeError> needs { std.sys.Poll, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err(.PollFailed),
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    let reg_err: Option<ProbeError> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if reg_err is .Some(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.PollFailed)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let out: Result<bool, ProbeError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Ok(false)
+        }
+        let rem_ns = deadline - now
+        ready_events.clear()
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut ready_events, .Some(rem_ns))?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(count) => {
+                if count == 0u64 {
+                    break .Ok(false)
+                }
+                let hit = false
+                for i in 0u64..ready_events.len() {
+                    let ev = ready_events[i]
+                    if ev.token.raw == token.raw {
+                        if want_write && (ev.writable || ev.hangup || ev.error) {
+                            hit = true
+                        } else if !want_write && (ev.readable || ev.hangup || ev.error) {
+                            hit = true
+                        }
+                    }
+                }
+                if hit {
+                    break .Ok(true)
+                }
+                continue
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    continue
+                }
+                break .Err(.PollFailed)
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+/// Connects a non-blocking TCP client socket to `127.0.0.1:port`.
+pub fn tcp_connect_loopback(port: u16, timeout_ms: u64) -> Result<TcpConn, ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_err: Option<ProbeError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: std.os.into_raw(move fd) })
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<ProbeError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            let raw_after = std.os.into_raw(move f)
+            if finish_err is .Some(e) {
+                close_raw_fd(raw_after)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: raw_after })
+        },
+    }
+}
+
+/// Writes all bytes of `data` over a live non-blocking `TcpConn`.
+pub fn tcp_write_all(conn: TcpConn, data: [u8], limits: ProbeLimits) -> Result<(), ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..total {
+        tx.push_byte(data[i])
+    }
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(conn.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                sent = sent + n
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let rem_ms = remaining_ms(deadline)?
+                    if !poll_fd_ready(conn.fd, true, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn recv_more(conn: TcpConn, mut out: Vec<u8>, max_read: u64, deadline: u64) -> Result<u64, ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(max_read)
+    loop {
+        chunk.clear()
+        let f = std.os.from_raw(conn.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, max_read)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Ok(0u64)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+                return .Ok(n)
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let rem_ms = remaining_ms(deadline)?
+                    if !poll_fd_ready(conn.fd, false, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+}
+
+/// Validates an SNI hostname, rejecting empty, overlong (>255), CR, LF, NUL, and ASCII control bytes.
+pub fn validate_sni(sni: str) -> Result<(), ProbeError> {
+    let n = sni.len()
+    if n == 0u64 || n > DEFAULT_MAX_SNI_LEN {
+        return .Err(.InvalidServerName)
+    }
+    for i in 0u64..n {
+        let b = sni.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR || b < 32u8 || b == B_DEL {
+            return .Err(.InvalidServerName)
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_u16_be(bytes: [u8], offset: u64) -> u16 {
+    let hi = bytes[offset].to_u16() << 8u16
+    let lo = bytes[offset.wrapping_add(1u64)].to_u16()
+    hi | lo
+}
+
+priv fn read_exact_bytes(conn: TcpConn, need: u64, mut buf: Vec<u8>, chunk_cap: u64, deadline: u64, on_short_eof: ProbeError) -> Result<(), ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let read_total = 0u64
+    while read_total < need {
+        let rem = need - read_total
+        let ask = if rem < chunk_cap { rem } else { chunk_cap }
+        let n = recv_more(conn, mut buf, ask, deadline)?
+        if n == 0u64 {
+            if read_total == 0u64 {
+                return .Err(.Eof)
+            }
+            return .Err(on_short_eof)
+        }
+        read_total = read_total + n
+    }
+    .Ok(())
+}
+
+/// Receives and validates one TLS record frame over `conn`, enforcing strict header, body, and 16640-byte bounds.
+pub fn recv_tls_record(conn: TcpConn, limits: ProbeLimits) -> Result<bm_tls_record.TlsRecord, ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    let max_cap = effective_record_cap(limits)
+    let header_len = bm_tls_record.TLS_RECORD_HEADER_LEN
+    let buf: Vec<u8> = Vec.with_capacity(header_len)
+
+    read_exact_bytes(conn, header_len, mut buf, chunk_cap, deadline, .TruncatedHeader)?
+
+    let _ct = match bm_tls_record.ContentType.from_u8(buf[0u64]) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(map_tls_err(e)),
+    }
+    let version = read_u16_be(buf, 1u64)
+    if !bm_tls_record.is_valid_legacy_record_version(version) {
+        return .Err(.TlsCodec { err: .InvalidLegacyVersion })
+    }
+    let frag_len = read_u16_be(buf, 3u64).to_u64()
+    if frag_len > max_cap || frag_len > bm_tls_record.TLS_MAX_CIPHERTEXT_LEN {
+        return .Err(.RecordTooLarge)
+    }
+
+    if frag_len > 0u64 {
+        let got_body = 0u64
+        while got_body < frag_len {
+            let rem = frag_len - got_body
+            let ask = if rem < chunk_cap { rem } else { chunk_cap }
+            let n = recv_more(conn, mut buf, ask, deadline)?
+            if n == 0u64 {
+                return .Err(.TruncatedBody)
+            }
+            got_body = got_body + n
+        }
+    }
+
+    match bm_tls_record.decode_record(buf, limits.is_ciphertext) {
+        .Ok(rec) => .Ok(rec),
+        .Err(e) => .Err(map_tls_err(e)),
+    }
+}
+
+/// Validates and sends one raw TLS record frame over `conn`.
+pub fn send_tls_record(conn: TcpConn, raw: [u8], limits: ProbeLimits) -> Result<(), ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if raw.len() < bm_tls_record.TLS_RECORD_HEADER_LEN {
+        return .Err(.TruncatedHeader)
+    }
+    let frag_len = read_u16_be(raw, 3u64).to_u64()
+    if frag_len > effective_record_cap(limits) || frag_len > bm_tls_record.TLS_MAX_CIPHERTEXT_LEN {
+        return .Err(.RecordTooLarge)
+    }
+    tcp_write_all(conn, raw, limits)
+}
+
+/// Builds a typed `ClientHello` from `config`, validating SNI strictly.
+pub fn build_client_hello(config: ClientProbeConfig) -> Result<bm_tls_record.ClientHello, ProbeError> {
+    validate_sni(config.sni)?
+    let exts: Vec<bm_tls_record.TlsExtension> = [
+        .ServerName([config.sni.clone()]),
+        .SupportedVersionsClient([bm_tls_record.TLS_VERSION_13]),
+        .SupportedGroups(config.supported_groups.clone()),
+        .SignatureAlgorithms(config.signature_algorithms.clone()),
+        .KeyShareClient(config.key_shares.clone()),
+    ]
+    if config.alpn_protocols.len() > 0u64 {
+        exts.push(.Alpn(config.alpn_protocols.clone()))
+    }
+    .Ok(bm_tls_record.ClientHello {
+        legacy_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+        random: config.random,
+        legacy_session_id: config.legacy_session_id.clone(),
+        cipher_suites: config.cipher_suites.clone(),
+        legacy_compression_methods: [0u8],
+        extensions: exts,
+    })
+}
+
+/// Encodes a `ClientProbeConfig` into a single framed TLS Handshake record.
+pub fn build_client_hello_record(config: ClientProbeConfig) -> Result<Vec<u8>, ProbeError> {
+    let ch = build_client_hello(config)?
+    let hs = match bm_tls_record.encode_client_hello(ch) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(map_tls_err(e)),
+    }
+    let rec = bm_tls_record.TlsRecord {
+        content_type: .Handshake,
+        legacy_record_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+        fragment: hs,
+    }
+    match bm_tls_record.encode_record(rec, false) {
+        .Ok(wire) => .Ok(wire),
+        .Err(e) => .Err(map_tls_err(e)),
+    }
+}
+
+priv fn random_with_downgrade(base: [u8; 32], last_byte: u8) -> [u8; 32] {
+    let out = base
+    out[24u64] = 0x44u8
+    out[25u64] = 0x4fu8
+    out[26u64] = 0x57u8
+    out[27u64] = 0x4eu8
+    out[28u64] = 0x47u8
+    out[29u64] = 0x52u8
+    out[30u64] = 0x44u8
+    out[31u64] = last_byte
+    out
+}
+
+/// Builds a configurable TLS `ServerHello` / `HelloRetryRequest` / `Alert` wire record for a received `ClientHello`.
+pub fn build_server_reply_record(ch: bm_tls_record.ClientHello, config: ServerResponderConfig) -> Result<Vec<u8>, ProbeError> {
+    match config.mode {
+        .Alert { level, description } => {
+            let alert_bytes = bm_tls_record.encode_alert(bm_tls_record.TlsAlert {
+                level: level,
+                description: description,
+            })
+            let rec = bm_tls_record.TlsRecord {
+                content_type: .Alert,
+                legacy_record_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                fragment: alert_bytes,
+            }
+            match bm_tls_record.encode_record(rec, false) {
+                .Ok(wire) => .Ok(wire),
+                .Err(e) => .Err(map_tls_err(e)),
+            }
+        },
+        .HelloRetryRequest { group } => {
+            let chosen = match bm_tls_record.negotiate_cipher_suite(ch.cipher_suites, config.cipher_prefs) {
+                .Some(s) => bm_tls_record.Tls13CipherSuite.to_u16(s),
+                .None => bm_tls_record.TLS_AES_128_GCM_SHA256,
+            }
+            let sh = bm_tls_record.ServerHello {
+                legacy_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                random: bm_tls_record.hello_retry_request_random(),
+                legacy_session_id_echo: ch.legacy_session_id.clone(),
+                cipher_suite: chosen,
+                legacy_compression_method: 0u8,
+                extensions: [
+                    .SupportedVersionsServer(bm_tls_record.TLS_VERSION_13),
+                    .KeyShareHrr(group),
+                ],
+            }
+            let hs = match bm_tls_record.encode_server_hello(sh) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(map_tls_err(e)),
+            }
+            let rec = bm_tls_record.TlsRecord {
+                content_type: .Handshake,
+                legacy_record_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                fragment: hs,
+            }
+            match bm_tls_record.encode_record(rec, false) {
+                .Ok(wire) => .Ok(wire),
+                .Err(e) => .Err(map_tls_err(e)),
+            }
+        },
+        .DowngradeTls12 => {
+            let sh = bm_tls_record.ServerHello {
+                legacy_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                random: random_with_downgrade(config.random, 0x01u8),
+                legacy_session_id_echo: ch.legacy_session_id.clone(),
+                cipher_suite: bm_tls_record.TLS_AES_128_GCM_SHA256,
+                legacy_compression_method: 0u8,
+                extensions: [],
+            }
+            let hs = match bm_tls_record.encode_server_hello(sh) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(map_tls_err(e)),
+            }
+            let rec = bm_tls_record.TlsRecord {
+                content_type: .Handshake,
+                legacy_record_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                fragment: hs,
+            }
+            match bm_tls_record.encode_record(rec, false) {
+                .Ok(wire) => .Ok(wire),
+                .Err(e) => .Err(map_tls_err(e)),
+            }
+        },
+        .DowngradeTls11 => {
+            let sh = bm_tls_record.ServerHello {
+                legacy_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                random: random_with_downgrade(config.random, 0x00u8),
+                legacy_session_id_echo: ch.legacy_session_id.clone(),
+                cipher_suite: bm_tls_record.TLS_AES_128_GCM_SHA256,
+                legacy_compression_method: 0u8,
+                extensions: [],
+            }
+            let hs = match bm_tls_record.encode_server_hello(sh) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(map_tls_err(e)),
+            }
+            let rec = bm_tls_record.TlsRecord {
+                content_type: .Handshake,
+                legacy_record_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                fragment: hs,
+            }
+            match bm_tls_record.encode_record(rec, false) {
+                .Ok(wire) => .Ok(wire),
+                .Err(e) => .Err(map_tls_err(e)),
+            }
+        },
+        .NormalTls13 => {
+            let chosen = match bm_tls_record.negotiate_cipher_suite(ch.cipher_suites, config.cipher_prefs) {
+                .Some(s) => bm_tls_record.Tls13CipherSuite.to_u16(s),
+                .None => {
+                    let alert_bytes = bm_tls_record.encode_alert(bm_tls_record.TlsAlert {
+                        level: .Fatal,
+                        description: .HandshakeFailure,
+                    })
+                    let rec = bm_tls_record.TlsRecord {
+                        content_type: .Alert,
+                        legacy_record_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                        fragment: alert_bytes,
+                    }
+                    return match bm_tls_record.encode_record(rec, false) {
+                        .Ok(wire) => .Ok(wire),
+                        .Err(e) => .Err(map_tls_err(e)),
+                    }
+                },
+            }
+            let exts: Vec<bm_tls_record.TlsExtension> = [
+                .SupportedVersionsServer(bm_tls_record.TLS_VERSION_13),
+                .KeyShareServer(bm_tls_record.KeyShareMeta {
+                    group: config.selected_group,
+                    key_len: config.selected_key_len,
+                }),
+            ]
+            // Single-record wire probe embeds negotiated ALPN on ServerHello metadata (RFC 8446 puts it in EncryptedExtensions).
+            let client_alpn = bm_tls_record.ClientHello.alpn_protocols(ch)
+            match bm_tls_record.select_alpn(client_alpn, config.alpn_prefs) {
+                .Some(proto) => exts.push(.Alpn([proto])),
+                .None => (),
+            }
+            let sh = bm_tls_record.ServerHello {
+                legacy_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                random: config.random,
+                legacy_session_id_echo: ch.legacy_session_id.clone(),
+                cipher_suite: chosen,
+                legacy_compression_method: 0u8,
+                extensions: exts,
+            }
+            let hs = match bm_tls_record.encode_server_hello(sh) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(map_tls_err(e)),
+            }
+            let rec = bm_tls_record.TlsRecord {
+                content_type: .Handshake,
+                legacy_record_version: bm_tls_record.TLS_LEGACY_VERSION_12,
+                fragment: hs,
+            }
+            match bm_tls_record.encode_record(rec, false) {
+                .Ok(wire) => .Ok(wire),
+                .Err(e) => .Err(map_tls_err(e)),
+            }
+        },
+    }
+}
+
+priv fn cipher_suite_label_from_u16(code: u16) -> str {
+    match bm_tls_record.Tls13CipherSuite.from_u16(code) {
+        .Some(suite) => bm_tls_record.Tls13CipherSuite.label(suite),
+        .None => "unknown",
+    }
+}
+
+priv fn extract_server_alpn(sh: bm_tls_record.ServerHello) -> Option<str> {
+    for i in 0u64..sh.extensions.len() {
+        match sh.extensions[i] {
+            .Alpn(protos) => {
+                if protos.len() > 0u64 {
+                    return .Some(protos[0u64].clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn extract_server_key_share_group(sh: bm_tls_record.ServerHello) -> Option<u16> {
+    for i in 0u64..sh.extensions.len() {
+        match sh.extensions[i] {
+            .KeyShareServer(meta) => return .Some(meta.group),
+            .KeyShareHrr(group) => return .Some(group),
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Inspects a decoded server `TlsRecord` (`ServerHello` / `HelloRetryRequest` / `Alert`) into a `ProbeReport`.
+pub fn inspect_server_record(rec: bm_tls_record.TlsRecord, offered_sni: str, offered_alpn: [str], limits: ProbeLimits) -> Result<ProbeReport, ProbeError> {
+    if rec.fragment.len() > effective_record_cap(limits) || rec.fragment.len() > bm_tls_record.TLS_MAX_CIPHERTEXT_LEN {
+        return .Err(.RecordTooLarge)
+    }
+    let alpn_copy: Vec<str> = []
+    for i in 0u64..offered_alpn.len() {
+        alpn_copy.push(offered_alpn[i].clone())
+    }
+    match rec.content_type {
+        .Alert => {
+            let alert = match bm_tls_record.decode_alert(rec.fragment) {
+                .Ok(a) => a,
+                .Err(e) => return .Err(map_tls_err(e)),
+            }
+            .Ok(ProbeReport {
+                sni: offered_sni.clone(),
+                offered_alpn: alpn_copy,
+                outcome: .AlertResult { alert: alert },
+            })
+        },
+        .Handshake => {
+            let sh = match bm_tls_record.decode_server_hello(rec.fragment) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(map_tls_err(e)),
+            }
+            let sel_ver = bm_tls_record.ServerHello.selected_version(sh)
+            let is_tls13 = match sel_ver {
+                .Some(v) => v == bm_tls_record.TLS_VERSION_13,
+                .None => false,
+            }
+            let is_hrr = bm_tls_record.ServerHello.is_hello_retry_request(sh)
+            let downgrade = bm_tls_record.detect_downgrade_sentinel(sh.random)
+            let cs_label = cipher_suite_label_from_u16(sh.cipher_suite)
+            let alpn = extract_server_alpn(sh)
+            let ks_group = extract_server_key_share_group(sh)
+            .Ok(ProbeReport {
+                sni: offered_sni.clone(),
+                offered_alpn: alpn_copy,
+                outcome: .ServerHelloResult {
+                    is_tls13: is_tls13,
+                    is_hrr: is_hrr,
+                    downgrade_sentinel: downgrade,
+                    selected_version: sel_ver,
+                    cipher_suite: sh.cipher_suite,
+                    cipher_suite_label: cs_label,
+                    alpn: alpn,
+                    key_share_group: ks_group,
+                    server_hello: sh,
+                },
+            })
+        },
+        _ => .Err(.UnexpectedContentType),
+    }
+}
+
+/// Returns true if the probe observed a `ServerHello` selecting TLS 1.3 (`0x0304`).
+pub fn ProbeReport.is_tls13_selected(report: ProbeReport) -> bool {
+    match report.outcome {
+        .ServerHelloResult { is_tls13, .. } => is_tls13,
+        .AlertResult { .. } => false,
+    }
+}
+
+/// Returns true if the probe observed a `HelloRetryRequest` magic random sentinel.
+pub fn ProbeReport.is_hrr(report: ProbeReport) -> bool {
+    match report.outcome {
+        .ServerHelloResult { is_hrr, .. } => is_hrr,
+        .AlertResult { .. } => false,
+    }
+}
+
+/// Returns the RFC 8446 §4.1.3 downgrade sentinel classification observed by the probe.
+pub fn ProbeReport.downgrade_sentinel(report: ProbeReport) -> bm_tls_record.DowngradeSentinel {
+    match report.outcome {
+        .ServerHelloResult { downgrade_sentinel, .. } => downgrade_sentinel,
+        .AlertResult { .. } => .None,
+    }
+}
+
+/// Returns the negotiated TLS 1.3 cipher suite label, or `"none"` on Alert.
+pub fn ProbeReport.cipher_suite_label(report: ProbeReport) -> str {
+    match report.outcome {
+        .ServerHelloResult { cipher_suite_label, .. } => cipher_suite_label.clone(),
+        .AlertResult { .. } => "none",
+    }
+}
+
+/// Returns the negotiated ALPN protocol if reported.
+pub fn ProbeReport.negotiated_alpn(report: ProbeReport) -> Option<str> {
+    match report.outcome {
+        .ServerHelloResult { alpn, .. } => match alpn {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+        .AlertResult { .. } => .None,
+    }
+}
+
+/// Returns the received TLS Alert if the server responded with an alert record.
+pub fn ProbeReport.alert(report: ProbeReport) -> Option<bm_tls_record.TlsAlert> {
+    match report.outcome {
+        .ServerHelloResult { .. } => .None,
+        .AlertResult { alert } => .Some(alert),
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+/// Emits a deterministic JSON snapshot of a `ProbeReport`.
+pub fn ProbeReport.snapshot_json(report: ProbeReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":\"bs_tls_probe.v1\",\"wire_only\":true,\"sni\":")
+    push_json_str(mut out, report.sni)
+    out.push_str(",\"offered_alpn\":[")
+    for i in 0u64..report.offered_alpn.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_json_str(mut out, report.offered_alpn[i])
+    }
+    out.push_str("],")
+    match report.outcome {
+        .ServerHelloResult {
+            is_tls13,
+            is_hrr,
+            downgrade_sentinel,
+            selected_version,
+            cipher_suite,
+            cipher_suite_label,
+            alpn,
+            key_share_group,
+            server_hello,
+        } => {
+            out.push_str("\"outcome\":\"server_hello\",\"is_tls13\":")
+            out.push_str(if is_tls13 { "true" } else { "false" })
+            out.push_str(",\"is_hrr\":")
+            out.push_str(if is_hrr { "true" } else { "false" })
+            out.push_str(",\"downgrade_sentinel\":")
+            push_json_str(mut out, bm_tls_record.DowngradeSentinel.label(downgrade_sentinel))
+            out.push_str(",\"selected_version\":")
+            match selected_version {
+                .Some(v) => out.push_u64(v.to_u64()),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"cipher_suite\":")
+            out.push_u64(cipher_suite.to_u64())
+            out.push_str(",\"cipher_suite_label\":")
+            push_json_str(mut out, cipher_suite_label)
+            out.push_str(",\"alpn\":")
+            match alpn {
+                .Some(p) => push_json_str(mut out, p),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"key_share_group\":")
+            match key_share_group {
+                .Some(g) => out.push_u64(g.to_u64()),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"server_hello\":")
+            out.push_str(bm_tls_record.ServerHello.snapshot_json(server_hello))
+        },
+        .AlertResult { alert } => {
+            out.push_str("\"outcome\":\"alert\",\"alert\":")
+            out.push_str(bm_tls_record.TlsAlert.snapshot_json(alert))
+        },
+    }
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Sends a pre-encoded `ClientHello` record on `conn`.
+pub fn probe_send_client_hello(conn: TcpConn, config: ClientProbeConfig, limits: ProbeLimits) -> Result<(), ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = build_client_hello_record(config)?
+    send_tls_record(conn, wire, limits)
+}
+
+/// Receives and inspects one server TLS record response on `conn`.
+pub fn probe_recv_report(conn: TcpConn, config: ClientProbeConfig, limits: ProbeLimits) -> Result<ProbeReport, ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rec = recv_tls_record(conn, limits)?
+    inspect_server_record(rec, config.sni, config.alpn_protocols, limits)
+}
+
+/// Connects to `127.0.0.1:port`, sends a `ClientHello`, reads the response record, and returns a `ProbeReport`.
+pub fn probe_loopback(port: u16, config: ClientProbeConfig, limits: ProbeLimits) -> Result<ProbeReport, ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = build_client_hello_record(config)?
+    let conn = tcp_connect_loopback(port, limits.poll_timeout_ms)?
+    let res: Result<ProbeReport, ProbeError> = match send_tls_record(conn, wire, limits) {
+        .Ok(()) => probe_recv_report(conn, config, limits),
+        .Err(e) => .Err(e),
+    }
+    TcpConn.close(move conn)
+    res
+}
+
+/// Binds a non-blocking `TlsProbeServer` to `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn TlsProbeServer.bind_loopback(port: u16, config: ServerResponderConfig, limits: ProbeLimits) -> Result<TlsProbeServer, ProbeError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 })?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let setup_err: Option<ProbeError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if setup_err is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(e)
+    }
+    let bound_port: Result<u16, ProbeError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match bound_port {
+        .Ok(p) => .Ok(TlsProbeServer {
+            listener_fd: std.os.into_raw(move listener),
+            port: p,
+            config: config.clone(),
+            limits: limits,
+        }),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+/// Returns the kernel-assigned local TCP port of a bound `TlsProbeServer`.
+pub fn TlsProbeServer.local_port(server: TlsProbeServer) -> u16 {
+    server.port
+}
+
+/// Closes a `TlsProbeServer` listener socket cleanly.
+pub fn TlsProbeServer.close(move server: TlsProbeServer) needs { std.sys.Net } {
+    let TlsProbeServer { listener_fd: raw, port: _, config: _, limits: _ } = move server
+    close_raw_fd(raw)
+}
+
+priv fn accept_one_poll(listener_fd: i32, timeout_ms: u64) -> Result<TcpConn, ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<TcpConn, ProbeError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_err: Option<ProbeError> = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move client)
+                .Err(e)
+            } else {
+                .Ok(TcpConn { fd: std.os.into_raw(move client) })
+            }
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .Err(.TimedOut)
+                } else {
+                    .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(conn) => return .Ok(conn),
+            .Err(.TimedOut) => {
+                let rem_ms = remaining_ms(deadline)?
+                if !poll_fd_ready(listener_fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+/// Accepts one live TCP connection, validates the received `ClientHello`, sends the configured TLS reply, and closes cleanly.
+pub fn TlsProbeServer.serve_once(server: TlsProbeServer) -> Result<bm_tls_record.ClientHello, ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = accept_one_poll(server.listener_fd, server.limits.poll_timeout_ms)?
+    let res: Result<bm_tls_record.ClientHello, ProbeError> = match recv_tls_record(conn, server.limits) {
+        .Ok(rec) => match rec.content_type {
+            .Handshake => match bm_tls_record.decode_client_hello(rec.fragment) {
+                .Ok(ch) => {
+                    match bm_tls_record.ClientHello.server_name(ch) {
+                        .Some(sni) => match validate_sni(sni) {
+                            .Ok(()) => match build_server_reply_record(ch, server.config) {
+                                .Ok(reply) => match send_tls_record(conn, reply, server.limits) {
+                                    .Ok(()) => .Ok(ch),
+                                    .Err(e) => .Err(e),
+                                },
+                                .Err(e) => .Err(e),
+                            },
+                            .Err(e) => .Err(e),
+                        },
+                        .None => match build_server_reply_record(ch, server.config) {
+                            .Ok(reply) => match send_tls_record(conn, reply, server.limits) {
+                                .Ok(()) => .Ok(ch),
+                                .Err(e) => .Err(e),
+                            },
+                            .Err(e) => .Err(e),
+                        },
+                    }
+                },
+                .Err(e) => .Err(map_tls_err(e)),
+            },
+            _ => .Err(.UnexpectedContentType),
+        },
+        .Err(e) => .Err(e),
+    }
+    TcpConn.close(move conn)
+    res
+}
+
+/// Accepts one live TCP connection, drains nothing beyond reading one frame if sent, writes raw bytes `raw_reply`, and closes cleanly.
+pub fn TlsProbeServer.serve_raw_once(server: TlsProbeServer, raw_reply: [u8]) -> Result<(), ProbeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = accept_one_poll(server.listener_fd, server.limits.poll_timeout_ms)?
+    let res = tcp_write_all(conn, raw_reply, server.limits)
+    TcpConn.close(move conn)
+    res
+}

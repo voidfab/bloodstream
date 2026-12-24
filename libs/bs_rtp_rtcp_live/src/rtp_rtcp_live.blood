@@ -1,0 +1,1462 @@
+namespace bs_rtp_rtcp_live
+
+/// Maximum byte length allowed for any live UDP datagram.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 4096u64
+/// Maximum encoded byte length allowed for a single live RTP v2 packet.
+pub const MAX_RTP_PACKET_BYTES: u64 = 2048u64
+/// Maximum encoded byte length allowed for a single live RTCP compound datagram.
+pub const MAX_RTCP_PACKET_BYTES: u64 = 2048u64
+/// Maximum byte length accepted for an SDP offer or emitted for an SDP answer.
+pub const MAX_SDP_BYTES: u64 = 16384u64
+/// Maximum permitted poll timeout in milliseconds for live socket operations.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default poll timeout in milliseconds for live socket operations.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Required RFC 3550 RTP/RTCP protocol version number.
+pub const RTP_VERSION: u8 = 2u8
+/// Default RTP media clock rate (90 kHz video clock).
+pub const DEFAULT_CLOCK_RATE: u32 = 90000u32
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const NTP_UNIX_EPOCH_OFFSET: u32 = 2_208_988_800u32
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const B_NUL: u8 = 0u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_DEL: u8 = 127u8
+
+/// Errors returned by SDP negotiation and live UDP RTP/RTCP session operations.
+@derive(Copy)
+pub enum RtpRtcpError {
+    InvalidInput,
+    CrlfInjection,
+    NulInjection,
+    InvalidSdp,
+    NoCommonCodec,
+    InvalidMediaLine,
+    InvalidTimeout,
+    TimedOut,
+    SessionClosed,
+    RemoteNotSet,
+    TruncatedPacket,
+    InvalidVersion,
+    PacketTooLarge,
+    MalformedPacket,
+    InvalidRtcp,
+    EmptyCompound,
+    InvalidPort,
+    NetworkError,
+    CodecError(bm_sdp_rtp.SdpRtpError),
+}
+
+/// Returns a short stable snake_case label for an `RtpRtcpError`.
+pub fn RtpRtcpError.label(err: RtpRtcpError) -> str {
+    match err {
+        .InvalidInput => "invalid_input",
+        .CrlfInjection => "crlf_injection",
+        .NulInjection => "nul_injection",
+        .InvalidSdp => "invalid_sdp",
+        .NoCommonCodec => "no_common_codec",
+        .InvalidMediaLine => "invalid_media_line",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SessionClosed => "session_closed",
+        .RemoteNotSet => "remote_not_set",
+        .TruncatedPacket => "truncated_packet",
+        .InvalidVersion => "invalid_version",
+        .PacketTooLarge => "packet_too_large",
+        .MalformedPacket => "malformed_packet",
+        .InvalidRtcp => "invalid_rtcp",
+        .EmptyCompound => "empty_compound",
+        .InvalidPort => "invalid_port",
+        .NetworkError => "network_error",
+        .CodecError(e) => bm_sdp_rtp.SdpRtpError.label(e),
+    }
+}
+
+/// Configuration for generating an RFC 4566 SDP answer from a remote offer.
+pub struct MediaOfferConfig {
+    /// Local unicast IP/host advertised in the answer `o=` and `c=` lines.
+    pub local_host: str,
+    /// Bound local UDP port for RTP media traffic.
+    pub local_rtp_port: u16,
+    /// Bound local UDP port for RTCP control traffic.
+    pub local_rtcp_port: u16,
+    /// Local 32-bit synchronization source identifier advertised in `a=ssrc`.
+    pub local_ssrc: u32,
+    /// Session name emitted in the SDP `s=` line.
+    pub session_name: str,
+    /// Optional preferred codec encoding names (case-insensitive); empty accepts offer order.
+    pub preferred_encodings: Vec<str>,
+    /// Answer media direction attribute.
+    pub direction: bm_sdp_rtp.SdpDirection,
+}
+
+/// Outcome of negotiating a remote RFC 4566 SDP offer against local media capabilities.
+pub struct SdpNegotiationResult {
+    /// Canonical CRLF-delimited SDP answer text.
+    pub answer_sdp: str,
+    /// Parsed/constructed SDP answer session model.
+    pub answer_session: bm_sdp_rtp.SdpSession,
+    /// Full list of common codecs negotiated in offer preference order.
+    pub negotiated_codecs: Vec<bm_sdp_rtp.NegotiatedCodec>,
+    /// Primary selected codec (first negotiated entry).
+    pub selected_codec: bm_sdp_rtp.NegotiatedCodec,
+    /// Remote unicast host extracted from the offer.
+    pub remote_host: str,
+    /// Remote RTP UDP port extracted from the offer `m=` line.
+    pub remote_rtp_port: u16,
+    /// Remote RTCP UDP port (derived as `remote_rtp_port + 1` or parsed from `a=rtcp:`).
+    pub remote_rtcp_port: u16,
+    /// Local RTP UDP port placed in the answer.
+    pub local_rtp_port: u16,
+    /// Local RTCP UDP port placed in the answer.
+    pub local_rtcp_port: u16,
+    /// Local SSRC placed in the answer.
+    pub local_ssrc: u32,
+    /// Effective negotiated direction.
+    pub direction: bm_sdp_rtp.SdpDirection,
+}
+
+/// Paired RTP and RTCP UDP socket addresses for a peer endpoint.
+@derive(Copy)
+pub struct RtpEndpoint {
+    /// Peer UDP address receiving RTP packets.
+    pub rtp_addr: std.sys.SocketAddr,
+    /// Peer UDP address receiving RTCP compound packets.
+    pub rtcp_addr: std.sys.SocketAddr,
+}
+
+/// Result of receiving and validating one live UDP RTP v2 packet.
+pub struct RtpRecvOutcome {
+    /// Decoded RFC 3550 RTP v2 packet.
+    pub packet: bm_sdp_rtp.RtpPacket,
+    /// Source UDP address that transmitted the packet.
+    pub peer: std.sys.SocketAddr,
+    /// Arrival timestamp in RTP clock units used for RFC 3550 jitter estimation.
+    pub arrival_ts: u32,
+    /// True when sequence validation accepted the packet (false for dropout/restart probation).
+    pub seq_accepted: bool,
+    /// Optional SSRC collision detected against a previously observed source.
+    pub collision: Option<bm_sdp_rtp.SsrcCollisionEvent>,
+    /// Raw UDP datagram byte length received.
+    pub bytes_len: u64,
+}
+
+/// Result of receiving and validating one live UDP RTCP compound datagram.
+pub struct RtcpRecvOutcome {
+    /// Decoded RFC 3550 RTCP compound packet.
+    pub compound: bm_sdp_rtp.RtcpCompound,
+    /// Source UDP address that transmitted the datagram.
+    pub peer: std.sys.SocketAddr,
+    /// Count of `SR` packets inside the compound datagram.
+    pub sr_count: u64,
+    /// Count of `RR` packets inside the compound datagram.
+    pub rr_count: u64,
+    /// Count of `BYE` packets inside the compound datagram.
+    pub bye_count: u64,
+    /// True if the compound datagram carried an RTCP `BYE`.
+    pub bye_received: bool,
+    /// Any SSRC collision events observed while inspecting SR/RR/BYE headers.
+    pub collisions: Vec<bm_sdp_rtp.SsrcCollisionEvent>,
+    /// Raw UDP datagram byte length received.
+    pub bytes_len: u64,
+}
+
+/// Live paired OS UDP RFC 3550 RTP v2 + RTCP media session adapter.
+pub struct RtpRtcpSession {
+    /// Underlying OS UDP socket descriptor for RTP (`-1` when closed).
+    pub rtp_fd: i32,
+    /// Underlying OS UDP socket descriptor for RTCP (`-1` when closed).
+    pub rtcp_fd: i32,
+    /// Bound local UDP port for RTP.
+    pub rtp_port: u16,
+    /// Bound local UDP port for RTCP.
+    pub rtcp_port: u16,
+    /// True after `close` releases both sockets.
+    pub closed: bool,
+    /// True after this session has transmitted an RTCP `BYE`.
+    pub bye_sent: bool,
+    /// True after this session has received an RTCP `BYE`.
+    pub bye_received: bool,
+    /// Local 32-bit SSRC used for outbound RTP and RTCP packets.
+    pub local_ssrc: u32,
+    /// Media clock rate in Hz (e.g. 90000 for video, 48000 for Opus).
+    pub clock_rate: u32,
+    /// Default outbound RTP payload type (`0..=127`).
+    pub payload_type: u8,
+    /// Next auto-assigned 16-bit RTP sequence number.
+    pub next_seq: u16,
+    /// Monotonic baseline timestamp (ns) captured at session creation.
+    pub start_ns: u64,
+    /// True once a peer endpoint has been configured via `set_remote`.
+    pub has_remote: bool,
+    /// Peer UDP address for outbound RTP packets.
+    pub remote_rtp_addr: std.sys.SocketAddr,
+    /// Peer UDP address for outbound RTCP packets.
+    pub remote_rtcp_addr: std.sys.SocketAddr,
+    /// RFC 3550 SR sender packet count (32-bit wrapping).
+    pub tx_packets: u32,
+    /// RFC 3550 SR sender payload octet count (32-bit wrapping).
+    pub tx_octets: u32,
+    /// Total outbound RTP packets sent.
+    pub tx_packets_total: u64,
+    /// Total outbound RTP payload bytes sent.
+    pub tx_octets_total: u64,
+    /// Last RTP timestamp transmitted by this session.
+    pub last_tx_rtp_ts: u32,
+    /// Total valid inbound RTP packets received.
+    pub rx_packets: u64,
+    /// Total valid inbound RTP payload bytes received.
+    pub rx_octets: u64,
+    /// Total inbound RTP packets rejected by sequence rollover/probation rules.
+    pub rx_dropped_seq: u64,
+    /// Total inbound RTP datagrams dropped as malformed/truncated/bad-version.
+    pub rx_malformed: u64,
+    /// Total outbound RTCP compound datagrams sent.
+    pub rtcp_tx_packets: u64,
+    /// Total valid inbound RTCP compound datagrams received.
+    pub rtcp_rx_packets: u64,
+    /// Total inbound RTCP datagrams dropped as malformed.
+    pub rtcp_rx_malformed: u64,
+    /// Total inbound RTCP `SR` packets decoded.
+    pub rtcp_sr_received: u64,
+    /// Total inbound RTCP `RR` packets decoded.
+    pub rtcp_rr_received: u64,
+    /// Total inbound RTCP `BYE` packets decoded.
+    pub rtcp_bye_received: u64,
+    /// Compact middle 32 bits of the most recently received SR NTP timestamp.
+    pub last_sr_ntp_compact: u32,
+    /// Monotonic receive timestamp (ns) of the most recently received SR.
+    pub last_sr_recv_ns: u64,
+    /// True after at least one RTCP `SR` has been received.
+    pub has_last_sr: bool,
+    /// Sender packet count from the most recently received RTCP `SR`.
+    pub last_remote_sr_pkt_count: u32,
+    /// Sender octet count from the most recently received RTCP `SR`.
+    pub last_remote_sr_oct_count: u32,
+    /// True after the first valid inbound RTP packet initializes `remote_stats`.
+    pub has_remote_source: bool,
+    /// RFC 3550 reception statistics for the active remote SSRC.
+    pub remote_stats: bm_sdp_rtp.RtpSourceStats,
+    /// RFC 3550 §8.2 SSRC collision detector bound to this session.
+    pub collision_detector: bm_sdp_rtp.SsrcCollisionDetector,
+    /// Most recent SSRC collision event observed on either RTP or RTCP socket.
+    pub last_collision: Option<bm_sdp_rtp.SsrcCollisionEvent>,
+    /// True after `compute_loss_report` has been computed at least once.
+    pub has_last_loss: bool,
+    /// Most recently computed RFC 3550 loss report.
+    pub last_loss: bm_sdp_rtp.LossReport,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= B_UPPER_A && b <= B_UPPER_Z {
+        b.wrapping_add(32u8)
+    } else {
+        b
+    }
+}
+
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+priv fn copy_u32_slice(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn copy_u8_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn clone_rtpmap(rm: bm_sdp_rtp.SdpRtpMap) -> bm_sdp_rtp.SdpRtpMap {
+    bm_sdp_rtp.SdpRtpMap {
+        payload_type: rm.payload_type,
+        encoding_name: rm.encoding_name.clone(),
+        clock_rate: rm.clock_rate,
+        encoding_params: rm.encoding_params.clone(),
+    }
+}
+
+priv fn clone_negotiated_codec(nc: bm_sdp_rtp.NegotiatedCodec) -> bm_sdp_rtp.NegotiatedCodec {
+    bm_sdp_rtp.NegotiatedCodec {
+        media_type: nc.media_type.clone(),
+        payload_type: nc.payload_type,
+        encoding_name: nc.encoding_name.clone(),
+        clock_rate: nc.clock_rate,
+        encoding_params: nc.encoding_params.clone(),
+        offer_fmtp: nc.offer_fmtp.clone(),
+        answer_fmtp: nc.answer_fmtp.clone(),
+    }
+}
+
+priv fn parse_u16_prefix(s: str) -> Result<u16, RtpRtcpError> {
+    if s.len() == 0u64 {
+        return .Err(.InvalidPort)
+    }
+    let acc = 0u64
+    let seen = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            seen = true
+            acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8).to_u64())
+            if acc > 65535u64 {
+                return .Err(.InvalidPort)
+            }
+        } else if b == B_SPACE {
+            break
+        } else {
+            return .Err(.InvalidPort)
+        }
+    }
+    if !seen || acc == 0u64 {
+        return .Err(.InvalidPort)
+    }
+    .Ok(acc.to_u16())
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, RtpRtcpError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn addr_to_source_id(addr: std.sys.SocketAddr) -> u64 {
+    match addr {
+        .V4 { ip, port } => (ip.addr.to_u64() << 16u64) | port.to_u64(),
+        .V6 { ip, port, scope_id: _ } => {
+            let h = 14695981039346656037u64
+            let oct = [
+                ((ip.hi >> 56u64) & 0xffu64),
+                ((ip.hi >> 48u64) & 0xffu64),
+                ((ip.hi >> 40u64) & 0xffu64),
+                ((ip.hi >> 32u64) & 0xffu64),
+                ((ip.hi >> 24u64) & 0xffu64),
+                ((ip.hi >> 16u64) & 0xffu64),
+                ((ip.hi >> 8u64) & 0xffu64),
+                (ip.hi & 0xffu64),
+                ((ip.lo >> 56u64) & 0xffu64),
+                ((ip.lo >> 48u64) & 0xffu64),
+                ((ip.lo >> 40u64) & 0xffu64),
+                ((ip.lo >> 32u64) & 0xffu64),
+                ((ip.lo >> 24u64) & 0xffu64),
+                ((ip.lo >> 16u64) & 0xffu64),
+                ((ip.lo >> 8u64) & 0xffu64),
+                (ip.lo & 0xffu64),
+            ]
+            for i in 0u64..16u64 {
+                h = (h ^ oct[i]).wrapping_mul(1099511628211u64)
+            }
+            (1u64 << 63u64) | ((h & 0x7fffffffffff0000u64) | port.to_u64())
+        },
+    }
+}
+
+priv fn local_source_id(rtp_port: u16) -> u64 {
+    addr_to_source_id(std.sys.SocketAddr.localhost(rtp_port))
+}
+
+priv fn map_rtp_decode_error(err: bm_sdp_rtp.SdpRtpError) -> RtpRtcpError {
+    match err {
+        .Truncated => .TruncatedPacket,
+        .InvalidVersion => .InvalidVersion,
+        .PacketTooLarge => .PacketTooLarge,
+        _ => .CodecError(err),
+    }
+}
+
+priv fn map_rtcp_decode_error(err: bm_sdp_rtp.SdpRtpError) -> RtpRtcpError {
+    match err {
+        .Truncated => .TruncatedPacket,
+        .InvalidVersion => .InvalidVersion,
+        .EmptyCompound => .EmptyCompound,
+        .InvalidRtcpLength => .InvalidRtcp,
+        _ => .CodecError(err),
+    }
+}
+
+/// Validates a single-line SDP header field value against CRLF, NUL, and control-character injection.
+pub fn validate_sdp_field(value: str) -> Result<(), RtpRtcpError> {
+    if value.len() == 0u64 {
+        return .Err(.InvalidInput)
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == B_NUL {
+            return .Err(.NulInjection)
+        }
+        if b == B_CR || b == B_LF {
+            return .Err(.CrlfInjection)
+        }
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.CrlfInjection)
+        }
+    }
+    .Ok(())
+}
+
+/// Validates an optional text field (e.g. RTCP BYE reason) against NUL and control characters.
+pub fn validate_reason_text(value: str) -> Result<(), RtpRtcpError> {
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == B_NUL {
+            return .Err(.NulInjection)
+        }
+        if b == B_CR || b == B_LF || b < B_SPACE || b == B_DEL {
+            return .Err(.CrlfInjection)
+        }
+    }
+    .Ok(())
+}
+
+/// Strictly validates a raw SDP offer document against NUL, bare CR, blank-line injection, and size bounds.
+pub fn validate_sdp_input(raw: str) -> Result<(), RtpRtcpError> {
+    let n = raw.len()
+    if n == 0u64 {
+        return .Err(.InvalidSdp)
+    }
+    if n > MAX_SDP_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let line_len = 0u64
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == B_NUL {
+            return .Err(.NulInjection)
+        }
+        if b == B_CR {
+            if i.wrapping_add(1u64) >= n || raw.byte(i.wrapping_add(1u64)) != B_LF {
+                return .Err(.CrlfInjection)
+            }
+            if line_len == 0u64 {
+                return .Err(.CrlfInjection)
+            }
+            line_len = 0u64
+            i = i.wrapping_add(2u64)
+        } else if b == B_LF {
+            if line_len == 0u64 {
+                return .Err(.CrlfInjection)
+            }
+            line_len = 0u64
+            i = i.wrapping_add(1u64)
+        } else if b < B_SPACE || b == B_DEL {
+            return .Err(.CrlfInjection)
+        } else {
+            line_len = line_len.wrapping_add(1u64)
+            i = i.wrapping_add(1u64)
+        }
+    }
+    .Ok(())
+}
+
+priv fn preferred_allows(preferred: [str], encoding_name: str) -> bool {
+    if preferred.len() == 0u64 {
+        return true
+    }
+    for i in 0u64..preferred.len() {
+        if str_eq_ascii_ci(preferred[i], encoding_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_media_rtpmap(attrs: [bm_sdp_rtp.SdpAttr], pt: u8) -> Option<bm_sdp_rtp.SdpRtpMap> {
+    for i in 0u64..attrs.len() {
+        match attrs[i] {
+            .RtpMap(rm) => {
+                if rm.payload_type == pt {
+                    return .Some(clone_rtpmap(rm))
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn find_media_fmtp(attrs: [bm_sdp_rtp.SdpAttr], pt: u8) -> str {
+    for i in 0u64..attrs.len() {
+        match attrs[i] {
+            .Fmtp(fm) => {
+                if fm.payload_type == pt {
+                    return fm.parameters.clone()
+                }
+            },
+            _ => {},
+        }
+    }
+    ""
+}
+
+priv fn find_media_rtcp_port(attrs: [bm_sdp_rtp.SdpAttr]) -> Option<u16> {
+    for i in 0u64..attrs.len() {
+        match attrs[i] {
+            .Generic(g) => {
+                if g.name == "rtcp" {
+                    match parse_u16_prefix(g.value) {
+                        .Ok(p) => return .Some(p),
+                        .Err(_) => return .None,
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn build_rtcp_attr_value(rtcp_port: u16, local_host: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(rtcp_port.to_u64())
+    out.push_str(" IN IP4 ")
+    out.push_str(local_host)
+    out.into_str_lossy()
+}
+
+/// Builds a canonical RFC 4566 CRLF-delimited SDP offer document using `bm_sdp_rtp.encode_sdp`.
+pub fn build_sdp_offer(
+    session_name: str,
+    local_host: str,
+    rtp_port: u16,
+    rtcp_port: u16,
+    ssrc: u32,
+    media_type: str,
+    rtpmaps: [bm_sdp_rtp.SdpRtpMap],
+) -> Result<str, RtpRtcpError> {
+    validate_sdp_field(session_name)?
+    validate_sdp_field(local_host)?
+    validate_sdp_field(media_type)?
+    if rtp_port == 0u16 || rtcp_port == 0u16 {
+        return .Err(.InvalidPort)
+    }
+    if rtpmaps.len() == 0u64 {
+        return .Err(.NoCommonCodec)
+    }
+    let pts: Vec<u8> = []
+    let attrs: Vec<bm_sdp_rtp.SdpAttr> = []
+    for i in 0u64..rtpmaps.len() {
+        validate_sdp_field(rtpmaps[i].encoding_name)?
+        pts.push(rtpmaps[i].payload_type)
+        attrs.push(.RtpMap(clone_rtpmap(rtpmaps[i])))
+    }
+    attrs.push(.Generic(bm_sdp_rtp.SdpGenericAttr {
+        name: "rtcp",
+        value: build_rtcp_attr_value(rtcp_port, local_host),
+    }))
+    attrs.push(.Ssrc(bm_sdp_rtp.SdpSsrcAttr {
+        ssrc: ssrc,
+        attribute: "cname",
+        value: "bs_rtp_rtcp_live",
+    }))
+    attrs.push(.Direction(.SendRecv))
+    let media = bm_sdp_rtp.SdpMedia {
+        media_type: media_type.clone(),
+        port: rtp_port,
+        num_ports: 0u16,
+        proto: "RTP/AVP",
+        payload_types: pts,
+        connection: .None,
+        attrs: attrs,
+    }
+    let sess = bm_sdp_rtp.SdpSession {
+        version: 0u8,
+        origin: bm_sdp_rtp.SdpOrigin {
+            username: "-",
+            sess_id: "1001",
+            sess_version: "1",
+            nettype: "IN",
+            addrtype: "IP4",
+            unicast_address: local_host.clone(),
+        },
+        session_name: session_name.clone(),
+        connection: .Some(bm_sdp_rtp.SdpConnection {
+            nettype: "IN",
+            addrtype: "IP4",
+            connection_address: local_host.clone(),
+        }),
+        timing: bm_sdp_rtp.SdpTiming { start_time: 0u64, stop_time: 0u64 },
+        attrs: [],
+        media: [media],
+    }
+    match bm_sdp_rtp.encode_sdp(sess) {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(.CodecError(e)),
+    }
+}
+
+/// Validates and negotiates an RFC 4566 SDP offer against local media configuration.
+pub fn negotiate_sdp_offer(
+    offer_sdp: str,
+    cfg: MediaOfferConfig,
+) -> Result<SdpNegotiationResult, RtpRtcpError> {
+    validate_sdp_input(offer_sdp)?
+    validate_sdp_field(cfg.local_host)?
+    validate_sdp_field(cfg.session_name)?
+    if cfg.local_rtp_port == 0u16 || cfg.local_rtcp_port == 0u16 {
+        return .Err(.InvalidPort)
+    }
+    for pi in 0u64..cfg.preferred_encodings.len() {
+        validate_sdp_field(cfg.preferred_encodings[pi])?
+    }
+    let offer = match bm_sdp_rtp.parse_sdp(offer_sdp) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.CodecError(e)),
+    }
+    if offer.media.len() == 0u64 {
+        return .Err(.InvalidMediaLine)
+    }
+    let offer_media = offer.media[0u64]
+    if offer_media.port == 0u16 || offer_media.payload_types.len() == 0u64 {
+        return .Err(.InvalidMediaLine)
+    }
+    let remote_host = match offer_media.connection {
+        .Some(c) => c.connection_address.clone(),
+        .None => match offer.connection {
+            .Some(c) => c.connection_address.clone(),
+            .None => offer.origin.unicast_address.clone(),
+        },
+    }
+    validate_sdp_field(remote_host)?
+    let remote_rtp_port = offer_media.port
+    let remote_rtcp_port = match find_media_rtcp_port(offer_media.attrs) {
+        .Some(p) => p,
+        .None => {
+            if remote_rtp_port == 65535u16 {
+                return .Err(.InvalidPort)
+            }
+            remote_rtp_port.wrapping_add(1u16)
+        },
+    }
+    let answer_pts: Vec<u8> = []
+    let answer_attrs: Vec<bm_sdp_rtp.SdpAttr> = []
+    for i in 0u64..offer_media.payload_types.len() {
+        let pt = offer_media.payload_types[i]
+        match find_media_rtpmap(offer_media.attrs, pt) {
+            .Some(rm) => {
+                if preferred_allows(cfg.preferred_encodings, rm.encoding_name) {
+                    answer_pts.push(pt)
+                    answer_attrs.push(.RtpMap(rm))
+                    let fmtp = find_media_fmtp(offer_media.attrs, pt)
+                    if fmtp.len() > 0u64 {
+                        answer_attrs.push(.Fmtp(bm_sdp_rtp.SdpFmtp {
+                            payload_type: pt,
+                            parameters: fmtp,
+                        }))
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if answer_pts.len() == 0u64 {
+        return .Err(.NoCommonCodec)
+    }
+    answer_attrs.push(.Generic(bm_sdp_rtp.SdpGenericAttr {
+        name: "rtcp",
+        value: build_rtcp_attr_value(cfg.local_rtcp_port, cfg.local_host),
+    }))
+    answer_attrs.push(.Ssrc(bm_sdp_rtp.SdpSsrcAttr {
+        ssrc: cfg.local_ssrc,
+        attribute: "cname",
+        value: "bs_rtp_rtcp_live",
+    }))
+    answer_attrs.push(.Direction(cfg.direction))
+    let answer_media = bm_sdp_rtp.SdpMedia {
+        media_type: offer_media.media_type.clone(),
+        port: cfg.local_rtp_port,
+        num_ports: 0u16,
+        proto: offer_media.proto.clone(),
+        payload_types: answer_pts,
+        connection: .None,
+        attrs: answer_attrs,
+    }
+    let answer_session = bm_sdp_rtp.SdpSession {
+        version: 0u8,
+        origin: bm_sdp_rtp.SdpOrigin {
+            username: "-",
+            sess_id: offer.origin.sess_id.clone(),
+            sess_version: "2",
+            nettype: "IN",
+            addrtype: "IP4",
+            unicast_address: cfg.local_host.clone(),
+        },
+        session_name: cfg.session_name.clone(),
+        connection: .Some(bm_sdp_rtp.SdpConnection {
+            nettype: "IN",
+            addrtype: "IP4",
+            connection_address: cfg.local_host.clone(),
+        }),
+        timing: offer.timing,
+        attrs: [],
+        media: [answer_media],
+    }
+    let negotiated = bm_sdp_rtp.negotiate_codecs(offer, answer_session)
+    if negotiated.len() == 0u64 {
+        return .Err(.NoCommonCodec)
+    }
+    let answer_sdp = match bm_sdp_rtp.encode_sdp(answer_session) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.CodecError(e)),
+    }
+    let selected = clone_negotiated_codec(negotiated[0u64])
+    .Ok(SdpNegotiationResult {
+        answer_sdp: answer_sdp,
+        answer_session: answer_session,
+        negotiated_codecs: negotiated,
+        selected_codec: selected,
+        remote_host: remote_host,
+        remote_rtp_port: remote_rtp_port,
+        remote_rtcp_port: remote_rtcp_port,
+        local_rtp_port: cfg.local_rtp_port,
+        local_rtcp_port: cfg.local_rtcp_port,
+        local_ssrc: cfg.local_ssrc,
+        direction: cfg.direction,
+    })
+}
+
+/// Closes a raw OS socket descriptor quietly via `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Binds a non-blocking OS UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(addr: std.sys.SocketAddr) -> Result<(i32, u16), RtpRtcpError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, RtpRtcpError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, RtpRtcpError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, RtpRtcpError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, RtpRtcpError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Sends a bounded UDP datagram to `target` from raw socket descriptor `raw`.
+pub fn send_udp_bytes(raw: i32, target: std.sys.SocketAddr, payload: [u8]) -> Result<u64, RtpRtcpError> needs { std.sys.Net } {
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, RtpRtcpError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one bounded UDP datagram on `raw`, polling up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), RtpRtcpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_bytes == 0u64 || max_bytes > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = if max_bytes < MAX_UDP_DATAGRAM_BYTES {
+        max_bytes.wrapping_add(1u64)
+    } else {
+        max_bytes
+    }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.PacketTooLarge)
+                }
+                return .Ok((info.addr, copy_bytes_to_vec(buf, info.len)))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(raw, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn now_rtp_ts(start_ns: u64, now_ns: u64, clock_rate: u32) -> u32 {
+    let elapsed_ns = if now_ns >= start_ns { now_ns.wrapping_sub(start_ns) } else { 0u64 }
+    let secs = elapsed_ns / NS_PER_SEC
+    let sub_ns = elapsed_ns % NS_PER_SEC
+    let rate = clock_rate.to_u64()
+    let ticks = secs.wrapping_mul(rate).wrapping_add(sub_ns.wrapping_mul(rate) / NS_PER_SEC)
+    (ticks & 0xffffffffu64).to_u32()
+}
+
+priv fn now_ntp_pair(now_ns: u64) -> (u32, u32) {
+    let secs = (now_ns / NS_PER_SEC).to_u32().wrapping_add(NTP_UNIX_EPOCH_OFFSET)
+    let sub_ns = now_ns % NS_PER_SEC
+    let frac = (sub_ns.wrapping_mul(4294967296u64) / NS_PER_SEC).to_u32()
+    (secs, frac)
+}
+
+priv fn ntp_compact(msw: u32, lsw: u32) -> u32 {
+    ((msw & 0xffffu32) << 16u32) | ((lsw >> 16u32) & 0xffffu32)
+}
+
+priv fn dlsr_units(last_sr_recv_ns: u64, now_ns: u64) -> u32 {
+    let elapsed_ns = if now_ns >= last_sr_recv_ns { now_ns.wrapping_sub(last_sr_recv_ns) } else { 0u64 }
+    let secs = elapsed_ns / NS_PER_SEC
+    let sub_ns = elapsed_ns % NS_PER_SEC
+    let units = secs.wrapping_mul(65536u64).wrapping_add(sub_ns.wrapping_mul(65536u64) / NS_PER_SEC)
+    (units & 0xffffffffu64).to_u32()
+}
+
+/// Binds a live paired non-blocking UDP RTP + RTCP session on `127.0.0.1:0`.
+pub fn RtpRtcpSession.bind_loopback(
+    local_ssrc: u32,
+    payload_type: u8,
+    clock_rate: u32,
+) -> Result<RtpRtcpSession, RtpRtcpError> needs { std.sys.Net, std.sys.Clock } {
+    if payload_type > 127u8 || clock_rate == 0u32 {
+        return .Err(.InvalidInput)
+    }
+    let (rtp_fd, rtp_port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    let (rtcp_fd, rtcp_port) = match bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16)) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(rtp_fd)
+            return .Err(e)
+        },
+    }
+    let det = bm_sdp_rtp.SsrcCollisionDetector.new()
+    bm_sdp_rtp.SsrcCollisionDetector.register_local(mut det, local_ssrc, local_source_id(rtp_port))
+    let zero_addr = std.sys.SocketAddr.localhost(0u16)
+    .Ok(RtpRtcpSession {
+        rtp_fd: rtp_fd,
+        rtcp_fd: rtcp_fd,
+        rtp_port: rtp_port,
+        rtcp_port: rtcp_port,
+        closed: false,
+        bye_sent: false,
+        bye_received: false,
+        local_ssrc: local_ssrc,
+        clock_rate: clock_rate,
+        payload_type: payload_type,
+        next_seq: 0u16,
+        start_ns: std.sys.Clock.now(),
+        has_remote: false,
+        remote_rtp_addr: zero_addr,
+        remote_rtcp_addr: zero_addr,
+        tx_packets: 0u32,
+        tx_octets: 0u32,
+        tx_packets_total: 0u64,
+        tx_octets_total: 0u64,
+        last_tx_rtp_ts: 0u32,
+        rx_packets: 0u64,
+        rx_octets: 0u64,
+        rx_dropped_seq: 0u64,
+        rx_malformed: 0u64,
+        rtcp_tx_packets: 0u64,
+        rtcp_rx_packets: 0u64,
+        rtcp_rx_malformed: 0u64,
+        rtcp_sr_received: 0u64,
+        rtcp_rr_received: 0u64,
+        rtcp_bye_received: 0u64,
+        last_sr_ntp_compact: 0u32,
+        last_sr_recv_ns: 0u64,
+        has_last_sr: false,
+        last_remote_sr_pkt_count: 0u32,
+        last_remote_sr_oct_count: 0u32,
+        has_remote_source: false,
+        remote_stats: bm_sdp_rtp.RtpSourceStats.new(0u32),
+        collision_detector: det,
+        last_collision: .None,
+        has_last_loss: false,
+        last_loss: bm_sdp_rtp.LossReport {
+            extended_max_seq: 0u32,
+            expected: 0u32,
+            cumulative_lost: 0i32,
+            fraction_lost: 0u8,
+        },
+    })
+}
+
+/// Returns the local paired loopback `RtpEndpoint` for `sess`.
+pub fn RtpRtcpSession.local_endpoint(sess: RtpRtcpSession) -> RtpEndpoint {
+    RtpEndpoint {
+        rtp_addr: std.sys.SocketAddr.localhost(sess.rtp_port),
+        rtcp_addr: std.sys.SocketAddr.localhost(sess.rtcp_port),
+    }
+}
+
+/// Configures the peer RTP/RTCP UDP destination for `sess`.
+pub fn RtpRtcpSession.set_remote(mut sess: RtpRtcpSession, ep: RtpEndpoint) {
+    sess.remote_rtp_addr = ep.rtp_addr
+    sess.remote_rtcp_addr = ep.rtcp_addr
+    sess.has_remote = true
+}
+
+/// Closes both underlying OS UDP sockets of `sess` if still open.
+pub fn RtpRtcpSession.close(mut sess: RtpRtcpSession) needs { std.sys.Net } {
+    if !sess.closed {
+        sess.closed = true
+        close_raw_fd(sess.rtp_fd)
+        close_raw_fd(sess.rtcp_fd)
+        sess.rtp_fd = -1i32
+        sess.rtcp_fd = -1i32
+    }
+}
+
+/// Encodes and transmits an arbitrary `bm_sdp_rtp.RtpPacket` over the session's RTP UDP socket.
+pub fn RtpRtcpSession.send_rtp_packet(
+    mut sess: RtpRtcpSession,
+    pkt: bm_sdp_rtp.RtpPacket,
+) -> Result<u64, RtpRtcpError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let payload_len = pkt.payload.len()
+    let seq = pkt.header.sequence_number
+    let rtp_ts = pkt.header.timestamp
+    let wire = match bm_sdp_rtp.encode_rtp(pkt) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CodecError(e)),
+    }
+    if wire.len() > MAX_RTP_PACKET_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let sent = send_udp_bytes(sess.rtp_fd, sess.remote_rtp_addr, wire)?
+    sess.tx_packets = sess.tx_packets.wrapping_add(1u32)
+    sess.tx_octets = sess.tx_octets.wrapping_add(payload_len.to_u32())
+    sess.tx_packets_total = sess.tx_packets_total.wrapping_add(1u64)
+    sess.tx_octets_total = sess.tx_octets_total.wrapping_add(payload_len)
+    sess.last_tx_rtp_ts = rtp_ts
+    sess.next_seq = seq.wrapping_add(1u16)
+    .Ok(sent)
+}
+
+/// Sends an RTP v2 packet carrying `payload` with optional CSRC list, header extension, and padding.
+pub fn RtpRtcpSession.send_rtp_payload_with_options(
+    mut sess: RtpRtcpSession,
+    payload: [u8],
+    timestamp: u32,
+    marker: bool,
+    csrc: [u32],
+    ext: Option<bm_sdp_rtp.RtpHeaderExtension>,
+    padding_len: u8,
+) -> Result<u64, RtpRtcpError> needs { std.sys.Net } {
+    let (has_ext, ext_owned): (bool, Option<bm_sdp_rtp.RtpHeaderExtension>) = match ext {
+        .Some(e) => (true, .Some(bm_sdp_rtp.RtpHeaderExtension {
+            profile: e.profile,
+            data: copy_u8_slice(e.data),
+        })),
+        .None => (false, .None),
+    }
+    let pkt = bm_sdp_rtp.RtpPacket {
+        header: bm_sdp_rtp.RtpHeader {
+            version: RTP_VERSION,
+            padding: padding_len > 0u8,
+            extension: has_ext,
+            marker: marker,
+            payload_type: sess.payload_type,
+            sequence_number: sess.next_seq,
+            timestamp: timestamp,
+            ssrc: sess.local_ssrc,
+            csrc: copy_u32_slice(csrc),
+            ext: ext_owned,
+        },
+        payload: copy_u8_slice(payload),
+        padding_len: padding_len,
+    }
+    RtpRtcpSession.send_rtp_packet(mut sess, pkt)
+}
+
+/// Sends a standard RTP v2 packet carrying `payload` using the session's auto-incrementing sequence number.
+pub fn RtpRtcpSession.send_rtp_payload(
+    mut sess: RtpRtcpSession,
+    payload: [u8],
+    timestamp: u32,
+    marker: bool,
+) -> Result<u64, RtpRtcpError> needs { std.sys.Net } {
+    RtpRtcpSession.send_rtp_payload_with_options(mut sess, payload, timestamp, marker, [], .None, 0u8)
+}
+
+/// Receives one live UDP RTP v2 packet using an explicit arrival timestamp for jitter calculation.
+pub fn RtpRtcpSession.recv_rtp_with_arrival(
+    mut sess: RtpRtcpSession,
+    timeout_ms: u64,
+    arrival_ts: u32,
+) -> Result<RtpRecvOutcome, RtpRtcpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    let (peer, raw) = recv_udp_bytes(sess.rtp_fd, MAX_RTP_PACKET_BYTES, timeout_ms)?
+    let bytes_len = raw.len()
+    let pkt = match bm_sdp_rtp.decode_rtp(raw) {
+        .Ok(p) => p,
+        .Err(e) => {
+            sess.rx_malformed = sess.rx_malformed.wrapping_add(1u64)
+            return .Err(map_rtp_decode_error(e))
+        },
+    }
+    let src_id = addr_to_source_id(peer)
+    let collision = bm_sdp_rtp.SsrcCollisionDetector.observe(mut sess.collision_detector, pkt.header.ssrc, src_id)
+    match collision {
+        .Some(ev) => { sess.last_collision = .Some(ev) },
+        .None => {},
+    }
+    if !sess.has_remote_source {
+        sess.remote_stats = bm_sdp_rtp.RtpSourceStats.new(pkt.header.ssrc)
+        sess.has_remote_source = true
+    }
+    let accepted = bm_sdp_rtp.RtpSourceStats.record_packet(
+        mut sess.remote_stats,
+        pkt.header.sequence_number,
+        pkt.header.timestamp,
+        arrival_ts,
+    )
+    if accepted {
+        sess.rx_packets = sess.rx_packets.wrapping_add(1u64)
+        sess.rx_octets = sess.rx_octets.wrapping_add(pkt.payload.len())
+    } else {
+        sess.rx_dropped_seq = sess.rx_dropped_seq.wrapping_add(1u64)
+    }
+    .Ok(RtpRecvOutcome {
+        packet: pkt,
+        peer: peer,
+        arrival_ts: arrival_ts,
+        seq_accepted: accepted,
+        collision: collision,
+        bytes_len: bytes_len,
+    })
+}
+
+/// Receives one live UDP RTP v2 packet using the monotonic host clock for arrival timing.
+pub fn RtpRtcpSession.recv_rtp(
+    mut sess: RtpRtcpSession,
+    timeout_ms: u64,
+) -> Result<RtpRecvOutcome, RtpRtcpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let arrival_ts = now_rtp_ts(sess.start_ns, std.sys.Clock.now(), sess.clock_rate)
+    RtpRtcpSession.recv_rtp_with_arrival(mut sess, timeout_ms, arrival_ts)
+}
+
+/// Computes and caches the RFC 3550 cumulative and fraction loss report for the remote source.
+pub fn RtpRtcpSession.compute_loss_report(mut sess: RtpRtcpSession) -> bm_sdp_rtp.LossReport {
+    let report = bm_sdp_rtp.RtpSourceStats.compute_loss(mut sess.remote_stats)
+    sess.last_loss = report
+    sess.has_last_loss = true
+    report
+}
+
+/// Builds an RFC 3550 `RtcpReportBlock` from live reception statistics, if a remote source is active.
+pub fn RtpRtcpSession.build_report_block(
+    mut sess: RtpRtcpSession,
+) -> Option<bm_sdp_rtp.RtcpReportBlock> needs { std.sys.Clock } {
+    if !sess.has_remote_source {
+        return .None
+    }
+    let loss = RtpRtcpSession.compute_loss_report(mut sess)
+    let delay = if sess.has_last_sr {
+        dlsr_units(sess.last_sr_recv_ns, std.sys.Clock.now())
+    } else {
+        0u32
+    }
+    .Some(bm_sdp_rtp.RtcpReportBlock {
+        ssrc: sess.remote_stats.ssrc,
+        fraction_lost: loss.fraction_lost,
+        cumulative_lost: loss.cumulative_lost,
+        highest_seq: loss.extended_max_seq,
+        jitter: bm_sdp_rtp.RtpSourceStats.jitter(sess.remote_stats),
+        last_sr: sess.last_sr_ntp_compact,
+        delay_since_last_sr: delay,
+    })
+}
+
+/// Encodes and transmits an RTCP compound packet over the session's RTCP UDP socket.
+pub fn RtpRtcpSession.send_rtcp_compound(
+    mut sess: RtpRtcpSession,
+    compound: bm_sdp_rtp.RtcpCompound,
+) -> Result<u64, RtpRtcpError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let wire = match bm_sdp_rtp.encode_rtcp_compound(compound) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CodecError(e)),
+    }
+    if wire.len() > MAX_RTCP_PACKET_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let sent = send_udp_bytes(sess.rtcp_fd, sess.remote_rtcp_addr, wire)?
+    sess.rtcp_tx_packets = sess.rtcp_tx_packets.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Transmits an RTCP Sender Report (`SR`) reflecting live outbound counters and optional report block.
+pub fn RtpRtcpSession.send_sender_report(
+    mut sess: RtpRtcpSession,
+    include_report_block: bool,
+) -> Result<u64, RtpRtcpError> needs { std.sys.Net, std.sys.Clock } {
+    let (ntp_msw, ntp_lsw) = now_ntp_pair(std.sys.Clock.now())
+    let reports: Vec<bm_sdp_rtp.RtcpReportBlock> = []
+    if include_report_block {
+        match RtpRtcpSession.build_report_block(mut sess) {
+            .Some(rb) => reports.push(rb),
+            .None => {},
+        }
+    }
+    let sr = bm_sdp_rtp.RtcpPacket.Sr(bm_sdp_rtp.RtcpSenderReport {
+        ssrc: sess.local_ssrc,
+        ntp_msw: ntp_msw,
+        ntp_lsw: ntp_lsw,
+        rtp_timestamp: sess.last_tx_rtp_ts,
+        packet_count: sess.tx_packets,
+        octet_count: sess.tx_octets,
+        reports: reports,
+    })
+    RtpRtcpSession.send_rtcp_compound(mut sess, bm_sdp_rtp.RtcpCompound { packets: [sr] })
+}
+
+/// Transmits an RTCP Receiver Report (`RR`) carrying live reception statistics for the remote source.
+pub fn RtpRtcpSession.send_receiver_report(
+    mut sess: RtpRtcpSession,
+) -> Result<u64, RtpRtcpError> needs { std.sys.Net, std.sys.Clock } {
+    let reports: Vec<bm_sdp_rtp.RtcpReportBlock> = []
+    match RtpRtcpSession.build_report_block(mut sess) {
+        .Some(rb) => reports.push(rb),
+        .None => {},
+    }
+    let rr = bm_sdp_rtp.RtcpPacket.Rr(bm_sdp_rtp.RtcpReceiverReport {
+        ssrc: sess.local_ssrc,
+        reports: reports,
+    })
+    RtpRtcpSession.send_rtcp_compound(mut sess, bm_sdp_rtp.RtcpCompound { packets: [rr] })
+}
+
+/// Transmits an RFC 3550 compound RTCP `SR`/`RR` + `BYE` datagram and marks `bye_sent`.
+pub fn RtpRtcpSession.send_bye(
+    mut sess: RtpRtcpSession,
+    reason: str,
+) -> Result<u64, RtpRtcpError> needs { std.sys.Net, std.sys.Clock } {
+    validate_reason_text(reason)?
+    let (ntp_msw, ntp_lsw) = now_ntp_pair(std.sys.Clock.now())
+    let reports: Vec<bm_sdp_rtp.RtcpReportBlock> = []
+    match RtpRtcpSession.build_report_block(mut sess) {
+        .Some(rb) => reports.push(rb),
+        .None => {},
+    }
+    let lead = if sess.tx_packets_total > 0u64 {
+        bm_sdp_rtp.RtcpPacket.Sr(bm_sdp_rtp.RtcpSenderReport {
+            ssrc: sess.local_ssrc,
+            ntp_msw: ntp_msw,
+            ntp_lsw: ntp_lsw,
+            rtp_timestamp: sess.last_tx_rtp_ts,
+            packet_count: sess.tx_packets,
+            octet_count: sess.tx_octets,
+            reports: reports,
+        })
+    } else {
+        bm_sdp_rtp.RtcpPacket.Rr(bm_sdp_rtp.RtcpReceiverReport {
+            ssrc: sess.local_ssrc,
+            reports: reports,
+        })
+    }
+    let bye = bm_sdp_rtp.RtcpPacket.Bye(bm_sdp_rtp.RtcpBye {
+        ssrcs: [sess.local_ssrc],
+        reason: reason.clone(),
+    })
+    let sent = RtpRtcpSession.send_rtcp_compound(mut sess, bm_sdp_rtp.RtcpCompound { packets: [lead, bye] })?
+    sess.bye_sent = true
+    .Ok(sent)
+}
+
+/// Receives and validates one live UDP RTCP compound datagram, updating counters and collision detection.
+pub fn RtpRtcpSession.recv_rtcp(
+    mut sess: RtpRtcpSession,
+    timeout_ms: u64,
+) -> Result<RtcpRecvOutcome, RtpRtcpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    let (peer, raw) = recv_udp_bytes(sess.rtcp_fd, MAX_RTCP_PACKET_BYTES, timeout_ms)?
+    let bytes_len = raw.len()
+    let compound = match bm_sdp_rtp.decode_rtcp_compound(raw) {
+        .Ok(c) => c,
+        .Err(e) => {
+            sess.rtcp_rx_malformed = sess.rtcp_rx_malformed.wrapping_add(1u64)
+            return .Err(map_rtcp_decode_error(e))
+        },
+    }
+    let src_id = addr_to_source_id(peer)
+    let now_ns = std.sys.Clock.now()
+    let sr_count = 0u64
+    let rr_count = 0u64
+    let bye_count = 0u64
+    let got_bye = false
+    let collisions: Vec<bm_sdp_rtp.SsrcCollisionEvent> = []
+    for i in 0u64..compound.packets.len() {
+        match compound.packets[i] {
+            .Sr(sr) => {
+                sr_count = sr_count.wrapping_add(1u64)
+                sess.rtcp_sr_received = sess.rtcp_sr_received.wrapping_add(1u64)
+                sess.last_sr_ntp_compact = ntp_compact(sr.ntp_msw, sr.ntp_lsw)
+                sess.last_sr_recv_ns = now_ns
+                sess.has_last_sr = true
+                sess.last_remote_sr_pkt_count = sr.packet_count
+                sess.last_remote_sr_oct_count = sr.octet_count
+                match bm_sdp_rtp.SsrcCollisionDetector.observe(mut sess.collision_detector, sr.ssrc, src_id) {
+                    .Some(ev) => {
+                        sess.last_collision = .Some(ev)
+                        collisions.push(ev)
+                    },
+                    .None => {},
+                }
+            },
+            .Rr(rr) => {
+                rr_count = rr_count.wrapping_add(1u64)
+                sess.rtcp_rr_received = sess.rtcp_rr_received.wrapping_add(1u64)
+                match bm_sdp_rtp.SsrcCollisionDetector.observe(mut sess.collision_detector, rr.ssrc, src_id) {
+                    .Some(ev) => {
+                        sess.last_collision = .Some(ev)
+                        collisions.push(ev)
+                    },
+                    .None => {},
+                }
+            },
+            .Bye(bye) => {
+                bye_count = bye_count.wrapping_add(1u64)
+                got_bye = true
+                sess.bye_received = true
+                sess.rtcp_bye_received = sess.rtcp_bye_received.wrapping_add(1u64)
+                for si in 0u64..bye.ssrcs.len() {
+                    match bm_sdp_rtp.SsrcCollisionDetector.observe(mut sess.collision_detector, bye.ssrcs[si], src_id) {
+                        .Some(ev) => {
+                            sess.last_collision = .Some(ev)
+                            collisions.push(ev)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .Unknown(_) => {},
+        }
+    }
+    sess.rtcp_rx_packets = sess.rtcp_rx_packets.wrapping_add(1u64)
+    .Ok(RtcpRecvOutcome {
+        compound: compound,
+        peer: peer,
+        sr_count: sr_count,
+        rr_count: rr_count,
+        bye_count: bye_count,
+        bye_received: got_bye,
+        collisions: collisions,
+        bytes_len: bytes_len,
+    })
+}
+
+/// Emits a deterministic JSON snapshot of live RTP/RTCP session counters, stats, and collision state.
+pub fn RtpRtcpSession.snapshot_json(sess: RtpRtcpSession) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema\":\"bs_rtp_rtcp_live.v1\",\"rtp_port\":")
+    out.push_u64(sess.rtp_port.to_u64())
+    out.push_str(",\"rtcp_port\":")
+    out.push_u64(sess.rtcp_port.to_u64())
+    out.push_str(",\"closed\":")
+    out.push_str(if sess.closed { "true" } else { "false" })
+    out.push_str(",\"bye_sent\":")
+    out.push_str(if sess.bye_sent { "true" } else { "false" })
+    out.push_str(",\"bye_received\":")
+    out.push_str(if sess.bye_received { "true" } else { "false" })
+    out.push_str(",\"local_ssrc\":")
+    out.push_u64(sess.local_ssrc.to_u64())
+    out.push_str(",\"payload_type\":")
+    out.push_u64(sess.payload_type.to_u64())
+    out.push_str(",\"clock_rate\":")
+    out.push_u64(sess.clock_rate.to_u64())
+    out.push_str(",\"tx_packets\":")
+    out.push_u64(sess.tx_packets_total)
+    out.push_str(",\"tx_octets\":")
+    out.push_u64(sess.tx_octets_total)
+    out.push_str(",\"rx_packets\":")
+    out.push_u64(sess.rx_packets)
+    out.push_str(",\"rx_octets\":")
+    out.push_u64(sess.rx_octets)
+    out.push_str(",\"rx_dropped_seq\":")
+    out.push_u64(sess.rx_dropped_seq)
+    out.push_str(",\"rx_malformed\":")
+    out.push_u64(sess.rx_malformed)
+    out.push_str(",\"rtcp_tx_packets\":")
+    out.push_u64(sess.rtcp_tx_packets)
+    out.push_str(",\"rtcp_rx_packets\":")
+    out.push_u64(sess.rtcp_rx_packets)
+    out.push_str(",\"rtcp_rx_malformed\":")
+    out.push_u64(sess.rtcp_rx_malformed)
+    out.push_str(",\"rtcp_sr_received\":")
+    out.push_u64(sess.rtcp_sr_received)
+    out.push_str(",\"rtcp_rr_received\":")
+    out.push_u64(sess.rtcp_rr_received)
+    out.push_str(",\"rtcp_bye_received\":")
+    out.push_u64(sess.rtcp_bye_received)
+    out.push_str(",\"jitter\":")
+    out.push_u64(bm_sdp_rtp.RtpSourceStats.jitter(sess.remote_stats).to_u64())
+    out.push_str(",\"extended_max_seq\":")
+    out.push_u64(bm_sdp_rtp.RtpSourceStats.extended_max_seq(sess.remote_stats).to_u64())
+    out.push_str(",\"collisions\":")
+    out.push_u64(bm_sdp_rtp.SsrcCollisionDetector.collision_count(sess.collision_detector))
+    out.push_str(",\"remote_stats\":")
+    out.push_str(bm_sdp_rtp.RtpSourceStats.snapshot_json(sess.remote_stats))
+    out.push_str("}")
+    out.into_str_lossy()
+}

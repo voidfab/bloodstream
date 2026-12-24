@@ -1,0 +1,1606 @@
+namespace bs_raft_udp
+
+/// Fixed 4-byte wire magic (`"BSRF"`) prefixing every Raft UDP datagram.
+pub const RAFT_WIRE_MAGIC: u32 = 0x42535246u32
+/// Supported Raft UDP binary wire protocol version.
+pub const RAFT_WIRE_VERSION: u8 = 0x01u8
+/// Fixed header length in bytes: magic(4) + version(1) + rpc_type(1) + flags(2) + payload_len(4).
+pub const RAFT_WIRE_HEADER_LEN: u64 = 12u64
+/// Fixed trailing IEEE CRC-32 checksum length in bytes.
+pub const RAFT_WIRE_CRC_LEN: u64 = 4u64
+/// Minimum legal wire frame size in bytes (header + CRC-32).
+pub const RAFT_WIRE_MIN_FRAME_LEN: u64 = 16u64
+/// Maximum accepted UDP datagram length in bytes (fits standard loopback UDP limits).
+pub const MAX_DATAGRAM_BYTES: u64 = 8192u64
+/// Maximum number of log entries allowed in a single `AppendEntries` frame.
+pub const MAX_ENTRIES_PER_FRAME: u64 = 128u64
+/// Maximum byte length allowed for a single log entry command string.
+pub const MAX_COMMAND_BYTES: u64 = 2048u64
+/// Maximum byte length allowed for an `InstallSnapshot` data payload.
+pub const MAX_SNAPSHOT_DATA_BYTES: u64 = 4096u64
+/// Maximum permitted poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+
+/// Wire RPC type tag for `RequestVote`.
+pub const RPC_TYPE_REQUEST_VOTE: u8 = 1u8
+/// Wire RPC type tag for `RequestVoteReply`.
+pub const RPC_TYPE_REQUEST_VOTE_REPLY: u8 = 2u8
+/// Wire RPC type tag for `AppendEntries`.
+pub const RPC_TYPE_APPEND_ENTRIES: u8 = 3u8
+/// Wire RPC type tag for `AppendEntriesReply`.
+pub const RPC_TYPE_APPEND_ENTRIES_REPLY: u8 = 4u8
+/// Wire RPC type tag for `InstallSnapshot`.
+pub const RPC_TYPE_INSTALL_SNAPSHOT: u8 = 5u8
+/// Wire RPC type tag for `InstallSnapshotReply`.
+pub const RPC_TYPE_INSTALL_SNAPSHOT_REPLY: u8 = 6u8
+
+priv const CRC32_POLY: u32 = 0xEDB88320u32
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const REQUEST_VOTE_BODY_LEN: u64 = 28u64
+priv const REQUEST_VOTE_REPLY_BODY_LEN: u64 = 13u64
+priv const APPEND_ENTRIES_FIXED_LEN: u64 = 40u64
+priv const APPEND_ENTRIES_REPLY_BODY_LEN: u64 = 37u64
+priv const INSTALL_SNAPSHOT_FIXED_LEN: u64 = 41u64
+priv const INSTALL_SNAPSHOT_REPLY_BODY_LEN: u64 = 21u64
+
+/// Errors returned by the Raft UDP wire codec, socket transport, and cluster harness.
+@derive(Copy)
+pub enum RaftUdpError {
+    TruncatedFrame,
+    BadMagic,
+    UnsupportedVersion,
+    NonZeroFlags,
+    LengthMismatch,
+    ChecksumMismatch,
+    UnknownRpcType,
+    InvalidBool,
+    InvalidUtf8,
+    DatagramTooLarge,
+    TooManyEntries,
+    CommandTooLarge,
+    SnapshotTooLarge,
+    TrailingBytes,
+    PeerNotFound,
+    NodeNotFound,
+    NotLeader,
+    NoLeader,
+    InvalidSnapshot,
+    InvalidTimeout,
+    TimedOut,
+    SocketClosed,
+    NetworkError,
+    InvalidConfig,
+}
+
+/// Returns a short stable label for a `RaftUdpError`.
+pub fn RaftUdpError.label(err: RaftUdpError) -> str {
+    match err {
+        .TruncatedFrame => "truncated_frame",
+        .BadMagic => "bad_magic",
+        .UnsupportedVersion => "unsupported_version",
+        .NonZeroFlags => "non_zero_flags",
+        .LengthMismatch => "length_mismatch",
+        .ChecksumMismatch => "checksum_mismatch",
+        .UnknownRpcType => "unknown_rpc_type",
+        .InvalidBool => "invalid_bool",
+        .InvalidUtf8 => "invalid_utf8",
+        .DatagramTooLarge => "datagram_too_large",
+        .TooManyEntries => "too_many_entries",
+        .CommandTooLarge => "command_too_large",
+        .SnapshotTooLarge => "snapshot_too_large",
+        .TrailingBytes => "trailing_bytes",
+        .PeerNotFound => "peer_not_found",
+        .NodeNotFound => "node_not_found",
+        .NotLeader => "not_leader",
+        .NoLeader => "no_leader",
+        .InvalidSnapshot => "invalid_snapshot",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SocketClosed => "socket_closed",
+        .NetworkError => "network_error",
+        .InvalidConfig => "invalid_config",
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+priv fn clamp_ppm(p: u64) -> u64 {
+    if p > bm_raft_core.PPM_SCALE { bm_raft_core.PPM_SCALE } else { p }
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    push_u32_be(mut out, ((v >> 32u64) & 0xffffffffu64).to_u32())
+    push_u32_be(mut out, (v & 0xffffffffu64).to_u32())
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn write_u32_be(mut buf: Vec<u8>, offset: u64, v: u32) {
+    buf[offset] = ((v >> 24u32) & 0xffu32).to_u8()
+    buf[offset + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[offset + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[offset + 3u64] = (v & 0xffu32).to_u8()
+}
+
+priv fn read_u16_be(buf: [u8], offset: u64) -> u16 {
+    ((buf[offset].to_u16()) << 8u16) | buf[offset + 1u64].to_u16()
+}
+
+priv fn read_u32_be(buf: [u8], offset: u64) -> u32 {
+    ((buf[offset].to_u32()) << 24u32)
+        | ((buf[offset + 1u64].to_u32()) << 16u32)
+        | ((buf[offset + 2u64].to_u32()) << 8u32)
+        | buf[offset + 3u64].to_u32()
+}
+
+priv fn read_u64_be(buf: [u8], offset: u64) -> u64 {
+    ((read_u32_be(buf, offset).to_u64()) << 32u64)
+        | read_u32_be(buf, offset + 4u64).to_u64()
+}
+
+priv fn read_bool(buf: [u8], offset: u64) -> Result<bool, RaftUdpError> {
+    let b = buf[offset]
+    if b == 0u8 {
+        .Ok(false)
+    } else if b == 1u8 {
+        .Ok(true)
+    } else {
+        .Err(.InvalidBool)
+    }
+}
+
+priv fn read_utf8(buf: [u8], offset: u64, len: u64) -> Result<str, RaftUdpError> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte(buf[offset + i])
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum over `data`.
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn crc32_range(data: [u8], len: u64) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..len {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn rpc_type_byte(msg: bm_raft_core.RpcMessage) -> u8 {
+    match msg {
+        .RequestVote(_) => RPC_TYPE_REQUEST_VOTE,
+        .RequestVoteReply(_) => RPC_TYPE_REQUEST_VOTE_REPLY,
+        .AppendEntries(_) => RPC_TYPE_APPEND_ENTRIES,
+        .AppendEntriesReply(_) => RPC_TYPE_APPEND_ENTRIES_REPLY,
+        .InstallSnapshot(_) => RPC_TYPE_INSTALL_SNAPSHOT,
+        .InstallSnapshotReply(_) => RPC_TYPE_INSTALL_SNAPSHOT_REPLY,
+    }
+}
+
+/// Encodes a `bm_raft_core.RpcMessage` into a framed binary datagram with magic, version, length, and CRC-32.
+pub fn encode_rpc(msg: bm_raft_core.RpcMessage) -> Result<Vec<u8>, RaftUdpError> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    push_u32_be(mut out, RAFT_WIRE_MAGIC)
+    out.push(RAFT_WIRE_VERSION)
+    out.push(rpc_type_byte(msg))
+    push_u16_be(mut out, 0u16)
+    push_u32_be(mut out, 0u32)
+
+    match msg {
+        .RequestVote(r) => {
+            push_u64_be(mut out, r.term)
+            push_u32_be(mut out, r.candidate_id)
+            push_u64_be(mut out, r.last_log_index)
+            push_u64_be(mut out, r.last_log_term)
+        },
+        .RequestVoteReply(r) => {
+            push_u64_be(mut out, r.term)
+            out.push(if r.vote_granted { 1u8 } else { 0u8 })
+            push_u32_be(mut out, r.voter_id)
+        },
+        .AppendEntries(r) => {
+            if r.entries.len() > MAX_ENTRIES_PER_FRAME {
+                return .Err(.TooManyEntries)
+            }
+            push_u64_be(mut out, r.term)
+            push_u32_be(mut out, r.leader_id)
+            push_u64_be(mut out, r.prev_log_index)
+            push_u64_be(mut out, r.prev_log_term)
+            push_u64_be(mut out, r.leader_commit)
+            push_u32_be(mut out, r.entries.len().to_u32())
+            for i in 0u64..r.entries.len() {
+                let e = r.entries[i]
+                if e.command.len() > MAX_COMMAND_BYTES {
+                    return .Err(.CommandTooLarge)
+                }
+                if out.len().wrapping_add(20u64).wrapping_add(e.command.len()).wrapping_add(RAFT_WIRE_CRC_LEN) > MAX_DATAGRAM_BYTES {
+                    return .Err(.DatagramTooLarge)
+                }
+                push_u64_be(mut out, e.term)
+                push_u64_be(mut out, e.index)
+                push_u32_be(mut out, e.command.len().to_u32())
+                push_str_bytes(mut out, e.command)
+            }
+        },
+        .AppendEntriesReply(r) => {
+            push_u64_be(mut out, r.term)
+            out.push(if r.success { 1u8 } else { 0u8 })
+            push_u64_be(mut out, r.match_index)
+            push_u64_be(mut out, r.conflict_index)
+            push_u64_be(mut out, r.conflict_term)
+            push_u32_be(mut out, r.follower_id)
+        },
+        .InstallSnapshot(r) => {
+            if r.data.len() > MAX_SNAPSHOT_DATA_BYTES {
+                return .Err(.SnapshotTooLarge)
+            }
+            push_u64_be(mut out, r.term)
+            push_u32_be(mut out, r.leader_id)
+            push_u64_be(mut out, r.last_included_index)
+            push_u64_be(mut out, r.last_included_term)
+            push_u64_be(mut out, r.offset)
+            out.push(if r.done { 1u8 } else { 0u8 })
+            push_u32_be(mut out, r.data.len().to_u32())
+            push_str_bytes(mut out, r.data)
+        },
+        .InstallSnapshotReply(r) => {
+            push_u64_be(mut out, r.term)
+            push_u64_be(mut out, r.last_included_index)
+            out.push(if r.success { 1u8 } else { 0u8 })
+            push_u32_be(mut out, r.follower_id)
+        },
+    }
+
+    let total_with_crc = out.len().wrapping_add(RAFT_WIRE_CRC_LEN)
+    if total_with_crc > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let payload_len = out.len() - RAFT_WIRE_HEADER_LEN
+    write_u32_be(mut out, 8u64, payload_len.to_u32())
+    let crc = crc32_ieee(out)
+    push_u32_be(mut out, crc)
+    .Ok(out)
+}
+
+/// Decodes and strictly validates a framed binary Raft UDP datagram.
+pub fn decode_rpc(raw: [u8]) -> Result<bm_raft_core.RpcMessage, RaftUdpError> {
+    if raw.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    if raw.len() < RAFT_WIRE_MIN_FRAME_LEN {
+        return .Err(.TruncatedFrame)
+    }
+    let magic = read_u32_be(raw, 0u64)
+    if magic != RAFT_WIRE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let version = raw[4u64]
+    if version != RAFT_WIRE_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let rpc_type = raw[5u64]
+    let flags = read_u16_be(raw, 6u64)
+    if flags != 0u16 {
+        return .Err(.NonZeroFlags)
+    }
+    let payload_len = read_u32_be(raw, 8u64).to_u64()
+    let expected_total = RAFT_WIRE_HEADER_LEN.wrapping_add(payload_len).wrapping_add(RAFT_WIRE_CRC_LEN)
+    if expected_total != raw.len() {
+        return .Err(.LengthMismatch)
+    }
+    let crc_off = RAFT_WIRE_HEADER_LEN.wrapping_add(payload_len)
+    let stored_crc = read_u32_be(raw, crc_off)
+    let calc_crc = crc32_range(raw, crc_off)
+    if stored_crc != calc_crc {
+        return .Err(.ChecksumMismatch)
+    }
+
+    let pos = RAFT_WIRE_HEADER_LEN
+    let payload_end = crc_off
+
+    if rpc_type == RPC_TYPE_REQUEST_VOTE {
+        if payload_len != REQUEST_VOTE_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let term = read_u64_be(raw, pos)
+        let candidate_id = read_u32_be(raw, pos + 8u64)
+        let last_log_index = read_u64_be(raw, pos + 12u64)
+        let last_log_term = read_u64_be(raw, pos + 20u64)
+        .Ok(.RequestVote(bm_raft_core.RequestVote {
+            term: term,
+            candidate_id: candidate_id,
+            last_log_index: last_log_index,
+            last_log_term: last_log_term,
+        }))
+    } else if rpc_type == RPC_TYPE_REQUEST_VOTE_REPLY {
+        if payload_len != REQUEST_VOTE_REPLY_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let term = read_u64_be(raw, pos)
+        let vote_granted = read_bool(raw, pos + 8u64)?
+        let voter_id = read_u32_be(raw, pos + 9u64)
+        .Ok(.RequestVoteReply(bm_raft_core.RequestVoteReply {
+            term: term,
+            vote_granted: vote_granted,
+            voter_id: voter_id,
+        }))
+    } else if rpc_type == RPC_TYPE_APPEND_ENTRIES {
+        if payload_len < APPEND_ENTRIES_FIXED_LEN {
+            return .Err(.TruncatedFrame)
+        }
+        let term = read_u64_be(raw, pos)
+        let leader_id = read_u32_be(raw, pos + 8u64)
+        let prev_log_index = read_u64_be(raw, pos + 12u64)
+        let prev_log_term = read_u64_be(raw, pos + 20u64)
+        let leader_commit = read_u64_be(raw, pos + 28u64)
+        let entry_count = read_u32_be(raw, pos + 36u64).to_u64()
+        if entry_count > MAX_ENTRIES_PER_FRAME {
+            return .Err(.TooManyEntries)
+        }
+        pos = pos + APPEND_ENTRIES_FIXED_LEN
+        let entries: Vec<bm_raft_core.LogEntry> = Vec.with_capacity(entry_count)
+        for _ in 0u64..entry_count {
+            if payload_end - pos < 20u64 {
+                return .Err(.TruncatedFrame)
+            }
+            let e_term = read_u64_be(raw, pos)
+            let e_index = read_u64_be(raw, pos + 8u64)
+            let cmd_len = read_u32_be(raw, pos + 16u64).to_u64()
+            pos = pos + 20u64
+            if cmd_len > MAX_COMMAND_BYTES {
+                return .Err(.CommandTooLarge)
+            }
+            if payload_end - pos < cmd_len {
+                return .Err(.TruncatedFrame)
+            }
+            let command = read_utf8(raw, pos, cmd_len)?
+            pos = pos + cmd_len
+            entries.push(bm_raft_core.LogEntry {
+                term: e_term,
+                index: e_index,
+                command: command,
+            })
+        }
+        if pos != payload_end {
+            return .Err(.TrailingBytes)
+        }
+        .Ok(.AppendEntries(bm_raft_core.AppendEntries {
+            term: term,
+            leader_id: leader_id,
+            prev_log_index: prev_log_index,
+            prev_log_term: prev_log_term,
+            entries: entries,
+            leader_commit: leader_commit,
+        }))
+    } else if rpc_type == RPC_TYPE_APPEND_ENTRIES_REPLY {
+        if payload_len != APPEND_ENTRIES_REPLY_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let term = read_u64_be(raw, pos)
+        let success = read_bool(raw, pos + 8u64)?
+        let match_index = read_u64_be(raw, pos + 9u64)
+        let conflict_index = read_u64_be(raw, pos + 17u64)
+        let conflict_term = read_u64_be(raw, pos + 25u64)
+        let follower_id = read_u32_be(raw, pos + 33u64)
+        .Ok(.AppendEntriesReply(bm_raft_core.AppendEntriesReply {
+            term: term,
+            success: success,
+            match_index: match_index,
+            conflict_index: conflict_index,
+            conflict_term: conflict_term,
+            follower_id: follower_id,
+        }))
+    } else if rpc_type == RPC_TYPE_INSTALL_SNAPSHOT {
+        if payload_len < INSTALL_SNAPSHOT_FIXED_LEN {
+            return .Err(.TruncatedFrame)
+        }
+        let term = read_u64_be(raw, pos)
+        let leader_id = read_u32_be(raw, pos + 8u64)
+        let last_included_index = read_u64_be(raw, pos + 12u64)
+        let last_included_term = read_u64_be(raw, pos + 20u64)
+        let offset = read_u64_be(raw, pos + 28u64)
+        let done = read_bool(raw, pos + 36u64)?
+        let data_len = read_u32_be(raw, pos + 37u64).to_u64()
+        pos = pos + INSTALL_SNAPSHOT_FIXED_LEN
+        if data_len > MAX_SNAPSHOT_DATA_BYTES {
+            return .Err(.SnapshotTooLarge)
+        }
+        if payload_end - pos != data_len {
+            return .Err(.LengthMismatch)
+        }
+        let data = read_utf8(raw, pos, data_len)?
+        .Ok(.InstallSnapshot(bm_raft_core.InstallSnapshot {
+            term: term,
+            leader_id: leader_id,
+            last_included_index: last_included_index,
+            last_included_term: last_included_term,
+            offset: offset,
+            data: data,
+            done: done,
+        }))
+    } else if rpc_type == RPC_TYPE_INSTALL_SNAPSHOT_REPLY {
+        if payload_len != INSTALL_SNAPSHOT_REPLY_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let term = read_u64_be(raw, pos)
+        let last_included_index = read_u64_be(raw, pos + 8u64)
+        let success = read_bool(raw, pos + 16u64)?
+        let follower_id = read_u32_be(raw, pos + 17u64)
+        .Ok(.InstallSnapshotReply(bm_raft_core.InstallSnapshotReply {
+            term: term,
+            last_included_index: last_included_index,
+            success: success,
+            follower_id: follower_id,
+        }))
+    } else {
+        .Err(.UnknownRpcType)
+    }
+}
+
+priv fn rpc_sender_id(msg: bm_raft_core.RpcMessage) -> u32 {
+    match msg {
+        .RequestVote(r) => r.candidate_id,
+        .RequestVoteReply(r) => r.voter_id,
+        .AppendEntries(r) => r.leader_id,
+        .AppendEntriesReply(r) => r.follower_id,
+        .InstallSnapshot(r) => r.leader_id,
+        .InstallSnapshotReply(r) => r.follower_id,
+    }
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, RaftUdpError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Closes a raw OS socket descriptor quietly via `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Binds a non-blocking OS UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(addr: std.sys.SocketAddr) -> Result<(i32, u16), RaftUdpError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, RaftUdpError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, RaftUdpError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+/// Sends a bounded UDP datagram to `target` from raw socket descriptor `raw`.
+pub fn send_udp_bytes(raw: i32, target: std.sys.SocketAddr, payload: [u8]) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    if payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, RaftUdpError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Attempts one non-blocking UDP receive returning `.None` when no datagram is queued.
+pub fn try_recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+) -> Result<Option<(std.sys.SocketAddr, Vec<u8>)>, RaftUdpError> needs { std.sys.Net } {
+    if max_bytes == 0u64 || max_bytes > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let probe_cap = max_bytes.wrapping_add(1u64)
+    let buf = std.bytes.Bytes.with_capacity(probe_cap)
+    let f = std.os.from_raw(raw)
+    let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(info) => {
+            if info.len > max_bytes {
+                return .Err(.DatagramTooLarge)
+            }
+            .Ok(.Some((info.addr, copy_bytes_to_vec(buf, info.len))))
+        },
+        .Err(err) => {
+            if is_would_block(err) {
+                .Ok(.None)
+            } else {
+                .Err(.NetworkError)
+            }
+        },
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, RaftUdpError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, RaftUdpError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Receives one bounded UDP datagram on `raw`, polling up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), RaftUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    loop {
+        match try_recv_udp_bytes(raw, max_bytes)? {
+            .Some(pair) => return .Ok(pair),
+            .None => {
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(raw, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+            },
+        }
+    }
+}
+
+/// Mapping between a Raft node ID and its live UDP socket address.
+@derive(Copy)
+pub struct PeerEndpoint {
+    pub id: u32,
+    pub addr: std.sys.SocketAddr,
+}
+
+/// Per-node UDP transport and consensus fault counters.
+pub struct UdpRaftStats {
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub malformed_packets: u64,
+    pub oversized_packets: u64,
+    pub partition_drops: u64,
+    pub dropped_tx_packets: u64,
+    pub stale_term_drops: u64,
+    pub rpc_errors: u64,
+}
+
+priv fn empty_stats() -> UdpRaftStats {
+    UdpRaftStats {
+        tx_packets: 0u64,
+        tx_bytes: 0u64,
+        rx_packets: 0u64,
+        rx_bytes: 0u64,
+        malformed_packets: 0u64,
+        oversized_packets: 0u64,
+        partition_drops: 0u64,
+        dropped_tx_packets: 0u64,
+        stale_term_drops: 0u64,
+        rpc_errors: 0u64,
+    }
+}
+
+/// Live non-blocking OS UDP Raft node backed directly by `bm_raft_core.RaftNode`.
+pub struct UdpRaftNode {
+    pub core: bm_raft_core.RaftNode,
+    pub fd: i32,
+    pub port: u16,
+    pub closed: bool,
+    pub peers: Vec<PeerEndpoint>,
+    pub blocked_tx: Vec<bool>,
+    pub blocked_rx: Vec<bool>,
+    pub drop_tx_ppm: u64,
+    pub rng: bm_raft_core.SimRng,
+    pub stats: UdpRaftStats,
+}
+
+/// Binds a live non-blocking `UdpRaftNode` to `127.0.0.1:0` with consensus state initialized for `all_node_ids`.
+pub fn UdpRaftNode.bind_loopback(
+    id: u32,
+    all_node_ids: Vec<u32>,
+    cfg: bm_raft_core.RaftConfig,
+    election_timeout: u64,
+    rng_seed: u64,
+) -> Result<UdpRaftNode, RaftUdpError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    let core = bm_raft_core.RaftNode.new(id, all_node_ids, cfg, election_timeout)
+    .Ok(UdpRaftNode {
+        core: core,
+        fd: fd,
+        port: port,
+        closed: false,
+        peers: [],
+        blocked_tx: [],
+        blocked_rx: [],
+        drop_tx_ppm: 0u64,
+        rng: bm_raft_core.SimRng.new(rng_seed),
+        stats: empty_stats(),
+    })
+}
+
+/// Returns the bound loopback `SocketAddr` for `node`.
+pub fn UdpRaftNode.local_addr(node: UdpRaftNode) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(node.port)
+}
+
+/// Returns the bound local UDP port for `node`.
+pub fn UdpRaftNode.local_port(node: UdpRaftNode) -> u16 {
+    node.port
+}
+
+priv fn find_peer_endpoint(node: UdpRaftNode, peer_id: u32) -> Option<u64> {
+    for i in 0u64..node.peers.len() {
+        if node.peers[i].id == peer_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_core_peer_pos(peers: Vec<u32>, target: u32) -> Option<u64> {
+    for i in 0u64..peers.len() {
+        if peers[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Registers or updates the loopback UDP endpoint for `peer_id`.
+pub fn UdpRaftNode.register_peer(mut node: UdpRaftNode, peer_id: u32, addr: std.sys.SocketAddr) {
+    match find_peer_endpoint(node, peer_id) {
+        .Some(idx) => {
+            node.peers[idx] = PeerEndpoint { id: peer_id, addr: addr }
+        },
+        .None => {
+            node.peers.push(PeerEndpoint { id: peer_id, addr: addr })
+            node.blocked_tx.push(false)
+            node.blocked_rx.push(false)
+        },
+    }
+}
+
+/// Sets the unidirectional outbound block flag from `node` to `peer_id`.
+pub fn UdpRaftNode.set_tx_blocked(mut node: UdpRaftNode, peer_id: u32, blocked: bool) {
+    match find_peer_endpoint(node, peer_id) {
+        .Some(idx) => { node.blocked_tx[idx] = blocked },
+        .None => {},
+    }
+}
+
+/// Sets the unidirectional inbound block flag from `peer_id` into `node`.
+pub fn UdpRaftNode.set_rx_blocked(mut node: UdpRaftNode, peer_id: u32, blocked: bool) {
+    match find_peer_endpoint(node, peer_id) {
+        .Some(idx) => { node.blocked_rx[idx] = blocked },
+        .None => {},
+    }
+}
+
+/// Closes the underlying OS UDP socket of `node` if still open.
+pub fn UdpRaftNode.close(mut node: UdpRaftNode) needs { std.sys.Net } {
+    if !node.closed {
+        node.closed = true
+        close_raw_fd(node.fd)
+        node.fd = -1i32
+    }
+}
+
+/// Encodes `msg` and transmits it to `to_id` over the node's live UDP socket unless blocked or dropped.
+pub fn UdpRaftNode.send_rpc(
+    mut node: UdpRaftNode,
+    to_id: u32,
+    msg: bm_raft_core.RpcMessage,
+) -> Result<bool, RaftUdpError> needs { std.sys.Net } {
+    if node.closed {
+        return .Err(.SocketClosed)
+    }
+    if node.core.crashed {
+        return .Ok(false)
+    }
+    let idx = match find_peer_endpoint(node, to_id) {
+        .Some(i) => i,
+        .None => {
+            node.stats.rpc_errors = node.stats.rpc_errors.wrapping_add(1u64)
+            return .Err(.PeerNotFound)
+        },
+    }
+    if node.blocked_tx[idx] {
+        node.stats.partition_drops = node.stats.partition_drops.wrapping_add(1u64)
+        return .Ok(false)
+    }
+    if node.drop_tx_ppm > 0u64 && node.rng.next_bool_ppm(node.drop_tx_ppm) {
+        node.stats.dropped_tx_packets = node.stats.dropped_tx_packets.wrapping_add(1u64)
+        return .Ok(false)
+    }
+    let wire = encode_rpc(msg)?
+    let sent = send_udp_bytes(node.fd, node.peers[idx].addr, wire)?
+    node.stats.tx_packets = node.stats.tx_packets.wrapping_add(1u64)
+    node.stats.tx_bytes = node.stats.tx_bytes.wrapping_add(sent)
+    .Ok(true)
+}
+
+priv fn build_append_or_snapshot(node: bm_raft_core.RaftNode, peer_pos: u64) -> bm_raft_core.RpcMessage {
+    let ni = node.next_index[peer_pos]
+    if ni <= node.snapshot.last_included_index {
+        return .InstallSnapshot(bm_raft_core.InstallSnapshot {
+            term: node.current_term,
+            leader_id: node.id,
+            last_included_index: node.snapshot.last_included_index,
+            last_included_term: node.snapshot.last_included_term,
+            offset: 0u64,
+            data: node.snapshot.data.clone(),
+            done: true,
+        })
+    }
+    let prev_index = ni - 1u64
+    let prev_term = match node.term_at(prev_index) {
+        .Some(t) => t,
+        .None => node.snapshot.last_included_term,
+    }
+    let entries: Vec<bm_raft_core.LogEntry> = []
+    let last_idx = node.last_log_index()
+    let cap = max_u64(1u64, node.cfg.max_entries_per_append)
+    let cur = ni
+    let pushed = 0u64
+    while cur <= last_idx && pushed < cap {
+        match node.entry_at(cur) {
+            .Some(e) => {
+                entries.push(e)
+                pushed = pushed.wrapping_add(1u64)
+            },
+            .None => break,
+        }
+        cur = cur.wrapping_add(1u64)
+    }
+    .AppendEntries(bm_raft_core.AppendEntries {
+        term: node.current_term,
+        leader_id: node.id,
+        prev_log_index: prev_index,
+        prev_log_term: prev_term,
+        entries: entries,
+        leader_commit: node.commit_index,
+    })
+}
+
+priv fn dispatch_rpc(
+    mut node: UdpRaftNode,
+    msg: bm_raft_core.RpcMessage,
+) -> Result<(), RaftUdpError> needs { std.sys.Net } {
+    if node.core.crashed {
+        return .Ok(())
+    }
+    let sender = rpc_sender_id(msg)
+    match find_peer_endpoint(node, sender) {
+        .Some(idx) => {
+            if node.blocked_rx[idx] {
+                node.stats.partition_drops = node.stats.partition_drops.wrapping_add(1u64)
+                return .Ok(())
+            }
+        },
+        .None => {},
+    }
+    let before_stale = node.core.stale_reject_count
+    let reply_opt: Option<(u32, bm_raft_core.RpcMessage)> = .None
+    let won_election = false
+    match msg {
+        .RequestVote(req) => {
+            let reply = node.core.handle_request_vote(req)
+            reply_opt = .Some((req.candidate_id, .RequestVoteReply(reply)))
+        },
+        .RequestVoteReply(reply) => {
+            if reply.term < node.core.current_term {
+                node.stats.stale_term_drops = node.stats.stale_term_drops.wrapping_add(1u64)
+            }
+            won_election = node.core.handle_request_vote_reply(reply)
+        },
+        .AppendEntries(req) => {
+            let reply = node.core.handle_append_entries(req)
+            reply_opt = .Some((req.leader_id, .AppendEntriesReply(reply)))
+        },
+        .AppendEntriesReply(reply) => {
+            if reply.term < node.core.current_term {
+                node.stats.stale_term_drops = node.stats.stale_term_drops.wrapping_add(1u64)
+            }
+            let _ = node.core.handle_append_entries_reply(reply)
+            if !reply.success
+                && bm_raft_core.Role.to_u8(node.core.role) == bm_raft_core.Role.to_u8(.Leader)
+                && reply.term == node.core.current_term
+            {
+                match find_core_peer_pos(node.core.peers, reply.follower_id) {
+                    .Some(p) => {
+                        let retry_msg = build_append_or_snapshot(node.core, p)
+                        reply_opt = .Some((reply.follower_id, retry_msg))
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .InstallSnapshot(req) => {
+            let reply = node.core.handle_install_snapshot(req)
+            reply_opt = .Some((req.leader_id, .InstallSnapshotReply(reply)))
+        },
+        .InstallSnapshotReply(reply) => {
+            if reply.term < node.core.current_term {
+                node.stats.stale_term_drops = node.stats.stale_term_drops.wrapping_add(1u64)
+            }
+            let _ = node.core.handle_install_snapshot_reply(reply)
+        },
+    }
+    let after_stale = node.core.stale_reject_count
+    if after_stale > before_stale {
+        node.stats.stale_term_drops = node.stats.stale_term_drops.wrapping_add(after_stale - before_stale)
+    }
+    if won_election {
+        let _ = node.broadcast_append_entries(0u64)?
+    }
+    match reply_opt {
+        .Some((to_id, rmsg)) => {
+            let _ = node.send_rpc(to_id, rmsg)?
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+/// Processes up to `max_packets` queued UDP datagrams without blocking.
+pub fn UdpRaftNode.drain_inbound(
+    mut node: UdpRaftNode,
+    max_packets: u64,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    if node.closed {
+        return .Err(.SocketClosed)
+    }
+    let processed = 0u64
+    while processed < max_packets {
+        let got = match try_recv_udp_bytes(node.fd, MAX_DATAGRAM_BYTES) {
+            .Ok(opt) => opt,
+            .Err(err) => {
+                if err is .DatagramTooLarge {
+                    node.stats.oversized_packets = node.stats.oversized_packets.wrapping_add(1u64)
+                    processed = processed.wrapping_add(1u64)
+                    continue
+                }
+                return .Err(err)
+            },
+        }
+        let raw = match got {
+            .Some((_, bytes)) => bytes,
+            .None => break,
+        }
+        node.stats.rx_packets = node.stats.rx_packets.wrapping_add(1u64)
+        node.stats.rx_bytes = node.stats.rx_bytes.wrapping_add(raw.len())
+        let msg = match decode_rpc(raw) {
+            .Ok(m) => m,
+            .Err(_) => {
+                node.stats.malformed_packets = node.stats.malformed_packets.wrapping_add(1u64)
+                processed = processed.wrapping_add(1u64)
+                continue
+            },
+        }
+        dispatch_rpc(mut node, msg)?
+        processed = processed.wrapping_add(1u64)
+    }
+    .Ok(processed)
+}
+
+/// Waits up to `timeout_ms` via `std.sys.Poll` for socket readability, then processes one datagram.
+pub fn UdpRaftNode.poll_once(
+    mut node: UdpRaftNode,
+    timeout_ms: u64,
+) -> Result<bool, RaftUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if node.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    match wait_fd_readable(node.fd, timeout_ms) {
+        .Ok(ev) => {
+            if ev.error && !ev.readable {
+                return .Err(.NetworkError)
+            }
+            let n = node.drain_inbound(1u64)?
+            .Ok(n > 0u64)
+        },
+        .Err(.TimedOut) => .Ok(false),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Waits briefly for loopback delivery if `node` is open, then drains up to `max_packets`.
+priv fn wait_and_drain_node(
+    mut node: UdpRaftNode,
+    max_packets: u64,
+    timeout_ms: u64,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if node.closed {
+        return .Ok(0u64)
+    }
+    let immediate = node.drain_inbound(max_packets)?
+    if immediate > 0u64 {
+        return .Ok(immediate)
+    }
+    match wait_fd_readable(node.fd, timeout_ms) {
+        .Ok(_) => node.drain_inbound(max_packets),
+        .Err(.TimedOut) => .Ok(0u64),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Starts a new election term on `node` and transmits `RequestVote` RPCs to all peers over UDP.
+pub fn UdpRaftNode.start_election(
+    mut node: UdpRaftNode,
+    now_tick: u64,
+    next_timeout: u64,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    let envs = node.core.start_election(now_tick, next_timeout)
+    let sent = 0u64
+    for i in 0u64..envs.len() {
+        if node.send_rpc(envs[i].to, envs[i].msg)? {
+            sent = sent.wrapping_add(1u64)
+        }
+    }
+    .Ok(sent)
+}
+
+/// Broadcasts `AppendEntries` or `InstallSnapshot` RPCs from leader `node` to all peers over UDP.
+pub fn UdpRaftNode.broadcast_append_entries(
+    mut node: UdpRaftNode,
+    now_tick: u64,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    let envs = node.core.broadcast_append_entries(now_tick)
+    let sent = 0u64
+    for i in 0u64..envs.len() {
+        if node.send_rpc(envs[i].to, envs[i].msg)? {
+            sent = sent.wrapping_add(1u64)
+        }
+    }
+    .Ok(sent)
+}
+
+/// Appends `command` on leader `node` and immediately broadcasts replication RPCs over UDP.
+pub fn UdpRaftNode.propose(
+    mut node: UdpRaftNode,
+    command: str,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    let idx = match node.core.propose(command) {
+        .Ok(i) => i,
+        .Err(.NotLeader) => return .Err(.NotLeader),
+        .Err(.NodeCrashed) => return .Err(.SocketClosed),
+        .Err(_) => return .Err(.NetworkError),
+    }
+    let _ = node.broadcast_append_entries(0u64)?
+    .Ok(idx)
+}
+
+/// Emits a deterministic JSON snapshot of node Raft state and live UDP transport counters.
+pub fn UdpRaftNode.snapshot_json(node: UdpRaftNode) -> str {
+    let out = std.bytes.Bytes.with_capacity(288u64)
+    out.push_str("{\"port\":")
+    out.push_u64(node.port.to_u64())
+    out.push_str(",\"closed\":")
+    out.push_str(if node.closed { "true" } else { "false" })
+    out.push_str(",\"drop_tx_ppm\":")
+    out.push_u64(node.drop_tx_ppm)
+    out.push_str(",\"tx_packets\":")
+    out.push_u64(node.stats.tx_packets)
+    out.push_str(",\"tx_bytes\":")
+    out.push_u64(node.stats.tx_bytes)
+    out.push_str(",\"rx_packets\":")
+    out.push_u64(node.stats.rx_packets)
+    out.push_str(",\"rx_bytes\":")
+    out.push_u64(node.stats.rx_bytes)
+    out.push_str(",\"malformed_packets\":")
+    out.push_u64(node.stats.malformed_packets)
+    out.push_str(",\"oversized_packets\":")
+    out.push_u64(node.stats.oversized_packets)
+    out.push_str(",\"partition_drops\":")
+    out.push_u64(node.stats.partition_drops)
+    out.push_str(",\"dropped_tx_packets\":")
+    out.push_u64(node.stats.dropped_tx_packets)
+    out.push_str(",\"stale_term_drops\":")
+    out.push_u64(node.stats.stale_term_drops)
+    out.push_str(",\"core\":")
+    out.push_str(node.core.snapshot_json())
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Multi-node live loopback OS UDP Raft cluster harness.
+pub struct UdpRaftCluster {
+    pub nodes: Vec<UdpRaftNode>,
+    pub tick: u64,
+    pub drop_rate_ppm: u64,
+    pub rng: bm_raft_core.SimRng,
+    pub closed: bool,
+    pub leader_history_terms: Vec<u64>,
+    pub leader_history_ids: Vec<u32>,
+}
+
+priv fn draw_timeout(mut rng: bm_raft_core.SimRng, cfg: bm_raft_core.RaftConfig) -> u64 {
+    let min_t = max_u64(1u64, cfg.election_timeout_min)
+    let max_t = max_u64(min_t, cfg.election_timeout_max)
+    rng.next_range_incl(min_t, max_t)
+}
+
+priv fn clone_u32s(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn find_node_idx(c: UdpRaftCluster, id: u32) -> Option<u64> {
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].core.id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn record_leader(mut c: UdpRaftCluster, term: u64, id: u32) {
+    for i in 0u64..c.leader_history_terms.len() {
+        if c.leader_history_terms[i] == term && c.leader_history_ids[i] == id {
+            return
+        }
+    }
+    c.leader_history_terms.push(term)
+    c.leader_history_ids.push(id)
+}
+
+priv fn record_all_leaders(mut c: UdpRaftCluster) {
+    for i in 0u64..c.nodes.len() {
+        if !c.nodes[i].core.crashed
+            && bm_raft_core.Role.to_u8(c.nodes[i].core.role) == bm_raft_core.Role.to_u8(.Leader)
+        {
+            let term = c.nodes[i].core.current_term
+            let id = c.nodes[i].core.id
+            record_leader(mut c, term, id)
+        }
+    }
+}
+
+/// Binds a live cluster of `node_count` Raft nodes (IDs `0..node_count`) on real `127.0.0.1:0` UDP sockets.
+pub fn UdpRaftCluster.bind_loopback(
+    node_count: u64,
+    cfg: bm_raft_core.RaftConfig,
+    seed: u64,
+) -> Result<UdpRaftCluster, RaftUdpError> needs { std.sys.Net } {
+    if node_count == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    let rng = bm_raft_core.SimRng.new(seed)
+    let ids: Vec<u32> = Vec.with_capacity(node_count)
+    for i in 0u64..node_count {
+        ids.push(i.to_u32())
+    }
+    let nodes: Vec<UdpRaftNode> = Vec.with_capacity(node_count)
+    for i in 0u64..node_count {
+        let timeout = draw_timeout(mut rng, cfg)
+        let node_seed = seed.wrapping_add(i.wrapping_mul(0x9e3779b97f4a7c15u64)).wrapping_add(1u64)
+        let n = match UdpRaftNode.bind_loopback(i.to_u32(), clone_u32s(ids), cfg, timeout, node_seed) {
+            .Ok(node) => node,
+            .Err(err) => {
+                for existing in mut nodes {
+                    existing.close()
+                }
+                return .Err(err)
+            },
+        }
+        nodes.push(n)
+    }
+    let endpoints: Vec<PeerEndpoint> = Vec.with_capacity(node_count)
+    for i in 0u64..node_count {
+        endpoints.push(PeerEndpoint {
+            id: nodes[i].core.id,
+            addr: nodes[i].local_addr(),
+        })
+    }
+    for node in mut nodes {
+        for j in 0u64..endpoints.len() {
+            if node.core.id != endpoints[j].id {
+                node.register_peer(endpoints[j].id, endpoints[j].addr)
+            }
+        }
+    }
+    .Ok(UdpRaftCluster {
+        nodes: nodes,
+        tick: 0u64,
+        drop_rate_ppm: 0u64,
+        rng: rng,
+        closed: false,
+        leader_history_terms: [],
+        leader_history_ids: [],
+    })
+}
+
+/// Closes all underlying OS UDP sockets in `c`.
+pub fn UdpRaftCluster.close(mut c: UdpRaftCluster) needs { std.sys.Net } {
+    if !c.closed {
+        c.closed = true
+        for node in mut c.nodes {
+            node.close()
+        }
+    }
+}
+
+/// Blocks or unblocks unidirectional UDP traffic from `from` to `to`.
+pub fn UdpRaftCluster.set_link_blocked(mut c: UdpRaftCluster, from: u32, to: u32, blocked: bool) {
+    match find_node_idx(c, from) {
+        .Some(fi) => c.nodes[fi].set_tx_blocked(to, blocked),
+        .None => {},
+    }
+    match find_node_idx(c, to) {
+        .Some(ti) => c.nodes[ti].set_rx_blocked(from, blocked),
+        .None => {},
+    }
+}
+
+/// Blocks all UDP traffic in both directions between `group_a` and `group_b`.
+pub fn UdpRaftCluster.set_partition(mut c: UdpRaftCluster, group_a: Vec<u32>, group_b: Vec<u32>) {
+    for i in 0u64..group_a.len() {
+        for j in 0u64..group_b.len() {
+            c.set_link_blocked(group_a[i], group_b[j], true)
+            c.set_link_blocked(group_b[j], group_a[i], true)
+        }
+    }
+}
+
+/// Removes all partition link blocks across the cluster.
+pub fn UdpRaftCluster.heal_all(mut c: UdpRaftCluster) {
+    let n = c.nodes.len()
+    for i in 0u64..n {
+        for j in 0u64..n {
+            if i != j {
+                let to_id = c.nodes[j].core.id
+                c.nodes[i].set_tx_blocked(to_id, false)
+                c.nodes[i].set_rx_blocked(to_id, false)
+            }
+        }
+    }
+}
+
+/// Sets the simulated outbound packet drop rate in parts-per-million `[0, 1_000_000]`.
+pub fn UdpRaftCluster.set_drop_rate_ppm(mut c: UdpRaftCluster, ppm: u64) {
+    let p = clamp_ppm(ppm)
+    c.drop_rate_ppm = p
+    for node in mut c.nodes {
+        node.drop_tx_ppm = p
+    }
+}
+
+/// Drains queued UDP datagrams across all nodes until quiescence or `max_rounds`.
+pub fn UdpRaftCluster.drain_all(
+    mut c: UdpRaftCluster,
+    max_rounds: u64,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    let total = 0u64
+    for _ in 0u64..max_rounds {
+        let round = 0u64
+        for i in 0u64..c.nodes.len() {
+            let n = c.nodes[i].drain_inbound(64u64)?
+            round = round.wrapping_add(n)
+        }
+        record_all_leaders(mut c)
+        total = total.wrapping_add(round)
+        if round == 0u64 {
+            break
+        }
+    }
+    .Ok(total)
+}
+
+/// Drains queued UDP datagrams across all nodes, polling briefly when loopback delivery is still in flight.
+pub fn UdpRaftCluster.drain_all_wait(
+    mut c: UdpRaftCluster,
+    max_rounds: u64,
+    timeout_ms: u64,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = 0u64
+    for _ in 0u64..max_rounds {
+        let round = 0u64
+        for node in mut c.nodes {
+            let n = wait_and_drain_node(mut node, 64u64, timeout_ms)?
+            round = round.wrapping_add(n)
+        }
+        record_all_leaders(mut c)
+        total = total.wrapping_add(round)
+        if round == 0u64 {
+            break
+        }
+    }
+    .Ok(total)
+}
+
+/// Advances the cluster by one logical tick, stepping timers and exchanging real UDP RPCs.
+pub fn UdpRaftCluster.step(mut c: UdpRaftCluster) -> Result<u64, RaftUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.tick = c.tick.wrapping_add(1u64)
+    let processed = c.drain_all(8u64)?
+    let sent_any = 0u64
+    for i in 0u64..c.nodes.len() {
+        if c.nodes[i].core.crashed {
+            continue
+        }
+        if bm_raft_core.Role.to_u8(c.nodes[i].core.role) == bm_raft_core.Role.to_u8(.Leader) {
+            c.nodes[i].core.heartbeat_elapsed = c.nodes[i].core.heartbeat_elapsed.wrapping_add(1u64)
+            if c.nodes[i].core.heartbeat_elapsed >= c.nodes[i].core.cfg.heartbeat_interval {
+                let s = c.nodes[i].broadcast_append_entries(c.tick)?
+                sent_any = sent_any.wrapping_add(s)
+            }
+        } else {
+            c.nodes[i].core.election_elapsed = c.nodes[i].core.election_elapsed.wrapping_add(1u64)
+            if c.nodes[i].core.election_elapsed >= c.nodes[i].core.election_timeout {
+                let next_to = draw_timeout(mut c.rng, c.nodes[i].core.cfg)
+                let s = c.nodes[i].start_election(c.tick, next_to)?
+                sent_any = sent_any.wrapping_add(s)
+            }
+        }
+    }
+    record_all_leaders(mut c)
+    let after = if sent_any > 0u64 {
+        c.drain_all_wait(8u64, 10u64)?
+    } else {
+        c.drain_all(8u64)?
+    }
+    .Ok(processed.wrapping_add(after))
+}
+
+/// Runs `ticks` cluster ticks over real loopback UDP sockets.
+pub fn UdpRaftCluster.run_ticks(
+    mut c: UdpRaftCluster,
+    ticks: u64,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = 0u64
+    for _ in 0u64..ticks {
+        let n = c.step()?
+        total = total.wrapping_add(n)
+    }
+    .Ok(total)
+}
+
+/// Returns the active highest-term leader node ID, if any live leader exists.
+pub fn UdpRaftCluster.current_leader(c: UdpRaftCluster) -> Option<u32> {
+    let best_id: Option<u32> = .None
+    let best_term = 0u64
+    for i in 0u64..c.nodes.len() {
+        let n = c.nodes[i].core
+        if !n.crashed && bm_raft_core.Role.to_u8(n.role) == bm_raft_core.Role.to_u8(.Leader) {
+            match best_id {
+                .None => {
+                    best_id = .Some(n.id)
+                    best_term = n.current_term
+                },
+                .Some(_) => {
+                    if n.current_term > best_term {
+                        best_id = .Some(n.id)
+                        best_term = n.current_term
+                    }
+                },
+            }
+        }
+    }
+    best_id
+}
+
+/// Steps the cluster up to `max_ticks` until a leader is elected.
+pub fn UdpRaftCluster.wait_for_leader(
+    mut c: UdpRaftCluster,
+    max_ticks: u64,
+) -> Result<u32, RaftUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0u64..max_ticks {
+        let _ = c.step()?
+        match c.current_leader() {
+            .Some(lid) => return .Ok(lid),
+            .None => {},
+        }
+    }
+    .Err(.NoLeader)
+}
+
+/// Submits `command` directly to `leader_id` and broadcasts replication RPCs over UDP.
+pub fn UdpRaftCluster.propose(
+    mut c: UdpRaftCluster,
+    leader_id: u32,
+    command: str,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    let idx = match find_node_idx(c, leader_id) {
+        .Some(i) => i,
+        .None => return .Err(.NodeNotFound),
+    }
+    c.nodes[idx].propose(command)
+}
+
+/// Submits `command` to the current highest-term leader over UDP.
+pub fn UdpRaftCluster.propose_to_leader(
+    mut c: UdpRaftCluster,
+    command: str,
+) -> Result<u64, RaftUdpError> needs { std.sys.Net } {
+    match c.current_leader() {
+        .Some(lid) => c.propose(lid, command),
+        .None => .Err(.NoLeader),
+    }
+}
+
+/// Creates a compaction snapshot on `node_id` up to `up_to_index`.
+pub fn UdpRaftCluster.compact_node(
+    mut c: UdpRaftCluster,
+    node_id: u32,
+    up_to_index: u64,
+    data: str,
+) -> Result<bool, RaftUdpError> {
+    let idx = match find_node_idx(c, node_id) {
+        .Some(i) => i,
+        .None => return .Err(.NodeNotFound),
+    }
+    if c.nodes[idx].core.create_snapshot(up_to_index, data) {
+        .Ok(true)
+    } else {
+        .Err(.InvalidSnapshot)
+    }
+}
+
+/// Verifies Election Safety: no term has ever had two distinct leaders.
+pub fn UdpRaftCluster.verify_election_safety(c: UdpRaftCluster) -> bool {
+    for i in 0u64..c.leader_history_terms.len() {
+        for j in (i + 1u64)..c.leader_history_terms.len() {
+            if c.leader_history_terms[i] == c.leader_history_terms[j]
+                && c.leader_history_ids[i] != c.leader_history_ids[j]
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Verifies Log Matching across every pair of live nodes for all shared committed indices.
+pub fn UdpRaftCluster.verify_log_matching(c: UdpRaftCluster) -> bool {
+    let n = c.nodes.len()
+    for i in 0u64..n {
+        if c.nodes[i].core.crashed {
+            continue
+        }
+        for j in (i + 1u64)..n {
+            if c.nodes[j].core.crashed {
+                continue
+            }
+            let a = c.nodes[i].core
+            let b = c.nodes[j].core
+            let start = max_u64(a.snapshot.last_included_index, b.snapshot.last_included_index)
+            if start == 0u64 {
+                start = 1u64
+            }
+            let end = min_u64(a.commit_index, b.commit_index)
+            for idx in start..(end + 1u64) {
+                match a.term_at(idx) {
+                    .Some(ta) => {
+                        match b.term_at(idx) {
+                            .Some(tb) => {
+                                if ta != tb {
+                                    return false
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Emits a deterministic JSON snapshot of cluster state and aggregate UDP transport counters.
+pub fn UdpRaftCluster.snapshot_json(c: UdpRaftCluster) -> str {
+    let tx_total = 0u64
+    let rx_total = 0u64
+    let malformed_total = 0u64
+    let oversized_total = 0u64
+    let partition_drops_total = 0u64
+    let dropped_tx_total = 0u64
+    let stale_total = 0u64
+    for i in 0u64..c.nodes.len() {
+        let s = c.nodes[i].stats
+        tx_total = tx_total.wrapping_add(s.tx_packets)
+        rx_total = rx_total.wrapping_add(s.rx_packets)
+        malformed_total = malformed_total.wrapping_add(s.malformed_packets)
+        oversized_total = oversized_total.wrapping_add(s.oversized_packets)
+        partition_drops_total = partition_drops_total.wrapping_add(s.partition_drops)
+        dropped_tx_total = dropped_tx_total.wrapping_add(s.dropped_tx_packets)
+        stale_total = stale_total.wrapping_add(s.stale_term_drops)
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64 + c.nodes.len() * 256u64)
+    out.push_str("{\"leader_id\":")
+    match c.current_leader() {
+        .Some(lid) => out.push_u64(lid.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"tick\":")
+    out.push_u64(c.tick)
+    out.push_str(",\"drop_rate_ppm\":")
+    out.push_u64(c.drop_rate_ppm)
+    out.push_str(",\"closed\":")
+    out.push_str(if c.closed { "true" } else { "false" })
+    out.push_str(",\"tx_packets\":")
+    out.push_u64(tx_total)
+    out.push_str(",\"rx_packets\":")
+    out.push_u64(rx_total)
+    out.push_str(",\"malformed_packets\":")
+    out.push_u64(malformed_total)
+    out.push_str(",\"oversized_packets\":")
+    out.push_u64(oversized_total)
+    out.push_str(",\"partition_drops\":")
+    out.push_u64(partition_drops_total)
+    out.push_str(",\"dropped_tx_packets\":")
+    out.push_u64(dropped_tx_total)
+    out.push_str(",\"stale_term_drops\":")
+    out.push_u64(stale_total)
+    out.push_str(",\"nodes\":[")
+    for i in 0u64..c.nodes.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(c.nodes[i].snapshot_json())
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}

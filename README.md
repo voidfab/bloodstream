@@ -38,6 +38,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_srt_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_media_ingest` | Real OS UDP SRT-style ARQ transport (`HANDSHAKE`/`KEEPALIVE`/`ACK`/`NAK`/retransmit ring/reorder buffer) + MPEG-TS `0x47` 188B streaming & `passphrase=` redaction |
 | `libs/bs_fts_kv_live` | `[.Clock, .Fs, .Stdio]` | `bsqlite`, `bm_fulltext_index`, `bm_btree_kv` | Real on-disk WAL SQLite3 + `bm_btree_kv` ordered KV & `bm_fulltext_index` BM25 hybrid store with atomic transactions & cold-start hydration |
 | `libs/bs_tcp_proxy_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_net_sim` | Real OS non-blocking TCP L4 reverse proxy & deterministic fault injector (latency/jitter/Gilbert-Elliott burst loss/rate pacing/RST/retrans) |
+| `libs/bs_raft_udp` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_raft_core` | Real OS UDP multi-node Raft RPC transport (CRC32-framed `RequestVote`/`AppendEntries`/`InstallSnapshot`, partition/heal & safety checks) |
+| `libs/bs_quic_udp` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_quic_frame` | Real OS UDP plaintext RFC 9000 QUIC v1 packet/frame exchange (wire framing/transport loopback only, NOT encrypted QUIC TLS; stream reassembly & ACK ranges) |
+| `libs/bs_tls_probe` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_tls_record` | Real OS TCP TLS 1.3 record/handshake wire probe & responder (wire framing/inspection & downgrade-sentinel checks only, NOT cryptographic TLS security) |
+| `libs/bs_rtp_rtcp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_sdp_rtp` | Real OS UDP paired RFC 3550 RTP v2 + RTCP (`SR`/`RR`/`BYE`) session with RFC 4566 SDP offer/answer negotiation, jitter, loss & SSRC collision detection |
 
 ## Runnable CLI Examples
 
@@ -78,6 +82,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_rtsp_live` exercise real TCP RTSP 1.0 + SDP + UDP RTP v2 loopback; `bs_probe_cli`, `bs_live_hub`, and `bs_audio_bench` run real read-only hardware probes, SQLite/StatsD/Prometheus/`BLAR` self-tests, and audio VQE/loudness benchmarks with zero TCC prompts or audible playback.
 - Automated tests in `bs_ws_server` and `bs_srt_live` bind real OS loopback sockets (`127.0.0.1:0`) with RFC 6455 masking/upgrade guards and deliberate UDP drop + `NAK` retransmit recovery; `bs_pcap_live` and `bs_fts_kv_live` verify on-disk `/tmp/` roundtrips and cold-start SQLite hydration cleaned up via `defer`.
 - Automated tests in `bs_tcp_proxy_live`, `bs_ws_bridge_cli`, `bs_pcap_inspect_cli`, and `bs_search_cli` exercise real loopback L4 fault-injecting TCP relays, live WS<->MCP stdio child roundtrips, live DNS->`.pcap`/`.pcapng` BPF-lite flow inspection, and SQLite+FTS+KV persistence/hydration.
+- Automated tests in `bs_raft_udp`, `bs_quic_udp`, `bs_tls_probe`, and `bs_rtp_rtcp_live` bind real OS loopback sockets (`127.0.0.1:0`) for 3/5-node Raft consensus, plaintext QUIC v1 framing/reassembly (non-encrypted loopback), TLS 1.3 wire-framing/downgrade-sentinel probes (non-cryptographic), and RTP/RTCP jitter/loss/SSRC checks.
 
 ## License
 

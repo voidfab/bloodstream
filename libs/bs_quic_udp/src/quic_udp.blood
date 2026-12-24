@@ -1,0 +1,1826 @@
+namespace bs_quic_udp
+
+// NOTE: Plaintext RFC 9000 QUIC v1 packet/frame wire transport over real OS UDP
+// loopback sockets (`127.0.0.1:0`). This library does NOT implement TLS 1.3
+// key derivation, header protection, or AEAD packet encryption.
+
+/// Default maximum UDP datagram size accepted by `bs_quic_udp` (RFC 9000 safe MTU headroom).
+pub const QUIC_UDP_MAX_DATAGRAM_BYTES: u64 = 1452u64
+/// Default minimum Initial packet payload padding target (RFC 9000 §14.1 is 1200; loopback keeps framing flexible).
+pub const QUIC_UDP_DEFAULT_INITIAL_MAX_DATA: u64 = 65536u64
+/// Default per-stream initial flow-control limit in bytes.
+pub const QUIC_UDP_DEFAULT_INITIAL_MAX_STREAM_DATA: u64 = 16384u64
+/// Default maximum poll timeout in milliseconds for live socket operations.
+pub const QUIC_UDP_DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted poll timeout in milliseconds.
+pub const QUIC_UDP_MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default maximum number of tracked streams per endpoint.
+pub const QUIC_UDP_MAX_STREAMS: u64 = 64u64
+/// Default maximum buffered out-of-order chunks per stream reassembler.
+pub const QUIC_UDP_MAX_STREAM_CHUNKS: u64 = 512u64
+/// Default maximum bytes buffered per stream reassembler.
+pub const QUIC_UDP_MAX_STREAM_BYTES: u64 = 1048576u64
+/// Default maximum received packet numbers tracked per PN space for ACK generation.
+pub const QUIC_UDP_MAX_TRACKED_PNS: u64 = 1024u64
+/// Default maximum additional ACK ranges emitted in one `ACK` frame.
+pub const QUIC_UDP_MAX_ACK_RANGES: u64 = 64u64
+/// Default maximum coalesced packets permitted in a single UDP datagram.
+pub const QUIC_UDP_MAX_COALESCED_PACKETS: u64 = 8u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const HEX_DIGITS: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+/// Errors returned by `bs_quic_udp` framing, validation, reassembly, flow control, and live UDP I/O.
+@derive(Copy)
+pub enum QuicUdpError {
+    InvalidInput,
+    InvalidCidLength,
+    CidMismatch,
+    InvalidTimeout,
+    TimedOut,
+    SocketClosed,
+    PeerNotSet,
+    ConnectionClosed,
+    NetworkError,
+    DatagramTooLarge,
+    TooManyCoalescedPackets,
+    TooManyStreams,
+    StreamLimitExceeded,
+    StreamDataOverflow,
+    FlowControlExceeded,
+    FinalSizeMismatch,
+    NoAckablePackets,
+    Codec(bm_quic_frame.QuicError),
+}
+
+/// Returns a short stable label for a `QuicUdpError`.
+pub fn QuicUdpError.label(err: QuicUdpError) -> str {
+    match err {
+        .InvalidInput => "invalid_input",
+        .InvalidCidLength => "invalid_cid_length",
+        .CidMismatch => "cid_mismatch",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SocketClosed => "socket_closed",
+        .PeerNotSet => "peer_not_set",
+        .ConnectionClosed => "connection_closed",
+        .NetworkError => "network_error",
+        .DatagramTooLarge => "datagram_too_large",
+        .TooManyCoalescedPackets => "too_many_coalesced_packets",
+        .TooManyStreams => "too_many_streams",
+        .StreamLimitExceeded => "stream_limit_exceeded",
+        .StreamDataOverflow => "stream_data_overflow",
+        .FlowControlExceeded => "flow_control_exceeded",
+        .FinalSizeMismatch => "final_size_mismatch",
+        .NoAckablePackets => "no_ackable_packets",
+        .Codec(inner) => bm_quic_frame.QuicError.label(inner),
+    }
+}
+
+/// Role of a plaintext QUIC loopback endpoint.
+@derive(Copy)
+pub enum QuicRole {
+    Client,
+    Server,
+}
+
+/// Returns a short lowercase label for a `QuicRole`.
+pub fn QuicRole.label(role: QuicRole) -> str {
+    match role {
+        .Client => "client",
+        .Server => "server",
+    }
+}
+
+/// Lifecycle state of a plaintext QUIC loopback endpoint.
+@derive(Copy)
+pub enum QuicConnState {
+    Idle,
+    Handshaking,
+    Established,
+    Closing,
+    Closed,
+}
+
+/// Returns a short lowercase label for a `QuicConnState`.
+pub fn QuicConnState.label(state: QuicConnState) -> str {
+    match state {
+        .Idle => "idle",
+        .Handshaking => "handshaking",
+        .Established => "established",
+        .Closing => "closing",
+        .Closed => "closed",
+    }
+}
+
+/// QUIC packet number space (RFC 9000 §12.3).
+@derive(Copy)
+pub enum QuicPnSpace {
+    Initial,
+    Handshake,
+    Application,
+}
+
+/// Returns a short lowercase label for a `QuicPnSpace`.
+pub fn QuicPnSpace.label(space: QuicPnSpace) -> str {
+    match space {
+        .Initial => "initial",
+        .Handshake => "handshake",
+        .Application => "application",
+    }
+}
+
+/// One received packet-number tracker and ACK-range generator for a single PN space.
+pub struct QuicPnTracker {
+    /// True once at least one packet number has been recorded.
+    pub has_largest: bool,
+    /// Largest reconstructed packet number observed in this space.
+    pub largest_pn: u64,
+    /// Descending deduplicated list of received packet numbers (capped at `QUIC_UDP_MAX_TRACKED_PNS`).
+    pub received: Vec<u64>,
+}
+
+/// One contiguous received byte chunk within a `QuicStreamReassembler`.
+pub struct StreamChunk {
+    /// Stream offset where `data` starts.
+    pub offset: u64,
+    /// Payload bytes starting at `offset`.
+    pub data: Vec<u8>,
+}
+
+/// Stateful per-stream byte reassembler supporting out-of-order chunks, overlaps, duplicates, and `FIN`.
+pub struct QuicStreamReassembler {
+    /// Stream identifier.
+    pub stream_id: u64,
+    /// Buffered non-contiguous chunks kept sorted by ascending `offset`.
+    pub chunks: Vec<StreamChunk>,
+    /// True once a `STREAM` frame with `FIN = 1` has been observed.
+    pub has_fin: bool,
+    /// Final stream size established by the `FIN` frame.
+    pub final_size: u64,
+    /// Highest offset+len observed on this stream.
+    pub max_end: u64,
+    /// Total duplicate/overlapping bytes discarded.
+    pub duplicate_bytes: u64,
+    /// Total unique bytes stored.
+    pub unique_bytes: u64,
+    /// Total unique bytes currently contiguous starting at offset `0`.
+    pub contiguous_len: u64,
+    /// Maximum allowed remote stream byte offset (advertised via `MAX_STREAM_DATA`).
+    pub local_max_stream_data: u64,
+}
+
+/// Per-stream send-side flow-control tracker.
+@derive(Copy)
+pub struct StreamSendLimit {
+    /// Stream identifier.
+    pub stream_id: u64,
+    /// Highest `offset + len` sent on this stream.
+    pub max_sent_end: u64,
+    /// Remote-advertised `MAX_STREAM_DATA` limit for this stream.
+    pub remote_max_stream_data: u64,
+}
+
+/// Summary of frames processed from one received UDP datagram.
+pub struct QuicReceiveSummary {
+    /// Remote UDP socket address that sent the datagram.
+    pub peer: std.sys.SocketAddr,
+    /// Raw datagram length in bytes.
+    pub datagram_len: u64,
+    /// Number of QUIC packets decoded from the datagram (`> 1` when coalesced).
+    pub packet_count: u64,
+    /// True when the datagram contained coalesced packets.
+    pub coalesced: bool,
+    /// Total frames decoded across all packets in the datagram.
+    pub frame_count: u64,
+    /// Reconstructed packet numbers in packet order.
+    pub reconstructed_pns: Vec<u64>,
+    /// Number of `CRYPTO` frames processed.
+    pub crypto_frames: u64,
+    /// Number of `STREAM` frames processed.
+    pub stream_frames: u64,
+    /// Number of `ACK` frames processed.
+    pub ack_frames: u64,
+    /// Number of `PING` frames processed.
+    pub ping_frames: u64,
+    /// Number of `MAX_DATA` frames processed.
+    pub max_data_frames: u64,
+    /// Number of `MAX_STREAM_DATA` frames processed.
+    pub max_stream_data_frames: u64,
+    /// True if a `CONNECTION_CLOSE` frame was received.
+    pub got_connection_close: bool,
+}
+
+/// Header flag bits for outgoing 1-RTT short-header packets.
+@derive(Copy)
+pub struct ShortHeaderFlags {
+    /// QUIC latency spin bit.
+    pub spin_bit: bool,
+    /// QUIC key phase bit.
+    pub key_phase: bool,
+}
+
+/// Returns default 1-RTT short-header flags (`spin_bit = false`, `key_phase = false`).
+pub fn ShortHeaderFlags.plain() -> ShortHeaderFlags {
+    ShortHeaderFlags { spin_bit: false, key_phase: false }
+}
+
+/// Wire flag bits for outgoing `STREAM` frames (RFC 9000 §19.8).
+@derive(Copy)
+pub struct StreamFrameFlags {
+    /// Include an explicit `Offset` varint (`OFF` bit `0x04`).
+    pub has_offset: bool,
+    /// Include an explicit `Length` varint (`LEN` bit `0x02`).
+    pub has_length: bool,
+    /// Mark the final byte of the stream (`FIN` bit `0x01`).
+    pub fin: bool,
+}
+
+/// Outgoing packet descriptor used to build coalesced datagrams.
+pub struct OutgoingPacket {
+    /// Packet header (long or short).
+    pub header: bm_quic_frame.PacketHeader,
+    /// Frames serialized into this packet's payload.
+    pub frames: Vec<bm_quic_frame.QuicFrame>,
+}
+
+/// Configuration for binding a `QuicUdpEndpoint`.
+pub struct QuicUdpConfig {
+    /// Endpoint role (`Client` or `Server`).
+    pub role: QuicRole,
+    /// Local connection ID (`<= 20` bytes) expected in incoming packets' DCID.
+    pub local_cid: Vec<u8>,
+    /// Initial peer connection ID (`<= 20` bytes) used for outgoing packets' DCID.
+    pub peer_cid: Vec<u8>,
+    /// Optional Initial token bytes.
+    pub initial_token: Vec<u8>,
+    /// Local advertised connection-level `MAX_DATA`.
+    pub local_max_data: u64,
+    /// Remote advertised initial connection-level `MAX_DATA`.
+    pub remote_max_data: u64,
+    /// Local advertised initial per-stream `MAX_STREAM_DATA`.
+    pub local_max_stream_data: u64,
+    /// Remote advertised initial per-stream `MAX_STREAM_DATA`.
+    pub remote_max_stream_data: u64,
+    /// When true, incoming packets must have a DCID matching `local_cid` once known.
+    pub enforce_cid_match: bool,
+    /// Decoding limits forwarded to `bm_quic_frame`.
+    pub limits: bm_quic_frame.QuicLimits,
+}
+
+/// Live non-blocking OS UDP plaintext QUIC v1 loopback endpoint.
+pub struct QuicUdpEndpoint {
+    /// Underlying OS UDP socket descriptor (`-1` when closed).
+    pub fd: i32,
+    /// Bound local UDP port.
+    pub port: u16,
+    /// True after `close()` has released the OS socket.
+    pub closed: bool,
+    /// Endpoint role.
+    pub role: QuicRole,
+    /// Connection lifecycle state.
+    pub state: QuicConnState,
+    /// Configured peer address, if set.
+    pub peer_addr: std.sys.SocketAddr,
+    /// True once `peer_addr` is configured or learned from a valid datagram.
+    pub has_peer: bool,
+    /// Local connection ID (`<= 20` bytes).
+    pub local_cid: Vec<u8>,
+    /// Peer connection ID (`<= 20` bytes).
+    pub peer_cid: Vec<u8>,
+    /// Optional Initial token bytes.
+    pub initial_token: Vec<u8>,
+    /// Enforce matching incoming DCID against `local_cid`.
+    pub enforce_cid_match: bool,
+    /// Codec limits passed to `bm_quic_frame`.
+    pub limits: bm_quic_frame.QuicLimits,
+    /// Next outgoing Initial packet number.
+    pub next_pn_initial: u32,
+    /// Next outgoing Handshake packet number.
+    pub next_pn_handshake: u32,
+    /// Next outgoing 1-RTT Application packet number.
+    pub next_pn_app: u32,
+    /// Received packet tracker for Initial space.
+    pub rx_initial: QuicPnTracker,
+    /// Received packet tracker for Handshake space.
+    pub rx_handshake: QuicPnTracker,
+    /// Received packet tracker for 1-RTT Application space.
+    pub rx_app: QuicPnTracker,
+    /// Ordered reassembled `CRYPTO` bytes received.
+    pub crypto_rx: QuicStreamReassembler,
+    /// Outgoing `CRYPTO` offset cursor.
+    pub crypto_tx_offset: u64,
+    /// Per-stream reassemblers for received `STREAM` frames.
+    pub streams: Vec<QuicStreamReassembler>,
+    /// Per-stream send-side flow-control limits.
+    pub send_limits: Vec<StreamSendLimit>,
+    /// Remote-advertised connection-level `MAX_DATA`.
+    pub remote_max_data: u64,
+    /// Local-advertised connection-level `MAX_DATA`.
+    pub local_max_data: u64,
+    /// Default remote-advertised `MAX_STREAM_DATA` for new streams.
+    pub default_remote_max_stream_data: u64,
+    /// Default local-advertised `MAX_STREAM_DATA` for new streams.
+    pub default_local_max_stream_data: u64,
+    /// Cumulative `STREAM` bytes sent (for connection-level `MAX_DATA` accounting).
+    pub stream_bytes_sent: u64,
+    /// Cumulative `STREAM` payload bytes received (including duplicates).
+    pub stream_bytes_recv: u64,
+    /// Cumulative unique `STREAM` bytes accepted.
+    pub stream_unique_bytes_recv: u64,
+    /// Cumulative duplicate `STREAM` bytes discarded.
+    pub duplicate_stream_bytes: u64,
+    /// Cumulative `CRYPTO` payload bytes received.
+    pub crypto_bytes_recv: u64,
+    /// Last decoded `ACK` frame if any.
+    pub has_last_ack: bool,
+    /// Largest acked PN observed in the most recent `ACK` frame.
+    pub last_ack_largest: u64,
+    /// Number of additional ranges observed in the most recent `ACK` frame.
+    pub last_ack_range_count: u64,
+    /// Last received `CONNECTION_CLOSE` error code.
+    pub close_code: u64,
+    /// True if last `CONNECTION_CLOSE` was application-level (`0x1d`).
+    pub close_is_app: bool,
+    /// Last received `CONNECTION_CLOSE` reason phrase.
+    pub close_reason: str,
+    /// Telemetry counters.
+    pub datagrams_sent: u64,
+    pub datagrams_recv: u64,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub packets_sent: u64,
+    pub packets_recv: u64,
+    pub coalesced_datagrams_recv: u64,
+    pub frames_recv: u64,
+    pub acks_sent: u64,
+    pub acks_recv: u64,
+    pub pings_sent: u64,
+    pub pings_recv: u64,
+    pub flow_control_rejections: u64,
+    pub malformed_recv: u64,
+    pub cid_mismatches: u64,
+    pub fixed_bit_errors: u64,
+    pub truncated_errors: u64,
+    pub timeouts: u64,
+}
+
+priv fn clone_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn append_vec(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+priv fn copy_slice_range(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    if start >= end {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(end.wrapping_sub(start))
+    for i in start..end {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn copy_bytes_to_vec(src: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(src.byte(i))
+    }
+    out
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    out.push_u64(value)
+}
+
+priv fn push_hex_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(HEX_DIGITS[(b >> 4u64) & 0x0fu64])
+        out.push_byte(HEX_DIGITS[b & 0x0fu64])
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(34u8)
+}
+
+priv fn validate_cid_len(cid: [u8]) -> Result<(), QuicUdpError> {
+    if cid.len() > bm_quic_frame.QUIC_MAX_CID_LEN {
+        return .Err(.InvalidCidLength)
+    }
+    .Ok(())
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, QuicUdpError> {
+    if timeout_ms == 0u64 || timeout_ms > QUIC_UDP_MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn minimal_pn_len(pn: u32) -> u8 {
+    if pn <= 0xffu32 {
+        1u8
+    } else if pn <= 0xffffu32 {
+        2u8
+    } else if pn <= 0xffffffu32 {
+        3u8
+    } else {
+        4u8
+    }
+}
+
+/// Closes a raw socket descriptor quietly via `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Binds a non-blocking OS UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(addr: std.sys.SocketAddr) -> Result<(i32, u16), QuicUdpError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, QuicUdpError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, QuicUdpError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, QuicUdpError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, QuicUdpError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Sends a bounded UDP datagram to `target` from raw socket descriptor `raw`.
+pub fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, QuicUdpError> needs { std.sys.Net } {
+    if payload.len() > QUIC_UDP_MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, QuicUdpError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one bounded UDP datagram on `raw`, polling up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), QuicUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_bytes == 0u64 || max_bytes > QUIC_UDP_MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = if max_bytes < QUIC_UDP_MAX_DATAGRAM_BYTES {
+        max_bytes.wrapping_add(1u64)
+    } else {
+        max_bytes
+    }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.DatagramTooLarge)
+                }
+                return .Ok((info.addr, copy_bytes_to_vec(buf, info.len)))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(raw, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Constructs an empty packet-number tracker for a single PN space.
+pub fn QuicPnTracker.new() -> QuicPnTracker {
+    QuicPnTracker {
+        has_largest: false,
+        largest_pn: 0u64,
+        received: [],
+    }
+}
+
+/// Reconstructs a full packet number from a truncated wire value relative to `tracker`.
+pub fn QuicPnTracker.reconstruct(
+    tracker: QuicPnTracker,
+    truncated_pn: u32,
+    pn_len: u8,
+) -> Result<u64, QuicUdpError> {
+    let largest = if tracker.has_largest { tracker.largest_pn } else { 0u64 }
+    match bm_quic_frame.reconstruct_pn_from_len(largest, truncated_pn, pn_len) {
+        .Ok(pn) => .Ok(pn),
+        .Err(e) => .Err(.Codec(e)),
+    }
+}
+
+/// Inserts a reconstructed packet number into `tracker` in descending order, discarding duplicates.
+/// Returns `true` if `pn` was newly recorded.
+pub fn QuicPnTracker.record(mut tracker: QuicPnTracker, pn: u64) -> bool {
+    if !tracker.has_largest || pn > tracker.largest_pn {
+        tracker.has_largest = true
+        tracker.largest_pn = pn
+    }
+    let insert_at = tracker.received.len()
+    for i in 0u64..tracker.received.len() {
+        let cur = tracker.received[i]
+        if cur == pn {
+            return false
+        }
+        if pn > cur {
+            insert_at = i
+            break
+        }
+    }
+    if insert_at >= QUIC_UDP_MAX_TRACKED_PNS {
+        return false
+    }
+    let updated: Vec<u64> = Vec.with_capacity(
+        if tracker.received.len() < QUIC_UDP_MAX_TRACKED_PNS {
+            tracker.received.len().wrapping_add(1u64)
+        } else {
+            QUIC_UDP_MAX_TRACKED_PNS
+        }
+    )
+    for i in 0u64..insert_at {
+        updated.push(tracker.received[i])
+    }
+    updated.push(pn)
+    for i in insert_at..tracker.received.len() {
+        if updated.len() >= QUIC_UDP_MAX_TRACKED_PNS {
+            break
+        }
+        updated.push(tracker.received[i])
+    }
+    tracker.received = updated
+    true
+}
+
+/// Generates an RFC 9000 `AckFrame` covering the packet numbers recorded in `tracker`.
+pub fn QuicPnTracker.build_ack_frame(
+    tracker: QuicPnTracker,
+    ack_delay: u64,
+    max_ranges: u64,
+) -> Result<bm_quic_frame.AckFrame, QuicUdpError> {
+    if tracker.received.is_empty() {
+        return .Err(.NoAckablePackets)
+    }
+    let n = tracker.received.len()
+    let largest = tracker.received[0u64]
+    let run_low = largest
+    let idx = 1u64
+    while idx < n && run_low > 0u64 && tracker.received[idx] == run_low.wrapping_sub(1u64) {
+        run_low = tracker.received[idx]
+        idx = idx.wrapping_add(1u64)
+    }
+    let first_ack_range = largest.wrapping_sub(run_low)
+    let prev_smallest = run_low
+    let ranges: Vec<bm_quic_frame.AckRange> = []
+    while idx < n && ranges.len() < max_ranges {
+        let range_largest = tracker.received[idx]
+        if prev_smallest < range_largest.wrapping_add(2u64) {
+            break
+        }
+        let gap = prev_smallest.wrapping_sub(range_largest).wrapping_sub(2u64)
+        let r_low = range_largest
+        idx = idx.wrapping_add(1u64)
+        while idx < n && r_low > 0u64 && tracker.received[idx] == r_low.wrapping_sub(1u64) {
+            r_low = tracker.received[idx]
+            idx = idx.wrapping_add(1u64)
+        }
+        let r_len = range_largest.wrapping_sub(r_low)
+        ranges.push(bm_quic_frame.AckRange { gap: gap, length: r_len })
+        prev_smallest = r_low
+    }
+    .Ok(bm_quic_frame.AckFrame {
+        largest_acked: largest,
+        ack_delay: ack_delay,
+        first_ack_range: first_ack_range,
+        ranges: ranges,
+    })
+}
+
+/// Returns `true` if `pn` is acknowledged by `ack` (RFC 9000 §19.3.1).
+pub fn ack_frame_contains(ack: bm_quic_frame.AckFrame, pn: u64) -> bool {
+    if pn > ack.largest_acked {
+        return false
+    }
+    let first_smallest = ack.largest_acked.wrapping_sub(ack.first_ack_range)
+    if pn >= first_smallest {
+        return true
+    }
+    let smallest = first_smallest
+    for i in 0u64..ack.ranges.len() {
+        let r = ack.ranges[i]
+        let step = r.gap.wrapping_add(2u64)
+        if smallest < step {
+            return false
+        }
+        let r_largest = smallest.wrapping_sub(step)
+        if r_largest < r.length {
+            return false
+        }
+        let r_smallest = r_largest.wrapping_sub(r.length)
+        if pn >= r_smallest && pn <= r_largest {
+            return true
+        }
+        smallest = r_smallest
+    }
+    false
+}
+
+/// Constructs an empty `QuicStreamReassembler` for `stream_id`.
+pub fn QuicStreamReassembler.new(stream_id: u64, local_max_stream_data: u64) -> QuicStreamReassembler {
+    QuicStreamReassembler {
+        stream_id: stream_id,
+        chunks: [],
+        has_fin: false,
+        final_size: 0u64,
+        max_end: 0u64,
+        duplicate_bytes: 0u64,
+        unique_bytes: 0u64,
+        contiguous_len: 0u64,
+        local_max_stream_data: local_max_stream_data,
+    }
+}
+
+priv fn recompute_contiguous(mut rs: QuicStreamReassembler) {
+    let cur = 0u64
+    for i in 0u64..rs.chunks.len() {
+        let ch = rs.chunks[i]
+        if ch.offset > cur {
+            break
+        }
+        let ch_end = ch.offset.wrapping_add(ch.data.len())
+        if ch_end > cur {
+            cur = ch_end
+        }
+    }
+    rs.contiguous_len = cur
+}
+
+priv fn merge_chunk_list(mut rs: QuicStreamReassembler, offset: u64, data: [u8]) -> Result<u64, QuicUdpError> {
+    if data.is_empty() {
+        return .Ok(0u64)
+    }
+    let new_end = offset.wrapping_add(data.len())
+    // Slice away any byte ranges already present in existing sorted chunks.
+    let fresh: Vec<StreamChunk> = []
+    let cursor = offset
+    for i in 0u64..rs.chunks.len() {
+        if cursor >= new_end {
+            break
+        }
+        let ch = rs.chunks[i]
+        let ch_end = ch.offset.wrapping_add(ch.data.len())
+        if ch_end <= cursor {
+            continue
+        }
+        if ch.offset > cursor {
+            let take_end = if ch.offset < new_end { ch.offset } else { new_end }
+            fresh.push(StreamChunk {
+                offset: cursor,
+                data: copy_slice_range(data, cursor.wrapping_sub(offset), take_end.wrapping_sub(offset)),
+            })
+            cursor = take_end
+        }
+        if cursor < ch_end {
+            let dup_end = if ch_end < new_end { ch_end } else { new_end }
+            rs.duplicate_bytes = rs.duplicate_bytes.wrapping_add(dup_end.wrapping_sub(cursor))
+            cursor = dup_end
+        }
+    }
+    if cursor < new_end {
+        fresh.push(StreamChunk {
+            offset: cursor,
+            data: copy_slice_range(data, cursor.wrapping_sub(offset), new_end.wrapping_sub(offset)),
+        })
+    }
+    if fresh.is_empty() {
+        return .Ok(0u64)
+    }
+    let added = 0u64
+    for i in 0u64..fresh.len() {
+        added = added.wrapping_add(fresh[i].data.len())
+    }
+    if rs.unique_bytes.wrapping_add(added) > QUIC_UDP_MAX_STREAM_BYTES {
+        return .Err(.StreamDataOverflow)
+    }
+    if rs.chunks.len().wrapping_add(fresh.len()) > QUIC_UDP_MAX_STREAM_CHUNKS {
+        return .Err(.StreamDataOverflow)
+    }
+    // Merge sorted `rs.chunks` and sorted `fresh`, coalescing adjacent chunks.
+    let merged: Vec<StreamChunk> = Vec.with_capacity(rs.chunks.len().wrapping_add(fresh.len()))
+    let ia = 0u64
+    let ib = 0u64
+    while ia < rs.chunks.len() || ib < fresh.len() {
+        let pick_a = if ia >= rs.chunks.len() {
+            false
+        } else if ib >= fresh.len() {
+            true
+        } else {
+            rs.chunks[ia].offset <= fresh[ib].offset
+        }
+        let next_off = if pick_a { rs.chunks[ia].offset } else { fresh[ib].offset }
+        let next_data = if pick_a {
+            let d = clone_vec(rs.chunks[ia].data)
+            ia = ia.wrapping_add(1u64)
+            d
+        } else {
+            let d = clone_vec(fresh[ib].data)
+            ib = ib.wrapping_add(1u64)
+            d
+        }
+        if !merged.is_empty() {
+            let last_idx = merged.len().wrapping_sub(1u64)
+            let last_end = merged[last_idx].offset.wrapping_add(merged[last_idx].data.len())
+            if last_end == next_off {
+                append_vec(mut merged[last_idx].data, next_data)
+                continue
+            }
+        }
+        merged.push(StreamChunk { offset: next_off, data: next_data })
+    }
+    rs.chunks = merged
+    rs.unique_bytes = rs.unique_bytes.wrapping_add(added)
+    recompute_contiguous(mut rs)
+    .Ok(added)
+}
+
+/// Inserts a chunk `(offset, data, fin)` into `rs`, enforcing `FIN` final-size and flow-control bounds.
+/// Returns the number of newly accepted unique bytes.
+pub fn QuicStreamReassembler.push(
+    mut rs: QuicStreamReassembler,
+    offset: u64,
+    data: [u8],
+    fin: bool,
+) -> Result<u64, QuicUdpError> {
+    if offset > MAX_U64.wrapping_sub(data.len()) {
+        return .Err(.StreamDataOverflow)
+    }
+    let end = offset.wrapping_add(data.len())
+    if end > rs.local_max_stream_data {
+        return .Err(.FlowControlExceeded)
+    }
+    if rs.has_fin && end > rs.final_size {
+        return .Err(.FinalSizeMismatch)
+    }
+    if fin {
+        if rs.has_fin && rs.final_size != end {
+            return .Err(.FinalSizeMismatch)
+        }
+        if end < rs.max_end {
+            return .Err(.FinalSizeMismatch)
+        }
+        rs.has_fin = true
+        rs.final_size = end
+    }
+    if end > rs.max_end {
+        rs.max_end = end
+    }
+    merge_chunk_list(mut rs, offset, data)
+}
+
+/// Returns `true` when `FIN` has been received and all bytes `0..final_size` are contiguous.
+pub fn QuicStreamReassembler.is_finished(rs: QuicStreamReassembler) -> bool {
+    rs.has_fin && rs.contiguous_len == rs.final_size
+}
+
+/// Returns the contiguous reassembled prefix bytes starting at offset `0`.
+pub fn QuicStreamReassembler.contiguous_bytes(rs: QuicStreamReassembler) -> Vec<u8> {
+    if rs.chunks.is_empty() || rs.chunks[0u64].offset != 0u64 {
+        return []
+    }
+    clone_vec(rs.chunks[0u64].data)
+}
+
+/// Encodes one long-header packet (`Initial` / `Handshake` / `0-RTT`) via `bm_quic_frame`.
+pub fn encode_long_packet(
+    packet_type: bm_quic_frame.LongPacketType,
+    dcid: [u8],
+    scid: [u8],
+    token: [u8],
+    packet_number: u32,
+    frames: [bm_quic_frame.QuicFrame],
+) -> Result<Vec<u8>, QuicUdpError> {
+    validate_cid_len(dcid)?
+    validate_cid_len(scid)?
+    let hdr = bm_quic_frame.LongHeader {
+        packet_type: packet_type,
+        version: bm_quic_frame.QUIC_VERSION_1,
+        dcid: clone_vec(dcid),
+        scid: clone_vec(scid),
+        token: clone_vec(token),
+        length: 0u64,
+        pn_len: minimal_pn_len(packet_number),
+        packet_number: packet_number,
+        retry_integrity_tag: [0u8; 16],
+        type_specific_bits: 0u8,
+    }
+    match bm_quic_frame.encode_long_packet(hdr, frames) {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(.Codec(e)),
+    }
+}
+
+/// Encodes one 1-RTT short-header packet via `bm_quic_frame`.
+pub fn encode_short_packet(
+    dcid: [u8],
+    flags: ShortHeaderFlags,
+    packet_number: u32,
+    frames: [bm_quic_frame.QuicFrame],
+) -> Result<Vec<u8>, QuicUdpError> {
+    validate_cid_len(dcid)?
+    let hdr = bm_quic_frame.ShortHeader {
+        spin_bit: flags.spin_bit,
+        reserved_bits: 0u8,
+        key_phase: flags.key_phase,
+        dcid: clone_vec(dcid),
+        pn_len: minimal_pn_len(packet_number),
+        packet_number: packet_number,
+    }
+    match bm_quic_frame.encode_short_packet(hdr, frames) {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(.Codec(e)),
+    }
+}
+
+/// Encodes one or more coalesced packets into a single bounded UDP datagram.
+pub fn encode_coalesced_datagram(packets: [OutgoingPacket]) -> Result<Vec<u8>, QuicUdpError> {
+    if packets.is_empty() {
+        return .Err(.InvalidInput)
+    }
+    if packets.len() > QUIC_UDP_MAX_COALESCED_PACKETS {
+        return .Err(.TooManyCoalescedPackets)
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..packets.len() {
+        let p = packets[i]
+        let wire = match p.header {
+            .Long(lh) => {
+                validate_cid_len(lh.dcid)?
+                validate_cid_len(lh.scid)?
+                if i.wrapping_add(1u64) < packets.len() && (lh.packet_type is .Retry) {
+                    return .Err(.InvalidInput)
+                }
+                match bm_quic_frame.encode_long_packet(lh, p.frames) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(.Codec(e)),
+                }
+            },
+            .Short(sh) => {
+                if i.wrapping_add(1u64) < packets.len() {
+                    return .Err(.InvalidInput)
+                }
+                validate_cid_len(sh.dcid)?
+                match bm_quic_frame.encode_short_packet(sh, p.frames) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(.Codec(e)),
+                }
+            },
+        }
+        if out.len().wrapping_add(wire.len()) > QUIC_UDP_MAX_DATAGRAM_BYTES {
+            return .Err(.DatagramTooLarge)
+        }
+        append_vec(mut out, wire)
+    }
+    .Ok(out)
+}
+
+/// Builds a default `QuicUdpConfig` for a loopback client or server endpoint.
+pub fn QuicUdpConfig.default_for(
+    role: QuicRole,
+    local_cid: [u8],
+    peer_cid: [u8],
+) -> QuicUdpConfig {
+    let lim = bm_quic_frame.QuicLimits.default_limits()
+    lim.max_packet_bytes = QUIC_UDP_MAX_DATAGRAM_BYTES
+    QuicUdpConfig {
+        role: role,
+        local_cid: clone_vec(local_cid),
+        peer_cid: clone_vec(peer_cid),
+        initial_token: [],
+        local_max_data: QUIC_UDP_DEFAULT_INITIAL_MAX_DATA,
+        remote_max_data: QUIC_UDP_DEFAULT_INITIAL_MAX_DATA,
+        local_max_stream_data: QUIC_UDP_DEFAULT_INITIAL_MAX_STREAM_DATA,
+        remote_max_stream_data: QUIC_UDP_DEFAULT_INITIAL_MAX_STREAM_DATA,
+        enforce_cid_match: true,
+        limits: lim,
+    }
+}
+
+/// Binds a live non-blocking `QuicUdpEndpoint` on `127.0.0.1:port`.
+pub fn QuicUdpEndpoint.bind_loopback(
+    port: u16,
+    config: QuicUdpConfig,
+) -> Result<QuicUdpEndpoint, QuicUdpError> needs { std.sys.Net } {
+    validate_cid_len(config.local_cid)?
+    validate_cid_len(config.peer_cid)?
+    let (fd, bound_port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(port))?
+    .Ok(QuicUdpEndpoint {
+        fd: fd,
+        port: bound_port,
+        closed: false,
+        role: config.role,
+        state: .Idle,
+        peer_addr: std.sys.SocketAddr.localhost(0u16),
+        has_peer: false,
+        local_cid: clone_vec(config.local_cid),
+        peer_cid: clone_vec(config.peer_cid),
+        initial_token: clone_vec(config.initial_token),
+        enforce_cid_match: config.enforce_cid_match,
+        limits: config.limits,
+        next_pn_initial: 0u32,
+        next_pn_handshake: 0u32,
+        next_pn_app: 0u32,
+        rx_initial: QuicPnTracker.new(),
+        rx_handshake: QuicPnTracker.new(),
+        rx_app: QuicPnTracker.new(),
+        crypto_rx: QuicStreamReassembler.new(0u64, QUIC_UDP_MAX_STREAM_BYTES),
+        crypto_tx_offset: 0u64,
+        streams: [],
+        send_limits: [],
+        remote_max_data: config.remote_max_data,
+        local_max_data: config.local_max_data,
+        default_remote_max_stream_data: config.remote_max_stream_data,
+        default_local_max_stream_data: config.local_max_stream_data,
+        stream_bytes_sent: 0u64,
+        stream_bytes_recv: 0u64,
+        stream_unique_bytes_recv: 0u64,
+        duplicate_stream_bytes: 0u64,
+        crypto_bytes_recv: 0u64,
+        has_last_ack: false,
+        last_ack_largest: 0u64,
+        last_ack_range_count: 0u64,
+        close_code: 0u64,
+        close_is_app: false,
+        close_reason: "",
+        datagrams_sent: 0u64,
+        datagrams_recv: 0u64,
+        bytes_sent: 0u64,
+        bytes_recv: 0u64,
+        packets_sent: 0u64,
+        packets_recv: 0u64,
+        coalesced_datagrams_recv: 0u64,
+        frames_recv: 0u64,
+        acks_sent: 0u64,
+        acks_recv: 0u64,
+        pings_sent: 0u64,
+        pings_recv: 0u64,
+        flow_control_rejections: 0u64,
+        malformed_recv: 0u64,
+        cid_mismatches: 0u64,
+        fixed_bit_errors: 0u64,
+        truncated_errors: 0u64,
+        timeouts: 0u64,
+    })
+}
+
+/// Returns the bound local UDP port of `ep`.
+pub fn QuicUdpEndpoint.local_port(ep: QuicUdpEndpoint) -> u16 {
+    ep.port
+}
+
+/// Sets the remote loopback peer address to `127.0.0.1:port`.
+pub fn QuicUdpEndpoint.set_peer_loopback(mut ep: QuicUdpEndpoint, port: u16) {
+    ep.peer_addr = std.sys.SocketAddr.localhost(port)
+    ep.has_peer = true
+}
+
+/// Updates the remote connection ID (`<= 20` bytes) used on outgoing packets.
+pub fn QuicUdpEndpoint.set_peer_cid(mut ep: QuicUdpEndpoint, peer_cid: [u8]) -> Result<(), QuicUdpError> {
+    validate_cid_len(peer_cid)?
+    ep.peer_cid = clone_vec(peer_cid)
+    .Ok(())
+}
+
+/// Closes the underlying OS UDP socket of `ep` if still open.
+pub fn QuicUdpEndpoint.close(mut ep: QuicUdpEndpoint) needs { std.sys.Net } {
+    if !ep.closed {
+        ep.closed = true
+        close_raw_fd(ep.fd)
+        ep.fd = -1i32
+    }
+}
+
+priv fn ensure_open_and_peer(ep: QuicUdpEndpoint) -> Result<std.sys.SocketAddr, QuicUdpError> {
+    if ep.closed || ep.fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if ep.state is .Closed {
+        return .Err(.ConnectionClosed)
+    }
+    if !ep.has_peer {
+        return .Err(.PeerNotSet)
+    }
+    .Ok(ep.peer_addr)
+}
+
+priv fn send_datagram_raw(
+    mut ep: QuicUdpEndpoint,
+    wire: [u8],
+    packet_count: u64,
+) -> Result<u64, QuicUdpError> needs { std.sys.Net } {
+    let target = ensure_open_and_peer(ep)?
+    let sent = send_udp_bytes(ep.fd, target, wire)?
+    ep.datagrams_sent = ep.datagrams_sent.wrapping_add(1u64)
+    ep.bytes_sent = ep.bytes_sent.wrapping_add(sent)
+    ep.packets_sent = ep.packets_sent.wrapping_add(packet_count)
+    .Ok(sent)
+}
+
+/// Finds or creates the send-side flow-control limit entry for `stream_id`.
+priv fn get_or_add_send_limit_idx(mut ep: QuicUdpEndpoint, stream_id: u64) -> Result<u64, QuicUdpError> {
+    for i in 0u64..ep.send_limits.len() {
+        if ep.send_limits[i].stream_id == stream_id {
+            return .Ok(i)
+        }
+    }
+    if ep.send_limits.len() >= QUIC_UDP_MAX_STREAMS {
+        return .Err(.TooManyStreams)
+    }
+    let idx = ep.send_limits.len()
+    ep.send_limits.push(StreamSendLimit {
+        stream_id: stream_id,
+        max_sent_end: 0u64,
+        remote_max_stream_data: ep.default_remote_max_stream_data,
+    })
+    .Ok(idx)
+}
+
+/// Finds or creates the receive-side `QuicStreamReassembler` for `stream_id`.
+priv fn get_or_add_stream_idx(mut ep: QuicUdpEndpoint, stream_id: u64) -> Result<u64, QuicUdpError> {
+    for i in 0u64..ep.streams.len() {
+        if ep.streams[i].stream_id == stream_id {
+            return .Ok(i)
+        }
+    }
+    if ep.streams.len() >= QUIC_UDP_MAX_STREAMS {
+        return .Err(.TooManyStreams)
+    }
+    let idx = ep.streams.len()
+    ep.streams.push(QuicStreamReassembler.new(stream_id, ep.default_local_max_stream_data))
+    .Ok(idx)
+}
+
+/// Sends a Long `Initial` packet carrying a `CRYPTO` frame over live UDP.
+pub fn QuicUdpEndpoint.send_initial_crypto(
+    mut ep: QuicUdpEndpoint,
+    crypto_data: [u8],
+) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let _ = ensure_open_and_peer(ep)?
+    let pn = ep.next_pn_initial
+    let frame = bm_quic_frame.QuicFrame.Crypto(bm_quic_frame.CryptoFrame {
+        offset: ep.crypto_tx_offset,
+        data: clone_vec(crypto_data),
+    })
+    let wire = encode_long_packet(.Initial, ep.peer_cid, ep.local_cid, ep.initial_token, pn, [frame])?
+    let _ = send_datagram_raw(mut ep, wire, 1u64)?
+    ep.next_pn_initial = pn.wrapping_add(1u32)
+    ep.crypto_tx_offset = ep.crypto_tx_offset.wrapping_add(crypto_data.len())
+    if ep.state is .Idle {
+        ep.state = .Handshaking
+    }
+    .Ok(pn)
+}
+
+/// Sends a Long `Handshake` packet carrying arbitrary frames over live UDP.
+pub fn QuicUdpEndpoint.send_handshake(
+    mut ep: QuicUdpEndpoint,
+    frames: [bm_quic_frame.QuicFrame],
+) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let _ = ensure_open_and_peer(ep)?
+    let pn = ep.next_pn_handshake
+    let wire = encode_long_packet(.Handshake, ep.peer_cid, ep.local_cid, [], pn, frames)?
+    let _ = send_datagram_raw(mut ep, wire, 1u64)?
+    ep.next_pn_handshake = pn.wrapping_add(1u32)
+    if ep.state is .Idle {
+        ep.state = .Handshaking
+    }
+    .Ok(pn)
+}
+
+/// Sends a coalesced UDP datagram carrying `Initial`, `Handshake`, and optional `1-RTT` Short frames.
+pub fn QuicUdpEndpoint.send_coalesced(
+    mut ep: QuicUdpEndpoint,
+    initial_frames: Vec<bm_quic_frame.QuicFrame>,
+    handshake_frames: Vec<bm_quic_frame.QuicFrame>,
+    short_frames: Vec<bm_quic_frame.QuicFrame>,
+) -> Result<u64, QuicUdpError> needs { std.sys.Net } {
+    let _ = ensure_open_and_peer(ep)?
+    let pkts: Vec<OutgoingPacket> = []
+    let used_init = false
+    let used_hs = false
+    let used_app = false
+    if !initial_frames.is_empty() {
+        let pn = ep.next_pn_initial
+        pkts.push(OutgoingPacket {
+            header: .Long(bm_quic_frame.LongHeader {
+                packet_type: .Initial,
+                version: bm_quic_frame.QUIC_VERSION_1,
+                dcid: clone_vec(ep.peer_cid),
+                scid: clone_vec(ep.local_cid),
+                token: clone_vec(ep.initial_token),
+                length: 0u64,
+                pn_len: minimal_pn_len(pn),
+                packet_number: pn,
+                retry_integrity_tag: [0u8; 16],
+                type_specific_bits: 0u8,
+            }),
+            frames: initial_frames.clone(),
+        })
+        used_init = true
+    }
+    if !handshake_frames.is_empty() {
+        let pn = ep.next_pn_handshake
+        pkts.push(OutgoingPacket {
+            header: .Long(bm_quic_frame.LongHeader {
+                packet_type: .Handshake,
+                version: bm_quic_frame.QUIC_VERSION_1,
+                dcid: clone_vec(ep.peer_cid),
+                scid: clone_vec(ep.local_cid),
+                token: [],
+                length: 0u64,
+                pn_len: minimal_pn_len(pn),
+                packet_number: pn,
+                retry_integrity_tag: [0u8; 16],
+                type_specific_bits: 0u8,
+            }),
+            frames: handshake_frames.clone(),
+        })
+        used_hs = true
+    }
+    if !short_frames.is_empty() {
+        let pn = ep.next_pn_app
+        pkts.push(OutgoingPacket {
+            header: .Short(bm_quic_frame.ShortHeader {
+                spin_bit: false,
+                reserved_bits: 0u8,
+                key_phase: false,
+                dcid: clone_vec(ep.peer_cid),
+                pn_len: minimal_pn_len(pn),
+                packet_number: pn,
+            }),
+            frames: short_frames.clone(),
+        })
+        used_app = true
+    }
+    let count = pkts.len()
+    let wire = encode_coalesced_datagram(pkts)?
+    let sent = send_datagram_raw(mut ep, wire, count)?
+    if used_init {
+        ep.next_pn_initial = ep.next_pn_initial.wrapping_add(1u32)
+    }
+    if used_hs {
+        ep.next_pn_handshake = ep.next_pn_handshake.wrapping_add(1u32)
+    }
+    if used_app {
+        ep.next_pn_app = ep.next_pn_app.wrapping_add(1u32)
+        ep.state = .Established
+    } else if (used_init || used_hs) && (ep.state is .Idle) {
+        ep.state = .Handshaking
+    }
+    .Ok(sent)
+}
+
+/// Sends a 1-RTT Short packet carrying `frames` over live UDP.
+pub fn QuicUdpEndpoint.send_short(
+    mut ep: QuicUdpEndpoint,
+    frames: [bm_quic_frame.QuicFrame],
+) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let _ = ensure_open_and_peer(ep)?
+    let pn = ep.next_pn_app
+    let wire = encode_short_packet(ep.peer_cid, ShortHeaderFlags.plain(), pn, frames)?
+    let _ = send_datagram_raw(mut ep, wire, 1u64)?
+    ep.next_pn_app = pn.wrapping_add(1u32)
+    ep.state = .Established
+    .Ok(pn)
+}
+
+/// Sends a `STREAM` frame in a 1-RTT Short packet, enforcing `MAX_DATA` and `MAX_STREAM_DATA`.
+pub fn QuicUdpEndpoint.send_stream_frame(
+    mut ep: QuicUdpEndpoint,
+    stream_id: u64,
+    offset: u64,
+    flags: StreamFrameFlags,
+    data: [u8],
+) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let _ = ensure_open_and_peer(ep)?
+    if !flags.has_offset && offset != 0u64 {
+        return .Err(.InvalidInput)
+    }
+    if offset > MAX_U64.wrapping_sub(data.len()) {
+        return .Err(.StreamDataOverflow)
+    }
+    let end = offset.wrapping_add(data.len())
+    let idx = get_or_add_send_limit_idx(mut ep, stream_id)?
+    let cur_limit = ep.send_limits[idx]
+    let delta_stream = if end > cur_limit.max_sent_end {
+        end.wrapping_sub(cur_limit.max_sent_end)
+    } else {
+        0u64
+    }
+    if end > cur_limit.remote_max_stream_data {
+        ep.flow_control_rejections = ep.flow_control_rejections.wrapping_add(1u64)
+        return .Err(.FlowControlExceeded)
+    }
+    if ep.stream_bytes_sent.wrapping_add(delta_stream) > ep.remote_max_data {
+        ep.flow_control_rejections = ep.flow_control_rejections.wrapping_add(1u64)
+        return .Err(.FlowControlExceeded)
+    }
+    let frame = bm_quic_frame.QuicFrame.Stream(bm_quic_frame.StreamFrame {
+        stream_id: stream_id,
+        has_offset: flags.has_offset,
+        has_length: flags.has_length,
+        fin: flags.fin,
+        offset: offset,
+        data: clone_vec(data),
+    })
+    let pn = QuicUdpEndpoint.send_short(mut ep, [frame])?
+    if end > cur_limit.max_sent_end {
+        ep.send_limits[idx].max_sent_end = end
+        ep.stream_bytes_sent = ep.stream_bytes_sent.wrapping_add(delta_stream)
+    }
+    .Ok(pn)
+}
+
+/// Sends a `PING` frame in a 1-RTT Short packet.
+pub fn QuicUdpEndpoint.send_ping(mut ep: QuicUdpEndpoint) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let pn = QuicUdpEndpoint.send_short(mut ep, [.Ping])?
+    ep.pings_sent = ep.pings_sent.wrapping_add(1u64)
+    .Ok(pn)
+}
+
+/// Sends an `ACK` frame for the specified packet-number space.
+pub fn QuicUdpEndpoint.send_ack(
+    mut ep: QuicUdpEndpoint,
+    space: QuicPnSpace,
+    ack_delay: u64,
+) -> Result<bm_quic_frame.AckFrame, QuicUdpError> needs { std.sys.Net } {
+    let ack = match space {
+        .Initial => QuicPnTracker.build_ack_frame(ep.rx_initial, ack_delay, QUIC_UDP_MAX_ACK_RANGES)?,
+        .Handshake => QuicPnTracker.build_ack_frame(ep.rx_handshake, ack_delay, QUIC_UDP_MAX_ACK_RANGES)?,
+        .Application => QuicPnTracker.build_ack_frame(ep.rx_app, ack_delay, QUIC_UDP_MAX_ACK_RANGES)?,
+    }
+    let ack_wire = bm_quic_frame.AckFrame {
+        largest_acked: ack.largest_acked,
+        ack_delay: ack.ack_delay,
+        first_ack_range: ack.first_ack_range,
+        ranges: ack.ranges.clone(),
+    }
+    let _ = match space {
+        .Initial => {
+            let _ = ensure_open_and_peer(ep)?
+            let pn = ep.next_pn_initial
+            let wire = encode_long_packet(.Initial, ep.peer_cid, ep.local_cid, ep.initial_token, pn, [.Ack(ack_wire)])?
+            let _ = send_datagram_raw(mut ep, wire, 1u64)?
+            ep.next_pn_initial = pn.wrapping_add(1u32)
+            pn
+        },
+        .Handshake => QuicUdpEndpoint.send_handshake(mut ep, [.Ack(ack_wire)])?,
+        .Application => QuicUdpEndpoint.send_short(mut ep, [.Ack(ack_wire)])?,
+    }
+    ep.acks_sent = ep.acks_sent.wrapping_add(1u64)
+    .Ok(ack)
+}
+
+/// Sends a `MAX_DATA` frame updating connection-level receive credit.
+pub fn QuicUdpEndpoint.send_max_data(
+    mut ep: QuicUdpEndpoint,
+    max_data: u64,
+) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let pn = QuicUdpEndpoint.send_short(mut ep, [.MaxData(max_data)])?
+    if max_data > ep.local_max_data {
+        ep.local_max_data = max_data
+    }
+    .Ok(pn)
+}
+
+/// Sends a `MAX_STREAM_DATA` frame updating per-stream receive credit.
+pub fn QuicUdpEndpoint.send_max_stream_data(
+    mut ep: QuicUdpEndpoint,
+    stream_id: u64,
+    max_stream_data: u64,
+) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let pn = QuicUdpEndpoint.send_short(
+        mut ep,
+        [.MaxStreamData(bm_quic_frame.MaxStreamDataFrame {
+            stream_id: stream_id,
+            max_stream_data: max_stream_data,
+        })],
+    )?
+    let idx = get_or_add_stream_idx(mut ep, stream_id)?
+    if max_stream_data > ep.streams[idx].local_max_stream_data {
+        ep.streams[idx].local_max_stream_data = max_stream_data
+    }
+    .Ok(pn)
+}
+
+/// Sends a `CONNECTION_CLOSE` frame (`0x1c` transport or `0x1d` application) and marks state closed.
+pub fn QuicUdpEndpoint.send_connection_close(
+    mut ep: QuicUdpEndpoint,
+    is_app: bool,
+    error_code: u64,
+    frame_type: u64,
+    reason: str,
+) -> Result<u32, QuicUdpError> needs { std.sys.Net } {
+    let frame = bm_quic_frame.QuicFrame.ConnectionClose(bm_quic_frame.ConnectionCloseFrame {
+        is_app: is_app,
+        error_code: error_code,
+        frame_type: frame_type,
+        reason: reason.clone(),
+    })
+    let pn = QuicUdpEndpoint.send_short(mut ep, [frame])?
+    ep.state = .Closed
+    ep.close_code = error_code
+    ep.close_is_app = is_app
+    ep.close_reason = reason.clone()
+    .Ok(pn)
+}
+
+priv fn record_codec_error(mut ep: QuicUdpEndpoint, err: bm_quic_frame.QuicError) {
+    ep.malformed_recv = ep.malformed_recv.wrapping_add(1u64)
+    match err {
+        .MalformedFixedBit => { ep.fixed_bit_errors = ep.fixed_bit_errors.wrapping_add(1u64) },
+        .Truncated => { ep.truncated_errors = ep.truncated_errors.wrapping_add(1u64) },
+        _ => {},
+    }
+}
+
+priv fn apply_frame(
+    mut ep: QuicUdpEndpoint,
+    frame: bm_quic_frame.QuicFrame,
+    mut summary: QuicReceiveSummary,
+) -> Result<(), QuicUdpError> {
+    summary.frame_count = summary.frame_count.wrapping_add(1u64)
+    ep.frames_recv = ep.frames_recv.wrapping_add(1u64)
+    match frame {
+        .Padding(_) => {},
+        .Ping => {
+            ep.pings_recv = ep.pings_recv.wrapping_add(1u64)
+            summary.ping_frames = summary.ping_frames.wrapping_add(1u64)
+        },
+        .Ack(ack) => {
+            ep.acks_recv = ep.acks_recv.wrapping_add(1u64)
+            ep.has_last_ack = true
+            ep.last_ack_largest = ack.largest_acked
+            ep.last_ack_range_count = ack.ranges.len()
+            summary.ack_frames = summary.ack_frames.wrapping_add(1u64)
+        },
+        .Crypto(c) => {
+            summary.crypto_frames = summary.crypto_frames.wrapping_add(1u64)
+            ep.crypto_bytes_recv = ep.crypto_bytes_recv.wrapping_add(c.data.len())
+            let _ = QuicStreamReassembler.push(mut ep.crypto_rx, c.offset, c.data, false)?
+        },
+        .Stream(s) => {
+            summary.stream_frames = summary.stream_frames.wrapping_add(1u64)
+            ep.stream_bytes_recv = ep.stream_bytes_recv.wrapping_add(s.data.len())
+            let idx = get_or_add_stream_idx(mut ep, s.stream_id)?
+            let prev_dup = ep.streams[idx].duplicate_bytes
+            let added = match QuicStreamReassembler.push(mut ep.streams[idx], s.offset, s.data, s.fin) {
+                .Ok(n) => n,
+                .Err(e) => {
+                    if e is .FlowControlExceeded {
+                        ep.flow_control_rejections = ep.flow_control_rejections.wrapping_add(1u64)
+                    }
+                    return .Err(e)
+                },
+            }
+            let new_dup = ep.streams[idx].duplicate_bytes.wrapping_sub(prev_dup)
+            ep.stream_unique_bytes_recv = ep.stream_unique_bytes_recv.wrapping_add(added)
+            ep.duplicate_stream_bytes = ep.duplicate_stream_bytes.wrapping_add(new_dup)
+        },
+        .MaxData(limit) => {
+            summary.max_data_frames = summary.max_data_frames.wrapping_add(1u64)
+            if limit > ep.remote_max_data {
+                ep.remote_max_data = limit
+            }
+        },
+        .MaxStreamData(msd) => {
+            summary.max_stream_data_frames = summary.max_stream_data_frames.wrapping_add(1u64)
+            let idx = get_or_add_send_limit_idx(mut ep, msd.stream_id)?
+            if msd.max_stream_data > ep.send_limits[idx].remote_max_stream_data {
+                ep.send_limits[idx].remote_max_stream_data = msd.max_stream_data
+            }
+        },
+        .ConnectionClose(cc) => {
+            summary.got_connection_close = true
+            ep.state = .Closed
+            ep.close_code = cc.error_code
+            ep.close_is_app = cc.is_app
+            ep.close_reason = cc.reason.clone()
+        },
+    }
+    .Ok(())
+}
+
+/// Receives and processes one UDP datagram (single or coalesced) within `timeout_ms`.
+pub fn QuicUdpEndpoint.recv_once(
+    mut ep: QuicUdpEndpoint,
+    timeout_ms: u64,
+) -> Result<QuicReceiveSummary, QuicUdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if ep.closed || ep.fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let (peer, raw) = match recv_udp_bytes(ep.fd, ep.limits.max_packet_bytes, timeout_ms) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            if e is .TimedOut {
+                ep.timeouts = ep.timeouts.wrapping_add(1u64)
+            }
+            return .Err(e)
+        },
+    }
+    let short_dcid_len = ep.local_cid.len()
+    let packets = match bm_quic_frame.decode_coalesced_packets(raw, short_dcid_len, ep.limits) {
+        .Ok(pkts) => pkts,
+        .Err(e) => {
+            record_codec_error(mut ep, e)
+            return .Err(.Codec(e))
+        },
+    }
+    if packets.len() > QUIC_UDP_MAX_COALESCED_PACKETS {
+        ep.malformed_recv = ep.malformed_recv.wrapping_add(1u64)
+        return .Err(.TooManyCoalescedPackets)
+    }
+    // Validate CID bounds and matching across all packets before mutating endpoint state.
+    for i in 0u64..packets.len() {
+        match packets[i].header {
+            .Long(lh) => {
+                if lh.dcid.len() > bm_quic_frame.QUIC_MAX_CID_LEN || lh.scid.len() > bm_quic_frame.QUIC_MAX_CID_LEN {
+                    ep.malformed_recv = ep.malformed_recv.wrapping_add(1u64)
+                    return .Err(.InvalidCidLength)
+                }
+                if ep.enforce_cid_match && !bytes_equal(lh.dcid, ep.local_cid) {
+                    ep.cid_mismatches = ep.cid_mismatches.wrapping_add(1u64)
+                    return .Err(.CidMismatch)
+                }
+            },
+            .Short(sh) => {
+                if sh.dcid.len() > bm_quic_frame.QUIC_MAX_CID_LEN {
+                    ep.malformed_recv = ep.malformed_recv.wrapping_add(1u64)
+                    return .Err(.InvalidCidLength)
+                }
+                if ep.enforce_cid_match && !bytes_equal(sh.dcid, ep.local_cid) {
+                    ep.cid_mismatches = ep.cid_mismatches.wrapping_add(1u64)
+                    return .Err(.CidMismatch)
+                }
+            },
+        }
+    }
+    if !ep.has_peer {
+        ep.peer_addr = peer
+        ep.has_peer = true
+    }
+    ep.datagrams_recv = ep.datagrams_recv.wrapping_add(1u64)
+    ep.bytes_recv = ep.bytes_recv.wrapping_add(raw.len())
+    let is_coalesced = packets.len() > 1u64
+    if is_coalesced {
+        ep.coalesced_datagrams_recv = ep.coalesced_datagrams_recv.wrapping_add(1u64)
+    }
+    let summary = QuicReceiveSummary {
+        peer: peer,
+        datagram_len: raw.len(),
+        packet_count: packets.len(),
+        coalesced: is_coalesced,
+        frame_count: 0u64,
+        reconstructed_pns: [],
+        crypto_frames: 0u64,
+        stream_frames: 0u64,
+        ack_frames: 0u64,
+        ping_frames: 0u64,
+        max_data_frames: 0u64,
+        max_stream_data_frames: 0u64,
+        got_connection_close: false,
+    }
+    for i in 0u64..packets.len() {
+        let pkt = packets[i]
+        ep.packets_recv = ep.packets_recv.wrapping_add(1u64)
+        let rec_pn = match pkt.header {
+            .Long(lh) => {
+                if ep.peer_cid.is_empty() && !lh.scid.is_empty() {
+                    ep.peer_cid = clone_vec(lh.scid)
+                }
+                match lh.packet_type {
+                    .Initial => {
+                        let pn = QuicPnTracker.reconstruct(ep.rx_initial, lh.packet_number, lh.pn_len)?
+                        let _ = QuicPnTracker.record(mut ep.rx_initial, pn)
+                        if ep.state is .Idle {
+                            ep.state = .Handshaking
+                        }
+                        pn
+                    },
+                    .Handshake => {
+                        let pn = QuicPnTracker.reconstruct(ep.rx_handshake, lh.packet_number, lh.pn_len)?
+                        let _ = QuicPnTracker.record(mut ep.rx_handshake, pn)
+                        if ep.state is .Idle {
+                            ep.state = .Handshaking
+                        }
+                        pn
+                    },
+                    .ZeroRtt => {
+                        let pn = QuicPnTracker.reconstruct(ep.rx_app, lh.packet_number, lh.pn_len)?
+                        let _ = QuicPnTracker.record(mut ep.rx_app, pn)
+                        pn
+                    },
+                    .Retry => 0u64,
+                }
+            },
+            .Short(sh) => {
+                let pn = QuicPnTracker.reconstruct(ep.rx_app, sh.packet_number, sh.pn_len)?
+                let _ = QuicPnTracker.record(mut ep.rx_app, pn)
+                if !(ep.state is .Closed) {
+                    ep.state = .Established
+                }
+                pn
+            },
+        }
+        summary.reconstructed_pns.push(rec_pn)
+        for j in 0u64..pkt.frames.len() {
+            apply_frame(mut ep, pkt.frames[j], mut summary)?
+        }
+    }
+    .Ok(summary)
+}
+
+/// Returns the contiguous reassembled `CRYPTO` bytes received so far.
+pub fn QuicUdpEndpoint.crypto_data(ep: QuicUdpEndpoint) -> Vec<u8> {
+    QuicStreamReassembler.contiguous_bytes(ep.crypto_rx)
+}
+
+/// Returns the contiguous reassembled bytes for `stream_id`, if tracked.
+pub fn QuicUdpEndpoint.stream_data(ep: QuicUdpEndpoint, stream_id: u64) -> Option<Vec<u8>> {
+    for i in 0u64..ep.streams.len() {
+        if ep.streams[i].stream_id == stream_id {
+            return .Some(QuicStreamReassembler.contiguous_bytes(ep.streams[i]))
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `stream_id` has received `FIN` and all bytes `0..final_size` contiguously.
+pub fn QuicUdpEndpoint.stream_finished(ep: QuicUdpEndpoint, stream_id: u64) -> bool {
+    for i in 0u64..ep.streams.len() {
+        if ep.streams[i].stream_id == stream_id {
+            return QuicStreamReassembler.is_finished(ep.streams[i])
+        }
+    }
+    false
+}
+
+/// Returns the number of duplicate bytes discarded for `stream_id`.
+pub fn QuicUdpEndpoint.stream_duplicate_bytes(ep: QuicUdpEndpoint, stream_id: u64) -> u64 {
+    for i in 0u64..ep.streams.len() {
+        if ep.streams[i].stream_id == stream_id {
+            return ep.streams[i].duplicate_bytes
+        }
+    }
+    0u64
+}
+
+/// Emits a deterministic JSON telemetry snapshot of `ep`.
+pub fn QuicUdpEndpoint.snapshot_json(ep: QuicUdpEndpoint) -> str {
+    let streams_finished = 0u64
+    for i in 0u64..ep.streams.len() {
+        if QuicStreamReassembler.is_finished(ep.streams[i]) {
+            streams_finished = streams_finished.wrapping_add(1u64)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":\"quic_udp.v1\",\"transport\":\"plaintext_loopback_not_tls\",\"port\":")
+    push_u64_dec(mut out, ep.port.to_u64())
+    out.push_str(",\"closed\":")
+    out.push_str(if ep.closed { "true" } else { "false" })
+    out.push_str(",\"role\":")
+    push_json_str(mut out, QuicRole.label(ep.role))
+    out.push_str(",\"state\":")
+    push_json_str(mut out, QuicConnState.label(ep.state))
+    out.push_str(",\"version\":")
+    push_u64_dec(mut out, bm_quic_frame.QUIC_VERSION_1.to_u64())
+    out.push_str(",\"local_cid_hex\":\"")
+    push_hex_bytes(mut out, ep.local_cid)
+    out.push_str("\",\"peer_cid_hex\":\"")
+    push_hex_bytes(mut out, ep.peer_cid)
+    out.push_str("\",\"datagrams_sent\":")
+    push_u64_dec(mut out, ep.datagrams_sent)
+    out.push_str(",\"datagrams_recv\":")
+    push_u64_dec(mut out, ep.datagrams_recv)
+    out.push_str(",\"bytes_sent\":")
+    push_u64_dec(mut out, ep.bytes_sent)
+    out.push_str(",\"bytes_recv\":")
+    push_u64_dec(mut out, ep.bytes_recv)
+    out.push_str(",\"packets_sent\":")
+    push_u64_dec(mut out, ep.packets_sent)
+    out.push_str(",\"packets_recv\":")
+    push_u64_dec(mut out, ep.packets_recv)
+    out.push_str(",\"coalesced_datagrams_recv\":")
+    push_u64_dec(mut out, ep.coalesced_datagrams_recv)
+    out.push_str(",\"frames_recv\":")
+    push_u64_dec(mut out, ep.frames_recv)
+    out.push_str(",\"crypto_bytes_recv\":")
+    push_u64_dec(mut out, ep.crypto_bytes_recv)
+    out.push_str(",\"stream_bytes_sent\":")
+    push_u64_dec(mut out, ep.stream_bytes_sent)
+    out.push_str(",\"stream_bytes_recv\":")
+    push_u64_dec(mut out, ep.stream_bytes_recv)
+    out.push_str(",\"stream_unique_bytes_recv\":")
+    push_u64_dec(mut out, ep.stream_unique_bytes_recv)
+    out.push_str(",\"duplicate_stream_bytes\":")
+    push_u64_dec(mut out, ep.duplicate_stream_bytes)
+    out.push_str(",\"acks_sent\":")
+    push_u64_dec(mut out, ep.acks_sent)
+    out.push_str(",\"acks_recv\":")
+    push_u64_dec(mut out, ep.acks_recv)
+    out.push_str(",\"pings_sent\":")
+    push_u64_dec(mut out, ep.pings_sent)
+    out.push_str(",\"pings_recv\":")
+    push_u64_dec(mut out, ep.pings_recv)
+    out.push_str(",\"max_data_remote\":")
+    push_u64_dec(mut out, ep.remote_max_data)
+    out.push_str(",\"max_data_local\":")
+    push_u64_dec(mut out, ep.local_max_data)
+    out.push_str(",\"flow_control_rejections\":")
+    push_u64_dec(mut out, ep.flow_control_rejections)
+    out.push_str(",\"malformed_recv\":")
+    push_u64_dec(mut out, ep.malformed_recv)
+    out.push_str(",\"cid_mismatches\":")
+    push_u64_dec(mut out, ep.cid_mismatches)
+    out.push_str(",\"fixed_bit_errors\":")
+    push_u64_dec(mut out, ep.fixed_bit_errors)
+    out.push_str(",\"truncated_errors\":")
+    push_u64_dec(mut out, ep.truncated_errors)
+    out.push_str(",\"timeouts\":")
+    push_u64_dec(mut out, ep.timeouts)
+    out.push_str(",\"largest_pn_initial\":")
+    push_u64_dec(mut out, ep.rx_initial.largest_pn)
+    out.push_str(",\"largest_pn_handshake\":")
+    push_u64_dec(mut out, ep.rx_handshake.largest_pn)
+    out.push_str(",\"largest_pn_app\":")
+    push_u64_dec(mut out, ep.rx_app.largest_pn)
+    out.push_str(",\"streams_tracked\":")
+    push_u64_dec(mut out, ep.streams.len())
+    out.push_str(",\"streams_finished\":")
+    push_u64_dec(mut out, streams_finished)
+    out.push_str(",\"close_code\":")
+    push_u64_dec(mut out, ep.close_code)
+    out.push_str(",\"close_is_app\":")
+    out.push_str(if ep.close_is_app { "true" } else { "false" })
+    out.push_str(",\"close_reason\":")
+    push_json_str(mut out, ep.close_reason)
+    out.push_str("}")
+    out.into_str_lossy()
+}
