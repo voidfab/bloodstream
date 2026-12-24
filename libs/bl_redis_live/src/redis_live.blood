@@ -1,0 +1,2186 @@
+namespace bl_redis_live
+
+/// Default TCP port for the Redis RESP2 protocol.
+pub const DEFAULT_REDIS_PORT: u16 = 6379u16
+/// Default cap on RESP2 nested array depth.
+pub const DEFAULT_MAX_DEPTH: u64 = 16u64
+/// Default cap on a single RESP2 bulk string length in bytes (64 KiB).
+pub const DEFAULT_MAX_BULK_BYTES: u64 = 65536u64
+/// Default cap on elements in a single RESP2 array.
+pub const DEFAULT_MAX_ARRAY_LEN: u64 = 1024u64
+/// Default cap on total encoded or decoded RESP2 frame bytes (128 KiB).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 131072u64
+/// Default cap on keys stored in the lightweight loopback `RedisStore`.
+pub const DEFAULT_MAX_KEYS: u64 = 1024u64
+/// Default cap on subscriptions tracked per `RedisStore`.
+pub const DEFAULT_MAX_SUBSCRIPTIONS: u64 = 128u64
+/// Default poll timeout in milliseconds for live socket operations.
+pub const DEFAULT_POLL_TIMEOUT_MS: u64 = 2000u64
+/// Default per-syscall receive chunk size in bytes.
+pub const DEFAULT_IO_CHUNK_BYTES: u64 = 4096u64
+
+priv const NS_PER_MS: u64 = 1000000u64
+priv const NS_PER_SEC: u64 = 1000000000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const MAX_I64: i64 = 9223372036854775807i64
+priv const MAX_URI_LEN: u64 = 2048u64
+
+/// Errors produced by the RESP2 codec, URI parser, live TCP transport, or Redis commands.
+pub enum RedisError {
+    IoFailed { code: i32 },
+    PollFailed,
+    TimedOut,
+    Eof,
+    Truncated,
+    MalformedFrame,
+    InvalidPrefix,
+    MissingCrlf,
+    ControlCharInLine,
+    InvalidInteger,
+    DepthLimitExceeded,
+    BulkTooLarge,
+    ArrayTooLarge,
+    FrameTooLarge,
+    InvalidUtf8,
+    InvalidUri,
+    UnsupportedScheme,
+    InvalidPort,
+    InvalidDb,
+    NonLoopbackHost,
+    ServerError { code: str },
+    AuthFailed,
+    AuthRequired,
+    UnexpectedReply,
+    NotInteger,
+    Overflow,
+    StoreFull,
+    TooManySubscriptions,
+    NotConnected,
+    EmptyCommand,
+}
+
+/// Bounds and timeouts enforced on RESP2 wire decoding, loopback storage, and live TCP I/O.
+@derive(Copy)
+pub struct RedisLimits {
+    pub max_depth: u64,
+    pub max_bulk_bytes: u64,
+    pub max_array_len: u64,
+    pub max_frame_bytes: u64,
+    pub max_keys: u64,
+    pub max_subscriptions: u64,
+    pub poll_timeout_ms: u64,
+    pub io_chunk_bytes: u64,
+}
+
+/// Returns conservative default limits for RESP2 decoding and live loopback TCP sockets.
+pub fn RedisLimits.default_limits() -> RedisLimits {
+    RedisLimits {
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_bulk_bytes: DEFAULT_MAX_BULK_BYTES,
+        max_array_len: DEFAULT_MAX_ARRAY_LEN,
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+        max_keys: DEFAULT_MAX_KEYS,
+        max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
+        poll_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
+        io_chunk_bytes: DEFAULT_IO_CHUNK_BYTES,
+    }
+}
+
+/// Typed representation of a Redis RESP2 protocol value.
+pub enum RespValue {
+    SimpleString { text: str },
+    Error { text: str },
+    Integer { value: i64 },
+    Bulk { data: Vec<u8> },
+    Null,
+    Array { items: Vec<RespValue> },
+}
+
+/// Decoded RESP2 value together with the byte offset immediately after its frame.
+pub struct RespDecoded {
+    pub value: RespValue,
+    pub next_pos: u64,
+}
+
+/// Wrapper for one Redis command argument list used in pipelined batches.
+pub struct RedisCommand {
+    pub args: Vec<str>,
+}
+
+/// Redacted Redis endpoint metadata derived from a `redis://` URI (never holds raw passwords).
+pub struct RedisUri {
+    pub host: str,
+    pub port: u16,
+    pub db: u64,
+    pub has_username: bool,
+    pub has_password: bool,
+    pub safe_uri: str,
+}
+
+/// Transient URI parse output for connecting; callers must discard `password` immediately after `AUTH`.
+pub struct ParsedRedisCredentials {
+    pub uri: RedisUri,
+    pub username: Option<str>,
+    pub password: Option<str>,
+}
+
+/// Message received from a Redis `SUBSCRIBE` channel.
+pub struct RedisPubSubMessage {
+    pub channel: str,
+    pub payload: str,
+}
+
+/// Single key-value entry held inside `RedisStore` with optional monotonic expiry timestamp in ns.
+pub struct RedisKvEntry {
+    pub key: str,
+    pub value: str,
+    pub expires_at_ns: Option<u64>,
+}
+
+/// Channel subscription record tracked inside `RedisStore`.
+pub struct RedisSubEntry {
+    pub session_id: u64,
+    pub channel: str,
+}
+
+/// Queued pub/sub delivery awaiting flush on a target live `RedisServerSession`.
+pub struct RedisQueuedMessage {
+    pub session_id: u64,
+    pub channel: str,
+    pub payload: str,
+}
+
+/// In-memory key-value and pub/sub state backing `RedisMiniServer` sessions.
+pub struct RedisStore {
+    pub entries: Vec<RedisKvEntry>,
+    pub subscriptions: Vec<RedisSubEntry>,
+    pub outbound: Vec<RedisQueuedMessage>,
+    pub max_keys: u64,
+    pub max_subscriptions: u64,
+    priv next_session_id: u64,
+}
+
+/// Event emitted when `RedisServerSession.step_once` handles one incoming command.
+pub enum RedisServerEvent {
+    Ping { message: str },
+    Auth { ok: bool },
+    Get { key: str, hit: bool },
+    Set { key: str, has_ttl: bool },
+    Del { key: str, removed: u64 },
+    Exists { key: str, count: u64 },
+    Incr { key: str, value: i64 },
+    Publish { channel: str, delivered: u64 },
+    Subscribe { channel: str, count: u64 },
+    Quit,
+    ErrorReply { code: str },
+}
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other(code) => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => -2i32,
+        .BrokenPipe => -3i32,
+        .UnexpectedEof => -4i32,
+        .Denied => -5i32,
+        .NotFound => -6i32,
+        _ => -1i32,
+    }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    if MAX_U64 - now < delta { MAX_U64 } else { now + delta }
+}
+
+priv fn remaining_ms(deadline: u64) -> Result<u64, RedisError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        .Err(.TimedOut)
+    } else {
+        .Ok((deadline - now + NS_PER_MS - 1u64) / NS_PER_MS)
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn eff_depth(limits: RedisLimits) -> u64 {
+    if limits.max_depth == 0u64 { DEFAULT_MAX_DEPTH } else { limits.max_depth }
+}
+
+priv fn eff_bulk(limits: RedisLimits) -> u64 {
+    if limits.max_bulk_bytes == 0u64 { DEFAULT_MAX_BULK_BYTES } else { limits.max_bulk_bytes }
+}
+
+priv fn eff_array(limits: RedisLimits) -> u64 {
+    if limits.max_array_len == 0u64 { DEFAULT_MAX_ARRAY_LEN } else { limits.max_array_len }
+}
+
+priv fn eff_frame(limits: RedisLimits) -> u64 {
+    if limits.max_frame_bytes == 0u64 { DEFAULT_MAX_FRAME_BYTES } else { limits.max_frame_bytes }
+}
+
+priv fn eff_keys(limits: RedisLimits) -> u64 {
+    if limits.max_keys == 0u64 { DEFAULT_MAX_KEYS } else { limits.max_keys }
+}
+
+priv fn eff_subs(limits: RedisLimits) -> u64 {
+    if limits.max_subscriptions == 0u64 { DEFAULT_MAX_SUBSCRIPTIONS } else { limits.max_subscriptions }
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn bytes_slice_to_str(buf: [u8], start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn append_str(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn append_crlf(mut out: Vec<u8>) {
+    out.push(13u8)
+    out.push(10u8)
+}
+
+priv fn append_u64(mut out: Vec<u8>, val: u64) {
+    if val == 0u64 {
+        out.push(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = val
+    while n > 0u64 {
+        digits.push(((n % 10u64) + 48u64).to_u8())
+        n = n / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(digits[i])
+    }
+}
+
+priv fn append_i64(mut out: Vec<u8>, val: i64) {
+    if val < 0i64 {
+        out.push(45u8)
+        if val == (-9223372036854775807i64 - 1i64) {
+            append_str(mut out, "9223372036854775808")
+        } else {
+            append_u64(mut out, (0i64 - val).to_u64())
+        }
+    } else {
+        append_u64(mut out, val.to_u64())
+    }
+}
+
+priv fn finish_str(buf: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(buf.len())
+    for i in 0u64..buf.len() {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == 13u8 || ch == 10u8 || ch == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_upper_eq(a: str, upper_lit: str) -> bool {
+    if a.len() != upper_lit.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let c = a.byte(i)
+        let u = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        if u != upper_lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let diff = if a.len() != b.len() { 1u8 } else { 0u8 }
+    let max_len = if a.len() >= b.len() { a.len() } else { b.len() }
+    for i in 0u64..max_len {
+        let ba = if i < a.len() { a.byte(i) } else { 0u8 }
+        let bb = if i < b.len() { b.byte(i) } else { 0u8 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0u8
+}
+
+priv fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 {
+            b.push_byte(92u8)
+            b.push_byte(34u8)
+        } else if ch == 92u8 {
+            b.push_byte(92u8)
+            b.push_byte(92u8)
+        } else if ch == 10u8 {
+            b.push_byte(92u8)
+            b.push_byte(110u8)
+        } else if ch == 13u8 {
+            b.push_byte(92u8)
+            b.push_byte(114u8)
+        } else if ch == 9u8 {
+            b.push_byte(92u8)
+            b.push_byte(116u8)
+        } else if ch < 32u8 {
+            b.push_byte(32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn error_code_prefix(text: str) -> str {
+    let end = 0u64
+    while end < text.len() && text.byte(end) != 32u8 && end < 32u64 {
+        end = end + 1u64
+    }
+    if end == 0u64 { "ERR" } else { str_slice(text, 0u64, end) }
+}
+
+priv fn parse_u64_strict(s: str) -> Result<u64, RedisError> {
+    if s.len() == 0u64 {
+        return .Err(.InvalidInteger)
+    }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return .Err(.InvalidInteger)
+        }
+        let d = (c - 48u8).to_u64()
+        if acc > (MAX_U64 - d) / 10u64 {
+            return .Err(.Overflow)
+        }
+        acc = acc * 10u64 + d
+    }
+    .Ok(acc)
+}
+
+priv fn parse_i64_strict(s: str) -> Result<i64, RedisError> {
+    if s.len() == 0u64 {
+        return .Err(.InvalidInteger)
+    }
+    let idx = 0u64
+    let neg = false
+    if s.byte(0u64) == 45u8 {
+        neg = true
+        idx = 1u64
+    } else if s.byte(0u64) == 43u8 {
+        idx = 1u64
+    }
+    if idx >= s.len() {
+        return .Err(.InvalidInteger)
+    }
+    let acc = 0u64
+    let limit = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    while idx < s.len() {
+        let c = s.byte(idx)
+        if c < 48u8 || c > 57u8 {
+            return .Err(.InvalidInteger)
+        }
+        let d = (c - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            return .Err(.Overflow)
+        }
+        acc = acc * 10u64 + d
+        idx = idx + 1u64
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            .Ok(-9223372036854775807i64 - 1i64)
+        } else {
+            .Ok(0i64 - acc.to_i64())
+        }
+    } else {
+        .Ok(acc.to_i64())
+    }
+}
+
+priv fn encode_resp_into(val: RespValue, depth: u64, limits: RedisLimits, mut out: Vec<u8>) -> Result<(), RedisError> {
+    let max_d = eff_depth(limits)
+    let max_b = eff_bulk(limits)
+    let max_a = eff_array(limits)
+    let max_f = eff_frame(limits)
+    match val {
+        .SimpleString { text } => {
+            if has_crlf_or_nul(text) {
+                return .Err(.ControlCharInLine)
+            }
+            if out.len() + text.len() + 3u64 > max_f {
+                return .Err(.FrameTooLarge)
+            }
+            out.push(43u8)
+            append_str(mut out, text)
+            append_crlf(mut out)
+        },
+        .Error { text } => {
+            if has_crlf_or_nul(text) {
+                return .Err(.ControlCharInLine)
+            }
+            if out.len() + text.len() + 3u64 > max_f {
+                return .Err(.FrameTooLarge)
+            }
+            out.push(45u8)
+            append_str(mut out, text)
+            append_crlf(mut out)
+        },
+        .Integer { value } => {
+            out.push(58u8)
+            append_i64(mut out, value)
+            append_crlf(mut out)
+            if out.len() > max_f {
+                return .Err(.FrameTooLarge)
+            }
+        },
+        .Bulk { data } => {
+            if data.len() > max_b {
+                return .Err(.BulkTooLarge)
+            }
+            out.push(36u8)
+            append_u64(mut out, data.len())
+            append_crlf(mut out)
+            if out.len() + data.len() + 2u64 > max_f {
+                return .Err(.FrameTooLarge)
+            }
+            for i in 0u64..data.len() {
+                out.push(data[i])
+            }
+            append_crlf(mut out)
+        },
+        .Null => {
+            if out.len() + 5u64 > max_f {
+                return .Err(.FrameTooLarge)
+            }
+            append_str(mut out, "$-1")
+            append_crlf(mut out)
+        },
+        .Array { items } => {
+            if depth >= max_d {
+                return .Err(.DepthLimitExceeded)
+            }
+            if items.len() > max_a {
+                return .Err(.ArrayTooLarge)
+            }
+            out.push(42u8)
+            append_u64(mut out, items.len())
+            append_crlf(mut out)
+            if out.len() > max_f {
+                return .Err(.FrameTooLarge)
+            }
+            for i in 0u64..items.len() {
+                encode_resp_into(items[i], depth + 1u64, limits, mut out)?
+            }
+        },
+    }
+    if out.len() > max_f {
+        .Err(.FrameTooLarge)
+    } else {
+        .Ok(())
+    }
+}
+
+/// Encodes a typed `RespValue` into RESP2 wire bytes, enforcing all configured DoS bounds.
+pub fn encode_resp(val: RespValue, limits: RedisLimits) -> Result<Vec<u8>, RedisError> {
+    let out: Vec<u8> = []
+    encode_resp_into(val, 0u64, limits, mut out)?
+    .Ok(out)
+}
+
+/// Encodes a Redis command argument slice as a RESP2 array of bulk strings.
+pub fn encode_command(args: [str], limits: RedisLimits) -> Result<Vec<u8>, RedisError> {
+    if args.len() == 0u64 {
+        return .Err(.EmptyCommand)
+    }
+    let max_a = eff_array(limits)
+    let max_b = eff_bulk(limits)
+    let max_f = eff_frame(limits)
+    if args.len() > max_a {
+        return .Err(.ArrayTooLarge)
+    }
+    let out: Vec<u8> = []
+    out.push(42u8)
+    append_u64(mut out, args.len())
+    append_crlf(mut out)
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if a.len() > max_b {
+            return .Err(.BulkTooLarge)
+        }
+        out.push(36u8)
+        append_u64(mut out, a.len())
+        append_crlf(mut out)
+        if out.len() + a.len() + 2u64 > max_f {
+            return .Err(.FrameTooLarge)
+        }
+        append_str(mut out, a)
+        append_crlf(mut out)
+    }
+    if out.len() > max_f {
+        .Err(.FrameTooLarge)
+    } else {
+        .Ok(out)
+    }
+}
+
+/// Finds the CRLF terminator starting at `start`, rejecting bare CR or LF characters.
+priv fn find_crlf_strict(buf: [u8], start: u64, max_end: u64) -> Result<u64, RedisError> {
+    let end = if buf.len() < max_end { buf.len() } else { max_end }
+    let i = start
+    while i < end {
+        let c = buf[i]
+        if c == 10u8 {
+            return .Err(.MissingCrlf)
+        }
+        if c == 13u8 {
+            if i + 1u64 >= buf.len() {
+                return .Err(.Truncated)
+            }
+            if buf[i + 1u64] != 10u8 {
+                return .Err(.MissingCrlf)
+            }
+            return .Ok(i)
+        }
+        i = i + 1u64
+    }
+    if end < buf.len() {
+        .Err(.FrameTooLarge)
+    } else {
+        .Err(.Truncated)
+    }
+}
+
+priv fn decode_resp_at(buf: [u8], start: u64, depth: u64, limits: RedisLimits) -> Result<RespDecoded, RedisError> {
+    let max_d = eff_depth(limits)
+    let max_b = eff_bulk(limits)
+    let max_a = eff_array(limits)
+    let max_f = eff_frame(limits)
+    if start >= buf.len() {
+        return .Err(.Truncated)
+    }
+    if start > max_f {
+        return .Err(.FrameTooLarge)
+    }
+    let prefix = buf[start]
+    let line_end = find_crlf_strict(buf, start + 1u64, max_f)?
+    let next = line_end + 2u64
+    let line = bytes_slice_to_str(buf, start + 1u64, line_end)
+    if prefix == 43u8 {
+        if has_crlf_or_nul(line) {
+            return .Err(.ControlCharInLine)
+        }
+        .Ok(RespDecoded { value: .SimpleString { text: line }, next_pos: next })
+    } else if prefix == 45u8 {
+        if has_crlf_or_nul(line) {
+            return .Err(.ControlCharInLine)
+        }
+        .Ok(RespDecoded { value: .Error { text: line }, next_pos: next })
+    } else if prefix == 58u8 {
+        let v = parse_i64_strict(line)?
+        .Ok(RespDecoded { value: .Integer { value: v }, next_pos: next })
+    } else if prefix == 36u8 {
+        let len_i = parse_i64_strict(line)?
+        if len_i == -1i64 {
+            return .Ok(RespDecoded { value: .Null, next_pos: next })
+        }
+        if len_i < -1i64 {
+            return .Err(.MalformedFrame)
+        }
+        let blen = len_i.to_u64()
+        if blen > max_b {
+            return .Err(.BulkTooLarge)
+        }
+        if next > max_f || blen > max_f - next || 2u64 > max_f - next - blen {
+            return .Err(.FrameTooLarge)
+        }
+        if next + blen + 2u64 > buf.len() {
+            return .Err(.Truncated)
+        }
+        if buf[next + blen] != 13u8 || buf[next + blen + 1u64] != 10u8 {
+            return .Err(.MissingCrlf)
+        }
+        let data: Vec<u8> = Vec.with_capacity(blen)
+        for i in next..(next + blen) {
+            data.push(buf[i])
+        }
+        .Ok(RespDecoded { value: .Bulk { data: data }, next_pos: next + blen + 2u64 })
+    } else if prefix == 42u8 {
+        let count_i = parse_i64_strict(line)?
+        if count_i == -1i64 {
+            return .Ok(RespDecoded { value: .Null, next_pos: next })
+        }
+        if count_i < -1i64 {
+            return .Err(.MalformedFrame)
+        }
+        if depth >= max_d {
+            return .Err(.DepthLimitExceeded)
+        }
+        let count = count_i.to_u64()
+        if count > max_a {
+            return .Err(.ArrayTooLarge)
+        }
+        let items: Vec<RespValue> = Vec.with_capacity(count)
+        let pos = next
+        for _ in 0u64..count {
+            let elem = decode_resp_at(buf, pos, depth + 1u64, limits)?
+            items.push(elem.value)
+            pos = elem.next_pos
+        }
+        .Ok(RespDecoded { value: .Array { items: items }, next_pos: pos })
+    } else {
+        .Err(.InvalidPrefix)
+    }
+}
+
+/// Decodes one RESP2 value starting at byte `0` of `buf`, enforcing depth, bulk, array, frame, and CRLF caps.
+pub fn decode_resp(buf: [u8], limits: RedisLimits) -> Result<RespDecoded, RedisError> {
+    let max_f = eff_frame(limits)
+    if buf.len() > max_f {
+        return .Err(.FrameTooLarge)
+    }
+    decode_resp_at(buf, 0u64, 0u64, limits)
+}
+
+/// Extracts UTF-8 text from a `RespValue` (`Bulk` or `SimpleString`), returning an error otherwise.
+pub fn resp_as_str(val: RespValue) -> Result<str, RedisError> {
+    match val {
+        .SimpleString { text } => .Ok(text.clone()),
+        .Bulk { data } => .Ok(bytes_slice_to_str(data, 0u64, data.len())),
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Returns `true` when `host` refers to a loopback address permitted by loopback helpers.
+pub fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+priv fn find_byte(s: str, start: u64, end: u64, target: u8) -> Option<u64> {
+    for i in start..end {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_last_byte(s: str, start: u64, end: u64, target: u8) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in start..end {
+        if s.byte(i) == target {
+            out = .Some(i)
+        }
+    }
+    out
+}
+
+/// Parses a `redis://` URI and redacts credentials via `bm_device_discovery.redact_connection_uri`.
+/// Returns transient credentials separately so callers can discard `password` immediately after `AUTH`.
+pub fn parse_redis_uri_credentials(raw: str) -> Result<ParsedRedisCredentials, RedisError> {
+    if raw.len() == 0u64 || raw.len() > MAX_URI_LEN {
+        return .Err(.InvalidUri)
+    }
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        if ch <= 32u8 || ch == 127u8 {
+            return .Err(.InvalidUri)
+        }
+    }
+    let sep = 0u64
+    let found_sep = false
+    if raw.len() >= 8u64 {
+        for i in 0u64..(raw.len() - 2u64) {
+            if raw.byte(i) == 58u8 && raw.byte(i + 1u64) == 47u8 && raw.byte(i + 2u64) == 47u8 {
+                sep = i
+                found_sep = true
+                break
+            }
+        }
+    }
+    if !found_sep {
+        return .Err(.InvalidUri)
+    }
+    let scheme = str_slice(raw, 0u64, sep)
+    if !ascii_upper_eq(scheme, "REDIS") {
+        return .Err(.UnsupportedScheme)
+    }
+    let auth_start = sep + 3u64
+    let auth_end = raw.len()
+    for i in auth_start..raw.len() {
+        let c = raw.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let username: Option<str> = .None
+    let password: Option<str> = .None
+    let has_user = false
+    let has_pass = false
+    let host_start = auth_start
+    match find_last_byte(raw, auth_start, auth_end, 64u8) {
+        .Some(at_pos) => {
+            host_start = at_pos + 1u64
+            match find_byte(raw, auth_start, at_pos, 58u8) {
+                .Some(colon_pos) => {
+                    if colon_pos > auth_start {
+                        username = .Some(str_slice(raw, auth_start, colon_pos))
+                        has_user = true
+                    }
+                    if colon_pos + 1u64 < at_pos {
+                        password = .Some(str_slice(raw, colon_pos + 1u64, at_pos))
+                        has_pass = true
+                    }
+                },
+                .None => {
+                    if at_pos > auth_start {
+                        username = .Some(str_slice(raw, auth_start, at_pos))
+                        has_user = true
+                    }
+                },
+            }
+        },
+        .None => (),
+    }
+    if host_start >= auth_end {
+        return .Err(.InvalidUri)
+    }
+    let host = ""
+    let port = DEFAULT_REDIS_PORT
+    if raw.byte(host_start) == 91u8 {
+        let close = match find_byte(raw, host_start + 1u64, auth_end, 93u8) {
+            .Some(idx) => idx,
+            .None => return .Err(.InvalidUri),
+        }
+        host = str_slice(raw, host_start + 1u64, close)
+        if close + 1u64 < auth_end {
+            if raw.byte(close + 1u64) != 58u8 {
+                return .Err(.InvalidUri)
+            }
+            let p_str = str_slice(raw, close + 2u64, auth_end)
+            let p_val = match parse_u64_strict(p_str) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.InvalidPort),
+            }
+            if p_val == 0u64 || p_val > 65535u64 {
+                return .Err(.InvalidPort)
+            }
+            port = p_val.to_u16()
+        }
+    } else {
+        match find_last_byte(raw, host_start, auth_end, 58u8) {
+            .Some(colon_pos) => {
+                host = str_slice(raw, host_start, colon_pos)
+                let p_str = str_slice(raw, colon_pos + 1u64, auth_end)
+                let p_val = match parse_u64_strict(p_str) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err(.InvalidPort),
+                }
+                if p_val == 0u64 || p_val > 65535u64 {
+                    return .Err(.InvalidPort)
+                }
+                port = p_val.to_u16()
+            },
+            .None => {
+                host = str_slice(raw, host_start, auth_end)
+            },
+        }
+    }
+    if host.len() == 0u64 {
+        return .Err(.InvalidUri)
+    }
+    let db = 0u64
+    if auth_end < raw.len() && raw.byte(auth_end) == 47u8 {
+        let db_start = auth_end + 1u64
+        let db_end = raw.len()
+        for i in db_start..raw.len() {
+            let c = raw.byte(i)
+            if c == 63u8 || c == 35u8 {
+                db_end = i
+                break
+            }
+        }
+        if db_end > db_start {
+            let db_str = str_slice(raw, db_start, db_end)
+            db = match parse_u64_strict(db_str) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.InvalidDb),
+            }
+        }
+    }
+    let safe_uri = bm_device_discovery.redact_connection_uri(raw)
+    .Ok(ParsedRedisCredentials {
+        uri: RedisUri {
+            host: host,
+            port: port,
+            db: db,
+            has_username: has_user,
+            has_password: has_pass,
+            safe_uri: safe_uri,
+        },
+        username: username,
+        password: password,
+    })
+}
+
+/// Parses a `redis://` URI into redacted `RedisUri` metadata with no stored password.
+pub fn parse_redis_uri(raw: str) -> Result<RedisUri, RedisError> {
+    let parsed = parse_redis_uri_credentials(raw)?
+    .Ok(parsed.uri)
+}
+
+/// Non-blocking live OS TCP listener bound to a local loopback port.
+pub linear struct TcpListener {
+    priv fd: i32,
+    pub port: u16,
+}
+
+/// Non-blocking live OS TCP connection stream.
+pub linear struct TcpConn {
+    priv fd: i32,
+}
+
+/// Returns the local TCP port assigned to a listener by the OS kernel.
+pub fn TcpListener.local_port(listener: TcpListener) -> u16 {
+    listener.port
+}
+
+/// Closes a live TCP listener cleanly.
+pub fn TcpListener.close(move listener: TcpListener) needs { std.sys.Net } {
+    let TcpListener { fd: raw, port: _ } = move listener
+    close_raw_fd(raw)
+}
+
+/// Closes a live TCP connection cleanly.
+pub fn TcpConn.close(move conn: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd: raw } = move conn
+    close_raw_fd(raw)
+}
+
+/// Waits via `std.sys.Poll` until `fd` is readable or writable, or until `timeout_ms` elapses.
+pub fn poll_fd_ready(fd: i32, want_write: bool, timeout_ms: u64) -> Result<bool, RedisError> needs { std.sys.Poll, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    let reg_err: Option<RedisError> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if reg_err is .Some(e) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(e)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let out: Result<bool, RedisError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Ok(false)
+        }
+        let rem_ns = deadline - now
+        ready_events.clear()
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut ready_events, .Some(rem_ns))?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(count) => {
+                if count == 0u64 {
+                    break .Ok(false)
+                }
+                let hit = false
+                for i in 0u64..ready_events.len() {
+                    let ev = ready_events[i]
+                    if ev.token.raw == token.raw {
+                        if want_write && (ev.writable || ev.hangup || ev.error) {
+                            hit = true
+                        } else if !want_write && (ev.readable || ev.hangup || ev.error) {
+                            hit = true
+                        }
+                    }
+                }
+                if hit {
+                    break .Ok(true)
+                }
+                continue
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    continue
+                }
+                break .Err(.PollFailed)
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+/// Opens a non-blocking TCP listener on `127.0.0.1:port` (`0` requests an ephemeral port).
+pub fn tcp_listen_loopback(port: u16) -> Result<TcpListener, RedisError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 })?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let nb_err: Option<RedisError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if nb_err is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(e)
+    }
+    let bound: Result<u16, RedisError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match bound {
+        .Ok(p) => .Ok(TcpListener { fd: std.os.into_raw(move listener), port: p }),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+/// Connects a non-blocking TCP socket to `127.0.0.1:port`, waiting up to `timeout_ms`.
+pub fn tcp_connect_loopback(port: u16, timeout_ms: u64) -> Result<TcpConn, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_err: Option<RedisError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: std.os.into_raw(move fd) })
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<RedisError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            let raw_after = std.os.into_raw(move f)
+            if finish_err is .Some(e) {
+                close_raw_fd(raw_after)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: raw_after })
+        },
+    }
+}
+
+/// Accepts one incoming TCP connection using `std.sys.Poll` up to `timeout_ms`.
+pub fn tcp_accept_poll(listener: TcpListener, timeout_ms: u64) -> Result<TcpConn, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener.fd)
+        let accepted: Result<Option<TcpConn>, RedisError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_err: Option<RedisError> = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move client)
+                .Err(e)
+            } else {
+                .Ok(.Some(TcpConn { fd: std.os.into_raw(move client) }))
+            }
+        } catch {
+            err => {
+                if is_retryable(err) { .Ok(.None) } else { .Err(.IoFailed { code: io_error_code(err) }) }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(conn)) => return .Ok(conn),
+            .Ok(.None) => (),
+            .Err(e) => return .Err(e),
+        }
+        let rem = remaining_ms(deadline)?
+        if !poll_fd_ready(listener.fd, false, rem)? {
+            return .Err(.TimedOut)
+        }
+    }
+}
+
+/// Writes all bytes of `data` over a live non-blocking TCP connection with poll timeout handling.
+pub fn tcp_write_all(conn: TcpConn, data: [u8], limits: RedisLimits) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..total {
+        tx.push_byte(data[i])
+    }
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(conn.fd)
+        let put: Result<u64, RedisError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => {
+                if is_retryable(err) { .Ok(0u64) } else { .Err(.IoFailed { code: io_error_code(err) }) }
+            },
+        }
+        let _ = std.os.into_raw(move f)
+        let n = put?
+        if n == 0u64 {
+            let rem = remaining_ms(deadline)?
+            if !poll_fd_ready(conn.fd, true, rem)? {
+                return .Err(.TimedOut)
+            }
+        } else {
+            sent = sent + n
+        }
+    }
+    .Ok(())
+}
+
+priv fn compact_rx_buf(mut buf: Vec<u8>, mut pos: u64) {
+    if pos == 0u64 {
+        return
+    }
+    if pos >= buf.len() {
+        buf.clear()
+        pos = 0u64
+        return
+    }
+    let keep: Vec<u8> = Vec.with_capacity(buf.len() - pos)
+    for i in pos..buf.len() {
+        keep.push(buf[i])
+    }
+    buf = move keep
+    pos = 0u64
+}
+
+priv fn fill_rx_once(conn: TcpConn, deadline: u64, chunk_cap: u64, mut rx_buf: Vec<u8>, mut rx_pos: u64) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ask = if chunk_cap > 0u64 { chunk_cap } else { DEFAULT_IO_CHUNK_BYTES }
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(ask)
+        let f = std.os.from_raw(conn.fd)
+        let res: Result<i64, RedisError> = try {
+            let n = std.sys.Net.recv_upto(f, mut chunk, ask)?
+            if n == 0u64 { .Err(.Eof) } else { .Ok(n.to_i64()) }
+        } catch {
+            err => {
+                if is_retryable(err) { .Ok(-1i64) } else { .Err(.IoFailed { code: io_error_code(err) }) }
+            },
+        }
+        let _ = std.os.into_raw(move f)
+        let code = res?
+        if code < 0i64 {
+            let rem = remaining_ms(deadline)?
+            if !poll_fd_ready(conn.fd, false, rem)? {
+                return .Err(.TimedOut)
+            }
+        } else {
+            if rx_pos > 4096u64 || rx_pos >= rx_buf.len() {
+                compact_rx_buf(mut rx_buf, mut rx_pos)
+            }
+            for i in 0u64..chunk.len() {
+                rx_buf.push(chunk.byte(i))
+            }
+            return .Ok(())
+        }
+    }
+}
+
+priv fn read_byte_buf(conn: TcpConn, deadline: u64, limits: RedisLimits, mut rx_buf: Vec<u8>, mut rx_pos: u64) -> Result<u8, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while rx_pos >= rx_buf.len() {
+        fill_rx_once(conn, deadline, limits.io_chunk_bytes, mut rx_buf, mut rx_pos)?
+    }
+    let b = rx_buf[rx_pos]
+    rx_pos = rx_pos + 1u64
+    .Ok(b)
+}
+
+priv fn read_line_crlf_buf(conn: TcpConn, deadline: u64, limits: RedisLimits, max_line: u64, mut rx_buf: Vec<u8>, mut rx_pos: u64) -> Result<str, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let line: Vec<u8> = []
+    loop {
+        let b = read_byte_buf(conn, deadline, limits, mut rx_buf, mut rx_pos)?
+        if b == 10u8 {
+            return .Err(.MissingCrlf)
+        }
+        if b == 13u8 {
+            let lf = read_byte_buf(conn, deadline, limits, mut rx_buf, mut rx_pos)?
+            if lf != 10u8 {
+                return .Err(.MissingCrlf)
+            }
+            return .Ok(finish_str(line))
+        }
+        if line.len() >= max_line {
+            return .Err(.FrameTooLarge)
+        }
+        line.push(b)
+    }
+}
+
+priv fn read_exact_buf(conn: TcpConn, count: u64, deadline: u64, limits: RedisLimits, mut rx_buf: Vec<u8>, mut rx_pos: u64, mut out: Vec<u8>) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rem = count
+    while rem > 0u64 {
+        while rx_pos >= rx_buf.len() {
+            fill_rx_once(conn, deadline, limits.io_chunk_bytes, mut rx_buf, mut rx_pos)?
+        }
+        let avail = rx_buf.len() - rx_pos
+        let take = if avail < rem { avail } else { rem }
+        for i in 0u64..take {
+            out.push(rx_buf[rx_pos + i])
+        }
+        rx_pos = rx_pos + take
+        rem = rem - take
+    }
+    .Ok(())
+}
+
+priv fn recv_resp_depth(
+    conn: TcpConn,
+    depth: u64,
+    deadline: u64,
+    limits: RedisLimits,
+    mut rx_buf: Vec<u8>,
+    mut rx_pos: u64,
+    mut consumed: u64,
+) -> Result<RespValue, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let max_d = eff_depth(limits)
+    let max_b = eff_bulk(limits)
+    let max_a = eff_array(limits)
+    let max_f = eff_frame(limits)
+    let prefix = read_byte_buf(conn, deadline, limits, mut rx_buf, mut rx_pos)?
+    consumed = consumed + 1u64
+    if consumed > max_f {
+        return .Err(.FrameTooLarge)
+    }
+    let rem_frame = max_f - consumed
+    let line = read_line_crlf_buf(conn, deadline, limits, rem_frame, mut rx_buf, mut rx_pos)?
+    consumed = consumed + line.len() + 2u64
+    if consumed > max_f {
+        return .Err(.FrameTooLarge)
+    }
+    if prefix == 43u8 {
+        if has_crlf_or_nul(line) {
+            return .Err(.ControlCharInLine)
+        }
+        .Ok(.SimpleString { text: line })
+    } else if prefix == 45u8 {
+        if has_crlf_or_nul(line) {
+            return .Err(.ControlCharInLine)
+        }
+        .Ok(.Error { text: line })
+    } else if prefix == 58u8 {
+        let v = parse_i64_strict(line)?
+        .Ok(.Integer { value: v })
+    } else if prefix == 36u8 {
+        let len_i = parse_i64_strict(line)?
+        if len_i == -1i64 {
+            return .Ok(.Null)
+        }
+        if len_i < -1i64 {
+            return .Err(.MalformedFrame)
+        }
+        let blen = len_i.to_u64()
+        if blen > max_b {
+            return .Err(.BulkTooLarge)
+        }
+        if blen > max_f - consumed || 2u64 > max_f - consumed - blen {
+            return .Err(.FrameTooLarge)
+        }
+        let data: Vec<u8> = Vec.with_capacity(blen)
+        read_exact_buf(conn, blen, deadline, limits, mut rx_buf, mut rx_pos, mut data)?
+        let cr = read_byte_buf(conn, deadline, limits, mut rx_buf, mut rx_pos)?
+        let lf = read_byte_buf(conn, deadline, limits, mut rx_buf, mut rx_pos)?
+        if cr != 13u8 || lf != 10u8 {
+            return .Err(.MissingCrlf)
+        }
+        consumed = consumed + blen + 2u64
+        .Ok(.Bulk { data: data })
+    } else if prefix == 42u8 {
+        let count_i = parse_i64_strict(line)?
+        if count_i == -1i64 {
+            return .Ok(.Null)
+        }
+        if count_i < -1i64 {
+            return .Err(.MalformedFrame)
+        }
+        if depth >= max_d {
+            return .Err(.DepthLimitExceeded)
+        }
+        let count = count_i.to_u64()
+        if count > max_a {
+            return .Err(.ArrayTooLarge)
+        }
+        let items: Vec<RespValue> = Vec.with_capacity(count)
+        for _ in 0u64..count {
+            let item = recv_resp_depth(conn, depth + 1u64, deadline, limits, mut rx_buf, mut rx_pos, mut consumed)?
+            items.push(item)
+        }
+        .Ok(.Array { items: items })
+    } else {
+        .Err(.InvalidPrefix)
+    }
+}
+
+priv fn recv_resp_buffered(conn: TcpConn, limits: RedisLimits, mut rx_buf: Vec<u8>, mut rx_pos: u64) -> Result<RespValue, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let consumed = 0u64
+    recv_resp_depth(conn, 0u64, deadline, limits, mut rx_buf, mut rx_pos, mut consumed)
+}
+
+/// Live OS TCP Redis RESP2 client that never stores raw `AUTH` passwords.
+pub linear struct RedisClient {
+    priv conn: TcpConn,
+    priv rx_buf: Vec<u8>,
+    priv rx_pos: u64,
+    pub safe_uri: str,
+    pub host: str,
+    pub port: u16,
+    pub db: u64,
+    pub has_auth: bool,
+    pub authenticated: bool,
+    pub subscribed_count: u64,
+    pub tx_count: u64,
+    pub rx_count: u64,
+    pub limits: RedisLimits,
+}
+
+/// Connects a live TCP `RedisClient` directly to `127.0.0.1:port`.
+pub fn RedisClient.connect_loopback(port: u16, limits: RedisLimits) -> Result<RedisClient, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = tcp_connect_loopback(port, limits.poll_timeout_ms)?
+    let out: Vec<u8> = []
+    append_str(mut out, "redis://127.0.0.1:")
+    append_u64(mut out, port.to_u64())
+    let safe_uri = finish_str(out)
+    .Ok(RedisClient {
+        conn: move conn,
+        rx_buf: [],
+        rx_pos: 0u64,
+        safe_uri: safe_uri,
+        host: "127.0.0.1",
+        port: port,
+        db: 0u64,
+        has_auth: false,
+        authenticated: false,
+        subscribed_count: 0u64,
+        tx_count: 0u64,
+        rx_count: 0u64,
+        limits: limits,
+    })
+}
+
+/// Connects a live TCP `RedisClient` from a loopback `redis://` URI, authenticating and discarding the password.
+pub fn RedisClient.connect_uri_loopback(raw_uri: str, limits: RedisLimits) -> Result<RedisClient, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let parsed = parse_redis_uri_credentials(raw_uri)?
+    if !is_loopback_host(parsed.uri.host) {
+        return .Err(.NonLoopbackHost)
+    }
+    let conn = tcp_connect_loopback(parsed.uri.port, limits.poll_timeout_ms)?
+    let client = RedisClient {
+        conn: move conn,
+        rx_buf: [],
+        rx_pos: 0u64,
+        safe_uri: parsed.uri.safe_uri,
+        host: parsed.uri.host,
+        port: parsed.uri.port,
+        db: parsed.uri.db,
+        has_auth: parsed.uri.has_password || parsed.uri.has_username,
+        authenticated: false,
+        subscribed_count: 0u64,
+        tx_count: 0u64,
+        rx_count: 0u64,
+        limits: limits,
+    }
+    match parsed.password {
+        .Some(pw) => {
+            let auth_res = match parsed.username {
+                .Some(user) => RedisClient.auth_user(mut client, user, pw),
+                .None => RedisClient.auth(mut client, pw),
+            }
+            match auth_res {
+                .Ok(()) => .Ok(client),
+                .Err(e) => {
+                    RedisClient.close(move client)
+                    .Err(e)
+                },
+            }
+        },
+        .None => .Ok(client),
+    }
+}
+
+/// Sends one raw command argument list and waits for its single RESP2 reply.
+pub fn RedisClient.send_command(mut client: RedisClient, args: [str]) -> Result<RespValue, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = encode_command(args, client.limits)?
+    tcp_write_all(client.conn, wire, client.limits)?
+    client.tx_count = client.tx_count + 1u64
+    let reply = recv_resp_buffered(client.conn, client.limits, mut client.rx_buf, mut client.rx_pos)?
+    client.rx_count = client.rx_count + 1u64
+    .Ok(reply)
+}
+
+/// Sends `PING` and returns the server reply text (usually `"PONG"`).
+pub fn RedisClient.ping(mut client: RedisClient) -> Result<str, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["PING"])?
+    resp_as_str(r)
+}
+
+/// Sends `PING <message>` and returns the echoed reply text.
+pub fn RedisClient.ping_msg(mut client: RedisClient, message: str) -> Result<str, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["PING", message.clone()])?
+    resp_as_str(r)
+}
+
+/// Sends `AUTH <password>` without retaining the password in client state or error strings.
+pub fn RedisClient.auth(mut client: RedisClient, password: str) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["AUTH", password.clone()])?
+    match r {
+        .SimpleString { text: _ } => {
+            client.has_auth = true
+            client.authenticated = true
+            .Ok(())
+        },
+        .Error { text: _ } => .Err(.AuthFailed),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `AUTH <username> <password>` without retaining credentials in client state or error strings.
+pub fn RedisClient.auth_user(mut client: RedisClient, username: str, password: str) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["AUTH", username.clone(), password.clone()])?
+    match r {
+        .SimpleString { text: _ } => {
+            client.has_auth = true
+            client.authenticated = true
+            .Ok(())
+        },
+        .Error { text: _ } => .Err(.AuthFailed),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `GET <key>` and returns `.Some(value)` or `.None` on RESP2 null bulk.
+pub fn RedisClient.get(mut client: RedisClient, key: str) -> Result<Option<str>, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["GET", key.clone()])?
+    match r {
+        .Null => .Ok(.None),
+        .Bulk { data } => .Ok(.Some(bytes_slice_to_str(data, 0u64, data.len()))),
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `SET <key> <value>` and expects a `+OK` reply.
+pub fn RedisClient.set(mut client: RedisClient, key: str, value: str) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["SET", key.clone(), value.clone()])?
+    match r {
+        .SimpleString { text: _ } => .Ok(()),
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `SET <key> <value> EX <ttl_s>` and expects a `+OK` reply.
+pub fn RedisClient.set_ex(mut client: RedisClient, key: str, value: str, ttl_s: u64) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tbuf: Vec<u8> = []
+    append_u64(mut tbuf, ttl_s)
+    let ttl_str = finish_str(tbuf)
+    let r = RedisClient.send_command(mut client, ["SET", key.clone(), value.clone(), "EX", ttl_str])?
+    match r {
+        .SimpleString { text: _ } => .Ok(()),
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `DEL <key>` and returns the number of removed keys.
+pub fn RedisClient.del(mut client: RedisClient, key: str) -> Result<u64, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["DEL", key.clone()])?
+    match r {
+        .Integer { value } => if value < 0i64 { .Err(.UnexpectedReply) } else { .Ok(value.to_u64()) },
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `EXISTS <key>` and returns `1` if present or `0` if absent.
+pub fn RedisClient.exists(mut client: RedisClient, key: str) -> Result<u64, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["EXISTS", key.clone()])?
+    match r {
+        .Integer { value } => if value < 0i64 { .Err(.UnexpectedReply) } else { .Ok(value.to_u64()) },
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `INCR <key>` and returns the incremented integer value.
+pub fn RedisClient.incr(mut client: RedisClient, key: str) -> Result<i64, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["INCR", key.clone()])?
+    match r {
+        .Integer { value } => .Ok(value),
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `PUBLISH <channel> <message>` and returns the number of receiving subscribers.
+pub fn RedisClient.publish(mut client: RedisClient, channel: str, message: str) -> Result<u64, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["PUBLISH", channel.clone(), message.clone()])?
+    match r {
+        .Integer { value } => if value < 0i64 { .Err(.UnexpectedReply) } else { .Ok(value.to_u64()) },
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Sends `SUBSCRIBE <channel>` and returns the active subscription count reported by the server.
+pub fn RedisClient.subscribe(mut client: RedisClient, channel: str) -> Result<u64, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = RedisClient.send_command(mut client, ["SUBSCRIBE", channel.clone()])?
+    match r {
+        .Array { items } => {
+            if items.len() != 3u64 {
+                return .Err(.UnexpectedReply)
+            }
+            let kind = resp_as_str(items[0u64])?
+            if kind != "subscribe" {
+                return .Err(.UnexpectedReply)
+            }
+            match items[2u64] {
+                .Integer { value } => {
+                    if value < 0i64 { return .Err(.UnexpectedReply) }
+                    let cnt = value.to_u64()
+                    client.subscribed_count = cnt
+                    .Ok(cnt)
+                },
+                _ => .Err(.UnexpectedReply),
+            }
+        },
+        .Error { text } => .Err(.ServerError { code: error_code_prefix(text) }),
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Reads one pushed pub/sub `["message", channel, payload]` frame from the live TCP socket.
+pub fn RedisClient.recv_message(mut client: RedisClient) -> Result<RedisPubSubMessage, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = recv_resp_buffered(client.conn, client.limits, mut client.rx_buf, mut client.rx_pos)?
+    client.rx_count = client.rx_count + 1u64
+    match r {
+        .Array { items } => {
+            if items.len() != 3u64 {
+                return .Err(.UnexpectedReply)
+            }
+            let kind = resp_as_str(items[0u64])?
+            if kind != "message" {
+                return .Err(.UnexpectedReply)
+            }
+            let ch = resp_as_str(items[1u64])?
+            let payload = resp_as_str(items[2u64])?
+            .Ok(RedisPubSubMessage { channel: ch, payload: payload })
+        },
+        _ => .Err(.UnexpectedReply),
+    }
+}
+
+/// Encodes and writes a pipelined batch of commands in a single socket write.
+pub fn RedisClient.pipeline_send(mut client: RedisClient, cmds: [RedisCommand]) -> Result<u64, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cmds.len() == 0u64 {
+        return .Err(.EmptyCommand)
+    }
+    let max_f = eff_frame(client.limits)
+    let wire: Vec<u8> = []
+    for i in 0u64..cmds.len() {
+        let encoded = encode_command(cmds[i].args, client.limits)?
+        if wire.len() + encoded.len() > max_f {
+            return .Err(.FrameTooLarge)
+        }
+        for j in 0u64..encoded.len() {
+            wire.push(encoded[j])
+        }
+    }
+    tcp_write_all(client.conn, wire, client.limits)?
+    client.tx_count = client.tx_count + cmds.len()
+    .Ok(cmds.len())
+}
+
+/// Reads `count` sequential RESP2 replies for a previously sent pipeline batch.
+pub fn RedisClient.pipeline_read(mut client: RedisClient, count: u64) -> Result<Vec<RespValue>, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let replies: Vec<RespValue> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let r = recv_resp_buffered(client.conn, client.limits, mut client.rx_buf, mut client.rx_pos)?
+        client.rx_count = client.rx_count + 1u64
+        replies.push(r)
+    }
+    .Ok(replies)
+}
+
+/// Sends a pipelined command batch and reads all corresponding RESP2 replies in order.
+pub fn RedisClient.pipeline(mut client: RedisClient, cmds: [RedisCommand]) -> Result<Vec<RespValue>, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count = RedisClient.pipeline_send(mut client, cmds)?
+    RedisClient.pipeline_read(mut client, count)
+}
+
+/// Returns a redacted JSON snapshot of client state and counters (never contains passwords).
+pub fn RedisClient.snapshot_json(client: RedisClient) -> str {
+    let out: Vec<u8> = []
+    append_str(mut out, "{\"safe_uri\":\"")
+    append_str(mut out, json_escape(client.safe_uri))
+    append_str(mut out, "\",\"host\":\"")
+    append_str(mut out, json_escape(client.host))
+    append_str(mut out, "\",\"port\":")
+    append_u64(mut out, client.port.to_u64())
+    append_str(mut out, ",\"db\":")
+    append_u64(mut out, client.db)
+    append_str(mut out, ",\"has_auth\":")
+    append_str(mut out, if client.has_auth { "true" } else { "false" })
+    append_str(mut out, ",\"password\":")
+    append_str(mut out, if client.has_auth { "\"[REDACTED]\"" } else { "null" })
+    append_str(mut out, ",\"authenticated\":")
+    append_str(mut out, if client.authenticated { "true" } else { "false" })
+    append_str(mut out, ",\"subscribed_count\":")
+    append_u64(mut out, client.subscribed_count)
+    append_str(mut out, ",\"tx_count\":")
+    append_u64(mut out, client.tx_count)
+    append_str(mut out, ",\"rx_count\":")
+    append_u64(mut out, client.rx_count)
+    append_str(mut out, "}")
+    finish_str(out)
+}
+
+/// Closes the live TCP client socket cleanly.
+pub fn RedisClient.close(move client: RedisClient) needs { std.sys.Net } {
+    let RedisClient {
+        conn,
+        rx_buf: _,
+        rx_pos: _,
+        safe_uri: _,
+        host: _,
+        port: _,
+        db: _,
+        has_auth: _,
+        authenticated: _,
+        subscribed_count: _,
+        tx_count: _,
+        rx_count: _,
+        limits: _,
+    } = move client
+    TcpConn.close(move conn)
+}
+
+/// Creates a new bounded in-memory `RedisStore` for `RedisMiniServer` sessions.
+pub fn RedisStore.new(limits: RedisLimits) -> RedisStore {
+    RedisStore {
+        entries: [],
+        subscriptions: [],
+        outbound: [],
+        max_keys: eff_keys(limits),
+        max_subscriptions: eff_subs(limits),
+        next_session_id: 1u64,
+    }
+}
+
+priv fn store_prune_expired(mut store: RedisStore, now_ns: u64) {
+    let keep: Vec<RedisKvEntry> = []
+    for i in 0u64..store.entries.len() {
+        let e = store.entries[i]
+        let alive = match e.expires_at_ns {
+            .Some(exp) => now_ns < exp,
+            .None => true,
+        }
+        if alive {
+            keep.push(RedisKvEntry {
+                key: e.key.clone(),
+                value: e.value.clone(),
+                expires_at_ns: e.expires_at_ns,
+            })
+        }
+    }
+    store.entries = move keep
+}
+
+priv fn store_find(store: RedisStore, key: str) -> Option<u64> {
+    for i in 0u64..store.entries.len() {
+        if store.entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn store_set(mut store: RedisStore, key: str, value: str, expires_at_ns: Option<u64>, now_ns: u64) -> Result<(), RedisError> {
+    store_prune_expired(mut store, now_ns)
+    match store_find(store, key) {
+        .Some(idx) => {
+            store.entries[idx] = RedisKvEntry {
+                key: key.clone(),
+                value: value.clone(),
+                expires_at_ns: expires_at_ns,
+            }
+            .Ok(())
+        },
+        .None => {
+            if store.entries.len() >= store.max_keys {
+                return .Err(.StoreFull)
+            }
+            store.entries.push(RedisKvEntry {
+                key: key.clone(),
+                value: value.clone(),
+                expires_at_ns: expires_at_ns,
+            })
+            .Ok(())
+        },
+    }
+}
+
+priv fn store_get(mut store: RedisStore, key: str, now_ns: u64) -> Option<str> {
+    store_prune_expired(mut store, now_ns)
+    match store_find(store, key) {
+        .Some(idx) => .Some(store.entries[idx].value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn store_del(mut store: RedisStore, key: str, now_ns: u64) -> u64 {
+    store_prune_expired(mut store, now_ns)
+    let removed = 0u64
+    let keep: Vec<RedisKvEntry> = []
+    for i in 0u64..store.entries.len() {
+        let e = store.entries[i]
+        if e.key == key {
+            removed = removed + 1u64
+        } else {
+            keep.push(RedisKvEntry {
+                key: e.key.clone(),
+                value: e.value.clone(),
+                expires_at_ns: e.expires_at_ns,
+            })
+        }
+    }
+    store.entries = move keep
+    removed
+}
+
+priv fn store_session_sub_count(store: RedisStore, session_id: u64) -> u64 {
+    let count = 0u64
+    for i in 0u64..store.subscriptions.len() {
+        if store.subscriptions[i].session_id == session_id {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Lightweight loopback Redis RESP2 server backed by a real non-blocking OS TCP listener.
+pub linear struct RedisMiniServer {
+    priv listener: TcpListener,
+    pub port: u16,
+    priv require_password: Option<str>,
+    pub limits: RedisLimits,
+}
+
+/// Active accepted client session handled by `RedisMiniServer`.
+pub linear struct RedisServerSession {
+    priv conn: TcpConn,
+    priv rx_buf: Vec<u8>,
+    priv rx_pos: u64,
+    pub session_id: u64,
+    priv require_password: Option<str>,
+    pub has_auth_policy: bool,
+    pub authenticated: bool,
+    pub connected: bool,
+    pub commands_handled: u64,
+    pub limits: RedisLimits,
+}
+
+/// Binds a real non-blocking loopback Redis server on `127.0.0.1:port` (`0` for ephemeral).
+pub fn RedisMiniServer.bind_loopback(
+    port: u16,
+    require_password: Option<str>,
+    limits: RedisLimits,
+) -> Result<RedisMiniServer, RedisError> needs { std.sys.Net } {
+    let listener = tcp_listen_loopback(port)?
+    let p = TcpListener.local_port(listener)
+    let req_pw: Option<str> = match require_password {
+        .Some(pw) => .Some(pw.clone()),
+        .None => .None,
+    }
+    .Ok(RedisMiniServer {
+        listener: move listener,
+        port: p,
+        require_password: req_pw,
+        limits: limits,
+    })
+}
+
+/// Returns the kernel-assigned local port of the loopback server.
+pub fn RedisMiniServer.local_port(server: RedisMiniServer) -> u16 {
+    server.port
+}
+
+/// Accepts one real TCP client connection and assigns a unique session id from `store`.
+pub fn RedisMiniServer.accept_session(
+    server: RedisMiniServer,
+    mut store: RedisStore,
+) -> Result<RedisServerSession, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = tcp_accept_poll(server.listener, server.limits.poll_timeout_ms)?
+    let sid = store.next_session_id
+    store.next_session_id = store.next_session_id + 1u64
+    let req_copy: Option<str> = match server.require_password {
+        .Some(pw) => .Some(pw.clone()),
+        .None => .None,
+    }
+    let has_policy = match req_copy { .Some(_) => true, .None => false }
+    .Ok(RedisServerSession {
+        conn: move conn,
+        rx_buf: [],
+        rx_pos: 0u64,
+        session_id: sid,
+        require_password: req_copy,
+        has_auth_policy: has_policy,
+        authenticated: !has_policy,
+        connected: true,
+        commands_handled: 0u64,
+        limits: server.limits,
+    })
+}
+
+/// Closes the loopback server TCP listener cleanly.
+pub fn RedisMiniServer.close(move server: RedisMiniServer) needs { std.sys.Net } {
+    let RedisMiniServer { listener, port: _, require_password: _, limits: _ } = move server
+    TcpListener.close(move listener)
+}
+
+priv fn send_resp(conn: TcpConn, val: RespValue, limits: RedisLimits) -> Result<(), RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = encode_resp(val, limits)?
+    tcp_write_all(conn, wire, limits)
+}
+
+/// Reads and executes one RESP2 command at timestamp `now_ns`, writing the reply to the live socket.
+pub fn RedisServerSession.step_once_at(
+    mut sess: RedisServerSession,
+    mut store: RedisStore,
+    now_ns: u64,
+) -> Result<RedisServerEvent, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = recv_resp_buffered(sess.conn, sess.limits, mut sess.rx_buf, mut sess.rx_pos)?
+    let items = match req {
+        .Array { items } => items,
+        _ => {
+            send_resp(sess.conn, .Error { text: "ERR expected array command" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        },
+    }
+    if items.len() == 0u64 {
+        send_resp(sess.conn, .Error { text: "ERR empty command" }, sess.limits)?
+        return .Ok(.ErrorReply { code: "ERR" })
+    }
+    let cmd = resp_as_str(items[0u64])?
+    sess.commands_handled = sess.commands_handled + 1u64
+
+    if ascii_upper_eq(cmd, "PING") {
+        if items.len() >= 2u64 {
+            let msg = resp_as_str(items[1u64])?
+            send_resp(sess.conn, .Bulk { data: str_to_vec(msg) }, sess.limits)?
+            return .Ok(.Ping { message: msg })
+        }
+        send_resp(sess.conn, .SimpleString { text: "PONG" }, sess.limits)?
+        return .Ok(.Ping { message: "PONG" })
+    }
+
+    if ascii_upper_eq(cmd, "AUTH") {
+        let supplied = if items.len() == 2u64 {
+            resp_as_str(items[1u64])?
+        } else if items.len() >= 3u64 {
+            resp_as_str(items[2u64])?
+        } else {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for auth" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let ok = match sess.require_password {
+            .Some(expected) => ct_eq_str(supplied, expected),
+            .None => true,
+        }
+        if ok {
+            sess.authenticated = true
+            send_resp(sess.conn, .SimpleString { text: "OK" }, sess.limits)?
+        } else {
+            send_resp(sess.conn, .Error { text: "WRONGPASS invalid credentials" }, sess.limits)?
+        }
+        return .Ok(.Auth { ok: ok })
+    }
+
+    if ascii_upper_eq(cmd, "QUIT") {
+        sess.connected = false
+        send_resp(sess.conn, .SimpleString { text: "OK" }, sess.limits)?
+        return .Ok(.Quit)
+    }
+
+    if !sess.authenticated {
+        send_resp(sess.conn, .Error { text: "NOAUTH Authentication required" }, sess.limits)?
+        return .Ok(.ErrorReply { code: "NOAUTH" })
+    }
+
+    if ascii_upper_eq(cmd, "GET") {
+        if items.len() != 2u64 {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for get" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let key = resp_as_str(items[1u64])?
+        match store_get(mut store, key, now_ns) {
+            .Some(val) => {
+                send_resp(sess.conn, .Bulk { data: str_to_vec(val) }, sess.limits)?
+                .Ok(.Get { key: key, hit: true })
+            },
+            .None => {
+                send_resp(sess.conn, .Null, sess.limits)?
+                .Ok(.Get { key: key, hit: false })
+            },
+        }
+    } else if ascii_upper_eq(cmd, "SET") {
+        if items.len() != 3u64 && items.len() != 5u64 {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for set" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let key = resp_as_str(items[1u64])?
+        let val = resp_as_str(items[2u64])?
+        let exp: Option<u64> = .None
+        let has_ttl = false
+        if items.len() == 5u64 {
+            let opt = resp_as_str(items[3u64])?
+            if !ascii_upper_eq(opt, "EX") {
+                send_resp(sess.conn, .Error { text: "ERR syntax error" }, sess.limits)?
+                return .Ok(.ErrorReply { code: "ERR" })
+            }
+            let ttl_str = resp_as_str(items[4u64])?
+            let ttl_s = match parse_u64_strict(ttl_str) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    send_resp(sess.conn, .Error { text: "ERR invalid expire time" }, sess.limits)?
+                    return .Ok(.ErrorReply { code: "ERR" })
+                },
+            }
+            if ttl_s == 0u64 {
+                send_resp(sess.conn, .Error { text: "ERR invalid expire time" }, sess.limits)?
+                return .Ok(.ErrorReply { code: "ERR" })
+            }
+            let max_s = MAX_U64 / NS_PER_SEC
+            let delta = if ttl_s > max_s { MAX_U64 } else { ttl_s * NS_PER_SEC }
+            exp = .Some(if MAX_U64 - now_ns < delta { MAX_U64 } else { now_ns + delta })
+            has_ttl = true
+        }
+        match store_set(mut store, key, val, exp, now_ns) {
+            .Ok(()) => {
+                send_resp(sess.conn, .SimpleString { text: "OK" }, sess.limits)?
+                .Ok(.Set { key: key, has_ttl: has_ttl })
+            },
+            .Err(_) => {
+                send_resp(sess.conn, .Error { text: "OOM store limit reached" }, sess.limits)?
+                .Ok(.ErrorReply { code: "OOM" })
+            },
+        }
+    } else if ascii_upper_eq(cmd, "DEL") {
+        if items.len() < 2u64 {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for del" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let first_key = resp_as_str(items[1u64])?
+        let total = 0u64
+        for i in 1u64..items.len() {
+            let k = resp_as_str(items[i])?
+            total = total + store_del(mut store, k, now_ns)
+        }
+        send_resp(sess.conn, .Integer { value: total.to_i64() }, sess.limits)?
+        .Ok(.Del { key: first_key, removed: total })
+    } else if ascii_upper_eq(cmd, "EXISTS") {
+        if items.len() < 2u64 {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for exists" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let first_key = resp_as_str(items[1u64])?
+        let found = 0u64
+        for i in 1u64..items.len() {
+            let k = resp_as_str(items[i])?
+            if store_get(mut store, k, now_ns) is .Some(_) {
+                found = found + 1u64
+            }
+        }
+        send_resp(sess.conn, .Integer { value: found.to_i64() }, sess.limits)?
+        .Ok(.Exists { key: first_key, count: found })
+    } else if ascii_upper_eq(cmd, "INCR") {
+        if items.len() != 2u64 {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for incr" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let key = resp_as_str(items[1u64])?
+        let cur: i64 = match store_get(mut store, key, now_ns) {
+            .Some(v) => match parse_i64_strict(v) {
+                .Ok(n) => n,
+                .Err(_) => {
+                    send_resp(sess.conn, .Error { text: "ERR value is not an integer" }, sess.limits)?
+                    return .Ok(.ErrorReply { code: "ERR" })
+                },
+            },
+            .None => 0i64,
+        }
+        if cur == MAX_I64 {
+            send_resp(sess.conn, .Error { text: "ERR increment overflow" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let next_v = cur + 1i64
+        let nbuf: Vec<u8> = []
+        append_i64(mut nbuf, next_v)
+        let nstr = finish_str(nbuf)
+        match store_set(mut store, key, nstr, .None, now_ns) {
+            .Ok(()) => {
+                send_resp(sess.conn, .Integer { value: next_v }, sess.limits)?
+                .Ok(.Incr { key: key, value: next_v })
+            },
+            .Err(_) => {
+                send_resp(sess.conn, .Error { text: "OOM store limit reached" }, sess.limits)?
+                .Ok(.ErrorReply { code: "OOM" })
+            },
+        }
+    } else if ascii_upper_eq(cmd, "PUBLISH") {
+        if items.len() != 3u64 {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for publish" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let ch = resp_as_str(items[1u64])?
+        let msg = resp_as_str(items[2u64])?
+        let delivered = 0u64
+        for i in 0u64..store.subscriptions.len() {
+            let sub = store.subscriptions[i]
+            if sub.channel == ch {
+                store.outbound.push(RedisQueuedMessage {
+                    session_id: sub.session_id,
+                    channel: ch.clone(),
+                    payload: msg.clone(),
+                })
+                delivered = delivered + 1u64
+            }
+        }
+        send_resp(sess.conn, .Integer { value: delivered.to_i64() }, sess.limits)?
+        .Ok(.Publish { channel: ch, delivered: delivered })
+    } else if ascii_upper_eq(cmd, "SUBSCRIBE") {
+        if items.len() != 2u64 {
+            send_resp(sess.conn, .Error { text: "ERR wrong number of arguments for subscribe" }, sess.limits)?
+            return .Ok(.ErrorReply { code: "ERR" })
+        }
+        let ch = resp_as_str(items[1u64])?
+        let exists = false
+        for i in 0u64..store.subscriptions.len() {
+            let sub = store.subscriptions[i]
+            if sub.session_id == sess.session_id && sub.channel == ch {
+                exists = true
+            }
+        }
+        if !exists {
+            if store.subscriptions.len() >= store.max_subscriptions {
+                send_resp(sess.conn, .Error { text: "ERR subscription limit reached" }, sess.limits)?
+                return .Ok(.ErrorReply { code: "ERR" })
+            }
+            store.subscriptions.push(RedisSubEntry {
+                session_id: sess.session_id,
+                channel: ch.clone(),
+            })
+        }
+        let count = store_session_sub_count(store, sess.session_id)
+        let reply = RespValue.Array {
+            items: [
+                .Bulk { data: str_to_vec("subscribe") },
+                .Bulk { data: str_to_vec(ch) },
+                .Integer { value: count.to_i64() },
+            ],
+        }
+        send_resp(sess.conn, reply, sess.limits)?
+        .Ok(.Subscribe { channel: ch, count: count })
+    } else {
+        send_resp(sess.conn, .Error { text: "ERR unknown command" }, sess.limits)?
+        .Ok(.ErrorReply { code: "ERR" })
+    }
+}
+
+/// Reads and executes one RESP2 command using the current monotonic clock timestamp.
+pub fn RedisServerSession.step_once(
+    mut sess: RedisServerSession,
+    mut store: RedisStore,
+) -> Result<RedisServerEvent, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    RedisServerSession.step_once_at(mut sess, mut store, now_ns)
+}
+
+/// Executes `count` sequential RESP2 commands (ideal for pipelined client batches).
+pub fn RedisServerSession.step_batch(
+    mut sess: RedisServerSession,
+    mut store: RedisStore,
+    count: u64,
+) -> Result<Vec<RedisServerEvent>, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<RedisServerEvent> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let ev = RedisServerSession.step_once(mut sess, mut store)?
+        events.push(ev)
+    }
+    .Ok(events)
+}
+
+/// Flushes queued pub/sub messages targeted at this session over its live TCP socket.
+pub fn RedisServerSession.flush_published(
+    mut sess: RedisServerSession,
+    mut store: RedisStore,
+) -> Result<u64, RedisError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let keep: Vec<RedisQueuedMessage> = []
+    let sent = 0u64
+    for i in 0u64..store.outbound.len() {
+        let m = store.outbound[i]
+        if m.session_id == sess.session_id {
+            let push = RespValue.Array {
+                items: [
+                    .Bulk { data: str_to_vec("message") },
+                    .Bulk { data: str_to_vec(m.channel) },
+                    .Bulk { data: str_to_vec(m.payload) },
+                ],
+            }
+            send_resp(sess.conn, push, sess.limits)?
+            sent = sent + 1u64
+        } else {
+            keep.push(RedisQueuedMessage {
+                session_id: m.session_id,
+                channel: m.channel.clone(),
+                payload: m.payload.clone(),
+            })
+        }
+    }
+    store.outbound = move keep
+    .Ok(sent)
+}
+
+/// Returns a redacted JSON snapshot of server session state (never includes passwords).
+pub fn RedisServerSession.snapshot_json(sess: RedisServerSession) -> str {
+    let out: Vec<u8> = []
+    append_str(mut out, "{\"session_id\":")
+    append_u64(mut out, sess.session_id)
+    append_str(mut out, ",\"has_auth_policy\":")
+    append_str(mut out, if sess.has_auth_policy { "true" } else { "false" })
+    append_str(mut out, ",\"password\":")
+    append_str(mut out, if sess.has_auth_policy { "\"[REDACTED]\"" } else { "null" })
+    append_str(mut out, ",\"authenticated\":")
+    append_str(mut out, if sess.authenticated { "true" } else { "false" })
+    append_str(mut out, ",\"connected\":")
+    append_str(mut out, if sess.connected { "true" } else { "false" })
+    append_str(mut out, ",\"commands_handled\":")
+    append_u64(mut out, sess.commands_handled)
+    append_str(mut out, "}")
+    finish_str(out)
+}
+
+/// Closes an accepted server session TCP socket cleanly.
+pub fn RedisServerSession.close(move sess: RedisServerSession) needs { std.sys.Net } {
+    let RedisServerSession {
+        conn,
+        rx_buf: _,
+        rx_pos: _,
+        session_id: _,
+        require_password: _,
+        has_auth_policy: _,
+        authenticated: _,
+        connected: _,
+        commands_handled: _,
+        limits: _,
+    } = move sess
+    TcpConn.close(move conn)
+}
