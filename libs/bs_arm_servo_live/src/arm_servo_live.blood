@@ -1,0 +1,1601 @@
+namespace bs_arm_servo_live
+
+/// Fixed 4-byte wire magic (`"BSAR"`) prefixing every arm-servo UDP datagram.
+pub const ARM_WIRE_MAGIC: u32 = 0x42534152u32
+/// Supported binary wire protocol version.
+pub const ARM_WIRE_VERSION: u8 = 0x01u8
+/// Fixed header length: magic(4) + version(1) + msg_type(1) + flags(2) + payload_len(4).
+pub const ARM_WIRE_HEADER_LEN: u64 = 12u64
+/// Fixed trailing Castagnoli CRC32C checksum length in bytes.
+pub const ARM_WIRE_CRC_LEN: u64 = 4u64
+/// Minimum valid wire frame length in bytes (header + CRC32C).
+pub const ARM_WIRE_MIN_FRAME_LEN: u64 = 16u64
+/// Maximum accepted UDP datagram length in bytes.
+pub const MAX_DATAGRAM_BYTES: u64 = 1024u64
+/// Number of joints carried on the 6-DOF wire protocol.
+pub const ARM_DOF: u64 = 6u64
+/// Maximum permitted poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+
+/// Wire message type tag for `JointCmd`.
+pub const MSG_TYPE_JOINT_CMD: u8 = 1u8
+/// Wire message type tag for `TargetPoseCmd`.
+pub const MSG_TYPE_TARGET_POSE_CMD: u8 = 2u8
+/// Wire message type tag for `JointTelemetry`.
+pub const MSG_TYPE_JOINT_TELEMETRY: u8 = 3u8
+/// Wire message type tag for `EmergencyStop`.
+pub const MSG_TYPE_EMERGENCY_STOP: u8 = 4u8
+
+/// Exact payload size for `JointCmd` (seq + ts_us + 6 * f64).
+pub const JOINT_CMD_BODY_LEN: u64 = 64u64
+/// Exact payload size for `TargetPoseCmd` (seq + ts_us + Vec3 + Quat).
+pub const TARGET_POSE_CMD_BODY_LEN: u64 = 72u64
+/// Exact payload size for `JointTelemetry`.
+pub const JOINT_TELEMETRY_BODY_LEN: u64 = 138u64
+/// Exact payload size for `EmergencyStop`.
+pub const EMERGENCY_STOP_BODY_LEN: u64 = 18u64
+
+/// Telemetry flag bit indicating forward kinematics succeeded.
+pub const TLM_FLAG_FK_OK: u8 = 0x01u8
+/// Telemetry flag bit indicating the slew/safety watchdog is tripped.
+pub const TLM_FLAG_WATCHDOG_TRIPPED: u8 = 0x02u8
+/// Telemetry flag bit indicating the last step was slew-rate clamped.
+pub const TLM_FLAG_SLEW_CLAMPED: u8 = 0x04u8
+/// Telemetry flag bit indicating emergency stop is latched.
+pub const TLM_FLAG_ESTOP_LATCHED: u8 = 0x08u8
+/// Telemetry flag bit indicating the last IK solve converged.
+pub const TLM_FLAG_IK_CONVERGED: u8 = 0x10u8
+priv const TLM_FLAGS_VALID_MASK: u8 = 0x1Fu8
+
+priv const CRC32C_POLY: u32 = 0x82F63B78u32
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const NS_PER_US: u64 = 1_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+/// Errors returned by the wire codec, UDP transport, and safety controller.
+@derive(Copy)
+pub enum ArmServoError {
+    TruncatedFrame,
+    BadMagic,
+    UnsupportedVersion,
+    NonZeroFlags,
+    LengthMismatch,
+    ChecksumMismatch,
+    UnknownMsgType,
+    InvalidFlag,
+    InvalidStatus,
+    DatagramTooLarge,
+    NonFiniteInput,
+    ZeroQuaternion,
+    JointCountMismatch,
+    JointLimitViolation,
+    SlewRateExceeded,
+    WatchdogTripped,
+    EmergencyStopped,
+    StaleCommand,
+    InvalidConfig,
+    InvalidDuration,
+    InvalidTimeout,
+    TimedOut,
+    SocketClosed,
+    NetworkError,
+    KinematicsErr(bm_kinematics_6dof.KinematicsError),
+}
+
+/// Returns a stable lowercase label for `err`.
+pub fn ArmServoError.label(err: ArmServoError) -> str {
+    match err {
+        .TruncatedFrame => "truncated_frame",
+        .BadMagic => "bad_magic",
+        .UnsupportedVersion => "unsupported_version",
+        .NonZeroFlags => "non_zero_flags",
+        .LengthMismatch => "length_mismatch",
+        .ChecksumMismatch => "checksum_mismatch",
+        .UnknownMsgType => "unknown_msg_type",
+        .InvalidFlag => "invalid_flag",
+        .InvalidStatus => "invalid_status",
+        .DatagramTooLarge => "datagram_too_large",
+        .NonFiniteInput => "non_finite_input",
+        .ZeroQuaternion => "zero_quaternion",
+        .JointCountMismatch => "joint_count_mismatch",
+        .JointLimitViolation => "joint_limit_violation",
+        .SlewRateExceeded => "slew_rate_exceeded",
+        .WatchdogTripped => "watchdog_tripped",
+        .EmergencyStopped => "emergency_stopped",
+        .StaleCommand => "stale_command",
+        .InvalidConfig => "invalid_config",
+        .InvalidDuration => "invalid_duration",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SocketClosed => "socket_closed",
+        .NetworkError => "network_error",
+        .KinematicsErr(e) => bm_kinematics_6dof.KinematicsError.as_str(e),
+    }
+}
+
+/// Status code reported in `JointTelemetry` describing how the controller handled the command.
+@derive(Copy)
+pub enum ServoStatus {
+    Ok,
+    SlewClamped,
+    JointLimitRejected,
+    SlewWatchdogTripped,
+    EmergencyStopLatched,
+    EmergencyStopReset,
+    StaleRejected,
+    NonFiniteRejected,
+    IkConverged,
+    IkUnreachable,
+    MalformedPacket,
+    InvalidPose,
+}
+
+/// Encodes `status` as its wire `u8` tag.
+pub fn ServoStatus.to_u8(status: ServoStatus) -> u8 {
+    match status {
+        .Ok => 0u8,
+        .SlewClamped => 1u8,
+        .JointLimitRejected => 2u8,
+        .SlewWatchdogTripped => 3u8,
+        .EmergencyStopLatched => 4u8,
+        .EmergencyStopReset => 5u8,
+        .StaleRejected => 6u8,
+        .NonFiniteRejected => 7u8,
+        .IkConverged => 8u8,
+        .IkUnreachable => 9u8,
+        .MalformedPacket => 10u8,
+        .InvalidPose => 11u8,
+    }
+}
+
+/// Decodes a wire `u8` tag into `ServoStatus`.
+pub fn ServoStatus.from_u8(v: u8) -> Result<ServoStatus, ArmServoError> {
+    if v == 0u8 { .Ok(.Ok) }
+    else if v == 1u8 { .Ok(.SlewClamped) }
+    else if v == 2u8 { .Ok(.JointLimitRejected) }
+    else if v == 3u8 { .Ok(.SlewWatchdogTripped) }
+    else if v == 4u8 { .Ok(.EmergencyStopLatched) }
+    else if v == 5u8 { .Ok(.EmergencyStopReset) }
+    else if v == 6u8 { .Ok(.StaleRejected) }
+    else if v == 7u8 { .Ok(.NonFiniteRejected) }
+    else if v == 8u8 { .Ok(.IkConverged) }
+    else if v == 9u8 { .Ok(.IkUnreachable) }
+    else if v == 10u8 { .Ok(.MalformedPacket) }
+    else if v == 11u8 { .Ok(.InvalidPose) }
+    else { .Err(.InvalidStatus) }
+}
+
+/// Returns a stable lowercase label for `status`.
+pub fn ServoStatus.label(status: ServoStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .SlewClamped => "slew_clamped",
+        .JointLimitRejected => "joint_limit_rejected",
+        .SlewWatchdogTripped => "slew_watchdog_tripped",
+        .EmergencyStopLatched => "emergency_stop_latched",
+        .EmergencyStopReset => "emergency_stop_reset",
+        .StaleRejected => "stale_rejected",
+        .NonFiniteRejected => "non_finite_rejected",
+        .IkConverged => "ik_converged",
+        .IkUnreachable => "ik_unreachable",
+        .MalformedPacket => "malformed_packet",
+        .InvalidPose => "invalid_pose",
+    }
+}
+
+/// Joint-space position command carrying 6 joint angles in radians.
+pub struct JointCmd {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub q: Vec<f64>,
+}
+
+/// Constructs a validated 6-DOF `JointCmd`.
+pub fn JointCmd.new(seq: u64, ts_us: u64, q: Vec<f64>) -> Result<JointCmd, ArmServoError> {
+    if q.len() != ARM_DOF {
+        return .Err(.JointCountMismatch)
+    }
+    let out: Vec<f64> = []
+    for i in 0u64..ARM_DOF {
+        if !std.f64.is_finite(q[i]) {
+            return .Err(.NonFiniteInput)
+        }
+        out.push(q[i])
+    }
+    .Ok(JointCmd { seq: seq, ts_us: ts_us, q: out })
+}
+
+/// Cartesian target pose command solved via damped least-squares IK.
+pub struct TargetPoseCmd {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub position: bm_kinematics_6dof.Vec3,
+    pub rotation: bm_kinematics_6dof.Quat,
+}
+
+/// Constructs a validated `TargetPoseCmd` with normalized orientation.
+pub fn TargetPoseCmd.new(
+    seq: u64,
+    ts_us: u64,
+    position: bm_kinematics_6dof.Vec3,
+    rotation: bm_kinematics_6dof.Quat,
+) -> Result<TargetPoseCmd, ArmServoError> {
+    let tf = match bm_kinematics_6dof.Transform3D.new(position, rotation) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.KinematicsErr(e)),
+    }
+    .Ok(TargetPoseCmd {
+        seq: seq,
+        ts_us: ts_us,
+        position: tf.position,
+        rotation: tf.rotation,
+    })
+}
+
+/// Emergency-stop latch (`latch = true`) or operator safety reset (`latch = false`).
+@derive(Copy)
+pub struct EmergencyStop {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub latch: bool,
+    pub reason_code: u8,
+}
+
+/// Telemetry frame emitted by the 6-DOF arm controller after processing a command.
+pub struct JointTelemetry {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub q: Vec<f64>,
+    pub end_effector: bm_kinematics_6dof.Transform3D,
+    pub fk_ok: bool,
+    pub watchdog_tripped: bool,
+    pub slew_clamped: bool,
+    pub estop_latched: bool,
+    pub ik_converged: bool,
+    pub status: ServoStatus,
+    pub pos_error: f64,
+    pub rot_error: f64,
+}
+
+/// Tagged union of all messages carried over the CRC32C UDP wire protocol.
+pub enum ArmMessage {
+    JointCmd(JointCmd),
+    TargetPoseCmd(TargetPoseCmd),
+    JointTelemetry(JointTelemetry),
+    EmergencyStop(EmergencyStop),
+}
+
+priv fn clone_f64_vec(src: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn zeros_6() -> Vec<f64> {
+    [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    push_u32_be(mut out, ((v >> 32u64) & 0xffffffffu64).to_u32())
+    push_u32_be(mut out, (v & 0xffffffffu64).to_u32())
+}
+
+priv fn push_f64_be(mut out: Vec<u8>, v: f64) {
+    push_u64_be(mut out, v.to_bits())
+}
+
+priv fn write_u32_be(mut buf: Vec<u8>, offset: u64, v: u32) {
+    buf[offset] = ((v >> 24u32) & 0xffu32).to_u8()
+    buf[offset + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[offset + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[offset + 3u64] = (v & 0xffu32).to_u8()
+}
+
+priv fn read_u16_be(buf: [u8], offset: u64) -> u16 {
+    ((buf[offset].to_u16()) << 8u16) | buf[offset + 1u64].to_u16()
+}
+
+priv fn read_u32_be(buf: [u8], offset: u64) -> u32 {
+    ((buf[offset].to_u32()) << 24u32)
+        | ((buf[offset + 1u64].to_u32()) << 16u32)
+        | ((buf[offset + 2u64].to_u32()) << 8u32)
+        | buf[offset + 3u64].to_u32()
+}
+
+priv fn read_u64_be(buf: [u8], offset: u64) -> u64 {
+    ((read_u32_be(buf, offset).to_u64()) << 32u64)
+        | read_u32_be(buf, offset + 4u64).to_u64()
+}
+
+priv fn read_f64_be(buf: [u8], offset: u64) -> Result<f64, ArmServoError> {
+    let v = std.f64.from_bits(read_u64_be(buf, offset))
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn read_bool_byte(buf: [u8], offset: u64) -> Result<bool, ArmServoError> {
+    let b = buf[offset]
+    if b == 0u8 { .Ok(false) }
+    else if b == 1u8 { .Ok(true) }
+    else { .Err(.InvalidFlag) }
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32C_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn crc32c_prefix(data: [u8], len: u64) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..len {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32C_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn check_finite_f64(v: f64) -> Result<f64, ArmServoError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn encode_msg_inner(msg: ArmMessage, allow_non_finite: bool) -> Result<Vec<u8>, ArmServoError> {
+    let out: Vec<u8> = Vec.with_capacity(160u64)
+    push_u32_be(mut out, ARM_WIRE_MAGIC)
+    out.push(ARM_WIRE_VERSION)
+    let msg_type = match msg {
+        .JointCmd(_) => MSG_TYPE_JOINT_CMD,
+        .TargetPoseCmd(_) => MSG_TYPE_TARGET_POSE_CMD,
+        .JointTelemetry(_) => MSG_TYPE_JOINT_TELEMETRY,
+        .EmergencyStop(_) => MSG_TYPE_EMERGENCY_STOP,
+    }
+    out.push(msg_type)
+    push_u16_be(mut out, 0u16)
+    push_u32_be(mut out, 0u32)
+
+    match msg {
+        .JointCmd(cmd) => {
+            if cmd.q.len() != ARM_DOF {
+                return .Err(.JointCountMismatch)
+            }
+            push_u64_be(mut out, cmd.seq)
+            push_u64_be(mut out, cmd.ts_us)
+            for i in 0u64..ARM_DOF {
+                if !allow_non_finite && !std.f64.is_finite(cmd.q[i]) {
+                    return .Err(.NonFiniteInput)
+                }
+                push_f64_be(mut out, cmd.q[i])
+            }
+        },
+        .TargetPoseCmd(cmd) => {
+            if !allow_non_finite {
+                let _ = check_finite_f64(cmd.position.x)?
+                let _ = check_finite_f64(cmd.position.y)?
+                let _ = check_finite_f64(cmd.position.z)?
+                let _ = check_finite_f64(cmd.rotation.w)?
+                let _ = check_finite_f64(cmd.rotation.x)?
+                let _ = check_finite_f64(cmd.rotation.y)?
+                let _ = check_finite_f64(cmd.rotation.z)?
+            }
+            push_u64_be(mut out, cmd.seq)
+            push_u64_be(mut out, cmd.ts_us)
+            push_f64_be(mut out, cmd.position.x)
+            push_f64_be(mut out, cmd.position.y)
+            push_f64_be(mut out, cmd.position.z)
+            push_f64_be(mut out, cmd.rotation.w)
+            push_f64_be(mut out, cmd.rotation.x)
+            push_f64_be(mut out, cmd.rotation.y)
+            push_f64_be(mut out, cmd.rotation.z)
+        },
+        .JointTelemetry(tlm) => {
+            if tlm.q.len() != ARM_DOF {
+                return .Err(.JointCountMismatch)
+            }
+            if !allow_non_finite {
+                let _ = check_finite_f64(tlm.end_effector.position.x)?
+                let _ = check_finite_f64(tlm.end_effector.position.y)?
+                let _ = check_finite_f64(tlm.end_effector.position.z)?
+                let _ = check_finite_f64(tlm.end_effector.rotation.w)?
+                let _ = check_finite_f64(tlm.end_effector.rotation.x)?
+                let _ = check_finite_f64(tlm.end_effector.rotation.y)?
+                let _ = check_finite_f64(tlm.end_effector.rotation.z)?
+                let _ = check_finite_f64(tlm.pos_error)?
+                let _ = check_finite_f64(tlm.rot_error)?
+            }
+            push_u64_be(mut out, tlm.seq)
+            push_u64_be(mut out, tlm.ts_us)
+            for i in 0u64..ARM_DOF {
+                if !allow_non_finite && !std.f64.is_finite(tlm.q[i]) {
+                    return .Err(.NonFiniteInput)
+                }
+                push_f64_be(mut out, tlm.q[i])
+            }
+            push_f64_be(mut out, tlm.end_effector.position.x)
+            push_f64_be(mut out, tlm.end_effector.position.y)
+            push_f64_be(mut out, tlm.end_effector.position.z)
+            push_f64_be(mut out, tlm.end_effector.rotation.w)
+            push_f64_be(mut out, tlm.end_effector.rotation.x)
+            push_f64_be(mut out, tlm.end_effector.rotation.y)
+            push_f64_be(mut out, tlm.end_effector.rotation.z)
+            let flags = 0u8
+            if tlm.fk_ok { flags = flags | TLM_FLAG_FK_OK }
+            if tlm.watchdog_tripped { flags = flags | TLM_FLAG_WATCHDOG_TRIPPED }
+            if tlm.slew_clamped { flags = flags | TLM_FLAG_SLEW_CLAMPED }
+            if tlm.estop_latched { flags = flags | TLM_FLAG_ESTOP_LATCHED }
+            if tlm.ik_converged { flags = flags | TLM_FLAG_IK_CONVERGED }
+            out.push(flags)
+            out.push(ServoStatus.to_u8(tlm.status))
+            push_f64_be(mut out, tlm.pos_error)
+            push_f64_be(mut out, tlm.rot_error)
+        },
+        .EmergencyStop(es) => {
+            push_u64_be(mut out, es.seq)
+            push_u64_be(mut out, es.ts_us)
+            out.push(if es.latch { 1u8 } else { 0u8 })
+            out.push(es.reason_code)
+        },
+    }
+
+    let body_len = out.len() - ARM_WIRE_HEADER_LEN
+    if out.len() + ARM_WIRE_CRC_LEN > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    write_u32_be(mut out, 8u64, body_len.to_u32())
+    let crc = crc32c_prefix(out, out.len())
+    push_u32_be(mut out, crc)
+    .Ok(out)
+}
+
+/// Encodes an `ArmMessage` into a CRC32C-framed binary datagram, rejecting non-finite floats.
+pub fn encode_msg(msg: ArmMessage) -> Result<Vec<u8>, ArmServoError> {
+    encode_msg_inner(msg, false)
+}
+
+/// Encodes an `ArmMessage` without rejecting non-finite IEEE-754 values (for negative-path fault injection).
+pub fn encode_msg_unchecked(msg: ArmMessage) -> Result<Vec<u8>, ArmServoError> {
+    encode_msg_inner(msg, true)
+}
+
+/// Decodes and CRC32C-verifies a binary datagram into an `ArmMessage`.
+pub fn decode_msg(raw: [u8]) -> Result<ArmMessage, ArmServoError> {
+    let total_len = raw.len()
+    if total_len < ARM_WIRE_MIN_FRAME_LEN {
+        return .Err(.TruncatedFrame)
+    }
+    if total_len > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let magic = read_u32_be(raw, 0u64)
+    if magic != ARM_WIRE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let ver = raw[4u64]
+    if ver != ARM_WIRE_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let msg_type = raw[5u64]
+    let hdr_flags = read_u16_be(raw, 6u64)
+    if hdr_flags != 0u16 {
+        return .Err(.NonZeroFlags)
+    }
+    let payload_len = read_u32_be(raw, 8u64).to_u64()
+    if payload_len + ARM_WIRE_MIN_FRAME_LEN != total_len {
+        return .Err(.LengthMismatch)
+    }
+    let crc_off = total_len - ARM_WIRE_CRC_LEN
+    let got_crc = read_u32_be(raw, crc_off)
+    let want_crc = crc32c_prefix(raw, crc_off)
+    if got_crc != want_crc {
+        return .Err(.ChecksumMismatch)
+    }
+
+    let pos = ARM_WIRE_HEADER_LEN
+    if msg_type == MSG_TYPE_JOINT_CMD {
+        if payload_len != JOINT_CMD_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let seq = read_u64_be(raw, pos)
+        let ts_us = read_u64_be(raw, pos + 8u64)
+        let q: Vec<f64> = []
+        for i in 0u64..ARM_DOF {
+            q.push(read_f64_be(raw, pos + 16u64 + i * 8u64)?)
+        }
+        .Ok(.JointCmd(JointCmd { seq: seq, ts_us: ts_us, q: q }))
+    } else if msg_type == MSG_TYPE_TARGET_POSE_CMD {
+        if payload_len != TARGET_POSE_CMD_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let seq = read_u64_be(raw, pos)
+        let ts_us = read_u64_be(raw, pos + 8u64)
+        let px = read_f64_be(raw, pos + 16u64)?
+        let py = read_f64_be(raw, pos + 24u64)?
+        let pz = read_f64_be(raw, pos + 32u64)?
+        let rw = read_f64_be(raw, pos + 40u64)?
+        let rx = read_f64_be(raw, pos + 48u64)?
+        let ry = read_f64_be(raw, pos + 56u64)?
+        let rz = read_f64_be(raw, pos + 64u64)?
+        .Ok(.TargetPoseCmd(TargetPoseCmd {
+            seq: seq,
+            ts_us: ts_us,
+            position: bm_kinematics_6dof.Vec3 { x: px, y: py, z: pz },
+            rotation: bm_kinematics_6dof.Quat { w: rw, x: rx, y: ry, z: rz },
+        }))
+    } else if msg_type == MSG_TYPE_JOINT_TELEMETRY {
+        if payload_len != JOINT_TELEMETRY_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let seq = read_u64_be(raw, pos)
+        let ts_us = read_u64_be(raw, pos + 8u64)
+        let q: Vec<f64> = []
+        for i in 0u64..ARM_DOF {
+            q.push(read_f64_be(raw, pos + 16u64 + i * 8u64)?)
+        }
+        let px = read_f64_be(raw, pos + 64u64)?
+        let py = read_f64_be(raw, pos + 72u64)?
+        let pz = read_f64_be(raw, pos + 80u64)?
+        let rw = read_f64_be(raw, pos + 88u64)?
+        let rx = read_f64_be(raw, pos + 96u64)?
+        let ry = read_f64_be(raw, pos + 104u64)?
+        let rz = read_f64_be(raw, pos + 112u64)?
+        let tlm_flags = raw[pos + 120u64]
+        if (tlm_flags & (0xFFu8 ^ TLM_FLAGS_VALID_MASK)) != 0u8 {
+            return .Err(.InvalidFlag)
+        }
+        let status = ServoStatus.from_u8(raw[pos + 121u64])?
+        let pos_error = read_f64_be(raw, pos + 122u64)?
+        let rot_error = read_f64_be(raw, pos + 130u64)?
+        .Ok(.JointTelemetry(JointTelemetry {
+            seq: seq,
+            ts_us: ts_us,
+            q: q,
+            end_effector: bm_kinematics_6dof.Transform3D {
+                position: bm_kinematics_6dof.Vec3 { x: px, y: py, z: pz },
+                rotation: bm_kinematics_6dof.Quat { w: rw, x: rx, y: ry, z: rz },
+            },
+            fk_ok: (tlm_flags & TLM_FLAG_FK_OK) != 0u8,
+            watchdog_tripped: (tlm_flags & TLM_FLAG_WATCHDOG_TRIPPED) != 0u8,
+            slew_clamped: (tlm_flags & TLM_FLAG_SLEW_CLAMPED) != 0u8,
+            estop_latched: (tlm_flags & TLM_FLAG_ESTOP_LATCHED) != 0u8,
+            ik_converged: (tlm_flags & TLM_FLAG_IK_CONVERGED) != 0u8,
+            status: status,
+            pos_error: pos_error,
+            rot_error: rot_error,
+        }))
+    } else if msg_type == MSG_TYPE_EMERGENCY_STOP {
+        if payload_len != EMERGENCY_STOP_BODY_LEN {
+            return .Err(.LengthMismatch)
+        }
+        let seq = read_u64_be(raw, pos)
+        let ts_us = read_u64_be(raw, pos + 8u64)
+        let latch = read_bool_byte(raw, pos + 16u64)?
+        let reason_code = raw[pos + 17u64]
+        .Ok(.EmergencyStop(EmergencyStop {
+            seq: seq,
+            ts_us: ts_us,
+            latch: latch,
+            reason_code: reason_code,
+        }))
+    } else {
+        .Err(.UnknownMsgType)
+    }
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, ArmServoError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Closes a raw OS socket descriptor quietly via `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Binds a non-blocking OS UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(addr: std.sys.SocketAddr) -> Result<(i32, u16), ArmServoError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, ArmServoError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, ArmServoError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+/// Sends a bounded UDP datagram to `target` from raw socket descriptor `raw`.
+pub fn send_udp_bytes(raw: i32, target: std.sys.SocketAddr, payload: [u8]) -> Result<u64, ArmServoError> needs { std.sys.Net } {
+    if payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, ArmServoError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Attempts one non-blocking UDP receive returning `.None` when no datagram is queued.
+pub fn try_recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+) -> Result<Option<(std.sys.SocketAddr, Vec<u8>)>, ArmServoError> needs { std.sys.Net } {
+    if max_bytes == 0u64 || max_bytes > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let probe_cap = max_bytes.wrapping_add(1u64)
+    let buf = std.bytes.Bytes.with_capacity(probe_cap)
+    let f = std.os.from_raw(raw)
+    let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(info) => {
+            if info.len > max_bytes {
+                return .Err(.DatagramTooLarge)
+            }
+            .Ok(.Some((info.addr, copy_bytes_to_vec(buf, info.len))))
+        },
+        .Err(err) => {
+            if is_would_block(err) {
+                .Ok(.None)
+            } else {
+                .Err(.NetworkError)
+            }
+        },
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, ArmServoError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, ArmServoError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Receives one bounded UDP datagram on `raw`, polling up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), ArmServoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    loop {
+        match try_recv_udp_bytes(raw, max_bytes)? {
+            .Some(pair) => return .Ok(pair),
+            .None => {
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(raw, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+            },
+        }
+    }
+}
+
+/// Safety watchdog and IK solver configuration for a live 6-DOF arm controller.
+pub struct ServoConfig {
+    /// Maximum allowed slew rate (rad/s) before clamping engages.
+    pub max_slew_rad_s: f64,
+    /// Hard slew rate limit (rad/s) that trips the safety watchdog and holds position.
+    pub watchdog_slew_rad_s: f64,
+    /// When true, rates in `(max_slew_rad_s, watchdog_slew_rad_s]` are clamped instead of rejected.
+    pub clamp_slew: bool,
+    /// Maximum accepted command age in microseconds relative to `now_us` (0 disables age check).
+    pub max_cmd_age_us: u64,
+    /// Fallback step interval (seconds) used on the first command before `last_ts_us` is established.
+    pub default_dt_s: f64,
+    /// IK solver configuration forwarded to `bm_kinematics_6dof.solve_ik_dls`.
+    pub ik_cfg: bm_kinematics_6dof.IkConfig,
+}
+
+/// Returns default safety and IK settings for a UR5-class 6-DOF manipulator.
+pub fn ServoConfig.default() -> ServoConfig {
+    ServoConfig {
+        max_slew_rad_s: 2.5f64,
+        watchdog_slew_rad_s: 12.0f64,
+        clamp_slew: true,
+        max_cmd_age_us: 0u64,
+        default_dt_s: 0.1f64,
+        ik_cfg: bm_kinematics_6dof.IkConfig.default(),
+    }
+}
+
+priv fn validate_servo_config(cfg: ServoConfig) -> Result<(), ArmServoError> {
+    let _ = check_finite_f64(cfg.max_slew_rad_s)?
+    let _ = check_finite_f64(cfg.watchdog_slew_rad_s)?
+    let _ = check_finite_f64(cfg.default_dt_s)?
+    if cfg.max_slew_rad_s <= 0.0f64
+        || cfg.watchdog_slew_rad_s < cfg.max_slew_rad_s
+        || cfg.default_dt_s <= 0.0f64
+    {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Counters tracking traffic, safety trips, and solver outcomes on an `ArmServoNode`.
+pub struct ServoStats {
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_malformed: u64,
+    pub rx_non_finite: u64,
+    pub rx_stale: u64,
+    pub joint_cmds: u64,
+    pub pose_cmds: u64,
+    pub estop_cmds: u64,
+    pub limit_rejects: u64,
+    pub slew_clamps: u64,
+    pub watchdog_trips: u64,
+    pub ik_converged: u64,
+    pub ik_failed: u64,
+    pub fk_evals: u64,
+}
+
+priv fn empty_stats() -> ServoStats {
+    ServoStats {
+        rx_packets: 0u64,
+        rx_bytes: 0u64,
+        tx_packets: 0u64,
+        tx_bytes: 0u64,
+        rx_malformed: 0u64,
+        rx_non_finite: 0u64,
+        rx_stale: 0u64,
+        joint_cmds: 0u64,
+        pose_cmds: 0u64,
+        estop_cmds: 0u64,
+        limit_rejects: 0u64,
+        slew_clamps: 0u64,
+        watchdog_trips: 0u64,
+        ik_converged: 0u64,
+        ik_failed: 0u64,
+        fk_evals: 0u64,
+    }
+}
+
+/// Live OS UDP 6-DOF arm controller/servo loopback node backed by `bm_kinematics_6dof`.
+pub struct ArmServoNode {
+    pub arm: bm_kinematics_6dof.RobotArm,
+    pub cfg: ServoConfig,
+    pub fd: i32,
+    pub port: u16,
+    pub closed: bool,
+    pub current_q: Vec<f64>,
+    pub end_effector: bm_kinematics_6dof.Transform3D,
+    pub last_seq: u64,
+    pub has_last_cmd: bool,
+    pub last_ts_us: u64,
+    pub watchdog_tripped: bool,
+    pub slew_clamped: bool,
+    pub estop_latched: bool,
+    pub estop_reason: u8,
+    pub last_status: ServoStatus,
+    pub last_pos_error: f64,
+    pub last_rot_error: f64,
+    pub last_ik_converged: bool,
+    pub stats: ServoStats,
+}
+
+priv fn clone_arm(arm: bm_kinematics_6dof.RobotArm) -> bm_kinematics_6dof.RobotArm {
+    let joints: Vec<bm_kinematics_6dof.DhJoint> = []
+    for i in 0u64..arm.joints.len() {
+        joints.push(arm.joints[i])
+    }
+    bm_kinematics_6dof.RobotArm { joints: joints }
+}
+
+/// Binds a live non-blocking `ArmServoNode` to `127.0.0.1:0` with custom arm and config.
+pub fn ArmServoNode.bind_loopback(
+    arm: bm_kinematics_6dof.RobotArm,
+    move cfg: ServoConfig,
+    initial_q: Vec<f64>,
+) -> Result<ArmServoNode, ArmServoError> needs { std.sys.Net } {
+    if arm.dof() != ARM_DOF {
+        return .Err(.JointCountMismatch)
+    }
+    validate_servo_config(cfg)?
+    if initial_q.len() != ARM_DOF {
+        return .Err(.JointCountMismatch)
+    }
+    let init_fk = match bm_kinematics_6dof.forward_kinematics(clone_arm(arm), clone_f64_vec(initial_q)) {
+        .Ok(fk) => fk,
+        .Err(e) => return .Err(.KinematicsErr(e)),
+    }
+    let (fd, port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    .Ok(ArmServoNode {
+        arm: clone_arm(arm),
+        cfg: move cfg,
+        fd: fd,
+        port: port,
+        closed: false,
+        current_q: clone_f64_vec(initial_q),
+        end_effector: init_fk.end_effector,
+        last_seq: 0u64,
+        has_last_cmd: false,
+        last_ts_us: 0u64,
+        watchdog_tripped: false,
+        slew_clamped: false,
+        estop_latched: false,
+        estop_reason: 0u8,
+        last_status: .Ok,
+        last_pos_error: 0.0f64,
+        last_rot_error: 0.0f64,
+        last_ik_converged: false,
+        stats: empty_stats(),
+    })
+}
+
+/// Binds a live `ArmServoNode` using the UR5-inspired 6-DOF default arm at the zero pose.
+pub fn ArmServoNode.bind_default_loopback(move cfg: ServoConfig) -> Result<ArmServoNode, ArmServoError> needs { std.sys.Net } {
+    ArmServoNode.bind_loopback(bm_kinematics_6dof.RobotArm.arm_6dof_default(), move cfg, zeros_6())
+}
+
+/// Returns the bound loopback `SocketAddr` for `node`.
+pub fn ArmServoNode.local_addr(node: ArmServoNode) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(node.port)
+}
+
+/// Returns the bound local UDP port for `node`.
+pub fn ArmServoNode.local_port(node: ArmServoNode) -> u16 {
+    node.port
+}
+
+/// Closes the underlying OS UDP socket if still open.
+pub fn ArmServoNode.close(mut node: ArmServoNode) needs { std.sys.Net } {
+    if !node.closed {
+        node.closed = true
+        close_raw_fd(node.fd)
+        node.fd = -1i32
+    }
+}
+
+/// Explicitly clears latched emergency-stop and watchdog trip flags.
+pub fn ArmServoNode.reset_safety(mut node: ArmServoNode) {
+    node.estop_latched = false
+    node.estop_reason = 0u8
+    node.watchdog_tripped = false
+    node.slew_clamped = false
+    node.last_status = .EmergencyStopReset
+}
+
+priv fn make_telemetry(
+    mut node: ArmServoNode,
+    seq: u64,
+    ts_us: u64,
+    status: ServoStatus,
+    ik_converged: bool,
+    pos_error: f64,
+    rot_error: f64,
+) -> JointTelemetry {
+    let fk_ok = match bm_kinematics_6dof.forward_kinematics(clone_arm(node.arm), clone_f64_vec(node.current_q)) {
+        .Ok(fk) => {
+            node.end_effector = fk.end_effector
+            node.stats.fk_evals = node.stats.fk_evals.wrapping_add(1u64)
+            true
+        },
+        .Err(_) => false,
+    }
+    node.last_status = status
+    node.last_ik_converged = ik_converged
+    node.last_pos_error = pos_error
+    node.last_rot_error = rot_error
+    JointTelemetry {
+        seq: seq,
+        ts_us: ts_us,
+        q: clone_f64_vec(node.current_q),
+        end_effector: node.end_effector,
+        fk_ok: fk_ok,
+        watchdog_tripped: node.watchdog_tripped,
+        slew_clamped: node.slew_clamped,
+        estop_latched: node.estop_latched,
+        ik_converged: ik_converged,
+        status: status,
+        pos_error: pos_error,
+        rot_error: rot_error,
+    }
+}
+
+priv fn check_cmd_fresh(node: ArmServoNode, ts_us: u64, now_us: u64) -> bool {
+    if node.has_last_cmd && ts_us < node.last_ts_us {
+        return false
+    }
+    if node.cfg.max_cmd_age_us > 0u64 && now_us > ts_us {
+        if now_us - ts_us > node.cfg.max_cmd_age_us {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compute_dt_s(node: ArmServoNode, ts_us: u64) -> f64 {
+    if node.has_last_cmd && ts_us > node.last_ts_us {
+        let dt_us = ts_us - node.last_ts_us
+        let dt = dt_us.to_f64() / 1_000_000.0f64
+        if std.f64.is_finite(dt) && dt > 1.0e-6f64 {
+            return dt
+        }
+    }
+    node.cfg.default_dt_s
+}
+
+priv fn apply_target_joints(
+    mut node: ArmServoNode,
+    seq: u64,
+    ts_us: u64,
+    target_q: Vec<f64>,
+    from_ik: bool,
+    pos_error: f64,
+    rot_error: f64,
+) -> JointTelemetry {
+    if target_q.len() != ARM_DOF {
+        node.stats.limit_rejects = node.stats.limit_rejects.wrapping_add(1u64)
+        return make_telemetry(mut node, seq, ts_us, .JointLimitRejected, false, pos_error, rot_error)
+    }
+    for i in 0u64..ARM_DOF {
+        if !std.f64.is_finite(target_q[i]) {
+            node.stats.rx_non_finite = node.stats.rx_non_finite.wrapping_add(1u64)
+            return make_telemetry(mut node, seq, ts_us, .NonFiniteRejected, false, pos_error, rot_error)
+        }
+    }
+    match bm_kinematics_6dof.RobotArm.validate_joints(clone_arm(node.arm), clone_f64_vec(target_q)) {
+        .Ok(_) => {},
+        .Err(_) => {
+            node.stats.limit_rejects = node.stats.limit_rejects.wrapping_add(1u64)
+            return make_telemetry(mut node, seq, ts_us, .JointLimitRejected, false, pos_error, rot_error)
+        },
+    }
+
+    let dt_s = compute_dt_s(node, ts_us)
+    let max_delta = node.cfg.max_slew_rad_s * dt_s
+    let trip_delta = node.cfg.watchdog_slew_rad_s * dt_s
+    let max_ratio = 1.0f64
+    let exceeded_max = false
+    let exceeded_trip = for i in 0u64..ARM_DOF {
+        let diff = std.f64.abs(target_q[i] - node.current_q[i])
+        if diff > trip_delta + 1.0e-12f64 {
+            break true
+        }
+        if diff > max_delta + 1.0e-12f64 {
+            exceeded_max = true
+            let ratio = diff / max_delta
+            if ratio > max_ratio {
+                max_ratio = ratio
+            }
+        }
+    } else {
+        false
+    }
+
+    if exceeded_trip || (exceeded_max && !node.cfg.clamp_slew) {
+        node.watchdog_tripped = true
+        node.slew_clamped = false
+        node.stats.watchdog_trips = node.stats.watchdog_trips.wrapping_add(1u64)
+        return make_telemetry(mut node, seq, ts_us, .SlewWatchdogTripped, from_ik, pos_error, rot_error)
+    }
+
+    let next_q: Vec<f64> = []
+    if exceeded_max {
+        let scale = 1.0f64 / max_ratio
+        for i in 0u64..ARM_DOF {
+            let cur = node.current_q[i]
+            let blended = cur + (target_q[i] - cur) * scale
+            let clamped = match bm_kinematics_6dof.DhJoint.clamp_angle(node.arm.joints[i], blended) {
+                .Ok(v) => v,
+                .Err(_) => cur,
+            }
+            next_q.push(clamped)
+        }
+        node.slew_clamped = true
+        node.stats.slew_clamps = node.stats.slew_clamps.wrapping_add(1u64)
+    } else {
+        for i in 0u64..ARM_DOF {
+            next_q.push(target_q[i])
+        }
+        node.slew_clamped = false
+    }
+
+    node.current_q = next_q
+    node.last_seq = seq
+    node.last_ts_us = ts_us
+    node.has_last_cmd = true
+    let status: ServoStatus = if exceeded_max {
+        .SlewClamped
+    } else if from_ik {
+        .IkConverged
+    } else {
+        .Ok
+    }
+    make_telemetry(mut node, seq, ts_us, status, from_ik, pos_error, rot_error)
+}
+
+/// Processes a decoded `ArmMessage` against the safety watchdog and kinematics core, returning telemetry.
+pub fn ArmServoNode.apply_message(
+    mut node: ArmServoNode,
+    msg: ArmMessage,
+    now_us: u64,
+) -> JointTelemetry {
+    match msg {
+        .EmergencyStop(es) => {
+            node.stats.estop_cmds = node.stats.estop_cmds.wrapping_add(1u64)
+            node.last_seq = es.seq
+            if es.latch {
+                node.estop_latched = true
+                node.estop_reason = es.reason_code
+                node.slew_clamped = false
+                make_telemetry(mut node, es.seq, es.ts_us, .EmergencyStopLatched, false, node.last_pos_error, node.last_rot_error)
+            } else {
+                node.reset_safety()
+                if es.ts_us >= node.last_ts_us {
+                    node.last_ts_us = es.ts_us
+                    node.has_last_cmd = true
+                }
+                make_telemetry(mut node, es.seq, es.ts_us, .EmergencyStopReset, false, 0.0f64, 0.0f64)
+            }
+        },
+        .JointCmd(cmd) => {
+            node.stats.joint_cmds = node.stats.joint_cmds.wrapping_add(1u64)
+            if node.estop_latched {
+                return make_telemetry(mut node, cmd.seq, cmd.ts_us, .EmergencyStopLatched, false, node.last_pos_error, node.last_rot_error)
+            }
+            if node.watchdog_tripped {
+                return make_telemetry(mut node, cmd.seq, cmd.ts_us, .SlewWatchdogTripped, false, node.last_pos_error, node.last_rot_error)
+            }
+            if !check_cmd_fresh(node, cmd.ts_us, now_us) {
+                node.stats.rx_stale = node.stats.rx_stale.wrapping_add(1u64)
+                return make_telemetry(mut node, cmd.seq, cmd.ts_us, .StaleRejected, false, node.last_pos_error, node.last_rot_error)
+            }
+            apply_target_joints(mut node, cmd.seq, cmd.ts_us, cmd.q, false, 0.0f64, 0.0f64)
+        },
+        .TargetPoseCmd(cmd) => {
+            node.stats.pose_cmds = node.stats.pose_cmds.wrapping_add(1u64)
+            if node.estop_latched {
+                return make_telemetry(mut node, cmd.seq, cmd.ts_us, .EmergencyStopLatched, false, node.last_pos_error, node.last_rot_error)
+            }
+            if node.watchdog_tripped {
+                return make_telemetry(mut node, cmd.seq, cmd.ts_us, .SlewWatchdogTripped, false, node.last_pos_error, node.last_rot_error)
+            }
+            if !check_cmd_fresh(node, cmd.ts_us, now_us) {
+                node.stats.rx_stale = node.stats.rx_stale.wrapping_add(1u64)
+                return make_telemetry(mut node, cmd.seq, cmd.ts_us, .StaleRejected, false, node.last_pos_error, node.last_rot_error)
+            }
+            let target_tf = match bm_kinematics_6dof.Transform3D.new(cmd.position, cmd.rotation) {
+                .Ok(t) => t,
+                .Err(_) => {
+                    node.stats.rx_malformed = node.stats.rx_malformed.wrapping_add(1u64)
+                    return make_telemetry(mut node, cmd.seq, cmd.ts_us, .InvalidPose, false, 0.0f64, 0.0f64)
+                },
+            }
+            let ik = match bm_kinematics_6dof.solve_ik_dls(
+                clone_arm(node.arm),
+                target_tf,
+                clone_f64_vec(node.current_q),
+                node.cfg.ik_cfg,
+            ) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    node.stats.ik_failed = node.stats.ik_failed.wrapping_add(1u64)
+                    return make_telemetry(mut node, cmd.seq, cmd.ts_us, .IkUnreachable, false, 0.0f64, 0.0f64)
+                },
+            }
+            if !ik.converged {
+                node.stats.ik_failed = node.stats.ik_failed.wrapping_add(1u64)
+                return make_telemetry(mut node, cmd.seq, cmd.ts_us, .IkUnreachable, false, ik.pos_error, ik.rot_error)
+            }
+            node.stats.ik_converged = node.stats.ik_converged.wrapping_add(1u64)
+            apply_target_joints(mut node, cmd.seq, cmd.ts_us, ik.joints, true, ik.pos_error, ik.rot_error)
+        },
+        .JointTelemetry(tlm) => {
+            node.stats.rx_malformed = node.stats.rx_malformed.wrapping_add(1u64)
+            make_telemetry(mut node, tlm.seq, tlm.ts_us, .MalformedPacket, false, node.last_pos_error, node.last_rot_error)
+        },
+    }
+}
+
+priv fn send_telemetry(
+    mut node: ArmServoNode,
+    peer: std.sys.SocketAddr,
+    move tlm: JointTelemetry,
+) -> Result<(), ArmServoError> needs { std.sys.Net } {
+    let wire = encode_msg(.JointTelemetry(move tlm))?
+    let sent = send_udp_bytes(node.fd, peer, wire)?
+    node.stats.tx_packets = node.stats.tx_packets.wrapping_add(1u64)
+    node.stats.tx_bytes = node.stats.tx_bytes.wrapping_add(sent)
+    .Ok(())
+}
+
+priv fn handle_raw_datagram(
+    mut node: ArmServoNode,
+    peer: std.sys.SocketAddr,
+    raw: Vec<u8>,
+    now_us: u64,
+) -> Result<bool, ArmServoError> needs { std.sys.Net } {
+    node.stats.rx_packets = node.stats.rx_packets.wrapping_add(1u64)
+    node.stats.rx_bytes = node.stats.rx_bytes.wrapping_add(raw.len())
+    let msg = match decode_msg(raw) {
+        .Ok(m) => m,
+        .Err(err) => {
+            node.stats.rx_malformed = node.stats.rx_malformed.wrapping_add(1u64)
+            let status = match err {
+                .NonFiniteInput => {
+                    node.stats.rx_non_finite = node.stats.rx_non_finite.wrapping_add(1u64)
+                    ServoStatus.NonFiniteRejected
+                },
+                _ => ServoStatus.MalformedPacket,
+            }
+            let tlm = make_telemetry(mut node, node.last_seq, now_us, status, false, node.last_pos_error, node.last_rot_error)
+            send_telemetry(mut node, peer, move tlm)?
+            return .Ok(true)
+        },
+    }
+    let tlm = node.apply_message(msg, now_us)
+    send_telemetry(mut node, peer, move tlm)?
+    .Ok(true)
+}
+
+/// Processes one queued inbound UDP command without blocking, replying with `JointTelemetry`.
+pub fn ArmServoNode.try_process_one(mut node: ArmServoNode) -> Result<bool, ArmServoError> needs { std.sys.Net, std.sys.Clock } {
+    if node.closed {
+        return .Err(.SocketClosed)
+    }
+    let got = match try_recv_udp_bytes(node.fd, MAX_DATAGRAM_BYTES) {
+        .Ok(opt) => opt,
+        .Err(err) => {
+            if err is .DatagramTooLarge {
+                node.stats.rx_malformed = node.stats.rx_malformed.wrapping_add(1u64)
+                return .Ok(false)
+            }
+            return .Err(err)
+        },
+    }
+    match got {
+        .None => .Ok(false),
+        .Some((peer, raw)) => {
+            let now_us = std.sys.Clock.now() / NS_PER_US
+            handle_raw_datagram(mut node, peer, raw, now_us)
+        },
+    }
+}
+
+/// Waits up to `timeout_ms` via `std.sys.Poll` for one UDP command, processes it, and replies with telemetry.
+pub fn ArmServoNode.poll_once(
+    mut node: ArmServoNode,
+    timeout_ms: u64,
+) -> Result<bool, ArmServoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if node.closed {
+        return .Err(.SocketClosed)
+    }
+    match recv_udp_bytes(node.fd, MAX_DATAGRAM_BYTES, timeout_ms) {
+        .Ok((peer, raw)) => {
+            let now_us = std.sys.Clock.now() / NS_PER_US
+            handle_raw_datagram(mut node, peer, raw, now_us)
+        },
+        .Err(err) => {
+            if err is .TimedOut {
+                .Ok(false)
+            } else if err is .DatagramTooLarge {
+                node.stats.rx_malformed = node.stats.rx_malformed.wrapping_add(1u64)
+                .Ok(false)
+            } else {
+                .Err(err)
+            }
+        },
+    }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-12f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn bytes_to_str_safe(out: std.bytes.Bytes) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Emits a deterministic JSON snapshot of controller pose, safety flags, and traffic counters.
+pub fn ArmServoNode.snapshot_json(node: ArmServoNode) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"port\":")
+    out.push_u64(node.port.to_u64())
+    out.push_str(",\"closed\":")
+    push_bool(mut out, node.closed)
+    out.push_str(",\"last_seq\":")
+    out.push_u64(node.last_seq)
+    out.push_str(",\"last_status\":\"")
+    out.push_str(ServoStatus.label(node.last_status))
+    out.push_str("\",\"watchdog_tripped\":")
+    push_bool(mut out, node.watchdog_tripped)
+    out.push_str(",\"slew_clamped\":")
+    push_bool(mut out, node.slew_clamped)
+    out.push_str(",\"estop_latched\":")
+    push_bool(mut out, node.estop_latched)
+    out.push_str(",\"ik_converged\":")
+    push_bool(mut out, node.last_ik_converged)
+    out.push_str(",\"pos_error\":")
+    push_f64_fmt(mut out, node.last_pos_error)
+    out.push_str(",\"rot_error\":")
+    push_f64_fmt(mut out, node.last_rot_error)
+    out.push_str(",\"q\":[")
+    for i in 0u64..node.current_q.len() {
+        if i > 0u64 { out.push_str(",") }
+        push_f64_fmt(mut out, node.current_q[i])
+    }
+    out.push_str("],\"end_effector\":")
+    out.push_str(node.end_effector.snapshot_json())
+    out.push_str(",\"stats\":{\"rx_packets\":")
+    out.push_u64(node.stats.rx_packets)
+    out.push_str(",\"tx_packets\":")
+    out.push_u64(node.stats.tx_packets)
+    out.push_str(",\"rx_malformed\":")
+    out.push_u64(node.stats.rx_malformed)
+    out.push_str(",\"rx_non_finite\":")
+    out.push_u64(node.stats.rx_non_finite)
+    out.push_str(",\"rx_stale\":")
+    out.push_u64(node.stats.rx_stale)
+    out.push_str(",\"joint_cmds\":")
+    out.push_u64(node.stats.joint_cmds)
+    out.push_str(",\"pose_cmds\":")
+    out.push_u64(node.stats.pose_cmds)
+    out.push_str(",\"estop_cmds\":")
+    out.push_u64(node.stats.estop_cmds)
+    out.push_str(",\"limit_rejects\":")
+    out.push_u64(node.stats.limit_rejects)
+    out.push_str(",\"slew_clamps\":")
+    out.push_u64(node.stats.slew_clamps)
+    out.push_str(",\"watchdog_trips\":")
+    out.push_u64(node.stats.watchdog_trips)
+    out.push_str(",\"ik_converged\":")
+    out.push_u64(node.stats.ik_converged)
+    out.push_str(",\"ik_failed\":")
+    out.push_u64(node.stats.ik_failed)
+    out.push_str(",\"fk_evals\":")
+    out.push_u64(node.stats.fk_evals)
+    out.push_str("}}")
+    bytes_to_str_safe(out)
+}
+
+/// Live OS UDP client socket that transmits commands and receives `JointTelemetry`.
+@derive(Copy)
+pub struct ArmClient {
+    pub fd: i32,
+    pub port: u16,
+    pub closed: bool,
+    pub next_seq: u64,
+}
+
+/// Binds a non-blocking `ArmClient` socket to `127.0.0.1:0`.
+pub fn ArmClient.bind_loopback() -> Result<ArmClient, ArmServoError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    .Ok(ArmClient { fd: fd, port: port, closed: false, next_seq: 1u64 })
+}
+
+/// Closes the client UDP socket if still open.
+pub fn ArmClient.close(mut client: ArmClient) needs { std.sys.Net } {
+    if !client.closed {
+        client.closed = true
+        close_raw_fd(client.fd)
+        client.fd = -1i32
+    }
+}
+
+/// Encodes and sends `msg` to `target` over UDP.
+pub fn ArmClient.send_msg(
+    mut client: ArmClient,
+    target: std.sys.SocketAddr,
+    msg: ArmMessage,
+) -> Result<u64, ArmServoError> needs { std.sys.Net } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    let wire = encode_msg(msg)?
+    let sent = send_udp_bytes(client.fd, target, wire)?
+    client.next_seq = client.next_seq.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Sends a raw pre-framed datagram to `target` (useful for fault-injection tests).
+pub fn ArmClient.send_raw(
+    client: ArmClient,
+    target: std.sys.SocketAddr,
+    wire: [u8],
+) -> Result<u64, ArmServoError> needs { std.sys.Net } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    send_udp_bytes(client.fd, target, wire)
+}
+
+/// Waits up to `timeout_ms` via `std.sys.Poll` and decodes one `JointTelemetry` reply.
+pub fn ArmClient.recv_telemetry(
+    client: ArmClient,
+    timeout_ms: u64,
+) -> Result<JointTelemetry, ArmServoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    let (_, raw) = recv_udp_bytes(client.fd, MAX_DATAGRAM_BYTES, timeout_ms)?
+    match decode_msg(raw)? {
+        .JointTelemetry(tlm) => .Ok(tlm),
+        _ => .Err(.UnknownMsgType),
+    }
+}
+
+/// Samples a cubic joint-space trajectory via `bm_kinematics_6dof.sample_trajectory_cubic`
+/// and streams every step across live loopback UDP between `client` and `node`.
+pub fn stream_cubic_trajectory_loopback(
+    mut client: ArmClient,
+    mut node: ArmServoNode,
+    q0: Vec<f64>,
+    q1: Vec<f64>,
+    duration_s: f64,
+    steps: u64,
+    start_ts_us: u64,
+    timeout_ms: u64,
+) -> Result<Vec<JointTelemetry>, ArmServoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !std.f64.is_finite(duration_s) || duration_s <= 0.0f64 || steps == 0u64 {
+        return .Err(.InvalidDuration)
+    }
+    let target = node.local_addr()
+    let replies: Vec<JointTelemetry> = []
+    for i in 0u64..(steps + 1u64) {
+        let t = duration_s * (i.to_f64() / steps.to_f64())
+        let tp = match bm_kinematics_6dof.sample_trajectory_cubic(
+            clone_f64_vec(q0),
+            clone_f64_vec(q1),
+            duration_s,
+            t,
+        ) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(.KinematicsErr(e)),
+        }
+        let ts_us = start_ts_us.wrapping_add(std.f64.round(t * 1_000_000.0f64).to_u64())
+        let cmd = JointCmd.new(client.next_seq, ts_us, tp.position)?
+        let _ = client.send_msg(target, .JointCmd(cmd))?
+        let handled = node.poll_once(timeout_ms)?
+        if !handled {
+            return .Err(.TimedOut)
+        }
+        let tlm = client.recv_telemetry(timeout_ms)?
+        replies.push(tlm)
+    }
+    .Ok(replies)
+}

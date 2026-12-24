@@ -47,6 +47,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_bpe_vocab_live` | `[.Fs, .Clock]` | `bm_bpe_token` | Real on-disk BPE corpus trainer & atomic CRC32C-verified binary vocab cache (`load_or_train`, lossless UTF-8 stats, fail-closed on tamper) |
 | `libs/bs_vector_store_live` | `[.Fs, .Clock]` | `bm_vector_ann` | Real on-disk atomic `BANN` v1 persistent IVF-Flat vector ANN store (Cosine/L2/Dot, tombstone vacuum, tag filters, recall reports & CRC32C) |
 | `libs/bs_sandbox_exec_live` | `[.Fs, .Clock]` | `bm_expr_vm` | Real on-disk atomic `BXVM` v1 bytecode store & fuel-bounded sandbox runner with allowlisted host calls, receipts & CRC32C tamper guards |
+| `libs/bs_control_loop_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_pid_mpc` | Real OS UDP clocked PID/Kalman/MPC closed-loop controller, plant simulator & telemetry broadcaster (`BSCL` v1 CRC32C, watchdog & gap checks) |
+| `libs/bs_nav_planner_live` | `[.Fs, .Clock]` | `bm_astar_grid` | Real on-disk PGM (`P2`/`P5`) occupancy map loader/exporter, obstacle inflation, A*/Dijkstra/Theta* LOS planner, flow field & atomic JSON receipts |
+| `libs/bs_arm_servo_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_kinematics_6dof` | Real OS UDP 6-DOF joint command & FK/IK telemetry servo (`BSAR` v1 CRC32C) with joint-limit/slew watchdog, cubic trajectories & E-Stop |
+| `libs/bs_lidar_udp_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_lidar_slam` | Real OS UDP 2D `LaserScan` streamer (`BLDR` v1 CRC32C) + live ICP/LogOddsMap/PoseGraph loop-closure SLAM & atomic PGM (`P5`) export |
 
 ## Runnable CLI Examples
 
@@ -98,6 +102,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_syslog_live`, `bs_raft_cluster_cli`, `bs_tls_inspect_cli`, and `bs_rtp_stream_cli` verify live UDP RFC 5424 syslog->BM25 search, 5-node UDP Raft partition/heal receipts, TLS 1.3 framing/HRR/downgrade/Alert inspection receipts (`framing_only:true`), and paired UDP RTP/RTCP rollover/jitter/SSRC receipts.
 - Automated tests in `bs_tensor_file_live`, `bs_bpe_vocab_live`, `bs_vector_store_live`, and `bs_sandbox_exec_live` verify atomic on-disk `/tmp/` roundtrips, cold-start reloads, CRC32C tamper rejection, `O_NOFOLLOW` & path-traversal guards, cleaned up via `defer`.
 - Automated tests in `bs_ai_bench_cli`, `bs_vector_cli`, `bs_sandbox_cli`, and `bs_syslog_cli` exercise end-to-end `BTNS`+`BPE`, `BANN` recall@5 & vacuum, `BXVM` fuel/host-call/CRC receipts, and live UDP RFC 5424 syslog->BM25 search receipts.
+- Automated tests in `bs_control_loop_live`, `bs_nav_planner_live`, `bs_arm_servo_live`, and `bs_lidar_udp_live` verify real UDP closed-loop PID/Kalman/MPC, on-disk PGM (`P2`/`P5`) A*/LOS planning, UDP 6-DOF FK/IK/E-Stop servo safety, and UDP 2D SLAM loop-closure + atomic PGM export.
 
 ## License
 

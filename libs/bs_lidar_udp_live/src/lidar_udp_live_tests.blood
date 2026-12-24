@@ -1,0 +1,621 @@
+namespace bs_lidar_udp_live
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn nan_f64() -> f64 {
+    std.f64.from_bits(0x7ff8000000000000u64)
+}
+
+priv fn pos_inf_f64() -> f64 {
+    std.f64.from_bits(0x7ff0000000000000u64)
+}
+
+priv fn make_room_scan(sensor_pose: bm_lidar_slam.Pose2D, n_rays: u64) -> bm_lidar_slam.LaserScan {
+    // Raycast an asymmetric L-shaped/rectangular room [-4, 5] x [-3, 4] from sensor_pose.
+    let min_x = -4.0f64
+    let max_x = 5.0f64
+    let min_y = -3.0f64
+    let max_y = 4.0f64
+    let angle_inc = bm_lidar_slam.TWO_PI / n_rays.to_f64()
+    let ranges: Vec<f64> = Vec.with_capacity(n_rays)
+    for i in 0u64..n_rays {
+        let ang = sensor_pose.theta + i.to_f64() * angle_inc
+        let dx = std.f64.cos(ang)
+        let dy = std.f64.sin(ang)
+        let best_t = 20.0f64
+        if dx > 1.0e-9f64 {
+            let t = (max_x - sensor_pose.x) / dx
+            if t > 0.0f64 && t < best_t { best_t = t }
+        } else if dx < -1.0e-9f64 {
+            let t = (min_x - sensor_pose.x) / dx
+            if t > 0.0f64 && t < best_t { best_t = t }
+        }
+        if dy > 1.0e-9f64 {
+            let t = (max_y - sensor_pose.y) / dy
+            if t > 0.0f64 && t < best_t { best_t = t }
+        } else if dy < -1.0e-9f64 {
+            let t = (min_y - sensor_pose.y) / dy
+            if t > 0.0f64 && t < best_t { best_t = t }
+        }
+        ranges.push(best_t)
+    }
+    match bm_lidar_slam.LaserScan.new(0.0f64, angle_inc, 0.1f64, 15.0f64, ranges.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            bm_lidar_slam.LaserScan {
+                angle_min: 0.0f64,
+                angle_inc: 0.1f64,
+                range_min: 0.1f64,
+                range_max: 15.0f64,
+                ranges: [1.0f64],
+            }
+        },
+    }
+}
+
+priv fn make_temp_pgm_path(tag: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_lidar_udp_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.push_str(".pgm")
+    out.into_str_lossy()
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_test_cfg() -> SlamSessionConfig {
+    let icp = bm_lidar_slam.IcpConfig {
+        max_iters: 60u64,
+        max_corr_dist: 1.5f64,
+        trans_eps: 1.0e-6f64,
+        rot_eps: 1.0e-6f64,
+        min_correspondences: 3u64,
+    }
+    let relax = bm_lidar_slam.RelaxConfig {
+        max_iters: 120u64,
+        step_size: 0.5f64,
+        tol: 1.0e-7f64,
+    }
+    SlamSessionConfig {
+        map_width: 64u64,
+        map_height: 64u64,
+        map_resolution: 0.25f64,
+        origin_x: -8.0f64,
+        origin_y: -8.0f64,
+        icp_cfg: icp,
+        relax_cfg: relax,
+        odom_info_xy: 1.0f64,
+        odom_info_theta: 1.0f64,
+        loop_info_xy: 8.0f64,
+        loop_info_theta: 8.0f64,
+        loop_min_gap: 3u64,
+        loop_dist_thresh: 1.5f64,
+        loop_max_rmse: 0.25f64,
+    }
+}
+
+test "CRC32C matches standard Castagnoli check vector 123456789" {
+    let v: Vec<u8> = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+    assert crc32c(v.view_of()) == 0xE3069283u32
+}
+
+test "wire encode and decode roundtrip preserves metadata and ranges exactly" {
+    let scan = make_room_scan(bm_lidar_slam.Pose2D.identity(), 36u64)
+    let raw = match encode_scan_packet(42u64, 1700000123456u64, scan) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    assert raw.len() == WIRE_HEADER_SIZE + 36u64 * 8u64 + WIRE_TRAILER_SIZE
+    let frame = match decode_scan_packet(raw.view_of()) {
+        .Ok(f) => f,
+        .Err(_) => { assert false; return },
+    }
+    assert frame.seq == 42u64
+    assert frame.ts_us == 1700000123456u64
+    assert frame.scan.ranges.len() == 36u64
+    assert approx_eq(frame.scan.angle_min, scan.angle_min, 0.0f64)
+    assert approx_eq(frame.scan.angle_inc, scan.angle_inc, 0.0f64)
+    assert approx_eq(frame.scan.range_min, scan.range_min, 0.0f64)
+    assert approx_eq(frame.scan.range_max, scan.range_max, 0.0f64)
+    for i in 0u64..36u64 {
+        assert frame.scan.ranges[i].to_bits() == scan.ranges[i].to_bits()
+    }
+}
+
+test "wire decode rejects corrupted CRC32C bit flip" {
+    let scan = make_room_scan(bm_lidar_slam.Pose2D.identity(), 24u64)
+    let raw = match encode_scan_packet(1u64, 100u64, scan) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    raw[WIRE_HEADER_SIZE + 4u64] = raw[WIRE_HEADER_SIZE + 4u64] ^ 0x01u8
+    assert match decode_scan_packet(raw.view_of()) {
+        .Err(.CrcMismatch) => true,
+        _ => false,
+    }
+}
+
+test "wire decode rejects bad magic, version, flags, and trailing bytes" {
+    let scan = make_room_scan(bm_lidar_slam.Pose2D.identity(), 16u64)
+    let orig = match encode_scan_packet(2u64, 200u64, scan) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let bad_magic = orig.clone()
+    bad_magic[0u64] = 0x58u8
+    assert match decode_scan_packet(bad_magic.view_of()) { .Err(.BadMagic) => true, _ => false }
+
+    let bad_ver = orig.clone()
+    bad_ver[4u64] = 9u8
+    assert match decode_scan_packet(bad_ver.view_of()) { .Err(.BadVersion) => true, _ => false }
+
+    let bad_flags = orig.clone()
+    bad_flags[5u64] = 1u8
+    assert match decode_scan_packet(bad_flags.view_of()) { .Err(.BadFlags) => true, _ => false }
+
+    let trailing = orig.clone()
+    trailing.push(0xAAu8)
+    assert match decode_scan_packet(trailing.view_of()) { .Err(.TrailingBytes) => true, _ => false }
+}
+
+test "wire decode rejects truncated and oversized packets" {
+    let scan = make_room_scan(bm_lidar_slam.Pose2D.identity(), 20u64)
+    let raw = match encode_scan_packet(3u64, 300u64, scan) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let short_hdr: Vec<u8> = [0x42u8, 0x4Cu8, 0x44u8, 0x52u8]
+    assert match decode_scan_packet(short_hdr.view_of()) { .Err(.TruncatedPacket) => true, _ => false }
+
+    let trunc_body: Vec<u8> = []
+    for i in 0u64..(raw.len() - 8u64) {
+        trunc_body.push(raw[i])
+    }
+    assert match decode_scan_packet(trunc_body.view_of()) { .Err(.TruncatedPacket) => true, _ => false }
+
+    let too_big: Vec<u8> = Vec.with_capacity(MAX_UDP_DATAGRAM_BYTES + 1u64)
+    for _i in 0u64..(MAX_UDP_DATAGRAM_BYTES + 1u64) {
+        too_big.push(0u8)
+    }
+    assert match decode_scan_packet(too_big.view_of()) { .Err(.PacketTooLarge) => true, _ => false }
+}
+
+test "wire encode and decode reject NaN and Inf values" {
+    let nan_scan = bm_lidar_slam.LaserScan {
+        angle_min: 0.0f64,
+        angle_inc: 0.2f64,
+        range_min: 0.1f64,
+        range_max: 10.0f64,
+        ranges: [1.0f64, nan_f64(), 2.0f64],
+    }
+    assert match encode_scan_packet(4u64, 400u64, nan_scan) {
+        .Err(.NonFiniteInput) => true,
+        _ => false,
+    }
+    let inf_scan = bm_lidar_slam.LaserScan {
+        angle_min: 0.0f64,
+        angle_inc: 0.2f64,
+        range_min: 0.1f64,
+        range_max: 10.0f64,
+        ranges: [1.0f64, pos_inf_f64(), 2.0f64],
+    }
+    assert match encode_scan_packet(5u64, 500u64, inf_scan) {
+        .Err(.NonFiniteInput) => true,
+        _ => false,
+    }
+
+    // Craft a packet with valid CRC32C carrying a NaN range byte pattern.
+    let good = make_room_scan(bm_lidar_slam.Pose2D.identity(), 4u64)
+    let raw = match encode_scan_packet(6u64, 600u64, good) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let nan_bits = nan_f64().to_bits()
+    for i in 0u64..8u64 {
+        raw[WIRE_HEADER_SIZE + i] = ((nan_bits >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    let body_len = raw.len() - WIRE_TRAILER_SIZE
+    let new_crc = crc32c_slice(raw.view_of(), 0u64, body_len)
+    for i in 0u64..4u64 {
+        raw[body_len + i] = ((new_crc >> (i * 8u64).to_u32()) & 0xffu32).to_u8()
+    }
+    assert match decode_scan_packet(raw.view_of()) {
+        .Err(.NonFiniteInput) => true,
+        _ => false,
+    }
+}
+
+test "wire encode rejects empty scan and over-limit range count" {
+    let empty_ranges: Vec<f64> = []
+    let empty_scan = bm_lidar_slam.LaserScan {
+        angle_min: 0.0f64,
+        angle_inc: 0.1f64,
+        range_min: 0.1f64,
+        range_max: 10.0f64,
+        ranges: empty_ranges,
+    }
+    assert match encode_scan_packet(1u64, 1u64, empty_scan) {
+        .Err(.EmptyScan) => true,
+        _ => false,
+    }
+    let huge: Vec<f64> = Vec.with_capacity(MAX_WIRE_RANGES + 1u64)
+    for _i in 0u64..(MAX_WIRE_RANGES + 1u64) {
+        huge.push(2.0f64)
+    }
+    let big_scan = bm_lidar_slam.LaserScan {
+        angle_min: 0.0f64,
+        angle_inc: 0.01f64,
+        range_min: 0.1f64,
+        range_max: 10.0f64,
+        ranges: huge,
+    }
+    assert match encode_scan_packet(2u64, 2u64, big_scan) {
+        .Err(.TooManyRanges) => true,
+        _ => false,
+    }
+}
+
+test "live UDP session rejects undersized scan with fewer than 3 valid points" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        let tx = match LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarUdpSocket.close(mut tx)
+        LidarUdpSocket.set_remote(mut tx, LidarSlamSession.local_addr(sess))
+
+        let two = match bm_lidar_slam.LaserScan.new(0.0f64, 0.5f64, 0.1f64, 10.0f64, [2.0f64, 3.0f64]) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert LidarUdpSocket.send_scan(mut tx, 1u64, 1000u64, two) is .Ok(_)
+        assert match LidarSlamSession.recv_and_ingest(mut sess, 500u64) {
+            .Err(.UndersizedScan) => true,
+            _ => false,
+        }
+        assert LidarSlamSession.node_count(sess) == 0u64
+        assert LidarSlamSession.scan_count(sess) == 0u64
+    }
+}
+
+test "live UDP corrupted packet is rejected and increments rx_rejected" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        let tx = match LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarUdpSocket.close(mut tx)
+        LidarUdpSocket.set_remote(mut tx, LidarSlamSession.local_addr(sess))
+
+        let scan = make_room_scan(bm_lidar_slam.Pose2D.identity(), 24u64)
+        let raw = match encode_scan_packet(10u64, 10000u64, scan) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        raw[raw.len() - 1u64] = raw[raw.len() - 1u64] ^ 0xFFu8
+        assert LidarUdpSocket.send_raw(mut tx, raw.view_of()) is .Ok(_)
+        assert match LidarSlamSession.recv_and_ingest(mut sess, 500u64) {
+            .Err(.CrcMismatch) => true,
+            _ => false,
+        }
+        assert str_contains(LidarSlamSession.snapshot_json(sess), "\"rx_rejected\":1")
+    }
+}
+
+test "live UDP silent socket times out cleanly via Poll and Clock" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        assert match LidarSlamSession.recv_and_ingest(mut sess, 25u64) {
+            .Err(.TimedOut) => true,
+            _ => false,
+        }
+    }
+}
+
+test "live UDP multi-scan streaming aligns poses and integrates LogOddsMap" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        let tx = match LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarUdpSocket.close(mut tx)
+        LidarUdpSocket.set_remote(mut tx, LidarSlamSession.local_addr(sess))
+
+        let poses: Vec<bm_lidar_slam.Pose2D> = [
+            bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 },
+            bm_lidar_slam.Pose2D { x: 0.15f64, y: 0.05f64, theta: 0.04f64 },
+            bm_lidar_slam.Pose2D { x: 0.30f64, y: 0.12f64, theta: 0.08f64 },
+            bm_lidar_slam.Pose2D { x: 0.45f64, y: 0.18f64, theta: 0.10f64 },
+        ]
+        for i in 0u64..poses.len() {
+            let scan = make_room_scan(poses[i], 48u64)
+            assert LidarUdpSocket.send_scan(mut tx, i + 1u64, (i + 1u64) * 50000u64, scan) is .Ok(_)
+            let out = match LidarSlamSession.recv_and_ingest(mut sess, 500u64) {
+                .Ok(o) => o,
+                .Err(_) => { assert false; return },
+            }
+            assert out.node_id == i
+            assert out.seq == i + 1u64
+            assert out.rays_integrated == 48u64
+            assert out.icp_converged
+        }
+        assert LidarSlamSession.node_count(sess) == 4u64
+        assert LidarSlamSession.edge_count(sess) >= 3u64
+        assert LidarSlamSession.scan_count(sess) == 4u64
+        assert LidarSlamSession.map_occupied_count(sess, 0.65f64) > 20u64
+        assert LidarSlamSession.map_free_count(sess, 0.35f64) > 50u64
+    }
+}
+
+test "live UDP ICP recovers known rigid translation and rotation" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        let tx = match LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarUdpSocket.close(mut tx)
+        LidarUdpSocket.set_remote(mut tx, LidarSlamSession.local_addr(sess))
+
+        let p0 = bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 }
+        let p1 = bm_lidar_slam.Pose2D { x: 0.25f64, y: -0.15f64, theta: 0.12f64 }
+        assert LidarUdpSocket.send_scan(mut tx, 1u64, 1000u64, make_room_scan(p0, 72u64)) is .Ok(_)
+        assert LidarSlamSession.recv_and_ingest(mut sess, 500u64) is .Ok(_)
+
+        assert LidarUdpSocket.send_scan(mut tx, 2u64, 2000u64, make_room_scan(p1, 72u64)) is .Ok(_)
+        let out = match LidarSlamSession.recv_and_ingest(mut sess, 500u64) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert out.icp_converged
+        assert out.icp_rmse < 0.12f64
+        assert approx_eq(out.pose.x, p1.x, 0.20f64)
+        assert approx_eq(out.pose.y, p1.y, 0.20f64)
+        assert approx_eq(out.pose.theta, p1.theta, 0.08f64)
+    }
+}
+
+test "loop-closure over UDP reduces accumulated drift and pose-graph cost" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        let tx = match LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarUdpSocket.close(mut tx)
+        LidarUdpSocket.set_remote(mut tx, LidarSlamSession.local_addr(sess))
+
+        // Stream a small closed loop returning to the origin.
+        let loop_poses: Vec<bm_lidar_slam.Pose2D> = [
+            bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 },
+            bm_lidar_slam.Pose2D { x: 0.3f64, y: 0.0f64, theta: 0.0f64 },
+            bm_lidar_slam.Pose2D { x: 0.3f64, y: 0.3f64, theta: 0.05f64 },
+            bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.3f64, theta: 0.05f64 },
+            bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 },
+        ]
+        for i in 0u64..loop_poses.len() {
+            assert LidarUdpSocket.send_scan(mut tx, i + 1u64, (i + 1u64) * 10000u64, make_room_scan(loop_poses[i], 64u64)) is .Ok(_)
+            assert LidarSlamSession.recv_and_ingest(mut sess, 500u64) is .Ok(_)
+        }
+        assert LidarSlamSession.node_count(sess) == 5u64
+        // Also verify explicit drifted loop-closure edge relaxation strictly lowers cost and drift.
+        let g = bm_lidar_slam.PoseGraph2D.new()
+        let _ = bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 })
+        let _ = bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 1.0f64, y: 0.1f64, theta: 0.05f64 })
+        let _ = bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 1.1f64, y: 1.15f64, theta: 0.10f64 })
+        let _ = bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 0.35f64, y: 0.28f64, theta: 0.15f64 })
+        let _ = bm_lidar_slam.PoseGraph2D.add_odometry_edge(mut g, 0u64, 1u64, bm_lidar_slam.Pose2D { x: 1.0f64, y: 0.1f64, theta: 0.05f64 }, 1.0f64, 1.0f64)
+        let _ = bm_lidar_slam.PoseGraph2D.add_odometry_edge(mut g, 1u64, 2u64, bm_lidar_slam.Pose2D { x: 0.1f64, y: 1.05f64, theta: 0.05f64 }, 1.0f64, 1.0f64)
+        let _ = bm_lidar_slam.PoseGraph2D.add_odometry_edge(mut g, 2u64, 3u64, bm_lidar_slam.Pose2D { x: -0.75f64, y: -0.87f64, theta: 0.05f64 }, 1.0f64, 1.0f64)
+        let _ = bm_lidar_slam.PoseGraph2D.add_loop_closure_edge(mut g, 0u64, 3u64, bm_lidar_slam.Pose2D.identity(), 10.0f64, 10.0f64)
+        let before = match bm_lidar_slam.PoseGraph2D.node_at(g, 3u64) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let drift_before = std.f64.sqrt(before.x * before.x + before.y * before.y)
+        let relax = match bm_lidar_slam.PoseGraph2D.relax(mut g, bm_lidar_slam.RelaxConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let after = match bm_lidar_slam.PoseGraph2D.node_at(g, 3u64) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let drift_after = std.f64.sqrt(after.x * after.x + after.y * after.y)
+        assert relax.final_cost < relax.initial_cost
+        assert drift_after < drift_before
+        assert LidarSlamSession.loop_closure_count(sess) >= 1u64
+        let lc_relax = match LidarSlamSession.add_loop_closure_and_relax(
+            mut sess,
+            0u64,
+            4u64,
+            bm_lidar_slam.Pose2D.identity(),
+            10.0f64,
+            10.0f64,
+        ) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert lc_relax.final_cost <= lc_relax.initial_cost
+    }
+}
+
+test "atomic PGM P5 export and O_NOFOLLOW read-back preserve dimensions and occupancy" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        let tx = match LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarUdpSocket.close(mut tx)
+        LidarUdpSocket.set_remote(mut tx, LidarSlamSession.local_addr(sess))
+
+        assert LidarUdpSocket.send_scan(mut tx, 1u64, 1000u64, make_room_scan(bm_lidar_slam.Pose2D.identity(), 64u64)) is .Ok(_)
+        assert LidarSlamSession.recv_and_ingest(mut sess, 500u64) is .Ok(_)
+
+        let path = make_temp_pgm_path("export")
+        defer remove_file_quiet(path)
+        let report = match LidarSlamSession.export_pgm_atomic(sess, path) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert report.width == 64u64
+        assert report.height == 64u64
+        assert report.occupied_cells > 10u64
+        assert report.free_cells > 40u64
+        assert report.occupied_cells + report.free_cells + report.unknown_cells == 64u64 * 64u64
+
+        let pgm = match read_pgm_file_safe(path) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert pgm.width == 64u64
+        assert pgm.height == 64u64
+        assert pgm.max_val == 255u8
+        assert pgm.pixels.len() == 64u64 * 64u64
+
+        let has_occ = false
+        let has_free = false
+        for i in 0u64..pgm.pixels.len() {
+            if pgm.pixels[i] < 90u8 { has_occ = true }
+            if pgm.pixels[i] > 165u8 { has_free = true }
+        }
+        assert has_occ
+        assert has_free
+    }
+}
+
+test "validate_map_path and PGM export reject traversal, empty, drive, and control paths" {
+    assert match validate_map_path("") { .Err(.EmptyPath) => true, _ => false }
+    assert match validate_map_path("../escape.pgm") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_map_path("/tmp/../etc/map.pgm") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_map_path("a\\..\\b.pgm") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_map_path("C:/maps/out.pgm") { .Err(.WindowsDrivePath) => true, _ => false }
+    assert match validate_map_path("bad\nmap.pgm") { .Err(.InvalidPathByte) => true, _ => false }
+    let nul = std.bytes.Bytes.new()
+    nul.push_str("map")
+    nul.push_byte(0u8)
+    nul.push_str(".pgm")
+    assert match validate_map_path(nul.into_str_lossy()) { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_map_path("/tmp/ok_map..v1.pgm") { .Ok(_) => true, _ => false }
+
+    provide { std.sys.Host } {
+        let m = match bm_lidar_slam.LogOddsMap.new(8u64, 8u64, 0.5f64, -2.0f64, -2.0f64) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        assert match export_map_pgm_atomic(m, "/tmp/../evil.pgm") {
+            .Err(.PathTraversal) => true,
+            _ => false,
+        }
+        assert match read_pgm_file_safe("../evil.pgm") {
+            .Err(.PathTraversal) => true,
+            _ => false,
+        }
+    }
+}
+
+test "snapshot_json reports deterministic session schema and live counters" {
+    provide { std.sys.Host } {
+        let sess = match LidarSlamSession.bind_loopback(make_test_cfg()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarSlamSession.close(mut sess)
+        let tx = match LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer LidarUdpSocket.close(mut tx)
+        LidarUdpSocket.set_remote(mut tx, LidarSlamSession.local_addr(sess))
+
+        assert LidarUdpSocket.send_scan(mut tx, 7u64, 70000u64, make_room_scan(bm_lidar_slam.Pose2D.identity(), 36u64)) is .Ok(_)
+        assert LidarSlamSession.recv_and_ingest(mut sess, 500u64) is .Ok(_)
+
+        let snap = LidarSlamSession.snapshot_json(sess)
+        assert str_contains(snap, "\"schema\":\"bs_lidar_udp_live.session.v1\"")
+        assert str_contains(snap, "\"rx_frames\":1")
+        assert str_contains(snap, "\"rx_rejected\":0")
+        assert str_contains(snap, "\"last_seq\":7")
+        assert str_contains(snap, "\"last_ts_us\":70000")
+        assert str_contains(snap, "\"node_count\":1")
+        assert str_contains(snap, "\"map_scans\":1")
+        assert str_contains(snap, "\"pose\":")
+    }
+}
+
+test "decode_pgm_p5 rejects invalid magic, max_val, and truncated payload" {
+    let bad_magic: Vec<u8> = [80u8, 50u8, 10u8, 50u8, 32u8, 50u8, 10u8, 50u8, 53u8, 53u8, 10u8, 0u8, 0u8, 0u8, 0u8]
+    assert match decode_pgm_p5(bad_magic.view_of()) { .Err(.BadPgm) => true, _ => false }
+
+    let bad_max: Vec<u8> = [80u8, 53u8, 10u8, 50u8, 32u8, 50u8, 10u8, 49u8, 48u8, 48u8, 10u8, 0u8, 0u8, 0u8, 0u8]
+    assert match decode_pgm_p5(bad_max.view_of()) { .Err(.BadPgm) => true, _ => false }
+
+    let trunc: Vec<u8> = [80u8, 53u8, 10u8, 50u8, 32u8, 50u8, 10u8, 50u8, 53u8, 53u8, 10u8, 0u8, 255u8]
+    assert match decode_pgm_p5(trunc.view_of()) { .Err(.BadPgm) => true, _ => false }
+}
