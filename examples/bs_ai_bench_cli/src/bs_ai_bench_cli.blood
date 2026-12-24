@@ -1,0 +1,588 @@
+/// `bs_ai_bench_cli`: runnable live AI checkpoint (`BTNS` v1 f32 + int8) and
+/// BPE vocabulary benchmark/integrity self-test CLI composing
+/// `bs_tensor_file_live` and `bs_bpe_vocab_live`.
+namespace bs_ai_bench_cli
+
+priv const B_QUOTE: u8 = 34u8
+priv const B_SLASH: u8 = 47u8
+priv const B_BSLASH: u8 = 92u8
+priv const TARGET_VOCAB_SIZE: u32 = 296u32
+priv const MAX_MAE_THRESHOLD: f64 = 0.1f64
+priv const TENSOR_ENTRY_COUNT_EXPECTED: u64 = 4u64
+priv const MIN_VOCAB_SIZE: u32 = bm_bpe_token.BASE_VOCAB_SIZE
+
+/// Exit code returned on unexpected runtime or I/O failure.
+pub const EXIT_IO: u8 = 1u8
+/// Exit code returned for invalid CLI arguments or unknown flags.
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Output rendering format selected on the command line.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    /// Single structured JSON receipt object (default for `--self-test`).
+    Json,
+    /// Concise human-readable summary lines.
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_ai_bench_cli`.
+@derive(Copy, Eq, Show)
+pub struct CliConfig {
+    /// Selected output format.
+    pub format: OutputFormat
+    /// Whether `--self-test` was explicitly requested.
+    pub self_test: bool
+    /// Whether `--help` or `-h` was requested.
+    pub show_help: bool
+}
+
+/// Error returned when parsing command-line arguments fails.
+@derive(Eq, Show)
+pub struct CliError {
+    /// Process exit code (`2` for usage errors).
+    pub code: u8
+    /// Concise diagnostic message.
+    pub message: str
+}
+
+/// Structured end-to-end receipt emitted by `--self-test`.
+@derive(Copy, Show)
+pub struct SelfTestReceipt {
+    /// Overall pass/fail indicator across all live checks.
+    pub ok: bool
+    /// Number of entries round-tripped through the `BTNS` v1 checkpoint.
+    pub tensor_entries: u64
+    /// Mean absolute error between `matmul_i8` and reference f32 `matmul`.
+    pub i8_mae: f64
+    /// Loaded BPE vocabulary size after cold reload.
+    pub vocab_size: u32
+    /// Whether multibyte UTF-8 encode/decode round-tripped losslessly.
+    pub utf8_roundtrip_ok: bool
+    /// Whether CRC32C tamper detection rejected a flipped tensor checkpoint byte.
+    pub tensor_crc_rejected: bool
+    /// Whether CRC32C tamper detection rejected a flipped BPE vocab cache byte.
+    pub vocab_crc_rejected: bool
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_ai_bench_cli_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let path = out.into_str_lossy()
+    let pre_err = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+    if pre_err != "" {
+        return .Err("failed to clear temp dir: ${pre_err}")
+    }
+    try {
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        e => return .Err("failed to create temp dir: ${e.kind.message()}"),
+    }
+    .Ok(path)
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn write_raw_file(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        e => return .Err("write failed: ${e.kind.message()}"),
+    }
+    .Ok(())
+}
+
+priv fn read_raw_file(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => .Err("read failed: ${e.kind.message()}"),
+    }
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    for i in 0u64..val.len() {
+        let b = val.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    if !std.f64.is_finite(v) {
+        out.push_str("0.000000")
+        return
+    }
+    let neg = v < 0.0f64
+    let abs_v = if neg { 0.0f64 - v } else { v }
+    let scale = 1u64
+    for _i in 0u64..decimals {
+        scale = scale * 10u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5f64).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(whole)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div = scale / 10u64
+        while div > 0u64 {
+            let d = ((frac / div) % 10u64).to_u8()
+            out.push_byte(48u8 + d)
+            div = div / 10u64
+        }
+    }
+}
+
+priv fn make_f32_matrix(rows: u64, cols: u64, vals: Vec<f32>) -> Result<bm_tensor_ops.TensorF32, str> {
+    let shape = match bm_tensor_ops.Shape.rank2(rows, cols) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bm_tensor_ops.TensorError.as_str(e)),
+    }
+    match bm_tensor_ops.TensorF32.from_vec(shape, vals) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => .Err(bm_tensor_ops.TensorError.as_str(e)),
+    }
+}
+
+priv fn f32_exact_eq(a: bm_tensor_ops.TensorF32, b: bm_tensor_ops.TensorF32) -> bool {
+    if !bm_tensor_ops.Shape.matches(a.shape, b.shape) || a.data.len() != b.data.len() {
+        return false
+    }
+    for i in 0u64..a.data.len() {
+        if a.data[i].to_bits() != b.data[i].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn i8_exact_eq(a: bm_tensor_ops.QuantTensorI8, b: bm_tensor_ops.QuantTensorI8) -> bool {
+    if !bm_tensor_ops.Shape.matches(a.shape, b.shape)
+        || a.mode != b.mode
+        || a.data.len() != b.data.len()
+        || a.scales.len() != b.scales.len()
+    {
+        return false
+    }
+    for i in 0u64..a.scales.len() {
+        if a.scales[i].to_bits() != b.scales[i].to_bits() {
+            return false
+        }
+    }
+    for i in 0u64..a.data.len() {
+        if a.data[i] != b.data[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compute_mae(a: bm_tensor_ops.TensorF32, b: bm_tensor_ops.TensorF32) -> Result<f64, str> {
+    if !bm_tensor_ops.Shape.matches(a.shape, b.shape) || a.data.len() != b.data.len() {
+        return .Err("mae shape mismatch")
+    }
+    let n = a.data.len()
+    if n == 0u64 {
+        return .Err("mae empty tensor")
+    }
+    let sum = 0.0f64
+    for i in 0u64..n {
+        let diff = std.f64.abs(a.data[i].to_f64() - b.data[i].to_f64())
+        if !std.f64.is_finite(diff) {
+            return .Err("mae non-finite diff")
+        }
+        sum = sum + diff
+    }
+    let mae = sum / n.to_f64()
+    if !std.f64.is_finite(mae) {
+        return .Err("mae non-finite result")
+    }
+    .Ok(mae)
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_ai_bench_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn run_tensor_checks(dir: str) -> Result<(u64, f64, bool, bool), str> needs { std.sys.Fs, std.sys.Clock } {
+    let ckpt_path = join_path(dir, "model.btns")
+    let a_vals: Vec<f32> = [
+        0.50f32, -1.25f32, 0.75f32, 0.20f32,
+        -0.40f32, 1.10f32, -0.80f32, 0.90f32,
+        1.30f32, 0.15f32, -1.05f32, 0.60f32,
+        -0.95f32, 0.35f32, 0.45f32, -1.20f32,
+    ]
+    let b_vals: Vec<f32> = [
+        0.80f32, -0.30f32, 1.10f32, 0.25f32,
+        -0.60f32, 0.95f32, -0.20f32, 0.70f32,
+        0.40f32, 1.20f32, -0.75f32, -0.50f32,
+        -1.00f32, 0.55f32, 0.35f32, 0.85f32,
+    ]
+    let a = make_f32_matrix(4u64, 4u64, a_vals)?
+    let b = make_f32_matrix(4u64, 4u64, b_vals)?
+    let qa = match bm_tensor_ops.quantize_sym_i8(a, .PerRow) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(bm_tensor_ops.TensorError.as_str(e)),
+    }
+    let qb = match bm_tensor_ops.quantize_sym_i8(b, .PerTensor) {
+        .Ok(q) => q,
+        .Err(e) => return .Err(bm_tensor_ops.TensorError.as_str(e)),
+    }
+
+    let cp = bs_tensor_file_live.Checkpoint.new()
+    match cp.insert_f32("w.a.f32", a) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    match cp.insert_f32("w.b.f32", b) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    match cp.insert_i8("w.a.i8", qa) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    match cp.insert_i8("w.b.i8", qb) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    let _saved = match bs_tensor_file_live.save_checkpoint_default(ckpt_path, cp) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+
+    let reloaded = match bs_tensor_file_live.load_checkpoint_default(ckpt_path) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    let entry_count = reloaded.len()
+    let a_r = match reloaded.get_f32("w.a.f32") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    let b_r = match reloaded.get_f32("w.b.f32") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    let qa_r = match reloaded.get_i8("w.a.i8") {
+        .Ok(q) => q,
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    let qb_r = match reloaded.get_i8("w.b.i8") {
+        .Ok(q) => q,
+        .Err(e) => return .Err(bs_tensor_file_live.CheckpointError.label(e)),
+    }
+    let rt_ok = f32_exact_eq(a, a_r)
+        && f32_exact_eq(b, b_r)
+        && i8_exact_eq(qa, qa_r)
+        && i8_exact_eq(qb, qb_r)
+
+    let c_f32 = match bm_tensor_ops.matmul(a_r, b_r) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(bm_tensor_ops.TensorError.as_str(e)),
+    }
+    let c_i8 = match bm_tensor_ops.matmul_i8(qa_r, qb_r) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(bm_tensor_ops.TensorError.as_str(e)),
+    }
+    let mae = compute_mae(c_f32, c_i8)?
+
+    let raw = read_raw_file(ckpt_path)?
+    if raw.len() <= bs_tensor_file_live.HEADER_BYTES + bs_tensor_file_live.TRAILER_BYTES {
+        return .Err("checkpoint unexpectedly short")
+    }
+    let flip_idx = raw.len() / 2u64
+    raw[flip_idx] = raw[flip_idx] ^ 0x01u8
+    write_raw_file(ckpt_path, raw)?
+    let verify_rej = match bs_tensor_file_live.verify_checkpoint_file(ckpt_path) {
+        .Err(e) => e == .BadFileCrc,
+        .Ok(_) => false,
+    }
+    let load_rej = match bs_tensor_file_live.load_checkpoint_default(ckpt_path) {
+        .Err(e) => e == .BadFileCrc,
+        .Ok(_) => false,
+    }
+    .Ok((entry_count, mae, rt_ok, verify_rej && load_rej))
+}
+
+priv fn run_bpe_checks(dir: str) -> Result<(u32, bool, bool), str> needs { std.sys.Fs, std.sys.Clock } {
+    let corpus_path = join_path(dir, "corpus.txt")
+    let vocab_path = join_path(dir, "vocab.bpe")
+    let corpus = "alpha beta alpha beta café naïve résumé 日本語テスト🚀 日本語テスト🚀 中文测试🔥 한국어🎉 alpha beta café résumé"
+    write_raw_file(corpus_path, str_to_vec(corpus))?
+
+    let specials: Vec<str> = [bm_bpe_token.SPECIAL_EOS_TEXT]
+    let tok = match bs_bpe_vocab_live.train_from_corpus_file(corpus_path, TARGET_VOCAB_SIZE, specials) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(bs_bpe_vocab_live.VocabLiveError.label(e)),
+    }
+    let _saved = match bs_bpe_vocab_live.save_vocab(vocab_path, tok) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_bpe_vocab_live.VocabLiveError.label(e)),
+    }
+    let reloaded = match bs_bpe_vocab_live.load_vocab(vocab_path) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(bs_bpe_vocab_live.VocabLiveError.label(e)),
+    }
+    let v_size = reloaded.vocab_size()
+    let sample = "café naïve résumé 日本語🚀中文🔥한국어🎉<|eos|>"
+    let ids = match reloaded.encode_readonly(sample, true) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("bpe encode_readonly failed"),
+    }
+    let decoded = match reloaded.decode_strict(ids) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("bpe decode_strict failed"),
+    }
+    let utf8_ok = (v_size == tok.vocab_size()) && (decoded == sample)
+
+    let raw = read_raw_file(vocab_path)?
+    if raw.len() <= 35u64 {
+        return .Err("vocab snapshot unexpectedly short")
+    }
+    let flip_idx = raw.len() - 6u64
+    raw[flip_idx] = raw[flip_idx] ^ 0x01u8
+    write_raw_file(vocab_path, raw)?
+    let crc_rej = match bs_bpe_vocab_live.load_vocab(vocab_path) {
+        .Err(e) => e == .BadSnapshotChecksum,
+        .Ok(_) => false,
+    }
+    .Ok((v_size, utf8_ok, crc_rej))
+}
+
+/// Runs the full live `BTNS` v1 tensor checkpoint, `matmul_i8` accuracy,
+/// BPE corpus train/save/reload, UTF-8 roundtrip, and CRC32C tamper self-test.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(dir)
+
+    let (tensor_entries, i8_mae, tensor_rt_ok, tensor_crc_rejected) = run_tensor_checks(dir)?
+    let (vocab_size, utf8_roundtrip_ok, vocab_crc_rejected) = run_bpe_checks(dir)?
+
+    let ok = tensor_rt_ok
+        && tensor_entries == TENSOR_ENTRY_COUNT_EXPECTED
+        && std.f64.is_finite(i8_mae)
+        && i8_mae >= 0.0f64
+        && i8_mae < MAX_MAE_THRESHOLD
+        && vocab_size > MIN_VOCAB_SIZE
+        && utf8_roundtrip_ok
+        && tensor_crc_rejected
+        && vocab_crc_rejected
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        tensor_entries: tensor_entries,
+        i8_mae: i8_mae,
+        vocab_size: vocab_size,
+        utf8_roundtrip_ok: utf8_roundtrip_ok,
+        tensor_crc_rejected: tensor_crc_rejected,
+        vocab_crc_rejected: vocab_crc_rejected,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a single-line JSON object.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{")
+    push_json_str(mut out, "schema", "bs_ai_bench_cli.v1")
+    out.push_str(",")
+    push_json_bool(mut out, "ok", r.ok)
+    out.push_str(",")
+    push_json_u64(mut out, "tensor_entries", r.tensor_entries)
+    out.push_str(",\"i8_mae\":")
+    push_f64_fixed(mut out, r.i8_mae, 6u64)
+    out.push_str(",")
+    push_json_u64(mut out, "vocab_size", r.vocab_size.to_u64())
+    out.push_str(",")
+    push_json_bool(mut out, "utf8_roundtrip_ok", r.utf8_roundtrip_ok)
+    out.push_str(",")
+    push_json_bool(mut out, "tensor_crc_rejected", r.tensor_crc_rejected)
+    out.push_str(",")
+    push_json_bool(mut out, "vocab_crc_rejected", r.vocab_crc_rejected)
+    out.push_str("}\n")
+    bytes_to_str(out)
+}
+
+/// Renders a `SelfTestReceipt` as concise human-readable lines.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("bs_ai_bench_cli ok=")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str("\ntensor: entries=")
+    out.push_u64(r.tensor_entries)
+    out.push_str(" i8_mae=")
+    push_f64_fixed(mut out, r.i8_mae, 6u64)
+    out.push_str(" crc_rejected=")
+    out.push_str(if r.tensor_crc_rejected { "true" } else { "false" })
+    out.push_str("\nbpe: vocab_size=")
+    out.push_u64(r.vocab_size.to_u64())
+    out.push_str(" utf8_roundtrip_ok=")
+    out.push_str(if r.utf8_roundtrip_ok { "true" } else { "false" })
+    out.push_str(" crc_rejected=")
+    out.push_str(if r.vocab_crc_rejected { "true" } else { "false" })
+    out.push_str("\n")
+    bytes_to_str(out)
+}
+
+/// Renders a `SelfTestReceipt` according to `format`.
+pub fn render_receipt(r: SelfTestReceipt, format: OutputFormat) -> str {
+    match format {
+        .Json => render_json(r),
+        .Human => render_human(r),
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    let ok: bool = try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bs_ai_bench_cli: failed to write stdout")
+            false
+        }
+    }
+    ok
+}
+
+/// Executes the CLI against `args` and returns the process exit status.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bs_ai_bench_cli: ${err.message}")
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout(usage_text()) { 0u8 } else { EXIT_IO }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bs_ai_bench_cli: self-test failed: ${msg}")
+            return EXIT_IO
+        },
+    }
+    let rendered = render_receipt(receipt, cfg.format)
+    if !write_stdout(rendered) {
+        return EXIT_IO
+    }
+    if receipt.ok { 0u8 } else { EXIT_IO }
+}
+
+/// Program entry point wired to host filesystem, clock, env, and stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

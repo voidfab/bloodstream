@@ -61,6 +61,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_raft_cluster_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_raft_udp`, `bm_raft_core` | `blood run bs_raft_cluster_cli.main -- --self-test` (`--human`) |
 | `examples/bs_tls_inspect_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_tls_probe`, `bm_tls_record` | `blood run bs_tls_inspect_cli.main -- --self-test` (`--human`; framing/inspection only, not crypto) |
 | `examples/bs_rtp_stream_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_rtp_rtcp_live`, `bm_sdp_rtp` | `blood run bs_rtp_stream_cli.main -- --self-test` (`--human`) |
+| `examples/bs_ai_bench_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_tensor_file_live`, `bs_bpe_vocab_live` | `blood run bs_ai_bench_cli.main -- --self-test` (`--human`) |
+| `examples/bs_vector_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_vector_store_live`, `bm_vector_ann` | `blood run bs_vector_cli.main -- --self-test` (`--human`) |
+| `examples/bs_sandbox_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_sandbox_exec_live`, `bm_expr_vm` | `blood run bs_sandbox_cli.main -- --self-test` (`--human`) |
+| `examples/bs_syslog_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_syslog_live` | `blood run bs_syslog_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -93,6 +97,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_raft_udp`, `bs_quic_udp`, `bs_tls_probe`, and `bs_rtp_rtcp_live` bind real OS loopback sockets (`127.0.0.1:0`) for 3/5-node Raft consensus, plaintext QUIC v1 framing/reassembly (non-encrypted loopback), TLS 1.3 wire-framing/downgrade-sentinel probes (non-cryptographic), and RTP/RTCP jitter/loss/SSRC checks.
 - Automated tests in `bs_syslog_live`, `bs_raft_cluster_cli`, `bs_tls_inspect_cli`, and `bs_rtp_stream_cli` verify live UDP RFC 5424 syslog->BM25 search, 5-node UDP Raft partition/heal receipts, TLS 1.3 framing/HRR/downgrade/Alert inspection receipts (`framing_only:true`), and paired UDP RTP/RTCP rollover/jitter/SSRC receipts.
 - Automated tests in `bs_tensor_file_live`, `bs_bpe_vocab_live`, `bs_vector_store_live`, and `bs_sandbox_exec_live` verify atomic on-disk `/tmp/` roundtrips, cold-start reloads, CRC32C tamper rejection, `O_NOFOLLOW` & path-traversal guards, cleaned up via `defer`.
+- Automated tests in `bs_ai_bench_cli`, `bs_vector_cli`, `bs_sandbox_cli`, and `bs_syslog_cli` exercise end-to-end `BTNS`+`BPE`, `BANN` recall@5 & vacuum, `BXVM` fuel/host-call/CRC receipts, and live UDP RFC 5424 syslog->BM25 search receipts.
 
 ## License
 
