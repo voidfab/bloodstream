@@ -1,0 +1,803 @@
+namespace bl_watch_live
+
+/// Default maximum regular-file size (16 MiB) hashed during directory scans.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 16777216u64
+/// Default maximum number of matching directory entries tracked per watcher.
+pub const DEFAULT_MAX_ENTRIES: u64 = 4096u64
+/// Number of leading file bytes hashed as the header fingerprint for tail rotation checks.
+pub const HEADER_PREFIX_BYTES: u64 = 256u64
+/// Default maximum number of bytes read per `poll_lines` call (4 MiB).
+pub const DEFAULT_MAX_TAIL_READ_BYTES: u64 = 4194304u64
+/// Default maximum buffered incomplete trailing line length (1 MiB).
+pub const DEFAULT_MAX_PARTIAL_BYTES: u64 = 1048576u64
+
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const NS_PER_MS: u64 = 1000000u64
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_BSLASH: u8 = 92u8
+
+/// Errors returned by live filesystem watching, path validation, and incremental tailing.
+@derive(Copy, Eq)
+pub enum WatchError {
+    EmptyPath,
+    InvalidPathByte,
+    PathTraversal,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+    EntryCapExceeded,
+    LineTooLong,
+}
+
+/// Returns a stable lowercase label for a `WatchError`.
+pub fn WatchError.label(err: WatchError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+        .EntryCapExceeded => "entry_cap_exceeded",
+        .LineTooLong => "line_too_long",
+    }
+}
+
+/// Validates a filesystem path before live watch or tail I/O.
+/// Rejects empty paths, NUL/CR/LF bytes, and `..` traversal components on relative paths.
+pub fn validate_watch_path(path: str) -> Result<str, WatchError> {
+    if path.len() == 0u64 {
+        return .Err(WatchError.EmptyPath)
+    }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(WatchError.InvalidPathByte)
+        }
+    }
+    if path.byte(0u64) != B_SLASH {
+        let seg_start = 0u64
+        for i in 0u64..(path.len() + 1u64) {
+            let at_end = i == path.len()
+            let is_sep = if at_end { true } else {
+                let b = path.byte(i)
+                b == B_SLASH || b == B_BSLASH
+            }
+            if is_sep {
+                let seg_len = i - seg_start
+                if seg_len == 2u64
+                    && path.byte(seg_start) == B_DOT
+                    && path.byte(seg_start + 1u64) == B_DOT
+                {
+                    return .Err(WatchError.PathTraversal)
+                }
+                seg_start = i + 1u64
+            }
+        }
+    }
+    .Ok(path.clone())
+}
+
+/// Change category emitted when comparing consecutive directory snapshots.
+@derive(Copy, Eq)
+pub enum FileEventKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+/// Returns a stable lowercase label for a `FileEventKind`.
+pub fn FileEventKind.label(kind: FileEventKind) -> str {
+    match kind {
+        .Created => "created",
+        .Modified => "modified",
+        .Deleted => "deleted",
+    }
+}
+
+/// Deterministic file change record produced by `DirWatcher.poll_changes`.
+pub struct FileEvent {
+    pub kind: FileEventKind,
+    pub path: str,
+    pub name: str,
+    pub old_sha256: str,
+    pub new_sha256: str,
+    pub size_bytes: u64,
+    pub oversized: bool,
+    pub timestamp_ms: u64,
+}
+
+/// Configuration parameters controlling `DirWatcher` filtering and bounds.
+pub struct DirWatchConfig {
+    pub root: str,
+    pub prefix_filter: str,
+    pub extension_filter: str,
+    pub max_file_bytes: u64,
+    pub max_entries: u64,
+}
+
+/// Returns default watch settings for `root` with no prefix or extension filter.
+pub fn DirWatchConfig.defaults(root: str) -> DirWatchConfig {
+    DirWatchConfig {
+        root: root.clone(),
+        prefix_filter: "",
+        extension_filter: "",
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        max_entries: DEFAULT_MAX_ENTRIES,
+    }
+}
+
+/// Snapshot metadata recorded for a single watched regular file.
+pub struct WatchedEntry {
+    pub name: str,
+    pub path: str,
+    pub sha256: str,
+    pub size_bytes: u64,
+    pub oversized: bool,
+    pub modified_ns: i64,
+}
+
+/// Stateful real OS directory watcher backed by `std.sys.Fs` and SHA-256 digests.
+pub struct DirWatcher {
+    pub config: DirWatchConfig,
+    pub entries: Vec<WatchedEntry>,
+    pub initialized: bool,
+    pub last_poll_ms: u64,
+}
+
+/// Batch of newly completed lines returned by `FileTailer.poll_lines`.
+pub struct TailBatch {
+    pub lines: Vec<str>,
+    pub rotated: bool,
+    pub truncated: bool,
+    pub offset: u64,
+    pub sha256_prefix: str,
+}
+
+/// Stateful incremental real OS file tailer tracking byte offset and header fingerprint.
+pub struct FileTailer {
+    pub path: str,
+    pub offset: u64,
+    pub header_len: u64,
+    pub header_sha256: str,
+    priv header_bytes: Vec<u8>,
+    priv partial: Vec<u8>,
+    pub max_read_bytes: u64,
+    pub max_partial_bytes: u64,
+    pub initialized: bool,
+    pub last_size: u64,
+    pub last_poll_ms: u64,
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> WatchError {
+    match err.kind {
+        .NotFound => WatchError.NotFound,
+        .Denied => WatchError.Denied,
+        .NotDir => WatchError.NotDir,
+        .IsDir => WatchError.IsDir,
+        .Other { code } => WatchError.IoFailed { code: code },
+        _ => WatchError.IoFailed { code: -1i32 },
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 {
+        ts.ns.to_u64() / NS_PER_MS
+    } else {
+        0u64
+    }
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let digest = bm_crypto_hash.sha256(bytes)
+    bm_crypto_hash.encode_hex(digest)
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return -1i32
+        }
+        if ab > bb {
+            return 1i32
+        }
+    }
+    if a.len() < b.len() {
+        -1i32
+    } else if a.len() > b.len() {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && cmp_str_bytes(xs[j - 1u64], key) > 0i32 {
+            let shifted = xs[j - 1u64].clone()
+            xs[j] = shifted
+            j = j - 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn bytes_prefix_eq(a: [u8], b: [u8], count: u64) -> bool {
+    if a.len() < count || b.len() < count {
+        return false
+    }
+    for i in 0u64..count {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_range_fd(fd: std.os.Fd, start: u64, want: u64) -> Result<Vec<u8>, WatchError> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    if want == 0u64 {
+        return .Ok(out)
+    }
+    let pos = start
+    let rem = want
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+priv struct FileScanData {
+    pub size_bytes: u64,
+    pub modified_ns: i64,
+    pub sha256: str,
+    pub oversized: bool,
+}
+
+priv fn scan_regular_file(path: str, max_file_bytes: u64) -> Result<Option<FileScanData>, WatchError> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => match e.kind {
+            .NotFound => return .Ok(.None),
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        _ => return .Ok(.None),
+    }
+    if st.len > max_file_bytes {
+        return .Ok(.Some(FileScanData {
+            size_bytes: st.len,
+            modified_ns: st.modified.ns,
+            sha256: "",
+            oversized: true,
+        }))
+    }
+    let body = match read_range_fd(fd, 0u64, st.len) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.Some(FileScanData {
+        size_bytes: st.len,
+        modified_ns: st.modified.ns,
+        sha256: sha256_hex(body),
+        oversized: false,
+    }))
+}
+
+priv fn matches_filters(name: str, cfg: DirWatchConfig) -> bool {
+    if name == "." || name == ".." {
+        return false
+    }
+    if cfg.prefix_filter.len() > 0u64 && !str_starts_with(name, cfg.prefix_filter) {
+        return false
+    }
+    if cfg.extension_filter.len() > 0u64 && !str_ends_with(name, cfg.extension_filter) {
+        return false
+    }
+    true
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_i64(mut out: std.bytes.Bytes, key: str, val: i64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_i64(val)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+/// Constructs a validated `DirWatcher` from an explicit `DirWatchConfig`.
+pub fn DirWatcher.new(config: DirWatchConfig) -> Result<DirWatcher, WatchError> {
+    let _ok = match validate_watch_path(config.root) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(DirWatcher {
+        config: DirWatchConfig {
+            root: config.root.clone(),
+            prefix_filter: config.prefix_filter.clone(),
+            extension_filter: config.extension_filter.clone(),
+            max_file_bytes: config.max_file_bytes,
+            max_entries: config.max_entries,
+        },
+        entries: [],
+        initialized: false,
+        last_poll_ms: 0u64,
+    })
+}
+
+/// Constructs a validated `DirWatcher` for `root` using default limits and no filters.
+pub fn DirWatcher.open(root: str) -> Result<DirWatcher, WatchError> {
+    DirWatcher.new(DirWatchConfig.defaults(root))
+}
+
+/// Returns the number of regular files recorded in the watcher's latest snapshot.
+pub fn DirWatcher.entry_count(watcher: DirWatcher) -> u64 {
+    watcher.entries.len()
+}
+
+/// Scans `watcher.config.root` on the real OS filesystem and returns sorted file change events.
+pub fn DirWatcher.poll_changes(mut watcher: DirWatcher) -> Result<Vec<FileEvent>, WatchError> needs { std.sys.Fs, std.sys.Clock } {
+    let root = match validate_watch_path(watcher.config.root) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let listing = try {
+        std.sys.Fs.list(root)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let names: Vec<str> = []
+    for i in 0u64..listing.len() {
+        let entry = listing[i]
+        match entry.kind {
+            .File => {
+                if matches_filters(entry.name, watcher.config) {
+                    names.push(entry.name)
+                }
+            },
+            _ => {},
+        }
+    }
+    sort_strings(mut names)
+    if names.len() > watcher.config.max_entries {
+        return .Err(WatchError.EntryCapExceeded)
+    }
+
+    let ts = now_ms()
+    let curr: Vec<WatchedEntry> = []
+    for i in 0u64..names.len() {
+        let name = names[i].clone()
+        let full = join_path(root, name)
+        let scanned = match scan_regular_file(full, watcher.config.max_file_bytes) {
+            .Ok(opt) => opt,
+            .Err(e) => return .Err(e),
+        }
+        match scanned {
+            .Some(data) => {
+                curr.push(WatchedEntry {
+                    name: name,
+                    path: full,
+                    sha256: data.sha256,
+                    size_bytes: data.size_bytes,
+                    oversized: data.oversized,
+                    modified_ns: data.modified_ns,
+                })
+            },
+            .None => {},
+        }
+    }
+
+    let events: Vec<FileEvent> = []
+    let pi = 0u64
+    let ci = 0u64
+    while pi < watcher.entries.len() || ci < curr.len() {
+        if pi >= watcher.entries.len() {
+            let cur = curr[ci]
+            events.push(FileEvent {
+                kind: FileEventKind.Created,
+                path: cur.path,
+                name: cur.name,
+                old_sha256: "",
+                new_sha256: cur.sha256,
+                size_bytes: cur.size_bytes,
+                oversized: cur.oversized,
+                timestamp_ms: ts,
+            })
+            ci = ci + 1u64
+        } else if ci >= curr.len() {
+            let prev = watcher.entries[pi]
+            events.push(FileEvent {
+                kind: FileEventKind.Deleted,
+                path: prev.path,
+                name: prev.name,
+                old_sha256: prev.sha256,
+                new_sha256: "",
+                size_bytes: prev.size_bytes,
+                oversized: prev.oversized,
+                timestamp_ms: ts,
+            })
+            pi = pi + 1u64
+        } else {
+            let prev = watcher.entries[pi]
+            let cur = curr[ci]
+            let c = cmp_str_bytes(prev.name, cur.name)
+            if c < 0i32 {
+                events.push(FileEvent {
+                    kind: FileEventKind.Deleted,
+                    path: prev.path,
+                    name: prev.name,
+                    old_sha256: prev.sha256,
+                    new_sha256: "",
+                    size_bytes: prev.size_bytes,
+                    oversized: prev.oversized,
+                    timestamp_ms: ts,
+                })
+                pi = pi + 1u64
+            } else if c > 0i32 {
+                events.push(FileEvent {
+                    kind: FileEventKind.Created,
+                    path: cur.path,
+                    name: cur.name,
+                    old_sha256: "",
+                    new_sha256: cur.sha256,
+                    size_bytes: cur.size_bytes,
+                    oversized: cur.oversized,
+                    timestamp_ms: ts,
+                })
+                ci = ci + 1u64
+            } else {
+                if prev.sha256 != cur.sha256
+                    || prev.size_bytes != cur.size_bytes
+                    || prev.oversized != cur.oversized
+                {
+                    events.push(FileEvent {
+                        kind: FileEventKind.Modified,
+                        path: cur.path,
+                        name: cur.name,
+                        old_sha256: prev.sha256,
+                        new_sha256: cur.sha256,
+                        size_bytes: cur.size_bytes,
+                        oversized: cur.oversized,
+                        timestamp_ms: ts,
+                    })
+                }
+                pi = pi + 1u64
+                ci = ci + 1u64
+            }
+        }
+    }
+
+    watcher.entries = curr
+    watcher.initialized = true
+    watcher.last_poll_ms = ts
+    .Ok(events)
+}
+
+/// Free-function wrapper for `DirWatcher.poll_changes`.
+pub fn poll_changes(mut watcher: DirWatcher) -> Result<Vec<FileEvent>, WatchError> needs { std.sys.Fs, std.sys.Clock } {
+    DirWatcher.poll_changes(mut watcher)
+}
+
+/// Serializes the current `DirWatcher` snapshot state to deterministic JSON.
+pub fn DirWatcher.snapshot_json(watcher: DirWatcher) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_str(mut out, "root", watcher.config.root)
+    out.push_str(",")
+    push_json_bool(mut out, "initialized", watcher.initialized)
+    out.push_str(",")
+    push_json_u64(mut out, "last_poll_ms", watcher.last_poll_ms)
+    out.push_str(",\"entries\":[")
+    for i in 0u64..watcher.entries.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let e = watcher.entries[i]
+        out.push_str("{")
+        push_json_str(mut out, "name", e.name)
+        out.push_str(",")
+        push_json_str(mut out, "path", e.path)
+        out.push_str(",")
+        push_json_str(mut out, "sha256", e.sha256)
+        out.push_str(",")
+        push_json_u64(mut out, "size_bytes", e.size_bytes)
+        out.push_str(",")
+        push_json_bool(mut out, "oversized", e.oversized)
+        out.push_str(",")
+        push_json_i64(mut out, "modified_ns", e.modified_ns)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Constructs a validated `FileTailer` starting at byte offset `0`.
+pub fn FileTailer.open(path: str) -> Result<FileTailer, WatchError> {
+    let valid = match validate_watch_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(FileTailer {
+        path: valid,
+        offset: 0u64,
+        header_len: 0u64,
+        header_sha256: "",
+        header_bytes: [],
+        partial: [],
+        max_read_bytes: DEFAULT_MAX_TAIL_READ_BYTES,
+        max_partial_bytes: DEFAULT_MAX_PARTIAL_BYTES,
+        initialized: false,
+        last_size: 0u64,
+        last_poll_ms: 0u64,
+    })
+}
+
+/// Reads newly appended bytes from `tailer.path` and returns newly completed lines.
+/// Buffers incomplete trailing lines and resets offset to `0` on truncation or rotation.
+pub fn FileTailer.poll_lines(mut tailer: FileTailer) -> Result<TailBatch, WatchError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid = match validate_watch_path(tailer.path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(WatchError.IsDir),
+        _ => return .Err(WatchError.IoFailed { code: -1i32 }),
+    }
+    let file_size = st.len
+    let hdr_want = if file_size < HEADER_PREFIX_BYTES { file_size } else { HEADER_PREFIX_BYTES }
+    let hdr = match read_range_fd(fd, 0u64, hdr_want) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let curr_hdr_len = hdr.len()
+    let curr_hdr_sha = sha256_hex(hdr)
+
+    let truncated = false
+    let rotated = false
+    if tailer.initialized {
+        if file_size == 0u64 && tailer.offset > 0u64 {
+            truncated = true
+            tailer.offset = 0u64
+            tailer.partial.clear()
+        } else if file_size < tailer.offset {
+            let cmp_len = if curr_hdr_len < tailer.header_len { curr_hdr_len } else { tailer.header_len }
+            if bytes_prefix_eq(hdr, tailer.header_bytes, cmp_len) {
+                truncated = true
+            } else {
+                rotated = true
+            }
+            tailer.offset = 0u64
+            tailer.partial.clear()
+        } else if tailer.header_len > 0u64 {
+            if tailer.header_len == HEADER_PREFIX_BYTES {
+                if curr_hdr_sha != tailer.header_sha256 {
+                    rotated = true
+                    tailer.offset = 0u64
+                    tailer.partial.clear()
+                }
+            } else if !bytes_prefix_eq(hdr, tailer.header_bytes, tailer.header_len) {
+                rotated = true
+                tailer.offset = 0u64
+                tailer.partial.clear()
+            }
+        }
+    }
+
+    let avail = if file_size > tailer.offset { file_size - tailer.offset } else { 0u64 }
+    let to_read = if avail > tailer.max_read_bytes { tailer.max_read_bytes } else { avail }
+    let chunk = match read_range_fd(fd, tailer.offset, to_read) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    tailer.offset = tailer.offset + chunk.len()
+
+    let lines: Vec<str> = []
+    if chunk.len() > 0u64 {
+        for i in 0u64..chunk.len() {
+            tailer.partial.push(chunk[i])
+        }
+        let line_start = 0u64
+        let plen = tailer.partial.len()
+        for i in 0u64..plen {
+            if tailer.partial[i] == B_LF {
+                let line_end = if i > line_start && tailer.partial[i - 1u64] == B_CR {
+                    i - 1u64
+                } else {
+                    i
+                }
+                let buf = std.bytes.Bytes.with_capacity(line_end - line_start)
+                for k in line_start..line_end {
+                    buf.push_byte(tailer.partial[k])
+                }
+                lines.push(buf.into_str_lossy())
+                line_start = i + 1u64
+            }
+        }
+        if line_start > 0u64 {
+            let rem_buf: Vec<u8> = []
+            for k in line_start..plen {
+                rem_buf.push(tailer.partial[k])
+            }
+            tailer.partial = rem_buf
+        }
+        if tailer.partial.len() > tailer.max_partial_bytes {
+            return .Err(WatchError.LineTooLong)
+        }
+    }
+
+    let ts = now_ms()
+    tailer.header_bytes = hdr
+    tailer.header_len = curr_hdr_len
+    tailer.header_sha256 = curr_hdr_sha.clone()
+    tailer.initialized = true
+    tailer.last_size = file_size
+    tailer.last_poll_ms = ts
+
+    .Ok(TailBatch {
+        lines: lines,
+        rotated: rotated,
+        truncated: truncated,
+        offset: tailer.offset,
+        sha256_prefix: curr_hdr_sha,
+    })
+}
+
+/// Free-function wrapper for `FileTailer.poll_lines`.
+pub fn poll_lines(mut tailer: FileTailer) -> Result<TailBatch, WatchError> needs { std.sys.Fs, std.sys.Clock } {
+    FileTailer.poll_lines(mut tailer)
+}
+
+/// Serializes the current `FileTailer` state to deterministic JSON.
+pub fn FileTailer.snapshot_json(tailer: FileTailer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_str(mut out, "path", tailer.path)
+    out.push_str(",")
+    push_json_u64(mut out, "offset", tailer.offset)
+    out.push_str(",")
+    push_json_u64(mut out, "header_len", tailer.header_len)
+    out.push_str(",")
+    push_json_str(mut out, "header_sha256", tailer.header_sha256)
+    out.push_str(",")
+    push_json_u64(mut out, "partial_len", tailer.partial.len())
+    out.push_str(",")
+    push_json_bool(mut out, "initialized", tailer.initialized)
+    out.push_str(",")
+    push_json_u64(mut out, "last_size", tailer.last_size)
+    out.push_str(",")
+    push_json_u64(mut out, "last_poll_ms", tailer.last_poll_ms)
+    out.push_str("}")
+    out.into_str_lossy()
+}

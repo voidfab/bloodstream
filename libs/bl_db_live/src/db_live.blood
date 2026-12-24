@@ -1,0 +1,680 @@
+namespace bl_db_live
+
+/// Maximum byte length accepted for a database path.
+pub const MAX_DB_PATH_BYTES: u64 = 4096u64
+/// Maximum byte length accepted for a database connection URI.
+pub const MAX_DB_URI_BYTES: u64 = 4096u64
+/// Maximum SQL statement byte length accepted by adapter helpers.
+pub const MAX_SQL_BYTES: u64 = 1_048_576u64
+
+/// Recognized database URI scheme categories.
+@derive(Copy, Eq)
+pub enum DbScheme {
+    Sqlite,
+    File,
+    PlainPath,
+    Postgres,
+    Redis,
+    Mysql,
+    Unknown,
+}
+
+/// Returns a stable lowercase label for a `DbScheme`.
+pub fn DbScheme.label(scheme: DbScheme) -> str {
+    match scheme {
+        .Sqlite => "sqlite",
+        .File => "file",
+        .PlainPath => "plain_path",
+        .Postgres => "postgres",
+        .Redis => "redis",
+        .Mysql => "mysql",
+        .Unknown => "unknown",
+    }
+}
+
+/// Machine-readable error categories returned by `bl_db_live`.
+@derive(Copy, Eq)
+pub enum DbErrorKind {
+    InvalidInput,
+    InvalidPath,
+    PathTraversal,
+    InvalidUri,
+    UnsupportedScheme,
+    SqliteError,
+    InvalidUtf8,
+    LimitExceeded,
+}
+
+/// Returns a stable diagnostic label for a `DbErrorKind`.
+pub fn DbErrorKind.label(kind: DbErrorKind) -> str {
+    match kind {
+        .InvalidInput => "invalid_input",
+        .InvalidPath => "invalid_path",
+        .PathTraversal => "path_traversal",
+        .InvalidUri => "invalid_uri",
+        .UnsupportedScheme => "unsupported_scheme",
+        .SqliteError => "sqlite_error",
+        .InvalidUtf8 => "invalid_utf8",
+        .LimitExceeded => "limit_exceeded",
+    }
+}
+
+/// Structured adapter error that exposes only a redacted `safe_uri`.
+pub struct DbError {
+    /// Machine-readable error category.
+    pub kind: DbErrorKind,
+    /// Credential-redacted URI or path string safe for logs and errors.
+    pub safe_uri: str,
+    /// Concise error message containing no raw credentials.
+    pub message: str,
+}
+
+/// Returns the stable label for a `DbError`.
+pub fn DbError.label(err: DbError) -> str {
+    err.kind.label()
+}
+
+/// Parsed connection target exposing only the credential-redacted `safe_uri`.
+pub struct DbUri {
+    /// Detected connection URI scheme.
+    pub scheme: DbScheme,
+    /// Credential-redacted URI string safe for structs, errors, and JSON.
+    pub safe_uri: str,
+    /// Validated local filesystem path for SQLite targets, or empty for remote schemes.
+    pub path: str,
+    /// True when the URI targets a local SQLite database file.
+    pub is_sqlite: bool,
+    /// True when redaction modified the input URI (e.g. userinfo or token params).
+    pub credentials_redacted: bool,
+}
+
+/// Typed SQLite column/parameter value exposed by `bl_db_live`.
+pub enum DbValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+/// One typed row returned by a query.
+pub struct DbRow {
+    /// Column values in projection order.
+    pub values: Vec<DbValue>,
+}
+
+/// Typed query result set containing column names and rows.
+pub struct DbResultSet {
+    /// Column names in projection order.
+    pub columns: Vec<str>,
+    /// Materialized typed rows.
+    pub rows: Vec<DbRow>,
+    /// Number of returned rows.
+    pub row_count: u64,
+    /// Rows changed according to the database handle after the query.
+    pub changes: i64,
+}
+
+/// Row count summary for one table in a database snapshot.
+pub struct TableSummary {
+    /// Table name from `sqlite_master`.
+    pub name: str,
+    /// Exact row count of the table.
+    pub row_count: u64,
+}
+
+/// Real on-disk SQLite 3 database connection backed by native Blood `bsqlite`.
+pub linear struct DbConn {
+    priv db: bsqlite.Database,
+    priv safe_uri: str,
+    priv path: str,
+}
+
+priv fn make_err(kind: DbErrorKind, safe_uri: str, message: str) -> DbError {
+    DbError {
+        kind: kind,
+        safe_uri: safe_uri.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn redact_uri(raw: str) -> str {
+    bm_device_discovery.redact_connection_uri(raw)
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice_str_strict(s: str, start: u64, end: u64) -> Result<str, DbError> {
+    if end < start || end > s.len() {
+        return .Err(make_err(.InvalidInput, "", "invalid slice bounds"))
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        buf.push_byte(s.byte(i))
+    }
+    let res: Result<str, std.Malformed> = try { buf.to_str()? }
+    match res {
+        .Ok(text) => .Ok(text),
+        .Err(_) => .Err(make_err(.InvalidUtf8, "", "invalid utf-8 sequence")),
+    }
+}
+
+priv fn bytes_to_str_strict(bytes: [u8], safe_uri: str) -> Result<str, DbError> {
+    let res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(bytes)? }
+    match res {
+        .Ok(text) => .Ok(text),
+        .Err(_) => .Err(make_err(.InvalidUtf8, safe_uri, "column text is not valid utf-8")),
+    }
+}
+
+priv fn clone_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+priv fn has_relative_dotdot(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_sep = if i == n { true } else { path.byte(i) == 47u8 || path.byte(i) == 92u8 }
+        if at_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8 {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a filesystem path for local SQLite access.
+///
+/// Rejects empty strings, oversized paths, NUL/CR/LF control bytes, leading `-`,
+/// and `..` traversal segments on relative paths.
+pub fn validate_db_path(path: str) -> Result<str, DbError> {
+    if path.is_empty() {
+        return .Err(make_err(.InvalidPath, "", "empty database path"))
+    }
+    if path.len() > MAX_DB_PATH_BYTES {
+        return .Err(make_err(.LimitExceeded, "", "database path exceeds maximum length"))
+    }
+    if has_ctl_or_nul(path) {
+        return .Err(make_err(.InvalidPath, "", "database path contains control or NUL byte"))
+    }
+    if path.byte(0u64) == 45u8 {
+        return .Err(make_err(.InvalidPath, "", "database path must not start with '-'"))
+    }
+    let is_abs = path.byte(0u64) == 47u8
+    if !is_abs && has_relative_dotdot(path) {
+        return .Err(make_err(.PathTraversal, "", "relative database path contains '..' traversal"))
+    }
+    .Ok(path.clone())
+}
+
+priv fn find_scheme_sep(uri: str) -> Option<u64> {
+    let n = uri.len()
+    if n < 3u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if uri.byte(i) == 58u8 && uri.byte(i + 1u64) == 47u8 && uri.byte(i + 2u64) == 47u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn classify_scheme(scheme_raw: str) -> DbScheme {
+    let buf = std.bytes.Bytes.with_capacity(scheme_raw.len())
+    for i in 0u64..scheme_raw.len() {
+        buf.push_byte(to_ascii_lower(scheme_raw.byte(i)))
+    }
+    let lower = buf.into_str_lossy()
+    if lower == "sqlite" {
+        return .Sqlite
+    }
+    if lower == "file" {
+        return .File
+    }
+    if lower == "postgres" || lower == "postgresql" {
+        return .Postgres
+    }
+    if lower == "redis" || lower == "rediss" {
+        return .Redis
+    }
+    if lower == "mysql" {
+        return .Mysql
+    }
+    .Unknown
+}
+
+priv fn strip_query_and_fragment(rest: str) -> Result<str, DbError> {
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    slice_str_strict(rest, 0u64, end)
+}
+
+priv fn extract_file_authority_path(rest: str, safe_uri: str) -> Result<str, DbError> {
+    let stripped = strip_query_and_fragment(rest)?
+    if stripped.is_empty() {
+        return .Err(make_err(.InvalidUri, safe_uri, "missing path in sqlite/file uri"))
+    }
+    if stripped.starts_with("localhost/") {
+        let local = slice_str_strict(stripped, 9u64, stripped.len())?
+        return .Ok(local)
+    }
+    .Ok(stripped)
+}
+
+/// Parses and validates a database URI or plain path.
+///
+/// Always redacts credentials via `bm_device_discovery.redact_connection_uri` so only
+/// `safe_uri` is exposed on returned structs and errors.
+pub fn parse_db_uri(uri: str) -> Result<DbUri, DbError> {
+    if uri.is_empty() {
+        return .Err(make_err(.InvalidUri, "", "empty database uri"))
+    }
+    if uri.len() > MAX_DB_URI_BYTES {
+        return .Err(make_err(.LimitExceeded, "", "database uri exceeds maximum length"))
+    }
+    if has_ctl_or_nul(uri) {
+        return .Err(make_err(.InvalidUri, "", "database uri contains control or NUL byte"))
+    }
+    let safe = redact_uri(uri)
+    let redacted = safe != uri
+    match find_scheme_sep(uri) {
+        .None => {
+            let clean = match validate_db_path(uri) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    return .Err(make_err(e.kind, safe, e.message))
+                },
+            }
+            .Ok(DbUri {
+                scheme: .PlainPath,
+                safe_uri: safe,
+                path: clean,
+                is_sqlite: true,
+                credentials_redacted: redacted,
+            })
+        },
+        .Some(sep) => {
+            if sep == 0u64 {
+                return .Err(make_err(.InvalidUri, safe, "empty uri scheme"))
+            }
+            let scheme_str = match slice_str_strict(uri, 0u64, sep) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(make_err(e.kind, safe, e.message)) },
+            }
+            let scheme = classify_scheme(scheme_str)
+            let rest = match slice_str_strict(uri, sep + 3u64, uri.len()) {
+                .Ok(r) => r,
+                .Err(e) => { return .Err(make_err(e.kind, safe, e.message)) },
+            }
+            match scheme {
+                .Sqlite | .File => {
+                    let raw_path = match extract_file_authority_path(rest, safe) {
+                        .Ok(p) => p,
+                        .Err(e) => { return .Err(e) },
+                    }
+                    let clean = match validate_db_path(raw_path) {
+                        .Ok(p) => p,
+                        .Err(e) => {
+                            return .Err(make_err(e.kind, safe, e.message))
+                        },
+                    }
+                    .Ok(DbUri {
+                        scheme: scheme,
+                        safe_uri: safe,
+                        path: clean,
+                        is_sqlite: true,
+                        credentials_redacted: redacted,
+                    })
+                },
+                .Postgres | .Redis | .Mysql => {
+                    .Ok(DbUri {
+                        scheme: scheme,
+                        safe_uri: safe,
+                        path: "",
+                        is_sqlite: false,
+                        credentials_redacted: redacted,
+                    })
+                },
+                .Unknown | .PlainPath => {
+                    .Err(make_err(.UnsupportedScheme, safe, "unsupported database uri scheme"))
+                },
+            }
+        },
+    }
+}
+
+priv fn to_owned_val(v: DbValue) -> bsqlite.OwnedVal {
+    match v {
+        .Null => .Null,
+        .Int(n) => .Int(n),
+        .Float(f) => .Real(f),
+        .Text(s) => bsqlite.OwnedVal.text(s),
+        .Blob(b) => bsqlite.OwnedVal.blob(b),
+    }
+}
+
+priv fn to_owned_params(params: [DbValue]) -> Vec<bsqlite.OwnedVal> {
+    let out: Vec<bsqlite.OwnedVal> = Vec.with_capacity<bsqlite.OwnedVal>(params.len())
+    for i in 0u64..params.len() {
+        out.push(to_owned_val(params[i]))
+    }
+    out
+}
+
+priv fn from_owned_val(ov: view bsqlite.OwnedVal, safe_uri: str) -> Result<DbValue, DbError> {
+    match ov {
+        .Null => .Ok(.Null),
+        .Int(n) => .Ok(.Int(n)),
+        .Real(f) => .Ok(.Float(f)),
+        .Text(bytes) => {
+            let text = bytes_to_str_strict(bytes, safe_uri)?
+            .Ok(.Text(text))
+        },
+        .Blob(bytes) => .Ok(.Blob(clone_bytes(bytes))),
+    }
+}
+
+priv fn convert_rowset(rs: bsqlite.RowSet, safe_uri: str, changes: i64) -> Result<DbResultSet, DbError> {
+    let cols: Vec<str> = Vec.with_capacity<str>(rs.columns.len())
+    for i in 0u64..rs.columns.len() {
+        cols.push(rs.columns[i].name.clone())
+    }
+    let rows: Vec<DbRow> = Vec.with_capacity<DbRow>(rs.rows.len())
+    for r in 0u64..rs.rows.len() {
+        let out_row = rs.rows[r]
+        let vals: Vec<DbValue> = Vec.with_capacity<DbValue>(out_row.vals.len())
+        for c in 0u64..out_row.vals.len() {
+            let v = from_owned_val(out_row.vals[c], safe_uri)?
+            vals.push(v)
+        }
+        rows.push(DbRow { values: vals })
+    }
+    let count = rows.len()
+    .Ok(DbResultSet {
+        columns: cols,
+        rows: rows,
+        row_count: count,
+        changes: changes,
+    })
+}
+
+priv fn check_sql_len(sql: str, safe_uri: str) -> Result<(), DbError> {
+    if sql.is_empty() {
+        return .Err(make_err(.InvalidInput, safe_uri, "empty sql statement"))
+    }
+    if sql.len() > MAX_SQL_BYTES {
+        return .Err(make_err(.LimitExceeded, safe_uri, "sql statement exceeds maximum length"))
+    }
+    .Ok(())
+}
+
+priv fn quote_ident(name: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(name.len() + 2u64)
+    buf.push_byte(34u8)
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 34u8 {
+            buf.push_byte(34u8)
+        }
+        buf.push_byte(b)
+    }
+    buf.push_byte(34u8)
+    buf.into_str_lossy()
+}
+
+/// Opens a real on-disk SQLite 3 database file in read-write mode (creating it if absent).
+pub fn DbConn.open(path: str) -> Result<DbConn, DbError> needs { std.sys.Fs } {
+    let clean = validate_db_path(path)?
+    let safe = redact_uri(clean)
+    let res: Result<bsqlite.Database, bsqlite.Error> = try {
+        bsqlite.Database.open_rw(clean)?
+    }
+    match res {
+        .Ok(db) => .Ok(DbConn {
+            db: db,
+            safe_uri: safe,
+            path: clean,
+        }),
+        .Err(e) => .Err(make_err(.SqliteError, safe, bsqlite.error_text(e))),
+    }
+}
+
+/// Parses a connection URI and opens a real on-disk SQLite 3 database file.
+///
+/// Remote schemes (`postgres://`, `redis://`, `mysql://`) are rejected with
+/// `UnsupportedScheme` carrying only the redacted `safe_uri`.
+pub fn DbConn.open_uri(uri: str) -> Result<DbConn, DbError> needs { std.sys.Fs } {
+    let parsed = parse_db_uri(uri)?
+    if !parsed.is_sqlite {
+        return .Err(make_err(
+            .UnsupportedScheme,
+            parsed.safe_uri,
+            "only sqlite/file uris can be opened by bl_db_live",
+        ))
+    }
+    let res: Result<bsqlite.Database, bsqlite.Error> = try {
+        bsqlite.Database.open_rw(parsed.path)?
+    }
+    match res {
+        .Ok(db) => .Ok(DbConn {
+            db: db,
+            safe_uri: parsed.safe_uri,
+            path: parsed.path,
+        }),
+        .Err(e) => .Err(make_err(.SqliteError, parsed.safe_uri, bsqlite.error_text(e))),
+    }
+}
+
+/// Closes the underlying SQLite 3 database handle and releases OS resources.
+pub fn DbConn.close(move conn: DbConn) needs { std.sys.Fs } {
+    let DbConn { db, safe_uri: _, path: _ } = move conn
+    bsqlite.Database.close(move db)
+}
+
+/// Returns the credential-redacted URI string for this connection.
+pub fn DbConn.safe_uri(conn: DbConn) -> str {
+    conn.safe_uri.clone()
+}
+
+/// Returns the validated filesystem path for this connection.
+pub fn DbConn.path(conn: DbConn) -> str {
+    conn.path.clone()
+}
+
+/// Returns true if the connection currently has an active transaction.
+pub fn DbConn.in_transaction(conn: DbConn) -> bool {
+    bsqlite.Database.is_in_transaction(conn.db)
+}
+
+/// Returns the rowid of the most recent successful INSERT.
+pub fn DbConn.last_insert_rowid(conn: DbConn) -> i64 {
+    bsqlite.Database.last_insert_rowid(conn.db)
+}
+
+/// Returns the number of rows modified by the most recent DML statement.
+pub fn DbConn.changes(conn: DbConn) -> i64 {
+    bsqlite.Database.changes(conn.db)
+}
+
+/// Returns the total number of rows modified since the connection opened.
+pub fn DbConn.total_changes(conn: DbConn) -> i64 {
+    bsqlite.Database.total_changes(conn.db)
+}
+
+/// Executes a DDL or DML SQL statement and returns the number of affected rows.
+pub fn DbConn.exec(mut conn: DbConn, sql: str) -> Result<i64, DbError> needs { std.sys.Fs } {
+    check_sql_len(sql, conn.safe_uri)?
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try {
+        bsqlite.Database.exec(mut conn.db, sql)?
+    }
+    match res {
+        .Ok(outcome) => .Ok(outcome.changes),
+        .Err(e) => .Err(make_err(.SqliteError, conn.safe_uri, bsqlite.error_text(e))),
+    }
+}
+
+/// Executes a parameterized DDL/DML SQL statement using native `bsqlite` parameter binding.
+pub fn DbConn.exec_params(mut conn: DbConn, sql: str, params: [DbValue]) -> Result<i64, DbError> needs { std.sys.Fs } {
+    check_sql_len(sql, conn.safe_uri)?
+    let owned = to_owned_params(params)
+    let res: Result<i64, bsqlite.Error> = try {
+        bsqlite.Database.exec_params(mut conn.db, sql, owned)?
+    }
+    match res {
+        .Ok(changes) => .Ok(changes),
+        .Err(e) => .Err(make_err(.SqliteError, conn.safe_uri, bsqlite.error_text(e))),
+    }
+}
+
+/// Executes a query statement and returns typed rows alongside column names.
+pub fn DbConn.query_rows(mut conn: DbConn, sql: str) -> Result<DbResultSet, DbError> needs { std.sys.Fs } {
+    check_sql_len(sql, conn.safe_uri)?
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        bsqlite.Database.query(mut conn.db, sql)?
+    }
+    match res {
+        .Ok(rs) => {
+            let ch = bsqlite.Database.changes(conn.db)
+            convert_rowset(rs, conn.safe_uri, ch)
+        },
+        .Err(e) => .Err(make_err(.SqliteError, conn.safe_uri, bsqlite.error_text(e))),
+    }
+}
+
+/// Executes a parameterized query using native `bsqlite` parameter binding.
+pub fn DbConn.query_params(mut conn: DbConn, sql: str, params: [DbValue]) -> Result<DbResultSet, DbError> needs { std.sys.Fs } {
+    check_sql_len(sql, conn.safe_uri)?
+    let owned = to_owned_params(params)
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        bsqlite.Database.query_params(mut conn.db, sql, owned)?
+    }
+    match res {
+        .Ok(rs) => {
+            let ch = bsqlite.Database.changes(conn.db)
+            convert_rowset(rs, conn.safe_uri, ch)
+        },
+        .Err(e) => .Err(make_err(.SqliteError, conn.safe_uri, bsqlite.error_text(e))),
+    }
+}
+
+/// Begins a SQLite transaction.
+pub fn DbConn.begin(mut conn: DbConn) -> Result<(), DbError> needs { std.sys.Fs } {
+    match DbConn.exec(mut conn, "BEGIN") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Commits the active SQLite transaction.
+pub fn DbConn.commit(mut conn: DbConn) -> Result<(), DbError> needs { std.sys.Fs } {
+    match DbConn.exec(mut conn, "COMMIT") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Rolls back the active SQLite transaction.
+pub fn DbConn.rollback(mut conn: DbConn) -> Result<(), DbError> needs { std.sys.Fs } {
+    match DbConn.exec(mut conn, "ROLLBACK") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Lists user tables by querying `sqlite_master`, sorted deterministically by name.
+pub fn DbConn.list_tables(mut conn: DbConn) -> Result<Vec<str>, DbError> needs { std.sys.Fs } {
+    let rs = DbConn.query_rows(
+        mut conn,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?
+    let out: Vec<str> = Vec.with_capacity<str>(rs.rows.len())
+    for i in 0u64..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.values.is_empty() {
+            continue
+        }
+        match row.values[0] {
+            .Text(name) => out.push(name.clone()),
+            _ => {},
+        }
+    }
+    .Ok(out)
+}
+
+/// Returns a deterministic JSON summary containing `safe_uri`, `table_count`, `row_count`,
+/// and sorted per-table counts.
+pub fn DbConn.snapshot_json(mut conn: DbConn) -> Result<str, DbError> needs { std.sys.Fs } {
+    let tables = DbConn.list_tables(mut conn)?
+    let summaries: Vec<TableSummary> = Vec.with_capacity<TableSummary>(tables.len())
+    let total_rows: u64 = 0u64
+    for i in 0u64..tables.len() {
+        let name = tables[i].clone()
+        let quoted = quote_ident(name)
+        let sql = "SELECT COUNT(*) FROM ${quoted}"
+        let rs = DbConn.query_rows(mut conn, sql)?
+        let count: u64 = 0u64
+        if !rs.rows.is_empty() && !rs.rows[0].values.is_empty() {
+            match rs.rows[0].values[0] {
+                .Int(n) => {
+                    if n > 0i64 {
+                        count = n.to_u64()
+                    }
+                },
+                _ => {},
+            }
+        }
+        total_rows += count
+        summaries.push(TableSummary { name: name, row_count: count })
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("safe_uri", conn.safe_uri)
+    w.field_u64("table_count", summaries.len())
+    w.field_u64("row_count", total_rows)
+    w.key("tables")
+    w.begin_array()
+    for i in 0u64..summaries.len() {
+        w.begin_object()
+        w.field_str("name", summaries[i].name.clone())
+        w.field_u64("row_count", summaries[i].row_count)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}

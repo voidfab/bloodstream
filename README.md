@@ -12,6 +12,10 @@ Keeping live I/O adapters in `bloodlink` preserves a strict capability boundary:
 | `libs/bl_discovery_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_dns_wire`, `bm_device_discovery` | Real OS UDP DNS/mDNS query/response exchange (pointer-loop DoS guards), UDP SSDP/UPnP `M-SEARCH` & XXE/credential-redacting parser, live TCP endpoint reachability/latency probe |
 | `libs/bl_video_live` | `[.Process, .Fs, .Clock]` | `bm_media_ingest`, `bm_video_surface` | Real `ffprobe` stream probing and `ffmpeg` rawvideo frame pipes (`BGRA`/`NV12`) for files and live schemes (`rtsp`/`rtsps`/`srt`/`srtla`/`http`/`https`/`udp`/`rtp`) with option-injection guards & URI redaction |
 | `libs/bl_audio_live` | `[.Clock]` + macOS C FFI (`CoreAudio`, `AudioToolbox`, `CoreFoundation`) | `bm_audio_input`, `bm_audio_meter`, `bm_audio_io` | Real macOS CoreAudio device enumeration, default I/O queries, `AudioQueueNewInput` SPSC ring-buffer capture handle, and live PCM/WAV bridge into `bm_audio_input` & BS.1770-4 `bm_audio_meter` |
+| `libs/bl_db_live` | `[.Clock, .Fs, .Stdio]` | `bsqlite`, `bm_device_discovery` | Real on-disk SQLite 3 database handle (`exec`, parameterized binds, transactions, `list_tables`, typed rows) with `safe_uri` credential redaction & path-traversal guards |
+| `libs/bl_mqtt_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_sensor_bus` | Real MQTT 3.1.1 binary wire codec & non-blocking TCP client/loopback broker (`CONNECT`, `SUBSCRIBE`, `PUBLISH` QoS 0/1, `PUBACK`, `PING`, `DISCONNECT`) wired into `bm_sensor_bus` `+`/`#` wildcards |
+| `libs/bl_watch_live` | `[.Fs, .Clock]` | `bm_crypto_hash` | Real OS filesystem `DirWatcher` (SHA-256 content change events, `ReadNonBlockNoFollow`) and incremental `FileTailer` with partial-line buffering, truncation & rotation detection |
+| `libs/bl_audio_play` | `[.Clock, .Fs]` + macOS C FFI (`CoreAudio`, `AudioToolbox`, `CoreFoundation`) | `bm_audio_io`, `bm_audio_meter` | Real macOS `AudioQueueNewOutput` handle (bounded ring, gain control) + on-disk WAV/AIFF/FLAC probe, decode, atomic PCM16 WAV write & BS.1770-4 LUFS/4x True Peak audit |
 
 ## Requirements
 
@@ -33,6 +37,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bl_net_live` and `bl_discovery_live` bind real OS loopback sockets (`127.0.0.1:0`) with no external internet dependency.
 - Automated tests in `bl_video_live` generate a temporary synthetic MP4 via `ffmpeg`, probe it with `ffprobe`, decode real `BGRA`/`NV12` frames through `VideoPipe`, and delete the temp file.
 - Automated tests in `bl_audio_live` perform read-only CoreAudio hardware enumeration and `AudioQueue` open/close lifecycle checks without calling `start()`, avoiding blocking macOS microphone TCC prompts in headless runs.
+- Automated tests in `bl_db_live` and `bl_watch_live` use temporary files/directories under `/tmp/` cleaned up via `defer`; `bl_mqtt_live` binds real OS loopback sockets (`127.0.0.1:0`); `bl_audio_play` keeps output gain at `0.0` and never starts audible speaker playback.
 
 ## License
 
