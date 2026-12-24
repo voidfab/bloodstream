@@ -20,6 +20,10 @@ Keeping live I/O adapters in `bloodmoon` preserves a strict capability boundary:
 | `libs/bl_camera_live` | `[.Clock]` + macOS ObjC ARC FFI (`AVFoundation`, `CoreMedia`, `Foundation`) | `bm_media_ingest` | Read-only macOS `AVCaptureDeviceDiscoverySession` camera/format enumeration + safe `ffmpeg` AVFoundation/V4L2 capture argv builder with option-injection guards |
 | `libs/bl_serial_live` | `[.Clock]` + POSIX C11 FFI (`termios`, `openpty`) | `bm_sensor_bus` | Real POSIX serial/UART port enumeration (`/dev/cu.*`, `/dev/ttyUSB*`, `/dev/ttyACM*`), raw 8N1 `termios`, and kernel PTY loopback streaming NMEA GGA & KV telemetry into `bm_sensor_bus` |
 | `libs/bl_process_live` | `[.Process, .Clock]` | `bm_mcp_server` | Real argv-only OS subprocess supervisor & line-framed JSON-RPC 2.0 / MCP `2024-11-05` stdio client with byte caps, `id` correlation, EOF & exit-code reporting |
+| `libs/bl_midi_live` | `[.Clock]` + macOS C FFI (`CoreMIDI`, `CoreFoundation`) | `bm_midi_seq` | Read-only macOS CoreMIDI source/destination enumeration, `MIDIClientCreate`/`Dispose` handle table, MIDI packet parser & SMF/arpeggiator bridge |
+| `libs/bl_sysinfo_live` | `[.Clock]` + macOS/POSIX C11 FFI (`sysctl`, Mach, `statvfs`, `getifaddrs`) | `bm_timeseries_db` | Real host telemetry sampling (CPUs, loadavg, RAM, disk, network interfaces, CPU ticks) bridged into Gorilla DoD+XOR compression & Welford anomaly detection |
+| `libs/bl_archive_live` | `[.Fs, .Clock]` | `bm_compress_lz`, `bm_merkle_cas`, `bm_crypto_hash` | Real on-disk `BLAR` v1 snapshot bundler (LZ4F + per-file SHA-256 + domain-separated Merkle root), verify/extract/diff with strict zip-slip & zip-bomb guards |
+| `libs/bl_http_server` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_json_query` | Real multi-route HTTP/1.1 + SSE + traversal-proof static-file server over OS TCP sockets (`400`/`403`/`404`/`405`/`413`, iterative `%`-decode, `O_NOFOLLOW`) with JSON query/redaction endpoint |
 
 ## Requirements
 
@@ -43,6 +47,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bl_audio_live` perform read-only CoreAudio hardware enumeration and `AudioQueue` open/close lifecycle checks without calling `start()`, avoiding blocking macOS microphone TCC prompts in headless runs.
 - Automated tests in `bl_db_live` and `bl_watch_live` use temporary files/directories under `/tmp/` cleaned up via `defer`; `bl_mqtt_live` and `bl_redis_live` bind real OS loopback sockets (`127.0.0.1:0`); `bl_audio_play` keeps output gain at `0.0` and never starts audible speaker playback.
 - Automated tests in `bl_camera_live` perform read-only `AVCaptureDeviceDiscoverySession` enumeration without requesting camera permission; `bl_serial_live` exercises real kernel PTY pairs; `bl_process_live` spawns real `/bin/cat`, `/usr/bin/false`, and `python3` MCP stdio child processes.
+- Automated tests in `bl_midi_live` perform read-only CoreMIDI enumeration + client create/dispose; `bl_sysinfo_live` samples live macOS host metrics; `bl_archive_live` packs/verifies/extracts/diffs real `/tmp/` directory trees; `bl_http_server` serves live `127.0.0.1:0` HTTP/SSE/static traffic with traversal tests.
 
 ## License
 
