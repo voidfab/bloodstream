@@ -1,0 +1,723 @@
+namespace bs_fts_kv_live
+
+/// Maximum byte length accepted for a store database path.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Maximum byte length accepted for a KV key.
+pub const MAX_KEY_BYTES: u64 = 4096u64
+/// Maximum byte length accepted for a KV value.
+pub const MAX_VAL_BYTES: u64 = 65536u64
+/// Maximum byte length accepted for a document identifier.
+pub const MAX_DOC_ID_BYTES: u64 = 1024u64
+/// Maximum byte length accepted for a document title.
+pub const MAX_DOC_TITLE_BYTES: u64 = 4096u64
+/// Maximum byte length accepted for a document body.
+pub const MAX_DOC_BODY_BYTES: u64 = 131072u64
+/// Maximum byte length accepted for document tags.
+pub const MAX_DOC_TAGS_BYTES: u64 = 4096u64
+/// Maximum byte length accepted for a search query string.
+pub const MAX_QUERY_BYTES: u64 = bm_fulltext_index.MAX_QUERY_BYTES
+
+/// Machine-readable error categories returned by `bs_fts_kv_live`.
+@derive(Copy, Eq)
+pub enum FtsKvErrorKind {
+    InvalidPath,
+    PathTraversal,
+    InvalidInput,
+    InvalidUtf8,
+    LimitExceeded,
+    QueryError,
+    SqliteError,
+    IoError,
+}
+
+/// Returns a stable lowercase label for an `FtsKvErrorKind`.
+pub fn FtsKvErrorKind.label(kind: FtsKvErrorKind) -> str {
+    match kind {
+        .InvalidPath => "invalid_path",
+        .PathTraversal => "path_traversal",
+        .InvalidInput => "invalid_input",
+        .InvalidUtf8 => "invalid_utf8",
+        .LimitExceeded => "limit_exceeded",
+        .QueryError => "query_error",
+        .SqliteError => "sqlite_error",
+        .IoError => "io_error",
+    }
+}
+
+/// Structured error returned by `bs_fts_kv_live` operations.
+pub struct FtsKvError {
+    /// Machine-readable error category.
+    pub kind: FtsKvErrorKind,
+    /// Concise error description.
+    pub message: str,
+}
+
+/// Returns the stable label for an `FtsKvError`.
+pub fn FtsKvError.label(err: FtsKvError) -> str {
+    err.kind.label()
+}
+
+/// Inclusivity bounds for ordered KV range scans.
+@derive(Copy, Eq)
+pub enum RangeInclusivity {
+    /// Includes both `lo` and `hi` (`[lo, hi]`).
+    Closed,
+    /// Excludes both `lo` and `hi` (`(lo, hi)`).
+    Open,
+    /// Includes `lo` and excludes `hi` (`[lo, hi)`).
+    LeftClosed,
+    /// Excludes `lo` and includes `hi` (`(lo, hi]`).
+    RightClosed,
+}
+
+/// Deterministic point-in-time metrics for an `FtsKvStore`.
+@derive(Copy)
+pub struct StoreStats {
+    /// Number of live indexed documents.
+    pub doc_count: u64,
+    /// Number of live key-value entries.
+    pub kv_count: u64,
+    /// On-disk database size in bytes (main file plus active `-wal` file if present).
+    pub db_bytes: u64,
+    /// Number of distinct terms in the in-memory inverted index.
+    pub fts_term_count: u64,
+    /// Height of the in-memory B+Tree KV index.
+    pub btree_height: u64,
+}
+
+/// Search hit enriched with document fields and optional KV metadata value.
+pub struct HybridHit {
+    /// Matched document identifier.
+    pub doc_id: str,
+    /// BM25F relevance score.
+    pub score: f64,
+    /// Query terms matched inside the document.
+    pub matched_terms: Vec<str>,
+    /// Document title loaded from the in-memory index.
+    pub title: str,
+    /// Document tags loaded from the in-memory index.
+    pub tags: str,
+    /// Optional KV metadata value looked up by `${meta_prefix}${doc_id}`.
+    pub meta_value: Option<str>,
+}
+
+/// Persistent SQLite 3 hybrid KV + full-text store with synchronized in-memory
+/// `bm_btree_kv` and `bm_fulltext_index` mirrors.
+pub linear struct FtsKvStore {
+    priv db: bsqlite.Database,
+    priv path: str,
+    priv kv: bm_btree_kv.BTreeKv,
+    priv fts: bm_fulltext_index.FullTextIndex,
+    priv wal_enabled: bool,
+}
+
+priv fn make_err(kind: FtsKvErrorKind, message: str) -> FtsKvError {
+    FtsKvError {
+        kind: kind,
+        message: message.clone(),
+    }
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ctl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_sep = if i == n { true } else { path.byte(i) == 47u8 || path.byte(i) == 92u8 }
+        if at_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8 {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a filesystem path for the hybrid SQLite store.
+///
+/// Rejects empty strings, oversized paths, ASCII control/NUL bytes, leading `-`,
+/// and any `..` traversal segment.
+pub fn validate_store_path(path: str) -> Result<str, FtsKvError> {
+    if path.is_empty() {
+        return .Err(make_err(.InvalidPath, "empty store path"))
+    }
+    if path.len() > MAX_PATH_BYTES {
+        return .Err(make_err(.LimitExceeded, "store path exceeds maximum length"))
+    }
+    if has_ctl(path) {
+        return .Err(make_err(.InvalidPath, "store path contains control or NUL byte"))
+    }
+    if path.byte(0u64) == 45u8 {
+        return .Err(make_err(.InvalidPath, "store path must not start with '-'"))
+    }
+    if has_dotdot_segment(path) {
+        return .Err(make_err(.PathTraversal, "store path contains '..' traversal"))
+    }
+    .Ok(path.clone())
+}
+
+priv fn validate_key(key: str) -> Result<(), FtsKvError> {
+    if key.is_empty() {
+        return .Err(make_err(.InvalidInput, "key must not be empty"))
+    }
+    if key.len() > MAX_KEY_BYTES {
+        return .Err(make_err(.LimitExceeded, "key exceeds maximum length"))
+    }
+    if has_nul(key) {
+        return .Err(make_err(.InvalidInput, "key contains NUL byte"))
+    }
+    .Ok(())
+}
+
+priv fn validate_value(value: str) -> Result<(), FtsKvError> {
+    if value.len() > MAX_VAL_BYTES {
+        return .Err(make_err(.LimitExceeded, "value exceeds maximum length"))
+    }
+    if has_nul(value) {
+        return .Err(make_err(.InvalidInput, "value contains NUL byte"))
+    }
+    .Ok(())
+}
+
+priv fn validate_bound(bound: str) -> Result<(), FtsKvError> {
+    if bound.len() > MAX_KEY_BYTES {
+        return .Err(make_err(.LimitExceeded, "range bound exceeds maximum key length"))
+    }
+    if has_nul(bound) {
+        return .Err(make_err(.InvalidInput, "range bound contains NUL byte"))
+    }
+    .Ok(())
+}
+
+priv fn validate_doc(doc: bm_fulltext_index.IndexDoc) -> Result<(), FtsKvError> {
+    if doc.doc_id.is_empty() {
+        return .Err(make_err(.InvalidInput, "doc_id must not be empty"))
+    }
+    if doc.doc_id.len() > MAX_DOC_ID_BYTES {
+        return .Err(make_err(.LimitExceeded, "doc_id exceeds maximum length"))
+    }
+    if doc.title.len() > MAX_DOC_TITLE_BYTES {
+        return .Err(make_err(.LimitExceeded, "document title exceeds maximum length"))
+    }
+    if doc.body.len() > MAX_DOC_BODY_BYTES {
+        return .Err(make_err(.LimitExceeded, "document body exceeds maximum length"))
+    }
+    if doc.tags.len() > MAX_DOC_TAGS_BYTES {
+        return .Err(make_err(.LimitExceeded, "document tags exceed maximum length"))
+    }
+    if has_nul(doc.doc_id) || has_nul(doc.title) || has_nul(doc.body) || has_nul(doc.tags) {
+        return .Err(make_err(.InvalidInput, "document field contains NUL byte"))
+    }
+    .Ok(())
+}
+
+priv fn query_error_msg(err: bm_fulltext_index.QueryError) -> str {
+    match err {
+        .empty_query => "empty search query",
+        .query_too_long => "search query exceeds maximum length",
+        .too_many_tokens => "search query has too many tokens",
+        .max_depth_exceeded => "search query exceeds maximum nesting depth",
+        .too_many_nodes => "search query exceeds maximum AST node count",
+        .unexpected_token => "unexpected token in search query",
+        .unclosed_quote => "unclosed quote in search query",
+        .unclosed_paren => "unclosed parenthesis in search query",
+        .empty_phrase => "empty phrase in search query",
+    }
+}
+
+priv fn bytes_to_str_strict(bytes: [u8]) -> Result<str, FtsKvError> {
+    let res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(bytes)? }
+    match res {
+        .Ok(text) => .Ok(text),
+        .Err(_) => .Err(make_err(.InvalidUtf8, "sqlite text column is not valid utf-8")),
+    }
+}
+
+priv fn col_text(ov: view bsqlite.OwnedVal) -> Result<str, FtsKvError> {
+    match ov {
+        .Text(bytes) => bytes_to_str_strict(bytes),
+        _ => .Err(make_err(.SqliteError, "expected TEXT column in sqlite row")),
+    }
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str) -> Result<(), FtsKvError> needs { std.sys.Fs } {
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try {
+        bsqlite.Database.exec(mut db, sql)?
+    }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(make_err(.SqliteError, bsqlite.error_text(e))),
+    }
+}
+
+priv fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if bsqlite.Database.is_in_transaction(db) {
+        let _res: Result<bsqlite.Outcome, bsqlite.Error> = try {
+            bsqlite.Database.exec(mut db, "ROLLBACK")?
+        }
+    }
+}
+
+priv fn exec_params_tx(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Result<i64, FtsKvError> needs { std.sys.Fs } {
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    let res: Result<i64, bsqlite.Error> = try {
+        bsqlite.Database.exec_params(mut db, sql, params)?
+    }
+    let changes = match res {
+        .Ok(n) => n,
+        .Err(e) => {
+            rollback_quiet(mut db)
+            return .Err(make_err(.SqliteError, bsqlite.error_text(e)))
+        },
+    }
+    match exec_sql(mut db, "COMMIT") {
+        .Ok(()) => .Ok(changes),
+        .Err(e) => {
+            rollback_quiet(mut db)
+            .Err(e)
+        },
+    }
+}
+
+priv fn try_enable_wal(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let wal_res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        bsqlite.Database.query(mut db, "PRAGMA journal_mode=WAL")?
+    }
+    let enabled = match wal_res {
+        .Ok(rs) => {
+            if !rs.rows.is_empty() && !rs.rows[0].vals.is_empty() {
+                match col_text(rs.rows[0].vals[0]) {
+                    .Ok(mode) => mode == "wal" || mode == "WAL",
+                    .Err(_) => false,
+                }
+            } else {
+                false
+            }
+        },
+        .Err(_) => false,
+    }
+    if enabled {
+        let _sync: Result<bsqlite.Outcome, bsqlite.Error> = try {
+            bsqlite.Database.exec(mut db, "PRAGMA synchronous=NORMAL")?
+        }
+    }
+    enabled
+}
+
+priv fn init_schema(mut db: bsqlite.Database) -> Result<(), FtsKvError> needs { std.sys.Fs } {
+    exec_sql(mut db, "CREATE TABLE IF NOT EXISTS bs_kv (k TEXT PRIMARY KEY NOT NULL, v TEXT NOT NULL)")?
+    exec_sql(mut db, "CREATE TABLE IF NOT EXISTS bs_docs (doc_id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL)")?
+    .Ok(())
+}
+
+priv fn hydrate_kv(mut db: bsqlite.Database) -> Result<bm_btree_kv.BTreeKv, FtsKvError> needs { std.sys.Fs } {
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        bsqlite.Database.query(mut db, "SELECT k, v FROM bs_kv ORDER BY k")?
+    }
+    let rs = match res {
+        .Ok(r) => r,
+        .Err(e) => { return .Err(make_err(.SqliteError, bsqlite.error_text(e))) },
+    }
+    let kv = bm_btree_kv.BTreeKv.with_default_order()
+    for i in 0u64..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.vals.len() != 2u64 {
+            return .Err(make_err(.SqliteError, "unexpected column count in bs_kv"))
+        }
+        let k = col_text(row.vals[0])?
+        let v = col_text(row.vals[1])?
+        validate_key(k)?
+        validate_value(v)?
+        let _ = bm_btree_kv.BTreeKv.put(mut kv, k, v)
+    }
+    .Ok(kv)
+}
+
+priv fn hydrate_fts(mut db: bsqlite.Database) -> Result<bm_fulltext_index.FullTextIndex, FtsKvError> needs { std.sys.Fs } {
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        bsqlite.Database.query(mut db, "SELECT doc_id, title, body, tags FROM bs_docs ORDER BY doc_id")?
+    }
+    let rs = match res {
+        .Ok(r) => r,
+        .Err(e) => { return .Err(make_err(.SqliteError, bsqlite.error_text(e))) },
+    }
+    let fts = bm_fulltext_index.FullTextIndex.default()
+    for i in 0u64..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.vals.len() != 4u64 {
+            return .Err(make_err(.SqliteError, "unexpected column count in bs_docs"))
+        }
+        let doc_id = col_text(row.vals[0])?
+        let title = col_text(row.vals[1])?
+        let body = col_text(row.vals[2])?
+        let tags = col_text(row.vals[3])?
+        let doc = bm_fulltext_index.IndexDoc {
+            doc_id: doc_id,
+            title: title,
+            body: body,
+            tags: tags,
+        }
+        validate_doc(doc)?
+        let _ = bm_fulltext_index.FullTextIndex.add_doc(mut fts, doc)
+    }
+    .Ok(fts)
+}
+
+priv fn file_size_or_zero(path: str) -> Result<u64, FtsKvError> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => { return .Err(make_err(.IoError, "failed to check database file existence")) } }
+    if !exists {
+        return .Ok(0u64)
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { return .Err(make_err(.IoError, "failed to stat database file")) } }
+    .Ok(st.len)
+}
+
+/// Opens (or creates) the on-disk SQLite store at `path`, initializes the schema,
+/// attempts WAL mode, and hydrates both `bm_btree_kv` and `bm_fulltext_index`
+/// strictly from persisted SQLite rows.
+pub fn FtsKvStore.open_and_hydrate(path: str) -> Result<FtsKvStore, FtsKvError> needs { std.sys.Fs } {
+    let clean = validate_store_path(path)?
+    let open_res: Result<bsqlite.Database, bsqlite.Error> = try {
+        bsqlite.Database.open_rw(clean)?
+    }
+    let db = match open_res {
+        .Ok(d) => d,
+        .Err(e) => { return .Err(make_err(.SqliteError, bsqlite.error_text(e))) },
+    }
+    let wal = try_enable_wal(mut db)
+    match init_schema(mut db) {
+        .Ok(()) => {},
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        },
+    }
+    let kv = match hydrate_kv(mut db) {
+        .Ok(k) => k,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        },
+    }
+    let fts = match hydrate_fts(mut db) {
+        .Ok(f) => f,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        },
+    }
+    .Ok(FtsKvStore {
+        db: db,
+        path: clean,
+        kv: kv,
+        fts: fts,
+        wal_enabled: wal,
+    })
+}
+
+/// Closes the underlying SQLite handle and releases resources.
+pub fn FtsKvStore.close(move store: FtsKvStore) needs { std.sys.Fs } {
+    let FtsKvStore { db, path: _, kv: _, fts: _, wal_enabled: _ } = move store
+    bsqlite.Database.close(move db)
+}
+
+/// Returns the validated database file path.
+pub fn FtsKvStore.path(store: FtsKvStore) -> str {
+    store.path.clone()
+}
+
+/// Returns true when SQLite WAL journal mode is active on the handle.
+pub fn FtsKvStore.wal_enabled(store: FtsKvStore) -> bool {
+    store.wal_enabled
+}
+
+/// Returns the number of live KV entries in the synchronized B+Tree index.
+pub fn FtsKvStore.kv_count(store: FtsKvStore) -> u64 {
+    bm_btree_kv.BTreeKv.len(store.kv)
+}
+
+/// Returns the number of live indexed documents in the synchronized FTS index.
+pub fn FtsKvStore.doc_count(store: FtsKvStore) -> u64 {
+    bm_fulltext_index.FullTextIndex.live_count(store.fts)
+}
+
+/// Atomically inserts or updates a KV pair in SQLite and synchronizes `bm_btree_kv`.
+pub fn FtsKvStore.put_kv(mut store: FtsKvStore, key: str, value: str) -> Result<(), FtsKvError> needs { std.sys.Fs } {
+    validate_key(key)?
+    validate_value(value)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(value),
+    ]
+    let _ = exec_params_tx(
+        mut store.db,
+        "INSERT INTO bs_kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params,
+    )?
+    let _ = bm_btree_kv.BTreeKv.put(mut store.kv, key, value)
+    .Ok(())
+}
+
+/// Looks up `key` in the synchronized in-memory `bm_btree_kv` index.
+pub fn FtsKvStore.get_kv(store: FtsKvStore, key: str) -> Result<Option<str>, FtsKvError> {
+    validate_key(key)?
+    .Ok(bm_btree_kv.BTreeKv.get(store.kv, key))
+}
+
+/// Atomically deletes `key` from SQLite and synchronizes `bm_btree_kv`.
+pub fn FtsKvStore.del_kv(mut store: FtsKvStore, key: str) -> Result<bool, FtsKvError> needs { std.sys.Fs } {
+    validate_key(key)?
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let changes = exec_params_tx(mut store.db, "DELETE FROM bs_kv WHERE k = ?", params)?
+    let mem_deleted = bm_btree_kv.BTreeKv.delete(mut store.kv, key)
+    .Ok(changes > 0i64 || mem_deleted)
+}
+
+/// Scans ordered KV entries within `[lo, hi]` from the synchronized `bm_btree_kv` cache.
+pub fn FtsKvStore.range_scan(
+    store: FtsKvStore,
+    lo: str,
+    hi: str,
+    inclusivity: RangeInclusivity,
+    limit: u64,
+) -> Result<Vec<bm_btree_kv.KvEntry>, FtsKvError> {
+    validate_bound(lo)?
+    validate_bound(hi)?
+    let inc_lo = match inclusivity {
+        .Closed | .LeftClosed => true,
+        .Open | .RightClosed => false,
+    }
+    let inc_hi = match inclusivity {
+        .Closed | .RightClosed => true,
+        .Open | .LeftClosed => false,
+    }
+    .Ok(bm_btree_kv.BTreeKv.range_scan(store.kv, lo, hi, inc_lo, inc_hi, limit))
+}
+
+/// Scans ordered KV entries starting with `prefix` from the synchronized `bm_btree_kv` cache.
+pub fn FtsKvStore.prefix_scan(
+    store: FtsKvStore,
+    prefix: str,
+    limit: u64,
+) -> Result<Vec<bm_btree_kv.KvEntry>, FtsKvError> {
+    validate_bound(prefix)?
+    .Ok(bm_btree_kv.BTreeKv.prefix_scan(store.kv, prefix, limit))
+}
+
+/// Atomically inserts or replaces a document in SQLite and synchronizes `bm_fulltext_index`.
+///
+/// Returns the assigned FTS slot identifier.
+pub fn FtsKvStore.index_doc(
+    mut store: FtsKvStore,
+    doc: bm_fulltext_index.IndexDoc,
+) -> Result<u64, FtsKvError> needs { std.sys.Fs } {
+    validate_doc(doc)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(doc.doc_id),
+        bsqlite.OwnedVal.text(doc.title),
+        bsqlite.OwnedVal.text(doc.body),
+        bsqlite.OwnedVal.text(doc.tags),
+    ]
+    let _ = exec_params_tx(
+        mut store.db,
+        "INSERT INTO bs_docs (doc_id, title, body, tags) VALUES (?, ?, ?, ?) ON CONFLICT(doc_id) DO UPDATE SET title = excluded.title, body = excluded.body, tags = excluded.tags",
+        params,
+    )?
+    let slot = bm_fulltext_index.FullTextIndex.add_doc(mut store.fts, bm_fulltext_index.IndexDoc {
+        doc_id: doc.doc_id.clone(),
+        title: doc.title.clone(),
+        body: doc.body.clone(),
+        tags: doc.tags.clone(),
+    })
+    .Ok(slot)
+}
+
+/// Fetches a live document by `doc_id` from the synchronized in-memory FTS index.
+pub fn FtsKvStore.get_doc(store: FtsKvStore, doc_id: str) -> Result<Option<bm_fulltext_index.IndexDoc>, FtsKvError> {
+    if doc_id.is_empty() {
+        return .Err(make_err(.InvalidInput, "doc_id must not be empty"))
+    }
+    if doc_id.len() > MAX_DOC_ID_BYTES {
+        return .Err(make_err(.LimitExceeded, "doc_id exceeds maximum length"))
+    }
+    if has_nul(doc_id) {
+        return .Err(make_err(.InvalidInput, "doc_id contains NUL byte"))
+    }
+    .Ok(bm_fulltext_index.FullTextIndex.get_doc(store.fts, doc_id))
+}
+
+/// Atomically deletes a document from SQLite and tombstones it in `bm_fulltext_index`.
+pub fn FtsKvStore.delete_doc(mut store: FtsKvStore, doc_id: str) -> Result<bool, FtsKvError> needs { std.sys.Fs } {
+    if doc_id.is_empty() {
+        return .Err(make_err(.InvalidInput, "doc_id must not be empty"))
+    }
+    if doc_id.len() > MAX_DOC_ID_BYTES {
+        return .Err(make_err(.LimitExceeded, "doc_id exceeds maximum length"))
+    }
+    if has_nul(doc_id) {
+        return .Err(make_err(.InvalidInput, "doc_id contains NUL byte"))
+    }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(doc_id)]
+    let changes = exec_params_tx(mut store.db, "DELETE FROM bs_docs WHERE doc_id = ?", params)?
+    let mem_deleted = bm_fulltext_index.FullTextIndex.delete_doc(mut store.fts, doc_id)
+    .Ok(changes > 0i64 || mem_deleted)
+}
+
+/// Runs a BM25F full-text query against the synchronized in-memory `bm_fulltext_index`.
+pub fn FtsKvStore.search(
+    store: FtsKvStore,
+    query: str,
+    limit: u64,
+) -> Result<Vec<bm_fulltext_index.SearchHit>, FtsKvError> {
+    if query.is_empty() {
+        return .Err(make_err(.QueryError, "empty search query"))
+    }
+    if query.len() > MAX_QUERY_BYTES {
+        return .Err(make_err(.LimitExceeded, "search query exceeds maximum length"))
+    }
+    match bm_fulltext_index.FullTextIndex.search(store.fts, query, limit) {
+        .Ok(hits) => .Ok(hits),
+        .Err(e) => .Err(make_err(.QueryError, query_error_msg(e))),
+    }
+}
+
+/// Runs a full-text search and enriches each ranked hit with document fields and
+/// KV metadata looked up at `${meta_prefix}${doc_id}`.
+pub fn FtsKvStore.search_with_meta(
+    store: FtsKvStore,
+    query: str,
+    meta_prefix: str,
+    limit: u64,
+) -> Result<Vec<HybridHit>, FtsKvError> {
+    validate_bound(meta_prefix)?
+    let hits = FtsKvStore.search(store, query, limit)?
+    let out: Vec<HybridHit> = Vec.with_capacity<HybridHit>(hits.len())
+    for i in 0u64..hits.len() {
+        let hit = hits[i]
+        let doc_id = hit.doc_id.clone()
+        let meta_key = "${meta_prefix}${doc_id}"
+        let meta_val: Option<str> = if meta_key.len() <= MAX_KEY_BYTES {
+            bm_btree_kv.BTreeKv.get(store.kv, meta_key)
+        } else {
+            .None
+        }
+        let title = ""
+        let tags = ""
+        match bm_fulltext_index.FullTextIndex.get_doc(store.fts, doc_id) {
+            .Some(doc) => {
+                title = doc.title
+                tags = doc.tags
+            },
+            .None => {},
+        }
+        let terms: Vec<str> = Vec.with_capacity<str>(hit.matched_terms.len())
+        for t in 0u64..hit.matched_terms.len() {
+            terms.push(hit.matched_terms[t].clone())
+        }
+        out.push(HybridHit {
+            doc_id: doc_id,
+            score: hit.score,
+            matched_terms: terms,
+            title: title,
+            tags: tags,
+            meta_value: meta_val,
+        })
+    }
+    .Ok(out)
+}
+
+/// Runs a full-text search and retains only hits whose KV metadata at
+/// `${meta_prefix}${doc_id}` equals `expected_val`.
+pub fn FtsKvStore.search_filtered_by_meta(
+    store: FtsKvStore,
+    query: str,
+    meta_prefix: str,
+    expected_val: str,
+    limit: u64,
+) -> Result<Vec<HybridHit>, FtsKvError> {
+    validate_bound(meta_prefix)?
+    validate_value(expected_val)?
+    let all_hits = FtsKvStore.search_with_meta(store, query, meta_prefix, 0u64)?
+    let out: Vec<HybridHit> = []
+    for i in 0u64..all_hits.len() {
+        let h = all_hits[i]
+        let matches = match h.meta_value {
+            .Some(v) => v == expected_val,
+            .None => false,
+        }
+        if matches {
+            let terms: Vec<str> = Vec.with_capacity<str>(h.matched_terms.len())
+            for t in 0u64..h.matched_terms.len() {
+                terms.push(h.matched_terms[t].clone())
+            }
+            out.push(HybridHit {
+                doc_id: h.doc_id.clone(),
+                score: h.score,
+                matched_terms: terms,
+                title: h.title.clone(),
+                tags: h.tags.clone(),
+                meta_value: .Some(expected_val.clone()),
+            })
+            if limit > 0u64 && out.len() >= limit {
+                return .Ok(out)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Compacts tombstoned documents inside the in-memory FTS index and returns the
+/// number of reclaimed tombstone slots.
+pub fn FtsKvStore.vacuum_fts(mut store: FtsKvStore) -> u64 {
+    bm_fulltext_index.FullTextIndex.vacuum(mut store.fts)
+}
+
+/// Returns deterministic statistics combining live index counts and on-disk byte size.
+pub fn FtsKvStore.stats(mut store: FtsKvStore) -> Result<StoreStats, FtsKvError> needs { std.sys.Fs } {
+    let main_bytes = file_size_or_zero(store.path)?
+    let wal_bytes = file_size_or_zero("${store.path}-wal")?
+    .Ok(StoreStats {
+        doc_count: bm_fulltext_index.FullTextIndex.live_count(store.fts),
+        kv_count: bm_btree_kv.BTreeKv.len(store.kv),
+        db_bytes: main_bytes + wal_bytes,
+        fts_term_count: bm_fulltext_index.FullTextIndex.term_count(store.fts),
+        btree_height: bm_btree_kv.BTreeKv.height(store.kv),
+    })
+}
+
+/// Returns a deterministic JSON snapshot summarizing `doc_count`, `kv_count`,
+/// `db_bytes`, `fts_term_count`, and `btree_height`.
+pub fn FtsKvStore.snapshot_json(mut store: FtsKvStore) -> Result<str, FtsKvError> needs { std.sys.Fs } {
+    let st = FtsKvStore.stats(mut store)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("doc_count", st.doc_count)
+    w.field_u64("kv_count", st.kv_count)
+    w.field_u64("db_bytes", st.db_bytes)
+    w.field_u64("fts_term_count", st.fts_term_count)
+    w.field_u64("btree_height", st.btree_height)
+    w.end_object()
+    .Ok(w.finish())
+}

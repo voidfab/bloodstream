@@ -1,0 +1,1687 @@
+namespace bs_ws_server
+
+/// Default maximum byte length for a single HTTP upgrade request line or header line.
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 8192u64
+/// Default maximum number of HTTP upgrade headers accepted.
+pub const DEFAULT_MAX_HEADERS: u64 = 64u64
+/// Default maximum byte length of an HTTP upgrade header block including CRLFCRLF.
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 16384u64
+/// Default maximum payload byte length for a single WebSocket frame (1 MiB).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 1048576u64
+/// Default maximum reassembled WebSocket message size in bytes (4 MiB).
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 4194304u64
+/// Default maximum number of simultaneously connected clients in `WsHub`.
+pub const DEFAULT_MAX_CLIENTS: u64 = 64u64
+/// Default poll timeout in milliseconds for live socket operations.
+pub const DEFAULT_POLL_TIMEOUT_MS: u64 = 2000u64
+/// Default per-syscall read chunk size in bytes.
+pub const DEFAULT_IO_CHUNK_BYTES: u64 = 4096u64
+
+/// RFC 6455 close status: normal closure.
+pub const CLOSE_NORMAL: u16 = 1000u16
+/// RFC 6455 close status: endpoint going away.
+pub const CLOSE_GOING_AWAY: u16 = 1001u16
+/// RFC 6455 close status: protocol error.
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+/// RFC 6455 close status: invalid frame payload data (e.g. bad UTF-8).
+pub const CLOSE_INVALID_DATA: u16 = 1007u16
+/// RFC 6455 close status: message too big.
+pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+/// RFC 6455 close status: internal server error.
+pub const CLOSE_INTERNAL_ERROR: u16 = 1011u16
+
+/// Maximum payload byte length allowed for RFC 6455 control frames.
+pub const WS_MAX_CONTROL_BYTES: u64 = 125u64
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const WS_KEY_RAW_BYTES: u64 = 16u64
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_COMMA: u8 = 44u8
+
+/// Errors returned by WebSocket server socket, handshake, frame codec, and hub operations.
+@derive(Copy)
+pub enum WsError {
+    IoFailed { code: i32 },
+    TimedOut,
+    Eof,
+    PollFailed,
+    HeaderTooLarge,
+    BadHandshake,
+    ClientNotFound,
+    TooManyClients,
+    UnmaskedClientFrame,
+    PayloadTooLarge,
+    MessageTooLarge,
+    ControlTooLarge,
+    FragmentedControl,
+    UnexpectedContinuation,
+    FragmentInProgress,
+    InvalidUtf8,
+    InvalidCloseFrame,
+    InvalidCloseCode,
+    HttpCodec { err: bm_http_codec.HttpError },
+}
+
+/// Bounds and timeouts enforced by `WsHub` and live WebSocket socket helpers.
+@derive(Copy)
+pub struct WsLimits {
+    pub max_line_bytes: u64,
+    pub max_headers: u64,
+    pub max_header_bytes: u64,
+    pub max_frame_bytes: u64,
+    pub max_message_bytes: u64,
+    pub max_clients: u64,
+    pub poll_timeout_ms: u64,
+    pub io_chunk_bytes: u64,
+}
+
+/// Returns conservative default bounds and timeouts for `WsHub`.
+pub fn WsLimits.default_limits() -> WsLimits {
+    WsLimits {
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        max_headers: DEFAULT_MAX_HEADERS,
+        max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+        max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        max_clients: DEFAULT_MAX_CLIENTS,
+        poll_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
+        io_chunk_bytes: DEFAULT_IO_CHUNK_BYTES,
+    }
+}
+
+/// Converts `WsLimits` into `bm_http_codec.HttpLimits` for HTTP upgrade parsing.
+pub fn WsLimits.to_http_limits(limits: WsLimits) -> bm_http_codec.HttpLimits {
+    bm_http_codec.HttpLimits {
+        max_headers: limits.max_headers,
+        max_line_bytes: limits.max_line_bytes,
+        max_body_bytes: 0u64,
+    }
+}
+
+/// Validated metadata extracted from a client's HTTP/1.1 WebSocket upgrade request.
+pub struct WsHandshake {
+    pub target: str,
+    pub host: str,
+    pub key: str,
+    pub accept: str,
+}
+
+/// Reassembled WebSocket message or control event produced by `WsHub`.
+pub enum WsEvent {
+    Connected { client_id: u64, target: str },
+    Text { client_id: u64, text: str },
+    Binary { client_id: u64, data: Vec<u8> },
+    Ping { client_id: u64, data: Vec<u8> },
+    Pong { client_id: u64, data: Vec<u8> },
+    Closed { client_id: u64, code: u16, reason: str },
+}
+
+/// Non-blocking live OS TCP stream connection.
+pub linear struct TcpConn {
+    priv fd: i32,
+}
+
+/// Internal per-client state stored inside `WsHub`.
+priv struct WsClientSlot {
+    id: u64,
+    fd: i32,
+    rx_buf: Vec<u8>,
+    frag_active: bool,
+    frag_opcode: bm_http_codec.WsOpcode,
+    frag_buf: Vec<u8>,
+    close_sent: bool,
+}
+
+/// Live non-blocking RFC 6455 WebSocket server and multi-client broadcast hub.
+pub linear struct WsHub {
+    priv listener_fd: i32,
+    pub port: u16,
+    priv next_id: u64,
+    pub limits: WsLimits,
+    priv clients: Vec<WsClientSlot>,
+}
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other(code) => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => -2i32,
+        .BrokenPipe => -3i32,
+        .UnexpectedEof => -4i32,
+        .Denied => -5i32,
+        .NotFound => -6i32,
+        _ => -1i32,
+    }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    if MAX_U64 - now < delta { MAX_U64 } else { now + delta }
+}
+
+priv fn remaining_ms(deadline: u64) -> Result<u64, WsError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        .Err(.TimedOut)
+    } else {
+        .Ok((deadline - now + NS_PER_MS - 1u64) / NS_PER_MS)
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+/// Closes a live `TcpConn` cleanly.
+pub fn TcpConn.close(move conn: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd: raw } = move conn
+    close_raw_fd(raw)
+}
+
+priv fn poll_fd_ready(fd: i32, want_write: bool, timeout_ms: u64) -> Result<bool, WsError> needs { std.sys.Poll, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err(.PollFailed),
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    let reg_err: Option<WsError> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if reg_err is .Some(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.PollFailed)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let out: Result<bool, WsError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Ok(false)
+        }
+        let rem_ns = deadline - now
+        ready_events.clear()
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut ready_events, .Some(rem_ns))?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(count) => {
+                if count == 0u64 {
+                    break .Ok(false)
+                }
+                let hit = false
+                for i in 0u64..ready_events.len() {
+                    let ev = ready_events[i]
+                    if ev.token.raw == token.raw {
+                        if want_write && (ev.writable || ev.hangup || ev.error) {
+                            hit = true
+                        } else if !want_write && (ev.readable || ev.hangup || ev.error) {
+                            hit = true
+                        }
+                    }
+                }
+                if hit {
+                    break .Ok(true)
+                }
+                continue
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    continue
+                }
+                break .Err(.PollFailed)
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+/// Connects a non-blocking TCP client socket to `127.0.0.1:port`.
+pub fn tcp_connect_loopback(port: u16, timeout_ms: u64) -> Result<TcpConn, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_err: Option<WsError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: std.os.into_raw(move fd) })
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<WsError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            let raw_after = std.os.into_raw(move f)
+            if finish_err is .Some(e) {
+                close_raw_fd(raw_after)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: raw_after })
+        },
+    }
+}
+
+priv fn write_all_fd(fd: i32, data: [u8], timeout_ms: u64) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..total {
+        tx.push_byte(data[i])
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                sent = sent + n
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let rem_ms = remaining_ms(deadline)?
+                    if !poll_fd_ready(fd, true, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Writes all bytes of `data` over a live non-blocking `TcpConn`.
+pub fn tcp_write_all(conn: TcpConn, data: [u8], limits: WsLimits) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    write_all_fd(conn.fd, data, limits.poll_timeout_ms)
+}
+
+priv fn recv_more_fd(fd: i32, mut out: Vec<u8>, max_read: u64, deadline: u64) -> Result<u64, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(max_read)
+    loop {
+        chunk.clear()
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, max_read)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Ok(0u64)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+                return .Ok(n)
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let rem_ms = remaining_ms(deadline)?
+                    if !poll_fd_ready(fd, false, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+}
+
+priv fn recv_once_nonblocking_fd(fd: i32, mut out: Vec<u8>, max_read: u64) -> Result<Option<u64>, WsError> needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(max_read)
+    let f = std.os.from_raw(fd)
+    let res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(f, mut chunk, max_read)?)
+    } catch {
+        err => .Err(err),
+    }
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(n) => {
+            for i in 0u64..chunk.len() {
+                out.push(chunk.byte(i))
+            }
+            .Ok(.Some(n))
+        },
+        .Err(err) => {
+            if is_retryable(err) {
+                .Ok(.None)
+            } else {
+                .Err(.IoFailed { code: io_error_code(err) })
+            }
+        },
+    }
+}
+
+priv fn accept_now_fd(listener_fd: i32) -> Result<Option<i32>, WsError> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener_fd)
+    let res: Result<Option<i32>, WsError> = try {
+        let client = std.sys.Net.accept_nonblocking(l)?
+        let nb_err: Option<WsError> = try {
+            std.sys.Net.set_nonblocking(client, true)?
+            .None
+        } catch {
+            err => .Some(.IoFailed { code: io_error_code(err) }),
+        }
+        if nb_err is .Some(e) {
+            std.sys.Net.close_quiet(move client)
+            .Err(e)
+        } else {
+            .Ok(.Some(std.os.into_raw(move client)))
+        }
+    } catch {
+        err => {
+            if is_retryable(err) {
+                .Ok(.None)
+            } else {
+                .Err(.IoFailed { code: io_error_code(err) })
+            }
+        },
+    }
+    let _ = std.os.into_raw(move l)
+    res
+}
+
+priv fn accept_poll_fd(listener_fd: i32, timeout_ms: u64) -> Result<i32, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(timeout_ms)
+    loop {
+        match accept_now_fd(listener_fd)? {
+            .Some(fd) => return .Ok(fd),
+            .None => (),
+        }
+        let rem_ms = remaining_ms(deadline)?
+        if !poll_fd_ready(listener_fd, false, rem_ms)? {
+            return .Err(.TimedOut)
+        }
+    }
+}
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    ((x.to_u64() << n.to_u64()) | (x.to_u64() >> (32u32 - n).to_u64())).to_u32()
+}
+
+priv fn sha1_digest(data: [u8]) -> [u8; 20] {
+    let msg: Vec<u8> = []
+    let orig_len = data.len()
+    for i in 0u64..orig_len {
+        msg.push(data[i])
+    }
+    msg.push(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push(0u8)
+    }
+    let bit_len = orig_len * 8u64
+    for s in 0u64..8u64 {
+        let shift = (7u64 - s) * 8u64
+        msg.push(((bit_len >> shift) & 0xffu64).to_u8())
+    }
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xefcdab89u32
+    let h2: u32 = 0x98badcfeu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xc3d2e1f0u32
+    let w: [u32; 80] = [0u32; 80]
+    let off = 0u64
+    while off < msg.len() {
+        for i in 0u64..16u64 {
+            let b = off + i * 4u64
+            w[i] = ((msg[b].to_u64() << 24u64)
+                | (msg[b + 1u64].to_u64() << 16u64)
+                | (msg[b + 2u64].to_u64() << 8u64)
+                | msg[b + 3u64].to_u64()).to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = rotl32(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0u64..80u64 {
+            let f: u32 = 0u32
+            let k: u32 = 0u32
+            if i < 20u64 {
+                f = (b & c) | ((b ^ 0xffffffffu32) & d)
+                k = 0x5a827999u32
+            } else if i < 40u64 {
+                f = b ^ c ^ d
+                k = 0x6ed9eba1u32
+            } else if i < 60u64 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdcu32
+            } else {
+                f = b ^ c ^ d
+                k = 0xca62c1d6u32
+            }
+            let tmp = rotl32(a, 5u32).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        off = off + 64u64
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let words: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0u64..5u64 {
+        let v = words[i].to_u64()
+        out[i * 4u64] = ((v >> 24u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 1u64] = ((v >> 16u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 2u64] = ((v >> 8u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 3u64] = (v & 0xffu64).to_u8()
+    }
+    out
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` value using SHA-1 and `bm_crypto_hash.encode_base64`.
+pub fn ws_compute_accept(client_key: str) -> str {
+    let joined: Vec<u8> = Vec.with_capacity(client_key.len() + WS_GUID.len())
+    for i in 0u64..client_key.len() {
+        joined.push(client_key.byte(i))
+    }
+    for i in 0u64..WS_GUID.len() {
+        joined.push(WS_GUID.byte(i))
+    }
+    let digest = sha1_digest(joined)
+    let dvec: Vec<u8> = Vec.with_capacity(20u64)
+    for i in 0u64..20u64 {
+        dvec.push(digest[i])
+    }
+    bm_crypto_hash.encode_base64(dvec)
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn vec_to_str_lossy(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        out.push_byte(bytes[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Strictly validates UTF-8 bytes per RFC 3629 (rejects overlongs, surrogates, and > U+10FFFF).
+pub fn validate_utf8(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 <= 0x7fu8 {
+            i = i + 1u64
+        } else if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+            if i + 1u64 >= n { return false }
+            let b1 = bytes[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0xbfu8 { return false }
+            i = i + 2u64
+        } else if b0 == 0xe0u8 {
+            if i + 2u64 >= n { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if b1 < 0xa0u8 || b1 > 0xbfu8 || b2 < 0x80u8 || b2 > 0xbfu8 { return false }
+            i = i + 3u64
+        } else if b0 == 0xedu8 {
+            if i + 2u64 >= n { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if b1 < 0x80u8 || b1 > 0x9fu8 || b2 < 0x80u8 || b2 > 0xbfu8 { return false }
+            i = i + 3u64
+        } else if b0 >= 0xe1u8 && b0 <= 0xefu8 {
+            if i + 2u64 >= n { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if b1 < 0x80u8 || b1 > 0xbfu8 || b2 < 0x80u8 || b2 > 0xbfu8 { return false }
+            i = i + 3u64
+        } else if b0 == 0xf0u8 {
+            if i + 3u64 >= n { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            if b1 < 0x90u8 || b1 > 0xbfu8 || b2 < 0x80u8 || b2 > 0xbfu8 || b3 < 0x80u8 || b3 > 0xbfu8 { return false }
+            i = i + 4u64
+        } else if b0 >= 0xf1u8 && b0 <= 0xf3u8 {
+            if i + 3u64 >= n { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            if b1 < 0x80u8 || b1 > 0xbfu8 || b2 < 0x80u8 || b2 > 0xbfu8 || b3 < 0x80u8 || b3 > 0xbfu8 { return false }
+            i = i + 4u64
+        } else if b0 == 0xf4u8 {
+            if i + 3u64 >= n { return false }
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            if b1 < 0x80u8 || b1 > 0x8fu8 || b2 < 0x80u8 || b2 > 0xbfu8 || b3 < 0x80u8 || b3 > 0xbfu8 { return false }
+            i = i + 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `code` is a valid RFC 6455 close status code sent on the wire.
+pub fn is_valid_close_code(code: u16) -> bool {
+    if code >= 3000u16 && code <= 4999u16 {
+        return true
+    }
+    code == 1000u16
+        || code == 1001u16
+        || code == 1002u16
+        || code == 1003u16
+        || code == 1007u16
+        || code == 1008u16
+        || code == 1009u16
+        || code == 1010u16
+        || code == 1011u16
+        || code == 1012u16
+        || code == 1013u16
+        || code == 1014u16
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB
+}
+
+priv fn header_has_token_icase(value: str, token: str) -> bool {
+    let n = value.len()
+    let tlen = token.len()
+    let i = 0u64
+    while i <= n {
+        while i < n && (is_ows(value.byte(i)) || value.byte(i) == B_COMMA) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && value.byte(i) != B_COMMA {
+            i = i + 1u64
+        }
+        let end = i
+        while end > start && is_ows(value.byte(end - 1u64)) {
+            end = end - 1u64
+        }
+        if end - start == tlen {
+            let eq = for j in 0u64..tlen {
+                if ascii_lower_byte(value.byte(start + j)) != ascii_lower_byte(token.byte(j)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_ctl_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    for i in 0u64..(n - 3u64) {
+        if buf[i] == B_CR && buf[i + 1u64] == B_LF && buf[i + 2u64] == B_CR && buf[i + 3u64] == B_LF {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn header_block_has_bare_crlf_or_nul(buf: [u8], header_end: u64) -> bool {
+    let i = 0u64
+    while i < header_end {
+        let b = buf[i]
+        if b == B_NUL {
+            return true
+        }
+        if b == B_CR {
+            if i + 1u64 >= header_end || buf[i + 1u64] != B_LF {
+                return true
+            }
+            i = i + 2u64
+        } else if b == B_LF {
+            return true
+        } else {
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn is_valid_ws_key(key: str) -> bool {
+    if key.len() == 0u64 || has_ctl_or_nul(key) {
+        return false
+    }
+    for i in 0u64..key.len() {
+        if key.byte(i) == B_SPACE {
+            return false
+        }
+    }
+    match bm_crypto_hash.decode_base64(key) {
+        .Ok(raw) => raw.len() == WS_KEY_RAW_BYTES,
+        .Err(_) => false,
+    }
+}
+
+/// Validates a parsed HTTP/1.1 request as an RFC 6455 WebSocket opening handshake.
+pub fn validate_upgrade_request(req: bm_http_codec.HttpRequest) -> Result<WsHandshake, WsError> {
+    if req.method != "GET" || req.version != "HTTP/1.1" {
+        return .Err(.BadHandshake)
+    }
+    if req.target.len() == 0u64 || req.target.byte(0u64) != 47u8 || has_ctl_or_nul(req.target) {
+        return .Err(.BadHandshake)
+    }
+    if req.body.len() > 0u64 {
+        return .Err(.BadHandshake)
+    }
+    let has_upgrade = false
+    let has_connection_upgrade = false
+    let host: Option<str> = .None
+    let version: Option<str> = .None
+    let key: Option<str> = .None
+    for i in 0u64..req.headers.len() {
+        let h = req.headers[i]
+        if has_ctl_or_nul(h.name) || has_ctl_or_nul(h.value) {
+            return .Err(.BadHandshake)
+        }
+        if bm_http_codec.ascii_eq_ignore_case(h.name, "Upgrade") {
+            if header_has_token_icase(h.value, "websocket") {
+                has_upgrade = true
+            }
+        } else if bm_http_codec.ascii_eq_ignore_case(h.name, "Connection") {
+            if header_has_token_icase(h.value, "upgrade") {
+                has_connection_upgrade = true
+            }
+        } else if bm_http_codec.ascii_eq_ignore_case(h.name, "Host") {
+            if host is .Some(_) || h.value.len() == 0u64 {
+                return .Err(.BadHandshake)
+            }
+            host = .Some(h.value.clone())
+        } else if bm_http_codec.ascii_eq_ignore_case(h.name, "Sec-WebSocket-Version") {
+            if version is .Some(_) {
+                return .Err(.BadHandshake)
+            }
+            version = .Some(h.value.clone())
+        } else if bm_http_codec.ascii_eq_ignore_case(h.name, "Sec-WebSocket-Key") {
+            if key is .Some(_) {
+                return .Err(.BadHandshake)
+            }
+            key = .Some(h.value.clone())
+        } else if bm_http_codec.ascii_eq_ignore_case(h.name, "Content-Length") {
+            if h.value != "0" {
+                return .Err(.BadHandshake)
+            }
+        } else if bm_http_codec.ascii_eq_ignore_case(h.name, "Transfer-Encoding") {
+            return .Err(.BadHandshake)
+        }
+    }
+    if !has_upgrade || !has_connection_upgrade {
+        return .Err(.BadHandshake)
+    }
+    let host_val = match host {
+        .Some(v) => v,
+        .None => return .Err(.BadHandshake),
+    }
+    let ver_val = match version {
+        .Some(v) => v,
+        .None => return .Err(.BadHandshake),
+    }
+    if ver_val != "13" {
+        return .Err(.BadHandshake)
+    }
+    let key_val = match key {
+        .Some(v) => v,
+        .None => return .Err(.BadHandshake),
+    }
+    if !is_valid_ws_key(key_val) {
+        return .Err(.BadHandshake)
+    }
+    let accept = ws_compute_accept(key_val)
+    .Ok(WsHandshake {
+        target: req.target.clone(),
+        host: host_val,
+        key: key_val,
+        accept: accept,
+    })
+}
+
+priv fn build_handshake_400(reason: str) -> bm_http_codec.HttpResponse {
+    bm_http_codec.HttpResponse {
+        version: "HTTP/1.1",
+        status_code: 400u16,
+        reason: "Bad Request",
+        headers: [
+            bm_http_codec.HttpHeader { name: "Content-Type", value: "text/plain" },
+            bm_http_codec.HttpHeader { name: "Connection", value: "close" },
+        ],
+        body: str_to_vec(reason),
+    }
+}
+
+priv fn send_http_response_fd(fd: i32, resp: bm_http_codec.HttpResponse, limits: WsLimits) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let http_lim = bm_http_codec.HttpLimits {
+        max_headers: limits.max_headers,
+        max_line_bytes: limits.max_line_bytes,
+        max_body_bytes: 1024u64,
+    }
+    let wire = match bm_http_codec.serialize_http_response(resp, http_lim) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.HttpCodec { err: err }),
+    }
+    write_all_fd(fd, wire, limits.poll_timeout_ms)
+}
+
+priv fn accept_handshake_fd(fd: i32, limits: WsLimits) -> Result<(WsHandshake, Vec<u8>), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let buf: Vec<u8> = Vec.with_capacity(512u64)
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    let header_end: u64 = loop {
+        match find_header_end(buf) {
+            .Some(he) => {
+                if he > limits.max_header_bytes {
+                    let _ = send_http_response_fd(fd, build_handshake_400("header_too_large"), limits)
+                    return .Err(.HeaderTooLarge)
+                }
+                break he
+            },
+            .None => {
+                if buf.len() > limits.max_header_bytes {
+                    let _ = send_http_response_fd(fd, build_handshake_400("header_too_large"), limits)
+                    return .Err(.HeaderTooLarge)
+                }
+            },
+        }
+        let n = recv_more_fd(fd, mut buf, chunk_cap, deadline)?
+        if n == 0u64 {
+            return .Err(.Eof)
+        }
+    }
+    if header_block_has_bare_crlf_or_nul(buf, header_end) {
+        let _ = send_http_response_fd(fd, build_handshake_400("malformed_header_crlf"), limits)
+        return .Err(.BadHandshake)
+    }
+    let req_bytes: Vec<u8> = Vec.with_capacity(header_end)
+    for i in 0u64..header_end {
+        req_bytes.push(buf[i])
+    }
+    let parsed = match bm_http_codec.parse_http_request(req_bytes, WsLimits.to_http_limits(limits)) {
+        .Ok((req, _consumed)) => req,
+        .Err(err) => {
+            let _ = send_http_response_fd(fd, build_handshake_400("invalid_http_upgrade"), limits)
+            return .Err(.HttpCodec { err: err })
+        },
+    }
+    let hs = match validate_upgrade_request(parsed) {
+        .Ok(h) => h,
+        .Err(err) => {
+            let _ = send_http_response_fd(fd, build_handshake_400("invalid_websocket_handshake"), limits)
+            return .Err(err)
+        },
+    }
+    let resp = bm_http_codec.HttpResponse {
+        version: "HTTP/1.1",
+        status_code: 101u16,
+        reason: "Switching Protocols",
+        headers: [
+            bm_http_codec.HttpHeader { name: "Upgrade", value: "websocket" },
+            bm_http_codec.HttpHeader { name: "Connection", value: "Upgrade" },
+            bm_http_codec.HttpHeader { name: "Sec-WebSocket-Accept", value: hs.accept.clone() },
+        ],
+        body: [],
+    }
+    send_http_response_fd(fd, resp, limits)?
+    let leftover: Vec<u8> = []
+    for i in header_end..buf.len() {
+        leftover.push(buf[i])
+    }
+    .Ok((hs, leftover))
+}
+
+/// Encodes a WebSocket close frame payload (`code` big-endian + optional UTF-8 `reason`).
+pub fn encode_close_payload(code: u16, reason: str) -> Result<Vec<u8>, WsError> {
+    if !is_valid_close_code(code) {
+        return .Err(.InvalidCloseCode)
+    }
+    if reason.len() > WS_MAX_CONTROL_BYTES - 2u64 {
+        return .Err(.ControlTooLarge)
+    }
+    let rbytes = str_to_vec(reason)
+    if !validate_utf8(rbytes) {
+        return .Err(.InvalidUtf8)
+    }
+    let out: Vec<u8> = Vec.with_capacity(2u64 + rbytes.len())
+    out.push(((code.to_u64() >> 8u64) & 0xffu64).to_u8())
+    out.push((code.to_u64() & 0xffu64).to_u8())
+    for i in 0u64..rbytes.len() {
+        out.push(rbytes[i])
+    }
+    .Ok(out)
+}
+
+/// Decodes and validates a WebSocket close frame payload.
+pub fn decode_close_payload(payload: [u8]) -> Result<(u16, str), WsError> {
+    let n = payload.len()
+    if n == 0u64 {
+        return .Ok((1005u16, ""))
+    }
+    if n == 1u64 {
+        return .Err(.InvalidCloseFrame)
+    }
+    if n > WS_MAX_CONTROL_BYTES {
+        return .Err(.ControlTooLarge)
+    }
+    let code = ((payload[0u64].to_u64() << 8u64) | payload[1u64].to_u64()).to_u16()
+    if !is_valid_close_code(code) {
+        return .Err(.InvalidCloseCode)
+    }
+    let reason_bytes: Vec<u8> = Vec.with_capacity(n - 2u64)
+    for i in 2u64..n {
+        reason_bytes.push(payload[i])
+    }
+    if !validate_utf8(reason_bytes) {
+        return .Err(.InvalidUtf8)
+    }
+    .Ok((code, vec_to_str_lossy(reason_bytes)))
+}
+
+priv fn map_ws_codec_err(err: bm_http_codec.HttpError) -> WsError {
+    match err {
+        .WsPayloadTooLarge => .PayloadTooLarge,
+        .WsControlTooLarge => .ControlTooLarge,
+        .WsFragmentedControl => .FragmentedControl,
+        _ => .HttpCodec { err: err },
+    }
+}
+
+priv fn close_code_for_error(err: WsError) -> u16 {
+    match err {
+        .PayloadTooLarge => CLOSE_MESSAGE_TOO_BIG,
+        .MessageTooLarge => CLOSE_MESSAGE_TOO_BIG,
+        .InvalidUtf8 => CLOSE_INVALID_DATA,
+        _ => CLOSE_PROTOCOL_ERROR,
+    }
+}
+
+/// Encodes a server-to-client (unmasked) WebSocket frame via `bm_http_codec.encode_ws_frame`.
+pub fn encode_server_frame(fin: bool, opcode: bm_http_codec.WsOpcode, payload: [u8], max_frame_bytes: u64) -> Result<Vec<u8>, WsError> {
+    let frame = bm_http_codec.WsFrame {
+        fin: fin,
+        opcode: opcode,
+        masked: false,
+        mask_key: [0u8; 4],
+        payload: clone_u8_slice(payload),
+    }
+    match bm_http_codec.encode_ws_frame(frame, max_frame_bytes) {
+        .Ok(b) => .Ok(b),
+        .Err(err) => .Err(map_ws_codec_err(err)),
+    }
+}
+
+/// Decodes a client-to-server frame, enforcing strict RFC 6455 masking and bounds.
+pub fn decode_client_frame(bytes: [u8], max_frame_bytes: u64) -> Result<Option<(bm_http_codec.WsFrame, u64)>, WsError> {
+    if bytes.len() < 2u64 {
+        return .Ok(.None)
+    }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    let masked = (b1 & 0x80u8) != 0u8
+    if !masked {
+        return .Err(.UnmaskedClientFrame)
+    }
+    let opcode_raw = b0 & 0x0fu8
+    let is_ctrl = opcode_raw >= 8u8
+    let fin = (b0 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7fu8).to_u64()
+    if is_ctrl {
+        if !fin {
+            return .Err(.FragmentedControl)
+        }
+        if len7 > WS_MAX_CONTROL_BYTES {
+            return .Err(.ControlTooLarge)
+        }
+    }
+    match bm_http_codec.decode_ws_frame(bytes, max_frame_bytes) {
+        .Ok((frame, consumed)) => .Ok(.Some((frame, consumed))),
+        .Err(.WsTruncated) => .Ok(.None),
+        .Err(err) => .Err(map_ws_codec_err(err)),
+    }
+}
+
+priv fn clone_u8_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn send_frame_fd(fd: i32, opcode: bm_http_codec.WsOpcode, payload: [u8], limits: WsLimits) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = encode_server_frame(true, opcode, payload, limits.max_frame_bytes)?
+    write_all_fd(fd, raw, limits.poll_timeout_ms)
+}
+
+priv fn send_close_fd(fd: i32, code: u16, reason: str, limits: WsLimits) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload = encode_close_payload(code, reason)?
+    send_frame_fd(fd, .Close, payload, limits)
+}
+
+priv fn consume_prefix(mut buf: Vec<u8>, count: u64) {
+    let n = buf.len()
+    if count >= n {
+        buf.clear()
+        return
+    }
+    let rem: Vec<u8> = Vec.with_capacity(n - count)
+    for i in count..n {
+        rem.push(buf[i])
+    }
+    buf.clear()
+    for i in 0u64..rem.len() {
+        buf.push(rem[i])
+    }
+}
+
+/// Binds a non-blocking `WsHub` TCP listener to `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn WsHub.bind_loopback(port: u16, limits: WsLimits) -> Result<WsHub, WsError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 })?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let setup_err: Option<WsError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if setup_err is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(e)
+    }
+    let bound_port: Result<u16, WsError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match bound_port {
+        .Ok(p) => .Ok(WsHub {
+            listener_fd: std.os.into_raw(move listener),
+            port: p,
+            next_id: 1u64,
+            limits: limits,
+            clients: [],
+        }),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+/// Returns the kernel-assigned local TCP port for `hub`.
+pub fn WsHub.local_port(hub: WsHub) -> u16 {
+    hub.port
+}
+
+/// Returns the number of active connected clients tracked by `hub`.
+pub fn WsHub.client_count(hub: WsHub) -> u64 {
+    hub.clients.len()
+}
+
+priv fn close_and_remove_index(mut hub: WsHub, idx: u64) needs { std.sys.Net } {
+    let fd = hub.clients[idx].fd
+    close_raw_fd(fd)
+    let kept: Vec<WsClientSlot> = Vec.with_capacity(hub.clients.len() - 1u64)
+    for i in 0u64..hub.clients.len() {
+        if i != idx {
+            let s = hub.clients[i]
+            kept.push(WsClientSlot {
+                id: s.id,
+                fd: s.fd,
+                rx_buf: clone_u8_slice(s.rx_buf),
+                frag_active: s.frag_active,
+                frag_opcode: s.frag_opcode,
+                frag_buf: clone_u8_slice(s.frag_buf),
+                close_sent: s.close_sent,
+            })
+        }
+    }
+    hub.clients = kept
+}
+
+priv fn find_client_index(hub: WsHub, client_id: u64) -> Option<u64> {
+    for i in 0u64..hub.clients.len() {
+        if hub.clients[i].id == client_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Closes all client sockets and the listener socket of `hub`.
+pub fn WsHub.close(move hub: WsHub) needs { std.sys.Net } {
+    let WsHub { listener_fd, port: _, next_id: _, limits: _, clients } = move hub
+    for i in 0u64..clients.len() {
+        close_raw_fd(clients[i].fd)
+    }
+    close_raw_fd(listener_fd)
+}
+
+priv fn finish_accept_fd(mut hub: WsHub, raw_fd: i32) -> Result<(u64, str), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if hub.clients.len() >= hub.limits.max_clients {
+        let _ = send_http_response_fd(raw_fd, build_handshake_400("too_many_clients"), hub.limits)
+        close_raw_fd(raw_fd)
+        return .Err(.TooManyClients)
+    }
+    let (hs, leftover) = match accept_handshake_fd(raw_fd, hub.limits) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            close_raw_fd(raw_fd)
+            return .Err(err)
+        },
+    }
+    let cid = hub.next_id
+    hub.next_id = hub.next_id + 1u64
+    hub.clients.push(WsClientSlot {
+        id: cid,
+        fd: raw_fd,
+        rx_buf: leftover,
+        frag_active: false,
+        frag_opcode: .Continuation,
+        frag_buf: [],
+        close_sent: false,
+    })
+    .Ok((cid, hs.target))
+}
+
+/// Attempts one non-blocking accept and RFC 6455 upgrade handshake without waiting.
+pub fn WsHub.accept_client_now(mut hub: WsHub) -> Result<Option<u64>, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match accept_now_fd(hub.listener_fd)? {
+        .Some(raw_fd) => {
+            let (cid, _target) = finish_accept_fd(mut hub, raw_fd)?
+            .Ok(.Some(cid))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// Waits up to `hub.limits.poll_timeout_ms` for one client and completes the RFC 6455 upgrade handshake.
+pub fn WsHub.accept_client(mut hub: WsHub) -> Result<u64, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw_fd = accept_poll_fd(hub.listener_fd, hub.limits.poll_timeout_ms)?
+    let (cid, _target) = finish_accept_fd(mut hub, raw_fd)?
+    .Ok(cid)
+}
+
+/// Sends a UTF-8 text message to a single connected client.
+pub fn WsHub.send_text(mut hub: WsHub, client_id: u64, text: str) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idx = match find_client_index(hub, client_id) {
+        .Some(i) => i,
+        .None => return .Err(.ClientNotFound),
+    }
+    let bytes = str_to_vec(text)
+    if bytes.len() > hub.limits.max_frame_bytes {
+        return .Err(.PayloadTooLarge)
+    }
+    let res = send_frame_fd(hub.clients[idx].fd, .Text, bytes, hub.limits)
+    if res is .Err(_) {
+        close_and_remove_index(mut hub, idx)
+    }
+    res
+}
+
+/// Sends a binary message to a single connected client.
+pub fn WsHub.send_binary(mut hub: WsHub, client_id: u64, data: [u8]) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idx = match find_client_index(hub, client_id) {
+        .Some(i) => i,
+        .None => return .Err(.ClientNotFound),
+    }
+    if data.len() > hub.limits.max_frame_bytes {
+        return .Err(.PayloadTooLarge)
+    }
+    let res = send_frame_fd(hub.clients[idx].fd, .Binary, data, hub.limits)
+    if res is .Err(_) {
+        close_and_remove_index(mut hub, idx)
+    }
+    res
+}
+
+/// Sends a ping control frame (`<= 125` bytes) to a single connected client.
+pub fn WsHub.send_ping(mut hub: WsHub, client_id: u64, data: [u8]) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idx = match find_client_index(hub, client_id) {
+        .Some(i) => i,
+        .None => return .Err(.ClientNotFound),
+    }
+    if data.len() > WS_MAX_CONTROL_BYTES {
+        return .Err(.ControlTooLarge)
+    }
+    let res = send_frame_fd(hub.clients[idx].fd, .Ping, data, hub.limits)
+    if res is .Err(_) {
+        close_and_remove_index(mut hub, idx)
+    }
+    res
+}
+
+priv fn broadcast_opcode(mut hub: WsHub, opcode: bm_http_codec.WsOpcode, data: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if data.len() > hub.limits.max_frame_bytes {
+        return 0u64
+    }
+    let wire = match encode_server_frame(true, opcode, data, hub.limits.max_frame_bytes) {
+        .Ok(b) => b,
+        .Err(_) => return 0u64,
+    }
+    let delivered = 0u64
+    let i = 0u64
+    while i < hub.clients.len() {
+        let fd = hub.clients[i].fd
+        match write_all_fd(fd, wire, hub.limits.poll_timeout_ms) {
+            .Ok(()) => {
+                delivered = delivered + 1u64
+                i = i + 1u64
+            },
+            .Err(_) => {
+                close_and_remove_index(mut hub, i)
+            },
+        }
+    }
+    delivered
+}
+
+/// Broadcasts a UTF-8 text message to all connected clients, dropping failed peers.
+pub fn WsHub.broadcast_text(mut hub: WsHub, text: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    broadcast_opcode(mut hub, .Text, str_to_vec(text))
+}
+
+/// Broadcasts a binary message to all connected clients, dropping failed peers.
+pub fn WsHub.broadcast_binary(mut hub: WsHub, data: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    broadcast_opcode(mut hub, .Binary, data)
+}
+
+/// Sends an RFC 6455 close frame to `client_id`, closes its socket, and removes it from `hub`.
+pub fn WsHub.close_client(mut hub: WsHub, client_id: u64, code: u16, reason: str) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idx = match find_client_index(hub, client_id) {
+        .Some(i) => i,
+        .None => return .Err(.ClientNotFound),
+    }
+    let res = send_close_fd(hub.clients[idx].fd, code, reason, hub.limits)
+    close_and_remove_index(mut hub, idx)
+    res
+}
+
+priv fn fail_client_with_close(mut hub: WsHub, idx: u64, err: WsError) -> Result<WsEvent, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = hub.clients[idx].fd
+    let code = close_code_for_error(err)
+    let _ = send_close_fd(fd, code, "", hub.limits)
+    close_and_remove_index(mut hub, idx)
+    .Err(err)
+}
+
+priv fn process_decoded_frame(mut hub: WsHub, idx: u64, frame: bm_http_codec.WsFrame) -> Result<Option<WsEvent>, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cid = hub.clients[idx].id
+    let fd = hub.clients[idx].fd
+    match frame.opcode {
+        .Ping => {
+            let pcopy = clone_u8_slice(frame.payload)
+            if send_frame_fd(fd, .Pong, pcopy, hub.limits) is .Err(e) {
+                close_and_remove_index(mut hub, idx)
+                return .Err(e)
+            }
+            .Ok(.Some(.Ping { client_id: cid, data: pcopy }))
+        },
+        .Pong => .Ok(.Some(.Pong { client_id: cid, data: clone_u8_slice(frame.payload) })),
+        .Close => {
+            let (code, reason) = match decode_close_payload(frame.payload) {
+                .Ok(pair) => pair,
+                .Err(err) => return .Err(match fail_client_with_close(mut hub, idx, err) {
+                    .Err(e) => e,
+                    .Ok(_) => err,
+                }),
+            }
+            let reply_code = if code == 1005u16 { CLOSE_NORMAL } else { code }
+            let _ = send_close_fd(fd, reply_code, reason, hub.limits)
+            close_and_remove_index(mut hub, idx)
+            .Ok(.Some(.Closed { client_id: cid, code: code, reason: reason }))
+        },
+        .Text => {
+            if hub.clients[idx].frag_active {
+                let _ = fail_client_with_close(mut hub, idx, .FragmentInProgress)
+                return .Err(.FragmentInProgress)
+            }
+            if frame.payload.len() > hub.limits.max_message_bytes {
+                let _ = fail_client_with_close(mut hub, idx, .MessageTooLarge)
+                return .Err(.MessageTooLarge)
+            }
+            if frame.fin {
+                if !validate_utf8(frame.payload) {
+                    let _ = fail_client_with_close(mut hub, idx, .InvalidUtf8)
+                    return .Err(.InvalidUtf8)
+                }
+                .Ok(.Some(.Text { client_id: cid, text: vec_to_str_lossy(frame.payload) }))
+            } else {
+                hub.clients[idx].frag_active = true
+                hub.clients[idx].frag_opcode = .Text
+                hub.clients[idx].frag_buf = clone_u8_slice(frame.payload)
+                .Ok(.None)
+            }
+        },
+        .Binary => {
+            if hub.clients[idx].frag_active {
+                let _ = fail_client_with_close(mut hub, idx, .FragmentInProgress)
+                return .Err(.FragmentInProgress)
+            }
+            if frame.payload.len() > hub.limits.max_message_bytes {
+                let _ = fail_client_with_close(mut hub, idx, .MessageTooLarge)
+                return .Err(.MessageTooLarge)
+            }
+            if frame.fin {
+                .Ok(.Some(.Binary { client_id: cid, data: clone_u8_slice(frame.payload) }))
+            } else {
+                hub.clients[idx].frag_active = true
+                hub.clients[idx].frag_opcode = .Binary
+                hub.clients[idx].frag_buf = clone_u8_slice(frame.payload)
+                .Ok(.None)
+            }
+        },
+        .Continuation => {
+            if !hub.clients[idx].frag_active {
+                let _ = fail_client_with_close(mut hub, idx, .UnexpectedContinuation)
+                return .Err(.UnexpectedContinuation)
+            }
+            let cur_len = hub.clients[idx].frag_buf.len()
+            let add_len = frame.payload.len()
+            if MAX_U64 - cur_len < add_len || cur_len + add_len > hub.limits.max_message_bytes {
+                let _ = fail_client_with_close(mut hub, idx, .MessageTooLarge)
+                return .Err(.MessageTooLarge)
+            }
+            for i in 0u64..add_len {
+                hub.clients[idx].frag_buf.push(frame.payload[i])
+            }
+            if !frame.fin {
+                return .Ok(.None)
+            }
+            let msg_op = hub.clients[idx].frag_opcode
+            let assembled = clone_u8_slice(hub.clients[idx].frag_buf)
+            hub.clients[idx].frag_active = false
+            hub.clients[idx].frag_opcode = .Continuation
+            hub.clients[idx].frag_buf = []
+            match msg_op {
+                .Text => {
+                    if !validate_utf8(assembled) {
+                        let _ = fail_client_with_close(mut hub, idx, .InvalidUtf8)
+                        return .Err(.InvalidUtf8)
+                    }
+                    .Ok(.Some(.Text { client_id: cid, text: vec_to_str_lossy(assembled) }))
+                },
+                _ => .Ok(.Some(.Binary { client_id: cid, data: assembled })),
+            }
+        },
+    }
+}
+
+priv fn drain_buffered_frame(mut hub: WsHub, idx: u64) -> Result<Option<WsEvent>, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let decoded = match decode_client_frame(hub.clients[idx].rx_buf, hub.limits.max_frame_bytes) {
+            .Ok(opt) => opt,
+            .Err(err) => {
+                let _ = fail_client_with_close(mut hub, idx, err)
+                return .Err(err)
+            },
+        }
+        match decoded {
+            .None => return .Ok(.None),
+            .Some((frame, consumed)) => {
+                consume_prefix(mut hub.clients[idx].rx_buf, consumed)
+                match process_decoded_frame(mut hub, idx, frame)? {
+                    .Some(ev) => return .Ok(.Some(ev)),
+                    .None => continue,
+                }
+            },
+        }
+    }
+}
+
+/// Reads and processes incoming frames from `client_id` until one complete event occurs or timeout expires.
+pub fn WsHub.recv_event(mut hub: WsHub, client_id: u64) -> Result<WsEvent, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(hub.limits.poll_timeout_ms)
+    let chunk_cap = if hub.limits.io_chunk_bytes > 0u64 { hub.limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    loop {
+        let idx = match find_client_index(hub, client_id) {
+            .Some(i) => i,
+            .None => return .Err(.ClientNotFound),
+        }
+        match drain_buffered_frame(mut hub, idx)? {
+            .Some(ev) => return .Ok(ev),
+            .None => (),
+        }
+        let idx2 = match find_client_index(hub, client_id) {
+            .Some(i) => i,
+            .None => return .Err(.ClientNotFound),
+        }
+        let n = recv_more_fd(hub.clients[idx2].fd, mut hub.clients[idx2].rx_buf, chunk_cap, deadline)?
+        if n == 0u64 {
+            close_and_remove_index(mut hub, idx2)
+            return .Ok(.Closed { client_id: client_id, code: 1006u16, reason: "eof" })
+        }
+    }
+}
+
+/// Polls the listener and all connected clients once via `std.sys.Poll`, returning at most one event.
+pub fn WsHub.poll_once(mut hub: WsHub, timeout_ms: u64) -> Result<Option<WsEvent>, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // First drain any already-buffered complete frames without blocking.
+    for i in 0u64..hub.clients.len() {
+        if hub.clients[i].rx_buf.len() >= 2u64 {
+            let cid = hub.clients[i].id
+            match drain_buffered_frame(mut hub, i)? {
+                .Some(ev) => return .Ok(.Some(ev)),
+                .None => {
+                    if find_client_index(hub, cid) is .None {
+                        return .Ok(.None)
+                    }
+                },
+            }
+        }
+    }
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err(.PollFailed),
+    }
+    let listener_tok = std.sys.Token { raw: 1u64 }
+    let reg_err: Option<WsError> = try {
+        std.sys.Poll.register(mut poll, hub.listener_fd, listener_tok, std.sys.Interest.of(.Readable))?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if reg_err is .Some(e) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(e)
+    }
+    let failed_idx: Option<u64> = .None
+    for i in 0u64..hub.clients.len() {
+        let tok = std.sys.Token { raw: hub.clients[i].id + 1u64 }
+        let reg_res: Option<WsError> = try {
+            std.sys.Poll.register(mut poll, hub.clients[i].fd, tok, std.sys.Interest.of(.Readable))?
+            .None
+        } catch {
+            err => .Some(.IoFailed { code: io_error_code(err) }),
+        }
+        if reg_res is .Some(_) && failed_idx is .None {
+            failed_idx = .Some(i)
+        }
+    }
+    if failed_idx is .Some(fi) {
+        let dead_id = hub.clients[fi].id
+        std.sys.Poll.deregister(mut poll, hub.listener_fd) ?? ()
+        for i in 0u64..hub.clients.len() {
+            std.sys.Poll.deregister(mut poll, hub.clients[i].fd) ?? ()
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+        close_and_remove_index(mut hub, fi)
+        return .Ok(.Some(.Closed { client_id: dead_id, code: 1006u16, reason: "poll_register_failed" }))
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let timeout_ns = if timeout_ms > MAX_U64 / NS_PER_MS { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.wait(mut poll, mut ready, .Some(timeout_ns))?)
+    } catch {
+        err => .Err(err),
+    }
+    std.sys.Poll.deregister(mut poll, hub.listener_fd) ?? ()
+    for i in 0u64..hub.clients.len() {
+        std.sys.Poll.deregister(mut poll, hub.clients[i].fd) ?? ()
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    let count = match wait_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            if is_retryable(err) {
+                return .Ok(.None)
+            }
+            return .Err(.PollFailed)
+        },
+    }
+    if count == 0u64 {
+        return .Ok(.None)
+    }
+    let chunk_cap = if hub.limits.io_chunk_bytes > 0u64 { hub.limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    for r in 0u64..ready.len() {
+        let ev = ready[r]
+        if ev.token.raw == 1u64 {
+            if ev.readable {
+                match accept_now_fd(hub.listener_fd)? {
+                    .Some(raw_fd) => {
+                        let (cid, target) = finish_accept_fd(mut hub, raw_fd)?
+                        return .Ok(.Some(.Connected { client_id: cid, target: target }))
+                    },
+                    .None => (),
+                }
+            }
+        } else {
+            let cid = ev.token.raw - 1u64
+            let idx = match find_client_index(hub, cid) {
+                .Some(i) => i,
+                .None => continue,
+            }
+            match recv_once_nonblocking_fd(hub.clients[idx].fd, mut hub.clients[idx].rx_buf, chunk_cap) {
+                .Ok(.Some(0u64)) => {
+                    close_and_remove_index(mut hub, idx)
+                    return .Ok(.Some(.Closed { client_id: cid, code: 1006u16, reason: "eof" }))
+                },
+                .Ok(.Some(_n)) => {
+                    match drain_buffered_frame(mut hub, idx)? {
+                        .Some(wev) => return .Ok(.Some(wev)),
+                        .None => (),
+                    }
+                },
+                .Ok(.None) => (),
+                .Err(_) => {
+                    close_and_remove_index(mut hub, idx)
+                    return .Ok(.Some(.Closed { client_id: cid, code: 1006u16, reason: "io_error" }))
+                },
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+/// Sends an RFC 6455 HTTP/1.1 upgrade request over a live client `TcpConn`.
+pub fn ws_client_send_upgrade(conn: TcpConn, target: str, host: str, key: str, limits: WsLimits) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = bm_http_codec.HttpRequest {
+        method: "GET",
+        target: target.clone(),
+        version: "HTTP/1.1",
+        headers: [
+            bm_http_codec.HttpHeader { name: "Host", value: host.clone() },
+            bm_http_codec.HttpHeader { name: "Upgrade", value: "websocket" },
+            bm_http_codec.HttpHeader { name: "Connection", value: "Upgrade" },
+            bm_http_codec.HttpHeader { name: "Sec-WebSocket-Key", value: key.clone() },
+            bm_http_codec.HttpHeader { name: "Sec-WebSocket-Version", value: "13" },
+        ],
+        body: [],
+    }
+    let http_lim = bm_http_codec.HttpLimits {
+        max_headers: limits.max_headers,
+        max_line_bytes: limits.max_line_bytes,
+        max_body_bytes: 0u64,
+    }
+    let wire = match bm_http_codec.serialize_http_request(req, http_lim) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.HttpCodec { err: err }),
+    }
+    tcp_write_all(conn, wire, limits)
+}
+
+/// Reads an HTTP/1.1 response on a client socket and verifies RFC 6455 `101 Switching Protocols`.
+pub fn ws_client_recv_upgrade(conn: TcpConn, expected_key: str, limits: WsLimits) -> Result<bm_http_codec.HttpResponse, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    let http_lim = bm_http_codec.HttpLimits {
+        max_headers: limits.max_headers,
+        max_line_bytes: limits.max_line_bytes,
+        max_body_bytes: 1024u64,
+    }
+    loop {
+        if buf.len() >= 4u64 {
+            match bm_http_codec.parse_http_response(buf, http_lim) {
+                .Ok((resp, _consumed)) => {
+                    if resp.status_code != 101u16 {
+                        return .Ok(resp)
+                    }
+                    let upg = bm_http_codec.HttpResponse.get_header(resp, "Upgrade") ?? ""
+                    let conn_h = bm_http_codec.HttpResponse.get_header(resp, "Connection") ?? ""
+                    let accept = bm_http_codec.HttpResponse.get_header(resp, "Sec-WebSocket-Accept") ?? ""
+                    if !header_has_token_icase(upg, "websocket")
+                        || !header_has_token_icase(conn_h, "upgrade")
+                        || accept != ws_compute_accept(expected_key) {
+                        return .Err(.BadHandshake)
+                    }
+                    return .Ok(resp)
+                },
+                .Err(.Truncated) => (),
+                .Err(err) => return .Err(.HttpCodec { err: err }),
+            }
+        }
+        if buf.len() > limits.max_header_bytes {
+            return .Err(.HeaderTooLarge)
+        }
+        let n = recv_more_fd(conn.fd, mut buf, chunk_cap, deadline)?
+        if n == 0u64 {
+            return .Err(.Eof)
+        }
+    }
+}
+
+/// Encodes and sends a WebSocket frame from a client connection (pass `masked = true` for RFC 6455 clients).
+pub fn ws_client_send_frame(conn: TcpConn, frame: bm_http_codec.WsFrame, limits: WsLimits) -> Result<(), WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = match bm_http_codec.encode_ws_frame(frame, limits.max_frame_bytes) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(map_ws_codec_err(err)),
+    }
+    tcp_write_all(conn, raw, limits)
+}
+
+/// Receives and decodes a single WebSocket frame on a client connection.
+pub fn ws_client_recv_frame(conn: TcpConn, limits: WsLimits) -> Result<bm_http_codec.WsFrame, WsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    loop {
+        if buf.len() >= 2u64 {
+            match bm_http_codec.decode_ws_frame(buf, limits.max_frame_bytes) {
+                .Ok((frame, _consumed)) => return .Ok(frame),
+                .Err(.WsTruncated) => (),
+                .Err(err) => return .Err(map_ws_codec_err(err)),
+            }
+        }
+        let n = recv_more_fd(conn.fd, mut buf, chunk_cap, deadline)?
+        if n == 0u64 {
+            return .Err(.Eof)
+        }
+    }
+}

@@ -33,6 +33,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_upnp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_device_discovery` | Real two-stage UDP SSDP `M-SEARCH` -> SSRF-guarded HTTP/1.1 XML device-description fetcher with XXE rejection, credential redaction & `<serviceType>` extraction |
 | `libs/bs_stun_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_crypto_hash` | Real RFC 5389/8489 STUN wire codec (`XOR-MAPPED-ADDRESS` IPv4/IPv6, `MESSAGE-INTEGRITY-SHA256`, `FINGERPRINT` CRC32) + live OS UDP binding client & loopback server |
 | `libs/bs_rtsp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_media_ingest` | Real RFC 2326 RTSP 1.0 TCP client/loopback server, SDP parser & RFC 3550 RTP v2 UDP packet/jitter adapter wired to `bm_media_ingest` |
+| `libs/bs_ws_server` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_crypto_hash` | Real OS non-blocking TCP RFC 6455 WebSocket server & broadcast hub (SHA-1/Base64 upgrade, masking/UTF-8/size guards, ping/pong, fragmentation) |
+| `libs/bs_pcap_live` | `[.Fs, .Clock]` | `bm_pcap_inspect` | Real on-disk classic `.pcap` (LE/BE) & `.pcapng` (SHB/IDB/EPB) reader/writer, streaming iterator, BPF-like filter (`proto dns`, `host`) & flow tracker |
+| `libs/bs_srt_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_media_ingest` | Real OS UDP SRT-style ARQ transport (`HANDSHAKE`/`KEEPALIVE`/`ACK`/`NAK`/retransmit ring/reorder buffer) + MPEG-TS `0x47` 188B streaming & `passphrase=` redaction |
+| `libs/bs_fts_kv_live` | `[.Clock, .Fs, .Stdio]` | `bsqlite`, `bm_fulltext_index`, `bm_btree_kv` | Real on-disk WAL SQLite3 + `bm_btree_kv` ordered KV & `bm_fulltext_index` BM25 hybrid store with atomic transactions & cold-start hydration |
 
 ## Runnable CLI Examples
 
@@ -68,6 +72,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_clipboard_live` use private `[NSPasteboard pasteboardWithUniqueName]` instances (never modifying the system clipboard); `bs_keychain_live` verifies `0600` file mode and tamper rejection under `/tmp/`; `bs_dns_server` records and re-decodes live loopback DNS `.pcap` captures; `bs_metrics_live` exercises real UDP StatsD + TCP `/metrics` sockets.
 - Automated tests in `bs_audio_vqe_live` process real `/tmp/` WAV/AIFF files and verify ERLE/F0/receipts; `bs_hls_live` generates real `ffmpeg` HLS playlists & `.ts` segments served over loopback TCP; `bs_upnp_live` exercises 2-stage UDP SSDP + TCP HTTP XML with XXE/SSRF blocks; `bs_stun_live` verifies live UDP STUN bindings and HMAC-SHA256 integrity.
 - Automated tests in `bs_rtsp_live` exercise real TCP RTSP 1.0 + SDP + UDP RTP v2 loopback; `bs_probe_cli`, `bs_live_hub`, and `bs_audio_bench` run real read-only hardware probes, SQLite/StatsD/Prometheus/`BLAR` self-tests, and audio VQE/loudness benchmarks with zero TCC prompts or audible playback.
+- Automated tests in `bs_ws_server` and `bs_srt_live` bind real OS loopback sockets (`127.0.0.1:0`) with RFC 6455 masking/upgrade guards and deliberate UDP drop + `NAK` retransmit recovery; `bs_pcap_live` and `bs_fts_kv_live` verify on-disk `/tmp/` roundtrips and cold-start SQLite hydration cleaned up via `defer`.
 
 ## License
 

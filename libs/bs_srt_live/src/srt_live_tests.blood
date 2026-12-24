@@ -1,0 +1,682 @@
+namespace bs_srt_live
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn make_sample_ts(pid: u16, tag: u8, packets: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(packets.wrapping_mul(MPEGTS_PACKET_SIZE))
+    for i in 0u64..packets {
+        let payload: Vec<u8> = [tag, (i & 0xffu64).to_u8(), 0xaau8, 0x55u8]
+        let pkt = match make_mpegts_packet(pid, (i & 0x0fu64).to_u8(), i == 0u64, payload) {
+            .Ok(p) => p,
+            .Err(_) => [],
+        }
+        for j in 0u64..pkt.len() {
+            out.push(pkt[j])
+        }
+    }
+    out
+}
+
+priv fn complete_loopback_handshake(
+    mut caller: SrtSession,
+    mut listener: SrtSession,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    SrtSession.set_peer_loopback(mut caller, SrtSession.local_port(listener))
+    SrtSession.set_peer_loopback(mut listener, SrtSession.local_port(caller))
+    if !(SrtSession.send_handshake(mut caller, SRT_HS_INDUCTION) is .Ok(_)) {
+        return false
+    }
+    let e1 = SrtSession.step(mut listener, 1000u64)
+    if !(e1 is .Ok(.HandshakeDone { .. })) {
+        return false
+    }
+    let e2 = SrtSession.step(mut caller, 1000u64)
+    if !(e2 is .Ok(.HandshakeDone { .. })) {
+        return false
+    }
+    let e3 = SrtSession.step(mut listener, 1000u64)
+    if !(e3 is .Ok(.HandshakeDone { .. })) {
+        return false
+    }
+    (SrtSession.state(caller) is .Live) && (SrtSession.state(listener) is .Live)
+}
+
+test "URI parser handles srt:// and srtla:// and redacts passphrase and userinfo" {
+    let raw = "srt://studio:supersecret@127.0.0.1:9000?streamid=live/cam1&latency=200&mode=caller&passphrase=my_very_secret_pass"
+    let info = match parse_srt_uri(raw) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert info.protocol is .Srt
+    assert info.host == "127.0.0.1"
+    assert info.port == 9000u16
+    assert info.stream_id == "live/cam1"
+    assert info.latency_ms == 200u16
+    assert info.mode == "caller"
+    assert info.has_passphrase
+    assert !str_contains(info.safe_uri, "supersecret")
+    assert !str_contains(info.safe_uri, "my_very_secret_pass")
+    assert str_contains(info.safe_uri, "REDACTED")
+    let snap = SrtUriInfo.snapshot_json(info)
+    assert !str_contains(snap, "supersecret")
+    assert !str_contains(snap, "my_very_secret_pass")
+    assert str_contains(snap, "\"has_passphrase\":true")
+
+    let info_la = match parse_srt_uri("srtla://relay.local:5000?mode=listener&latency=80") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert info_la.protocol is .Srtla
+    assert info_la.port == 5000u16
+    assert info_la.latency_ms == 80u16
+    assert !info_la.has_passphrase
+}
+
+test "URI parser rejects invalid scheme, CRLF, shell metachars, and option injection" {
+    assert parse_srt_uri("http://127.0.0.1:9000/live") is .Err(.InvalidScheme)
+    assert parse_srt_uri("rtsp://127.0.0.1:8554/live") is .Err(.InvalidScheme)
+    assert parse_srt_uri("srt://127.0.0.1:9000?streamid=ok;rm") is .Err(.UriOptionInjection)
+    assert parse_srt_uri("srt://127.0.0.1:9000?--exec=bad") is .Err(.UriOptionInjection)
+    assert parse_srt_uri("srt://127.0.0.1:9000?mode=evil") is .Err(.UriOptionInjection)
+    assert parse_srt_uri("srt://127.0.0.1:9000?latency=99999") is .Err(.UriOptionInjection)
+    assert parse_srt_uri("srt://127.0.0.1:9000\r\nInject: 1") is .Err(.UriOptionInjection)
+    assert parse_srt_uri("srt://127.0.0.1:9000?flag_without_eq") is .Err(.UriOptionInjection)
+    assert parse_srt_uri("srt://127.0.0.1:9000?streamid=a\"b") is .Err(.UriOptionInjection)
+    assert parse_srt_uri("") is .Err(.InvalidUri)
+}
+
+test "SRT data packet wire encode and decode round-trips all header flags" {
+    let payload = make_sample_ts(0x0100u16, 0x33u8, 2u64)
+    let pkt = SrtDataPacket {
+        seq_num: 123456u32,
+        boundary: SRT_BOUNDARY_SOLO,
+        in_order: true,
+        key_enc: 1u8,
+        retransmitted: true,
+        msg_num: 42u32,
+        timestamp_us: 987654u32,
+        dest_socket_id: 0x11223344u32,
+        payload: payload,
+    }
+    let wire = match encode_srt_data(pkt) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    assert wire.len() == SRT_HEADER_LEN + 2u64 * MPEGTS_PACKET_SIZE
+    assert (wire[0u64] & 0x80u8) == 0u8
+    let dec = match decode_srt_packet(wire) {
+        .Ok(.Data(d)) => d,
+        _ => { assert false; return },
+    }
+    assert dec.seq_num == 123456u32
+    assert dec.boundary == SRT_BOUNDARY_SOLO
+    assert dec.in_order
+    assert dec.key_enc == 1u8
+    assert dec.retransmitted
+    assert dec.msg_num == 42u32
+    assert dec.timestamp_us == 987654u32
+    assert dec.dest_socket_id == 0x11223344u32
+    assert dec.payload.len() == 2u64 * MPEGTS_PACKET_SIZE
+    assert dec.payload[0u64] == MPEGTS_SYNC_BYTE
+}
+
+test "SRT control packets HANDSHAKE, KEEPALIVE, ACK, NAK, and SHUTDOWN round-trip" {
+    let hs = SrtHandshake {
+        version: SRT_PROTOCOL_VERSION,
+        extension_field: 1u16,
+        latency_ms: 150u16,
+        peer_socket_id: 0x0a0b0c0du32,
+        initial_seq: 100u32,
+        max_mtu: 1500u32,
+        handshake_type: SRT_HS_INDUCTION,
+    }
+    let hs_cif = match encode_handshake_cif(hs) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    let hs_wire = match encode_srt_control(SrtControlPacket {
+        control_type: .Handshake,
+        subtype: 0u16,
+        type_info: 0u32,
+        timestamp_us: 10u32,
+        dest_socket_id: 0u32,
+        cif: hs_cif,
+    }) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    assert (hs_wire[0u64] & 0x80u8) != 0u8
+    match decode_srt_packet(hs_wire) {
+        .Ok(.Control(c)) => {
+            assert c.control_type is .Handshake
+            let d = match decode_handshake_cif(c.cif) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return },
+            }
+            assert d.peer_socket_id == 0x0a0b0c0du32
+            assert d.latency_ms == 150u16
+            assert d.initial_seq == 100u32
+        },
+        _ => assert false,
+    }
+
+    let ack_cif = encode_ack_cif(SrtAck {
+        ack_seq_num: 9u32,
+        last_ack_seq: 120u32,
+        rtt_us: 4500u32,
+        rtt_var_us: 800u32,
+        avail_buf: 256u32,
+        packets_recv: 20u32,
+        bytes_recv: 7520u32,
+    })
+    let ack_dec = match decode_ack_cif(ack_cif, 9u32) {
+        .Ok(a) => a,
+        .Err(_) => { assert false; return },
+    }
+    assert ack_dec.ack_seq_num == 9u32 && ack_dec.last_ack_seq == 120u32 && ack_dec.rtt_us == 4500u32
+
+    let ranges: Vec<SrtNakRange> = [
+        SrtNakRange { start_seq: 105u32, end_seq: 105u32 },
+        SrtNakRange { start_seq: 110u32, end_seq: 114u32 },
+    ]
+    let nak_cif = match encode_nak_cif(ranges) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    let nak_dec = match decode_nak_cif(nak_cif) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert nak_dec.len() == 2u64
+    assert nak_dec[0u64].start_seq == 105u32 && nak_dec[0u64].end_seq == 105u32
+    assert nak_dec[1u64].start_seq == 110u32 && nak_dec[1u64].end_seq == 114u32
+
+    let ka_wire = match encode_srt_control(SrtControlPacket {
+        control_type: .Keepalive,
+        subtype: 0u16,
+        type_info: 0u32,
+        timestamp_us: 55u32,
+        dest_socket_id: 7u32,
+        cif: [],
+    }) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    assert decode_srt_packet(ka_wire) is .Ok(.Control(SrtControlPacket { control_type: .Keepalive, .. }))
+
+    let sd_wire = match encode_srt_control(SrtControlPacket {
+        control_type: .Shutdown,
+        subtype: 0u16,
+        type_info: 0u32,
+        timestamp_us: 66u32,
+        dest_socket_id: 7u32,
+        cif: [],
+    }) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    assert decode_srt_packet(sd_wire) is .Ok(.Control(SrtControlPacket { control_type: .Shutdown, .. }))
+}
+
+test "SRT wire decoder rejects truncated, oversized, bad control type, and bad CIFs" {
+    assert decode_srt_packet([0x00u8, 0x01u8, 0x02u8]) is .Err(.TruncatedPacket)
+    let too_big: Vec<u8> = Vec.with_capacity(SRT_MAX_PACKET_BYTES + 16u64)
+    for _ in 0u64..(SRT_MAX_PACKET_BYTES + 4u64) {
+        too_big.push(0u8)
+    }
+    assert decode_srt_packet(too_big) is .Err(.PacketTooLarge)
+    // Control type 0x7f is unsupported.
+    assert decode_srt_packet([0x80u8, 0x7fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) is .Err(.InvalidControlType)
+    assert decode_handshake_cif([1u8, 2u8, 3u8]) is .Err(.InvalidHandshake)
+    assert decode_ack_cif([1u8, 2u8, 3u8], 1u32) is .Err(.InvalidAck)
+    assert decode_nak_cif([]) is .Err(.InvalidNak)
+    assert decode_nak_cif([0x80u8, 0u8, 0u8, 5u8]) is .Err(.InvalidNak)
+    assert encode_nak_cif([SrtNakRange { start_seq: 10u32, end_seq: 5u32 }]) is .Err(.InvalidNak)
+}
+
+test "MPEG-TS packetizer, reassembler, and 0x47 sync validator reject corruption" {
+    let ts = make_sample_ts(0x0000u16, 0x11u8, 5u64)
+    let extra = make_sample_ts(0x0100u16, 0x22u8, 4u64)
+    for i in 0u64..extra.len() {
+        ts.push(extra[i])
+    }
+    let chunks = match packetize_mpegts(ts, 4u64) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert chunks.len() == 3u64
+    assert chunks[0u64].len() == 4u64 * MPEGTS_PACKET_SIZE
+    assert chunks[2u64].len() == 1u64 * MPEGTS_PACKET_SIZE
+
+    let r = MpegTsReassembler.new()
+    for i in 0u64..chunks.len() {
+        assert MpegTsReassembler.push_chunk(mut r, chunks[i]) is .Ok(_)
+    }
+    assert MpegTsReassembler.packet_count(r) == 9u64
+    let sum = match MpegTsReassembler.verify(r) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert sum.packet_count == 9u64
+    assert sum.pat_packets == 5u64
+    assert sum.unique_pid_count == 2u64
+
+    // Bad sync byte rejected.
+    let bad = make_sample_ts(0x0100u16, 0x99u8, 2u64)
+    bad[MPEGTS_PACKET_SIZE] = 0x48u8
+    assert verify_mpegts_sync(bad) is .Err(.MpegTsBadSync)
+    assert MpegTsReassembler.push_chunk(mut r, bad) is .Err(.MpegTsBadSync)
+
+    // Bad alignment rejected.
+    assert verify_mpegts_sync([0x47u8, 0u8, 0u8]) is .Err(.MpegTsBadAlignment)
+    assert packetize_mpegts(ts, 8u64) is .Err(.InvalidInput)
+}
+
+test "Retransmit ring stores, marks retransmitted on lookup, and evicts on ACK" {
+    let ring = SrtRetransmitRing.new(8u64)
+    for seq in 10u32..14u32 {
+        let p = SrtDataPacket {
+            seq_num: seq,
+            boundary: SRT_BOUNDARY_SOLO,
+            in_order: true,
+            key_enc: 0u8,
+            retransmitted: false,
+            msg_num: seq,
+            timestamp_us: seq.wrapping_mul(1000u32),
+            dest_socket_id: 9u32,
+            payload: make_sample_ts(0x0100u16, seq.to_u8(), 1u64),
+        }
+        SrtRetransmitRing.store(mut ring, p, seq.to_u64())
+    }
+    assert SrtRetransmitRing.buffered_count(ring) == 4u64
+    match SrtRetransmitRing.lookup(mut ring, 12u32) {
+        .Some(p) => assert p.seq_num == 12u32 && p.retransmitted,
+        .None => assert false,
+    }
+    assert SrtRetransmitRing.lookup(mut ring, 99u32) is .None
+    let evicted = SrtRetransmitRing.ack_upto(mut ring, 13u32)
+    assert evicted == 3u64
+    assert SrtRetransmitRing.buffered_count(ring) == 1u64
+    assert SrtRetransmitRing.lookup(mut ring, 12u32) is .None
+    assert SrtRetransmitRing.lookup(mut ring, 13u32) is .Some(_)
+}
+
+test "Reorder buffer handles out-of-order, duplicates, too-old, and NAK ranges" {
+    let rb = SrtReorderBuffer.new(100u32, 16u64)
+    let p = make_sample_ts(0x0100u16, 1u8, 1u64)
+    assert SrtReorderBuffer.insert(mut rb, 100u32, false, p) is .InOrder
+    assert SrtReorderBuffer.insert(mut rb, 102u32, false, p) is .OutOfOrder
+    assert SrtReorderBuffer.insert(mut rb, 105u32, false, p) is .OutOfOrder
+    // Duplicate of already delivered seq 100 and buffered seq 102.
+    assert SrtReorderBuffer.insert(mut rb, 100u32, false, p) is .Duplicate
+    assert SrtReorderBuffer.insert(mut rb, 102u32, false, p) is .Duplicate
+    // Far ahead beyond window capacity.
+    assert SrtReorderBuffer.insert(mut rb, 200u32, false, p) is .TooOld
+
+    let naks = SrtReorderBuffer.missing_nak_ranges(rb)
+    assert naks.len() == 2u64
+    assert naks[0u64].start_seq == 101u32 && naks[0u64].end_seq == 101u32
+    assert naks[1u64].start_seq == 103u32 && naks[1u64].end_seq == 104u32
+
+    assert SrtReorderBuffer.insert(mut rb, 101u32, true, p) is .InOrder
+    let drained = SrtReorderBuffer.drain_ready(mut rb)
+    // 100 delivered initially, then 101 and buffered 102 released together.
+    assert drained.len() == 3u64
+    assert SrtReorderBuffer.expected_seq(rb) == 103u32
+}
+
+test "live UDP loopback HANDSHAKE establishes Live state with negotiated socket IDs" {
+    provide { std.sys.Host } {
+        let caller = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller&latency=100", .Caller, 101u32, 10u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut caller)
+        let listener = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener&latency=160", .Listener, 202u32, 10u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut listener)
+
+        assert complete_loopback_handshake(mut caller, mut listener)
+        let cj = SrtSession.snapshot_json(caller)
+        let lj = SrtSession.snapshot_json(listener)
+        assert str_contains(cj, "\"state\":\"live\"")
+        assert str_contains(cj, "\"peer_socket_id\":202")
+        assert str_contains(cj, "\"latency_ms\":160")
+        assert str_contains(lj, "\"state\":\"live\"")
+        assert str_contains(lj, "\"peer_socket_id\":101")
+    }
+}
+
+test "live UDP loopback KEEPALIVE, ACK RTT stats, and SHUTDOWN lifecycle" {
+    provide { std.sys.Host } {
+        let caller = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 11u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut caller)
+        let listener = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 22u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut listener)
+        assert complete_loopback_handshake(mut caller, mut listener)
+
+        assert SrtSession.send_keepalive(mut caller) is .Ok(_)
+        assert SrtSession.step(mut listener, 1000u64) is .Ok(.Keepalive)
+
+        assert SrtSession.send_ack(mut listener, 3200u32, 400u32) is .Ok(_)
+        match SrtSession.step(mut caller, 1000u64) {
+            .Ok(.Ack { rtt_us, .. }) => assert rtt_us == 3200u32,
+            _ => assert false,
+        }
+        let stats = SrtSession.stream_stats(caller)
+        assert stats.rtt_ms == 3u32
+
+        assert SrtSession.send_shutdown(mut caller) is .Ok(_)
+        assert SrtSession.step(mut listener, 1000u64) is .Ok(.Shutdown)
+        assert SrtSession.state(caller) is .Closed
+        assert SrtSession.state(listener) is .Closed
+    }
+}
+
+test "live UDP loopback in-order MPEG-TS 188B streaming and reassembly" {
+    provide { std.sys.Host } {
+        let tx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 301u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut tx)
+        let rx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 302u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut rx)
+        assert complete_loopback_handshake(mut tx, mut rx)
+
+        let full_ts = make_sample_ts(0x0000u16, 0x41u8, 6u64)
+        let chunks = match packetize_mpegts(full_ts, 2u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..chunks.len() {
+            assert SrtSession.send_ts_data(mut tx, chunks[i]) is .Ok(_)
+            match SrtSession.step(mut rx, 1000u64) {
+                .Ok(.Data { arrival: .InOrder, delivered_chunks: 1u64, retransmitted: false, .. }) => {},
+                _ => assert false,
+            }
+        }
+        let sum = match SrtSession.verify_reassembled_ts(rx) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert sum.packet_count == 6u64
+        assert sum.pat_packets == 6u64
+        assert sum.byte_len == 6u64 * MPEGTS_PACKET_SIZE
+        let out_bytes = SrtSession.reassembled_ts(rx)
+        assert out_bytes.len() == full_ts.len()
+        assert out_bytes[0u64] == MPEGTS_SYNC_BYTE
+    }
+}
+
+test "live UDP loopback deliberate packet drop triggers real NAK and retransmit recovery" {
+    provide { std.sys.Host } {
+        let tx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 401u32, 50u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut tx)
+        let rx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 402u32, 50u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut rx)
+        assert complete_loopback_handshake(mut tx, mut rx)
+
+        let c0 = make_sample_ts(0x0100u16, 0x00u8, 1u64)
+        let c1 = make_sample_ts(0x0100u16, 0x01u8, 1u64)
+        let c2 = make_sample_ts(0x0100u16, 0x02u8, 1u64)
+        let c3 = make_sample_ts(0x0100u16, 0x03u8, 1u64)
+
+        assert SrtSession.send_ts_data(mut tx, c0) is .Ok(50u32)
+        // Deliberately drop seq 51 and seq 52 on the wire (still stored in tx retransmit ring).
+        assert SrtSession.queue_ts_data_drop_once(mut tx, c1) is .Ok(51u32)
+        assert SrtSession.queue_ts_data_drop_once(mut tx, c2) is .Ok(52u32)
+        assert SrtSession.send_ts_data(mut tx, c3) is .Ok(53u32)
+
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 50u32, arrival: .InOrder, .. })
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 53u32, arrival: .OutOfOrder, .. })
+
+        // Receiver emits real UDP NAK covering 51..=52.
+        match SrtSession.emit_pending_naks(mut rx) {
+            .Ok(n) => assert n == 2u64,
+            .Err(_) => assert false,
+        }
+        // Sender handles NAK and automatically retransmits seq 51 and seq 52 over real OS UDP.
+        match SrtSession.step(mut tx, 1000u64) {
+            .Ok(.Nak { range_count: 1u64, retransmitted: 2u64 }) => {},
+            _ => assert false,
+        }
+        // Receiver receives both retransmissions and drains 51, 52, 53 in exact order!
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 51u32, arrival: .InOrder, retransmitted: true, .. })
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 52u32, arrival: .InOrder, delivered_chunks: 2u64, retransmitted: true })
+
+        let reassembled = SrtSession.reassembled_ts(rx)
+        assert reassembled.len() == 4u64 * MPEGTS_PACKET_SIZE
+        assert reassembled[4u64] == 0x00u8
+        assert reassembled[MPEGTS_PACKET_SIZE + 4u64] == 0x01u8
+        assert reassembled[2u64 * MPEGTS_PACKET_SIZE + 4u64] == 0x02u8
+        assert reassembled[3u64 * MPEGTS_PACKET_SIZE + 4u64] == 0x03u8
+        assert SrtSession.verify_reassembled_ts(rx) is .Ok(MpegTsSummary { packet_count: 4u64, .. })
+        assert str_contains(SrtSession.snapshot_json(tx), "\"retransmits_sent\":2")
+        assert str_contains(SrtSession.snapshot_json(rx), "\"naks_sent\":1")
+    }
+}
+
+test "live UDP loopback out-of-order delivery reorders cleanly into valid MPEG-TS" {
+    provide { std.sys.Host } {
+        let tx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 501u32, 0u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut tx)
+        let rx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 502u32, 0u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut rx)
+        assert complete_loopback_handshake(mut tx, mut rx)
+
+        // Deliver seq 2, then 1, then 0 over real UDP.
+        assert SrtSession.send_ts_data_seq(mut tx, 2u32, make_sample_ts(0x0100u16, 0xc2u8, 1u64)) is .Ok(_)
+        assert SrtSession.send_ts_data_seq(mut tx, 1u32, make_sample_ts(0x0100u16, 0xc1u8, 1u64)) is .Ok(_)
+        assert SrtSession.send_ts_data_seq(mut tx, 0u32, make_sample_ts(0x0100u16, 0xc0u8, 1u64)) is .Ok(_)
+
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 2u32, arrival: .OutOfOrder, .. })
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 1u32, arrival: .OutOfOrder, .. })
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 0u32, arrival: .InOrder, delivered_chunks: 3u64, .. })
+
+        let ts = SrtSession.reassembled_ts(rx)
+        assert ts.len() == 3u64 * MPEGTS_PACKET_SIZE
+        assert ts[4u64] == 0xc0u8
+        assert ts[MPEGTS_PACKET_SIZE + 4u64] == 0xc1u8
+        assert ts[2u64 * MPEGTS_PACKET_SIZE + 4u64] == 0xc2u8
+    }
+}
+
+test "live UDP loopback discards duplicate packets without corrupting TS stream" {
+    provide { std.sys.Host } {
+        let tx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 601u32, 10u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut tx)
+        let rx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 602u32, 10u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut rx)
+        assert complete_loopback_handshake(mut tx, mut rx)
+
+        let p = make_sample_ts(0x0100u16, 0x77u8, 1u64)
+        assert SrtSession.send_ts_data_seq(mut tx, 10u32, p) is .Ok(_)
+        assert SrtSession.send_ts_data_seq(mut tx, 10u32, p) is .Ok(_)
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 10u32, arrival: .InOrder, delivered_chunks: 1u64, .. })
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 10u32, arrival: .Duplicate, delivered_chunks: 0u64, .. })
+        assert SrtSession.verify_reassembled_ts(rx) is .Ok(MpegTsSummary { packet_count: 1u64, .. })
+        assert str_contains(SrtSession.snapshot_json(rx), "\"duplicates\":1")
+    }
+}
+
+test "live UDP loopback rejects corrupted MPEG-TS sync byte on receiver" {
+    provide { std.sys.Host } {
+        let tx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 701u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut tx)
+        let rx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 702u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut rx)
+        assert complete_loopback_handshake(mut tx, mut rx)
+
+        let bad_ts = make_sample_ts(0x0100u16, 0x55u8, 1u64)
+        bad_ts[0u64] = 0x99u8
+        let wire = match encode_srt_data(SrtDataPacket {
+            seq_num: 1u32,
+            boundary: SRT_BOUNDARY_SOLO,
+            in_order: true,
+            key_enc: 0u8,
+            retransmitted: false,
+            msg_num: 1u32,
+            timestamp_us: 100u32,
+            dest_socket_id: 702u32,
+            payload: bad_ts,
+        }) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert SrtSession.send_raw_bytes(tx, wire) is .Ok(_)
+        assert SrtSession.step(mut rx, 1000u64) is .Err(.MpegTsBadSync)
+        assert str_contains(SrtSession.snapshot_json(rx), "\"sync_errors\":1")
+    }
+}
+
+test "live UDP loopback rejects truncated packet, socket mismatch, and times out cleanly" {
+    provide { std.sys.Host } {
+        let tx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 801u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut tx)
+        let rx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 802u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut rx)
+        assert complete_loopback_handshake(mut tx, mut rx)
+
+        // Silent recv times out cleanly.
+        assert SrtSession.recv_packet(mut rx, 40u64) is .Err(.TimedOut)
+
+        // Truncated datagram rejected.
+        assert SrtSession.send_raw_bytes(tx, [0x01u8, 0x02u8, 0x03u8]) is .Ok(3u64)
+        assert SrtSession.recv_packet(mut rx, 500u64) is .Err(.TruncatedPacket)
+
+        // Wrong dest_socket_id while Live rejected.
+        let wrong_dest = match encode_srt_control(SrtControlPacket {
+            control_type: .Keepalive,
+            subtype: 0u16,
+            type_info: 0u32,
+            timestamp_us: 1u32,
+            dest_socket_id: 9999u32,
+            cif: [],
+        }) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert SrtSession.send_raw_bytes(tx, wrong_dest) is .Ok(_)
+        assert SrtSession.recv_packet(mut rx, 500u64) is .Err(.DestSocketMismatch)
+        assert str_contains(SrtSession.snapshot_json(rx), "\"malformed_recv\":2")
+    }
+}
+
+test "live UDP loopback sender pacing spaces consecutive TS packets" {
+    provide { std.sys.Host } {
+        let tx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=caller", .Caller, 901u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut tx)
+        let rx = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0?mode=listener", .Listener, 902u32, 1u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut rx)
+        assert complete_loopback_handshake(mut tx, mut rx)
+
+        SrtSession.set_pacing_interval_us(mut tx, 15000u64)
+        let p = make_sample_ts(0x0100u16, 0x33u8, 1u64)
+        let t0 = std.sys.Clock.now()
+        assert SrtSession.send_ts_data(mut tx, p) is .Ok(1u32)
+        assert SrtSession.send_ts_data(mut tx, p) is .Ok(2u32)
+        let elapsed_ns = std.sys.Clock.now().wrapping_sub(t0)
+        // Pacing of 15 ms must hold the second packet for at least 10 ms.
+        assert elapsed_ns >= 10_000_000u64
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 1u32, .. })
+        assert SrtSession.step(mut rx, 1000u64) is .Ok(.Data { seq_num: 2u32, .. })
+    }
+}
+
+test "SrtSession snapshot_json never leaks URI passphrase and reports loss stats" {
+    provide { std.sys.Host } {
+        let secret_uri = "srt://alice:topsecretpass@127.0.0.1:0?mode=caller&passphrase=never_expose_me&streamid=pub1"
+        let s = match SrtSession.bind_loopback(0u16, secret_uri, .Caller, 777u32, 5u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut s)
+        let snap = SrtSession.snapshot_json(s)
+        assert !str_contains(snap, "alice")
+        assert !str_contains(snap, "topsecretpass")
+        assert !str_contains(snap, "never_expose_me")
+        assert str_contains(snap, "REDACTED")
+        assert str_contains(snap, "\"local_socket_id\":777")
+        let safe = SrtSession.safe_uri(s)
+        assert !str_contains(safe, "never_expose_me")
+    }
+}
+
+test "SrtSession rejects send before peer is configured and invalid timeout" {
+    provide { std.sys.Host } {
+        let s = match SrtSession.bind_loopback(0u16, "srt://127.0.0.1:0", .Caller, 55u32, 0u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer SrtSession.close(mut s)
+        assert SrtSession.send_keepalive(mut s) is .Err(.PeerNotSet)
+        assert SrtSession.send_ts_data(mut s, make_sample_ts(0x0100u16, 1u8, 1u64)) is .Err(.PeerNotSet)
+        assert SrtSession.recv_packet(mut s, 0u64) is .Err(.InvalidTimeout)
+        assert SrtSession.recv_packet(mut s, SRT_MAX_TIMEOUT_MS + 1u64) is .Err(.InvalidTimeout)
+    }
+}
