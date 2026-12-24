@@ -1,0 +1,1692 @@
+namespace bs_upnp_live
+
+/// Maximum byte length allowed for an SSDP UDP datagram.
+pub const MAX_SSDP_DATAGRAM_BYTES: u64 = 16384u64
+/// Maximum byte length allowed for a UPnP `LOCATION` URL.
+pub const MAX_LOCATION_BYTES: u64 = 2048u64
+/// Maximum byte length allowed for a fetched UPnP device description XML body.
+pub const MAX_XML_BODY_BYTES: u64 = 65536u64
+/// Maximum byte length allowed for HTTP response headers.
+pub const MAX_HTTP_HEADER_BYTES: u64 = 16384u64
+/// Maximum number of HTTP headers accepted on a description response or request.
+pub const MAX_HTTP_HEADERS: u64 = 64u64
+/// Maximum byte length allowed for a single HTTP start line or header line.
+pub const MAX_HTTP_LINE_BYTES: u64 = 4096u64
+/// Maximum number of unique `<serviceType>` entries extracted from device XML.
+pub const MAX_SERVICE_TYPES: u64 = 32u64
+/// Maximum permitted timeout for any live UPnP socket operation in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default timeout for live UPnP socket operations in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 1000u64
+/// Default SSDP multicast UDP port.
+pub const SSDP_PORT: u16 = 1900u16
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const IO_CHUNK_BYTES: u64 = 4096u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+
+/// Errors produced by live two-stage UPnP/SSDP discovery and XML fetching.
+@derive(Copy)
+pub enum UpnpError {
+    TimedOut,
+    InvalidTimeout,
+    InvalidInput,
+    DatagramTooLarge,
+    NetworkError,
+    ConnectionRefused,
+    UnexpectedEof,
+    InvalidUtf8,
+    MissingLocation,
+    InvalidLocation,
+    UnsupportedScheme,
+    LoopbackDenied,
+    InvalidPort,
+    CrlfInjection,
+    HeaderTooLarge,
+    LineTooLong,
+    BodyTooLarge,
+    HttpStatus { code: u16 },
+    HttpCodec(bm_http_codec.HttpError),
+    Discovery(bm_device_discovery.DiscoveryError),
+}
+
+/// Returns a short stable label for an `UpnpError`.
+pub fn UpnpError.label(err: UpnpError) -> str {
+    match err {
+        .TimedOut => "timed_out",
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidInput => "invalid_input",
+        .DatagramTooLarge => "datagram_too_large",
+        .NetworkError => "network_error",
+        .ConnectionRefused => "connection_refused",
+        .UnexpectedEof => "unexpected_eof",
+        .InvalidUtf8 => "invalid_utf8",
+        .MissingLocation => "missing_location",
+        .InvalidLocation => "invalid_location",
+        .UnsupportedScheme => "unsupported_scheme",
+        .LoopbackDenied => "loopback_denied",
+        .InvalidPort => "invalid_port",
+        .CrlfInjection => "crlf_injection",
+        .HeaderTooLarge => "header_too_large",
+        .LineTooLong => "line_too_long",
+        .BodyTooLarge => "body_too_large",
+        .HttpStatus { code: _ } => "http_status",
+        .HttpCodec(_) => "http_codec",
+        .Discovery(_) => "discovery",
+    }
+}
+
+/// Policy and resource bounds for Stage 2 HTTP/1.1 XML fetching.
+@derive(Copy)
+pub struct FetchPolicy {
+    /// When false, loopback and unspecified IP targets are denied (SSRF guard).
+    pub allow_loopback: bool,
+    /// Total deadline in milliseconds for socket operations.
+    pub timeout_ms: u64,
+    /// Maximum XML response body bytes accepted from the peer.
+    pub max_xml_bytes: u64,
+    /// Maximum HTTP response header bytes accepted before CRLFCRLF.
+    pub max_header_bytes: u64,
+    /// Maximum HTTP header count accepted.
+    pub max_headers: u64,
+    /// Maximum HTTP start line or header line length in bytes.
+    pub max_line_bytes: u64,
+}
+
+/// Returns a strict production `FetchPolicy` with loopback targets denied.
+pub fn FetchPolicy.default_policy() -> FetchPolicy {
+    FetchPolicy {
+        allow_loopback: false,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_xml_bytes: MAX_XML_BODY_BYTES,
+        max_header_bytes: MAX_HTTP_HEADER_BYTES,
+        max_headers: MAX_HTTP_HEADERS,
+        max_line_bytes: MAX_HTTP_LINE_BYTES,
+    }
+}
+
+/// Returns a loopback-enabled `FetchPolicy` suitable for local test servers.
+pub fn FetchPolicy.loopback_policy(timeout_ms: u64) -> FetchPolicy {
+    FetchPolicy {
+        allow_loopback: true,
+        timeout_ms: timeout_ms,
+        max_xml_bytes: MAX_XML_BODY_BYTES,
+        max_header_bytes: MAX_HTTP_HEADER_BYTES,
+        max_headers: MAX_HTTP_HEADERS,
+        max_line_bytes: MAX_HTTP_LINE_BYTES,
+    }
+}
+
+/// Validated UPnP `LOCATION` endpoint with all credentials redacted.
+pub struct ValidatedLocation {
+    /// Redacted endpoint URI produced by `bm_device_discovery.redact_connection_uri`.
+    pub safe_location: str,
+    /// Normalized literal host (IPv4, bracketless IPv6, or `localhost`).
+    pub host: str,
+    /// Validated TCP port in `1..=65535`.
+    pub port: u16,
+    /// Redacted HTTP request target with sensitive query parameters masked.
+    pub request_target: str,
+    /// True if the resolved target is loopback or unspecified.
+    pub is_loopback: bool,
+    /// True if the input URL contained userinfo credentials.
+    pub had_credentials: bool,
+    /// Resolved numeric socket address ready for `std.sys.Net.connect_start`.
+    pub target_addr: std.sys.SocketAddr,
+}
+
+/// Parsed Stage 1 SSDP response with credentials redacted.
+pub struct SsdpLocationResponse {
+    /// Sender socket address of the SSDP reply datagram.
+    pub peer: std.sys.SocketAddr,
+    /// Redacted `LOCATION` URI safe for storage, logs, and JSON output.
+    pub safe_location: str,
+    /// SSDP `ST` search target header value.
+    pub st: str,
+    /// SSDP `USN` unique service name header value.
+    pub usn: str,
+    /// SSDP `SERVER` header value.
+    pub server: str,
+    /// Parsed `CACHE-CONTROL: max-age` lifetime in seconds.
+    pub max_age_s: u32,
+    /// Elapsed discovery duration in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// SSDP advertisement fields used by `format_ssdp_location_response` and
+/// `serve_ssdp_location_once`.
+pub struct SsdpAd {
+    /// `LOCATION` URL advertised by the responder (may be empty to test missing `LOCATION`).
+    pub location: str,
+    /// `ST` search target value.
+    pub st: str,
+    /// `USN` unique service name value.
+    pub usn: str,
+    /// `SERVER` header value.
+    pub server: str,
+    /// `CACHE-CONTROL: max-age` lifetime in seconds.
+    pub max_age_s: u32,
+}
+
+/// In-flight non-blocking HTTP XML fetch handle; contains no unredacted secrets.
+pub linear struct PendingXmlFetch {
+    priv fd: i32,
+    priv deadline_ns: u64,
+    /// Validated, credential-redacted endpoint metadata.
+    pub location: ValidatedLocation,
+    /// Active fetch limits enforced while receiving the response.
+    pub policy: FetchPolicy,
+}
+
+/// Combined two-stage UPnP discovery and XML device description record.
+pub struct UpnpDeviceRecord {
+    /// Redacted `LOCATION` URI safe for display, storage, and serialization.
+    pub safe_location: str,
+    /// Parsed `<friendlyName>` element value.
+    pub friendly_name: str,
+    /// Parsed `<manufacturer>` element value.
+    pub manufacturer: str,
+    /// Parsed `<modelName>` element value.
+    pub model_name: str,
+    /// Parsed `<deviceType>` element value.
+    pub device_type: str,
+    /// Parsed `<UDN>` unique device name.
+    pub udn: str,
+    /// Deduplicated, bounded list of `<serviceType>` URNs found in the XML.
+    pub service_types: Vec<str>,
+    /// SSDP `ST` header from Stage 1.
+    pub st: str,
+    /// SSDP `USN` header from Stage 1.
+    pub usn: str,
+    /// SSDP `SERVER` header from Stage 1.
+    pub server: str,
+    /// SSDP `CACHE-CONTROL: max-age` lifetime in seconds.
+    pub max_age_s: u32,
+    /// Total elapsed time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+priv struct RawParsedLocation {
+    validated: ValidatedLocation,
+    wire_target: str,
+    host_header: str,
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, UpnpError> {
+    if timeout_ms == 0u64 || timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> Result<u64, UpnpError> needs { std.sys.Clock } {
+    let delta = validate_timeout_ms(timeout_ms)?
+    let now = std.sys.Clock.now()
+    .Ok(if MAX_U64 - now < delta { MAX_U64 } else { now.wrapping_add(delta) })
+}
+
+priv fn elapsed_ms_since(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns <= start_ns { 0u64 } else { now_ns.wrapping_sub(start_ns) / NS_PER_MS }
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn remaining_ms_strict(deadline_ns: u64) -> Result<u64, UpnpError> needs { std.sys.Clock } {
+    let rem = remaining_ns(deadline_ns, std.sys.Clock.now())
+    if rem == 0u64 {
+        return .Err(.TimedOut)
+    }
+    .Ok((rem.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS)
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied => false,
+        .Other(code) => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_bad_url_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b.wrapping_add(32u8) } else { b }
+}
+
+priv fn eq_icase_range(s: str, start: u64, end: u64, target_lower: str) -> bool {
+    if end < start || end > s.len() {
+        return false
+    }
+    let len = end.wrapping_sub(start)
+    if len != target_lower.len() {
+        return false
+    }
+    for i in 0u64..len {
+        if ascii_lower(s.byte(start.wrapping_add(i))) != target_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_icase(s: str, pos: u64, prefix_lower: str) -> bool {
+    let plen = prefix_lower.len()
+    if pos > s.len() || plen > s.len().wrapping_sub(pos) {
+        return false
+    }
+    for i in 0u64..plen {
+        if ascii_lower(s.byte(pos.wrapping_add(i))) != prefix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_byte_range(s: str, start: u64, end: u64, target: u8) -> Option<u64> {
+    let hi = if end > s.len() { s.len() } else { end }
+    for i in start..hi {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_last_byte_range(s: str, start: u64, end: u64, target: u8) -> Option<u64> {
+    let i = if end > s.len() { s.len() } else { end }
+    while i > start {
+        i = i.wrapping_sub(1u64)
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_substr_from(s: str, start: u64, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 || start > n || m > n.wrapping_sub(start) {
+        return .None
+    }
+    let limit = n.wrapping_sub(m).wrapping_add(1u64)
+    for i in start..limit {
+        let matched = for j in 0u64..m {
+            if s.byte(i.wrapping_add(j)) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bytes_to_str_strict(buf: std.bytes.Bytes) -> Result<str, UpnpError> {
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn vec_to_str_strict(data: [u8]) -> Result<str, UpnpError> {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        buf.push_byte(data[i])
+    }
+    bytes_to_str_strict(buf)
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> Result<str, UpnpError> {
+    let n = s.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    if hi <= lo {
+        return .Ok("")
+    }
+    let buf = std.bytes.Bytes.with_capacity(hi.wrapping_sub(lo))
+    for i in lo..hi {
+        buf.push_byte(s.byte(i))
+    }
+    bytes_to_str_strict(buf)
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((48u64.wrapping_add(v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i.wrapping_sub(1u64)
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn hex_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8.wrapping_add(d) } else { 97u8.wrapping_add(d.wrapping_sub(10u8)) }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower(b >> 4u8))
+            out.push_byte(hex_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(34u8)
+    push_escaped_json(mut out, key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(34u8)
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+priv fn parse_port_strict(s: str, start: u64, end: u64) -> Result<u16, UpnpError> {
+    if start >= end {
+        return .Err(.InvalidPort)
+    }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .Err(.InvalidPort)
+        }
+        let d = b.wrapping_sub(48u8).to_u64()
+        acc = acc.wrapping_mul(10u64).wrapping_add(d)
+        if acc > 65535u64 {
+            return .Err(.InvalidPort)
+        }
+    }
+    if acc == 0u64 {
+        return .Err(.InvalidPort)
+    }
+    .Ok(acc.to_u16())
+}
+
+priv fn is_ipv4_loopback_or_unspec(octets: [u8; 4]) -> bool {
+    if octets[0u64] == 127u8 {
+        return true
+    }
+    octets[0u64] == 0u8 && octets[1u64] == 0u8 && octets[2u64] == 0u8 && octets[3u64] == 0u8
+}
+
+priv fn is_ipv6_loopback_or_unspec(octets: [u8; 16]) -> bool {
+    let all_zero_prefix = for i in 0u64..15u64 {
+        if octets[i] != 0u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero_prefix && (octets[15u64] == 0u8 || octets[15u64] == 1u8) {
+        return true
+    }
+    let mapped_prefix = for i in 0u64..10u64 {
+        if octets[i] != 0u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if mapped_prefix && octets[10u64] == 0xffu8 && octets[11u64] == 0xffu8 {
+        let mapped_v4: [u8; 4] = [octets[12u64], octets[13u64], octets[14u64], octets[15u64]]
+        return is_ipv4_loopback_or_unspec(mapped_v4)
+    }
+    false
+}
+
+priv fn resolve_literal_host(host: str, port: u16) -> Result<(std.sys.SocketAddr, bool, bool), UpnpError> {
+    if host.is_empty() {
+        return .Err(.InvalidLocation)
+    }
+    if eq_icase_range(host, 0u64, host.len(), "localhost") {
+        return .Ok((std.sys.SocketAddr.localhost(port), true, false))
+    }
+    let v4_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match v4_opt {
+        .Some(ip4) => {
+            let is_lb = is_ipv4_loopback_or_unspec(std.sys.Ipv4Addr.octets(ip4))
+            return .Ok((std.sys.SocketAddr.v4(ip4, port), is_lb, false))
+        },
+        .None => {},
+    }
+    let v6_opt: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match v6_opt {
+        .Some(ip6) => {
+            let is_lb = is_ipv6_loopback_or_unspec(std.sys.Ipv6Addr.octets(ip6))
+            return .Ok((std.sys.SocketAddr.v6(ip6, port), is_lb, true))
+        },
+        .None => .Err(.InvalidLocation),
+    }
+}
+
+priv fn extract_target_redacted(safe_location: str) -> Result<str, UpnpError> {
+    let scheme_end = match find_substr_from(safe_location, 0u64, "://") {
+        .Some(idx) => idx.wrapping_add(3u64),
+        .None => { return .Ok("/") },
+    }
+    let n = safe_location.len()
+    let path_start = n
+    for i in scheme_end..n {
+        let b = safe_location.byte(i)
+        if b == 47u8 || b == 63u8 {
+            path_start = i
+            break
+        }
+        if b == 35u8 {
+            return .Ok("/")
+        }
+    }
+    if path_start >= n {
+        return .Ok("/")
+    }
+    let end = match find_byte_range(safe_location, path_start, n, 35u8) {
+        .Some(h) => h,
+        .None => n,
+    }
+    if end <= path_start {
+        return .Ok("/")
+    }
+    if safe_location.byte(path_start) == 63u8 {
+        let buf = std.bytes.Bytes.with_capacity(end.wrapping_sub(path_start).wrapping_add(1u64))
+        buf.push_byte(47u8)
+        for i in path_start..end {
+            buf.push_byte(safe_location.byte(i))
+        }
+        return bytes_to_str_strict(buf)
+    }
+    slice_str(safe_location, path_start, end)
+}
+
+priv fn format_host_header(host: str, port: u16, is_v6: bool) -> Result<str, UpnpError> {
+    let buf = std.bytes.Bytes.with_capacity(host.len().wrapping_add(10u64))
+    if is_v6 {
+        buf.push_byte(91u8)
+        buf.push_str(host)
+        buf.push_byte(93u8)
+    } else {
+        buf.push_str(host)
+    }
+    if port != 80u16 {
+        buf.push_byte(58u8)
+        push_u64_dec(mut buf, port.to_u64())
+    }
+    bytes_to_str_strict(buf)
+}
+
+priv fn parse_location_internal(raw_url: str, policy: FetchPolicy) -> Result<RawParsedLocation, UpnpError> {
+    let n = raw_url.len()
+    if n == 0u64 {
+        return .Err(.MissingLocation)
+    }
+    if n > MAX_LOCATION_BYTES {
+        return .Err(.InvalidLocation)
+    }
+    if has_crlf_or_nul(raw_url) {
+        return .Err(.CrlfInjection)
+    }
+    if has_bad_url_byte(raw_url) {
+        return .Err(.InvalidLocation)
+    }
+    let sep = match find_substr_from(raw_url, 0u64, "://") {
+        .Some(idx) => idx,
+        .None => { return .Err(.UnsupportedScheme) },
+    }
+    if !eq_icase_range(raw_url, 0u64, sep, "http") {
+        return .Err(.UnsupportedScheme)
+    }
+    let auth_start = sep.wrapping_add(3u64)
+    let auth_end = n
+    for i in auth_start..n {
+        let b = raw_url.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= auth_start {
+        return .Err(.InvalidLocation)
+    }
+    let (host_start, had_creds) = match find_last_byte_range(raw_url, auth_start, auth_end, 64u8) {
+        .Some(at_pos) => (at_pos.wrapping_add(1u64), true),
+        .None => (auth_start, false),
+    }
+    if host_start >= auth_end {
+        return .Err(.InvalidLocation)
+    }
+    let host_str = ""
+    let port: u16 = 80u16
+    if raw_url.byte(host_start) == 91u8 {
+        let close = match find_byte_range(raw_url, host_start.wrapping_add(1u64), auth_end, 93u8) {
+            .Some(idx) => idx,
+            .None => { return .Err(.InvalidLocation) },
+        }
+        host_str = slice_str(raw_url, host_start.wrapping_add(1u64), close)?
+        let after = close.wrapping_add(1u64)
+        if after < auth_end {
+            if raw_url.byte(after) != 58u8 {
+                return .Err(.InvalidLocation)
+            }
+            port = parse_port_strict(raw_url, after.wrapping_add(1u64), auth_end)?
+        }
+    } else {
+        match find_byte_range(raw_url, host_start, auth_end, 91u8) {
+            .Some(_) => { return .Err(.InvalidLocation) },
+            .None => {},
+        }
+        match find_byte_range(raw_url, host_start, auth_end, 93u8) {
+            .Some(_) => { return .Err(.InvalidLocation) },
+            .None => {},
+        }
+        match find_byte_range(raw_url, host_start, auth_end, 58u8) {
+            .Some(colon) => {
+                host_str = slice_str(raw_url, host_start, colon)?
+                port = parse_port_strict(raw_url, colon.wrapping_add(1u64), auth_end)?
+            },
+            .None => {
+                host_str = slice_str(raw_url, host_start, auth_end)?
+            },
+        }
+    }
+    let (target_addr, is_lb, is_v6) = resolve_literal_host(host_str, port)?
+    if is_lb && !policy.allow_loopback {
+        return .Err(.LoopbackDenied)
+    }
+    let target_end = match find_byte_range(raw_url, auth_end, n, 35u8) {
+        .Some(h) => h,
+        .None => n,
+    }
+    let wire_target = if target_end <= auth_end {
+        "/"
+    } else if raw_url.byte(auth_end) == 63u8 {
+        let tb = std.bytes.Bytes.with_capacity(target_end.wrapping_sub(auth_end).wrapping_add(1u64))
+        tb.push_byte(47u8)
+        for i in auth_end..target_end {
+            tb.push_byte(raw_url.byte(i))
+        }
+        bytes_to_str_strict(tb)?
+    } else {
+        slice_str(raw_url, auth_end, target_end)?
+    }
+    let safe_loc = bm_device_discovery.redact_connection_uri(raw_url)
+    let safe_target = extract_target_redacted(safe_loc)?
+    let host_hdr = format_host_header(host_str, port, is_v6)?
+    .Ok(RawParsedLocation {
+        validated: ValidatedLocation {
+            safe_location: safe_loc,
+            host: host_str,
+            port: port,
+            request_target: safe_target,
+            is_loopback: is_lb,
+            had_credentials: had_creds,
+            target_addr: target_addr,
+        },
+        wire_target: wire_target,
+        host_header: host_hdr,
+    })
+}
+
+/// Strictly validates a Stage 2 UPnP `LOCATION` URL (HTTP scheme allowlist,
+/// literal host/port bounds, CRLF/NUL guards, optional loopback SSRF denial)
+/// and returns a credential-redacted `ValidatedLocation`.
+pub fn validate_location(raw_url: str, policy: FetchPolicy) -> Result<ValidatedLocation, UpnpError> {
+    let parsed = parse_location_internal(raw_url, policy)?
+    .Ok(parsed.validated)
+}
+
+/// Closes a raw socket descriptor through `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Closes an in-flight `PendingXmlFetch` without completing the response read.
+pub fn PendingXmlFetch.close(move pending: PendingXmlFetch) needs { std.sys.Net } {
+    let PendingXmlFetch { fd: raw, deadline_ns: _, location: _, policy: _ } = move pending
+    close_raw_fd(raw)
+}
+
+/// Binds a non-blocking UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(addr: std.sys.SocketAddr) -> Result<(i32, u16), UpnpError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, UpnpError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(e) },
+    }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, UpnpError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+/// Binds a non-blocking TCP listener on `127.0.0.1:0` and returns `(listener_fd, port)`.
+pub fn bind_tcp_loopback() -> Result<(i32, u16), UpnpError> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => { return .Err(.NetworkError) },
+    }
+    let raw = std.os.into_raw(move listener)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, UpnpError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn wait_fd_ready(
+    raw: i32,
+    interest: std.sys.Interest,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, UpnpError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => { return .Err(.NetworkError) },
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, UpnpError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+priv fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, UpnpError> needs { std.sys.Net } {
+    if payload.len() > MAX_SSDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, UpnpError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        err => if is_refused(err) { .Err(.ConnectionRefused) } else { .Err(.NetworkError) },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_bytes(
+    raw: i32,
+    deadline_ns: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(MAX_SSDP_DATAGRAM_BYTES)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, MAX_SSDP_DATAGRAM_BYTES)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > MAX_SSDP_DATAGRAM_BYTES {
+                    return .Err(.DatagramTooLarge)
+                }
+                return .Ok((info.addr, copy_bytes_to_vec(buf, info.len)))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError })
+                }
+                let rem_ms = remaining_ms_strict(deadline_ns)?
+                let ev = wait_fd_ready(raw, std.sys.Interest.of(.Readable), rem_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+            },
+        }
+    }
+}
+
+priv fn ephemeral_bind_addr(peer: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if peer.is_v6() {
+        std.sys.SocketAddr.unspecified_v6(0u16)
+    } else {
+        std.sys.SocketAddr.unspecified(0u16)
+    }
+}
+
+/// Formats a CRLF-safe SSDP `M-SEARCH` request payload.
+pub fn format_ssdp_msearch(host_header: str, st: str, mx_s: u32) -> Result<str, UpnpError> {
+    if host_header.is_empty() || st.is_empty() || mx_s == 0u32 || mx_s > 120u32 {
+        return .Err(.InvalidInput)
+    }
+    if has_crlf_or_nul(host_header) || has_crlf_or_nul(st) {
+        return .Err(.CrlfInjection)
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("M-SEARCH * HTTP/1.1\r\nHOST: ")
+    out.push_str(host_header)
+    out.push_str("\r\nMAN: \"ssdp:discover\"\r\nMX: ")
+    push_u64_dec(mut out, mx_s.to_u64())
+    out.push_str("\r\nST: ")
+    out.push_str(st)
+    out.push_str("\r\n\r\n")
+    bytes_to_str_strict(out)
+}
+
+/// Formats a CRLF-safe SSDP `HTTP/1.1 200 OK` response from `ad`.
+pub fn format_ssdp_location_response(ad: SsdpAd) -> Result<str, UpnpError> {
+    if ad.st.is_empty() || ad.usn.is_empty() {
+        return .Err(.InvalidInput)
+    }
+    if has_crlf_or_nul(ad.location)
+        || has_crlf_or_nul(ad.st)
+        || has_crlf_or_nul(ad.usn)
+        || has_crlf_or_nul(ad.server)
+    {
+        return .Err(.CrlfInjection)
+    }
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=")
+    push_u64_dec(mut out, ad.max_age_s.to_u64())
+    if !ad.location.is_empty() {
+        out.push_str("\r\nLOCATION: ")
+        out.push_str(ad.location)
+    }
+    out.push_str("\r\nST: ")
+    out.push_str(ad.st)
+    out.push_str("\r\nUSN: ")
+    out.push_str(ad.usn)
+    out.push_str("\r\nSERVER: ")
+    out.push_str(ad.server)
+    out.push_str("\r\n\r\n")
+    bytes_to_str_strict(out)
+}
+
+/// Receives one SSDP `M-SEARCH` datagram on UDP socket `raw` and replies to the
+/// sender with an `HTTP/1.1 200 OK` datagram built from `ad`.
+pub fn serve_ssdp_location_once(
+    raw: i32,
+    timeout_ms: u64,
+    ad: SsdpAd,
+) -> Result<std.sys.SocketAddr, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let reply = format_ssdp_location_response(ad)?
+    let (peer, _req) = recv_udp_bytes(raw, deadline_ns)?
+    let _ = send_udp_bytes(raw, peer, str_to_vec(reply))?
+    .Ok(peer)
+}
+
+/// Sends one SSDP `M-SEARCH` datagram over an existing UDP socket `raw`.
+pub fn send_msearch_on_fd(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    host_header: str,
+    st: str,
+    mx_s: u32,
+) -> Result<u64, UpnpError> needs { std.sys.Net } {
+    let req = format_ssdp_msearch(host_header, st, mx_s)?
+    send_udp_bytes(raw, target, str_to_vec(req))
+}
+
+priv fn recv_ssdp_location_internal(
+    raw: i32,
+    start_ns: u64,
+    deadline_ns: u64,
+) -> Result<(SsdpLocationResponse, str), UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (peer, dgram) = recv_udp_bytes(raw, deadline_ns)?
+    let text = vec_to_str_strict(dgram)?
+    let header = match bm_device_discovery.parse_ssdp_response(text) {
+        .Ok(h) => h,
+        .Err(e) => { return .Err(.Discovery(e)) },
+    }
+    if header.location.is_empty() {
+        return .Err(.MissingLocation)
+    }
+    let safe_loc = bm_device_discovery.redact_connection_uri(header.location)
+    let elapsed = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    let resp = SsdpLocationResponse {
+        peer: peer,
+        safe_location: safe_loc,
+        st: header.st,
+        usn: header.usn,
+        server: header.server,
+        max_age_s: header.max_age_s,
+        elapsed_ms: elapsed,
+    }
+    .Ok((resp, header.location))
+}
+
+/// Receives and parses one SSDP response datagram on UDP socket `raw`,
+/// rejecting missing `LOCATION` headers and redacting credentials.
+pub fn recv_ssdp_location_on_fd(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<SsdpLocationResponse, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let (resp, _raw_loc) = recv_ssdp_location_internal(raw, start_ns, deadline_ns)?
+    .Ok(resp)
+}
+
+priv fn send_msearch_once_internal(
+    target: std.sys.SocketAddr,
+    host_header: str,
+    st: str,
+    mx_s: u32,
+    timeout_ms: u64,
+) -> Result<(SsdpLocationResponse, str), UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let req = format_ssdp_msearch(host_header, st, mx_s)?
+    let (raw, _port) = bind_udp_nonblocking(ephemeral_bind_addr(target))?
+    let send_res = send_udp_bytes(raw, target, str_to_vec(req))
+    match send_res {
+        .Err(e) => {
+            close_raw_fd(raw)
+            return .Err(e)
+        },
+        .Ok(_) => {},
+    }
+    let res = recv_ssdp_location_internal(raw, start_ns, deadline_ns)
+    close_raw_fd(raw)
+    res
+}
+
+/// Opens a temporary non-blocking UDP socket, sends one SSDP `M-SEARCH`
+/// datagram to `target`, waits up to `timeout_ms` for a valid response with a
+/// `LOCATION` header, redacts credentials, and always closes the socket.
+pub fn send_msearch_once(
+    target: std.sys.SocketAddr,
+    host_header: str,
+    st: str,
+    mx_s: u32,
+    timeout_ms: u64,
+) -> Result<SsdpLocationResponse, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (resp, _raw_loc) = send_msearch_once_internal(target, host_header, st, mx_s, timeout_ms)?
+    .Ok(resp)
+}
+
+priv fn tcp_write_all_fd(
+    raw: i32,
+    data: [u8],
+    deadline_ns: u64,
+) -> Result<(), UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..total {
+        tx.push_byte(data[i])
+    }
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.UnexpectedEof)
+                }
+                sent = sent.wrapping_add(n)
+            },
+            .Err(err) => {
+                if is_would_block(err) {
+                    let rem_ms = remaining_ms_strict(deadline_ns)?
+                    let ev = wait_fd_ready(raw, std.sys.Interest.of(.Writable), rem_ms)?
+                    if ev.error && !ev.writable {
+                        return .Err(.NetworkError)
+                    }
+                } else if is_refused(err) {
+                    return .Err(.ConnectionRefused)
+                } else {
+                    return .Err(.NetworkError)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn tcp_recv_more_fd(
+    raw: i32,
+    mut out: Vec<u8>,
+    max_read: u64,
+    deadline_ns: u64,
+) -> Result<u64, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(max_read)
+        let f = std.os.from_raw(raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, max_read)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                for i in 0u64..n {
+                    out.push(chunk.byte(i))
+                }
+                return .Ok(n)
+            },
+            .Err(err) => {
+                if is_would_block(err) {
+                    let rem_ms = remaining_ms_strict(deadline_ns)?
+                    let ev = wait_fd_ready(raw, std.sys.Interest.of(.Readable), rem_ms)?
+                    if ev.error && !ev.readable && !ev.hangup {
+                        return .Err(.NetworkError)
+                    }
+                } else if is_refused(err) {
+                    return .Err(.ConnectionRefused)
+                } else {
+                    return .Err(.NetworkError)
+                }
+            },
+        }
+    }
+}
+
+priv fn tcp_connect_nonblocking(
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+) -> Result<i32, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        err => .Err(err),
+    }
+    match started {
+        .Ok(.Connected { fd }) => {
+            let raw = std.os.into_raw(move fd)
+            let f = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let _ = std.os.into_raw(move f)
+            if !ok {
+                close_raw_fd(raw)
+                return .Err(.NetworkError)
+            }
+            .Ok(raw)
+        },
+        .Ok(.InProgress { fd }) => {
+            let raw = std.os.into_raw(move fd)
+            let rem_ms = match remaining_ms_strict(deadline_ns) {
+                .Ok(ms) => ms,
+                .Err(e) => { close_raw_fd(raw); return .Err(e) },
+            }
+            let ev = match wait_fd_ready(raw, std.sys.Interest.of(.Writable), rem_ms) {
+                .Ok(v) => v,
+                .Err(e) => { close_raw_fd(raw); return .Err(e) },
+            }
+            let f = std.os.from_raw(raw)
+            let fin_res: Result<(), UpnpError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .Ok(())
+            } catch {
+                err => if is_refused(err) { .Err(.ConnectionRefused) } else { .Err(.NetworkError) },
+            }
+            let _ = std.os.into_raw(move f)
+            match fin_res {
+                .Ok(()) => {
+                    if ev.error && !ev.writable {
+                        close_raw_fd(raw)
+                        return .Err(.ConnectionRefused)
+                    }
+                    .Ok(raw)
+                },
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    .Err(e)
+                },
+            }
+        },
+        .Err(err) => {
+            if is_refused(err) {
+                .Err(.ConnectionRefused)
+            } else {
+                .Err(.NetworkError)
+            }
+        },
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    let i = 0u64
+    while i.wrapping_add(3u64) < n {
+        if buf[i] == 13u8
+            && buf[i.wrapping_add(1u64)] == 10u8
+            && buf[i.wrapping_add(2u64)] == 13u8
+            && buf[i.wrapping_add(3u64)] == 10u8
+        {
+            return .Some(i.wrapping_add(4u64))
+        }
+        i = i.wrapping_add(1u64)
+    }
+    .None
+}
+
+priv fn accept_tcp_nonblocking(
+    listener_fd: i32,
+    deadline_ns: u64,
+) -> Result<i32, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<i32, UpnpError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let craw = std.os.into_raw(move client)
+            let cf = std.os.from_raw(craw)
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(cf, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let _ = std.os.into_raw(move cf)
+            if !nb_ok {
+                close_raw_fd(craw)
+                .Err(.NetworkError)
+            } else {
+                .Ok(craw)
+            }
+        } catch {
+            err => if is_would_block(err) { .Err(.TimedOut) } else { .Err(.NetworkError) },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(craw) => return .Ok(craw),
+            .Err(.TimedOut) => {
+                let rem_ms = remaining_ms_strict(deadline_ns)?
+                let _ = wait_fd_ready(listener_fd, std.sys.Interest.of(.Readable), rem_ms)?
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn http_limits_for_policy(policy: FetchPolicy) -> bm_http_codec.HttpLimits {
+    bm_http_codec.HttpLimits {
+        max_headers: policy.max_headers,
+        max_line_bytes: policy.max_line_bytes,
+        max_body_bytes: policy.max_xml_bytes,
+    }
+}
+
+priv fn map_http_err(err: bm_http_codec.HttpError) -> UpnpError {
+    match err {
+        .BodyTooLarge => .BodyTooLarge,
+        .OutputTooLarge => .BodyTooLarge,
+        .LineTooLong => .LineTooLong,
+        .HeaderInjection => .CrlfInjection,
+        other => .HttpCodec(other),
+    }
+}
+
+/// Opens a non-blocking TCP connection to a validated `LOCATION` URL and
+/// sends the HTTP/1.1 `GET` request, returning a `PendingXmlFetch` handle whose
+/// stored metadata is fully redacted.
+pub fn open_and_send_xml_request(
+    raw_url: str,
+    policy: FetchPolicy,
+) -> Result<PendingXmlFetch, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(policy.timeout_ms)?
+    let parsed = parse_location_internal(raw_url, policy)?
+    let req = bm_http_codec.HttpRequest {
+        method: "GET",
+        target: parsed.wire_target,
+        version: "HTTP/1.1",
+        headers: [
+            bm_http_codec.HttpHeader { name: "Host", value: parsed.host_header },
+            bm_http_codec.HttpHeader { name: "Connection", value: "close" },
+        ],
+        body: [],
+    }
+    let req_wire = match bm_http_codec.serialize_http_request(req, http_limits_for_policy(policy)) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(map_http_err(e)) },
+    }
+    let fd = tcp_connect_nonblocking(parsed.validated.target_addr, deadline_ns)?
+    let send_res = tcp_write_all_fd(fd, req_wire, deadline_ns)
+    match send_res {
+        .Err(e) => {
+            close_raw_fd(fd)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    .Ok(PendingXmlFetch {
+        fd: fd,
+        deadline_ns: deadline_ns,
+        location: parsed.validated,
+        policy: policy,
+    })
+}
+
+/// Receives, validates, and decodes the HTTP/1.1 response on `pending`,
+/// enforcing header, line, and XML body caps via `bm_http_codec`, and always
+/// closes the socket.
+pub fn finish_xml_fetch(move pending: PendingXmlFetch) -> Result<(ValidatedLocation, str), UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PendingXmlFetch { fd: raw, deadline_ns: deadline_ns, location: loc, policy: policy } = move pending
+    let http_lim = http_limits_for_policy(policy)
+    let wire_cap = if MAX_U64 - policy.max_header_bytes < policy.max_xml_bytes {
+        MAX_U64
+    } else {
+        policy.max_header_bytes.wrapping_add(policy.max_xml_bytes).wrapping_add(1024u64)
+    }
+    let buf: Vec<u8> = Vec.with_capacity(2048u64)
+    let res: Result<str, UpnpError> = loop {
+        if buf.len() > wire_cap {
+            break .Err(.BodyTooLarge)
+        }
+        let n = match tcp_recv_more_fd(raw, mut buf, IO_CHUNK_BYTES, deadline_ns) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        if n == 0u64 {
+            if buf.len() == 0u64 {
+                break .Err(.UnexpectedEof)
+            }
+            match find_header_end(buf) {
+                .Some(he) => {
+                    if he > policy.max_header_bytes {
+                        break .Err(.HeaderTooLarge)
+                    }
+                },
+                .None => {
+                    if buf.len() > policy.max_header_bytes {
+                        break .Err(.HeaderTooLarge)
+                    }
+                    break .Err(.UnexpectedEof)
+                },
+            }
+            match bm_http_codec.parse_http_response(buf, http_lim) {
+                .Ok((resp, _consumed)) => {
+                    if resp.status_code != 200u16 {
+                        break .Err(.HttpStatus { code: resp.status_code })
+                    }
+                    if resp.body.len() > policy.max_xml_bytes {
+                        break .Err(.BodyTooLarge)
+                    }
+                    break vec_to_str_strict(resp.body)
+                },
+                .Err(.Truncated) => break .Err(.UnexpectedEof),
+                .Err(e) => break .Err(map_http_err(e)),
+            }
+        }
+        match find_header_end(buf) {
+            .Some(he) => {
+                if he > policy.max_header_bytes {
+                    break .Err(.HeaderTooLarge)
+                }
+                match bm_http_codec.parse_http_response(buf, http_lim) {
+                    .Ok((resp, _consumed)) => {
+                        let has_cl = bm_http_codec.HttpResponse.get_header(resp, "content-length") is .Some(_)
+                        let has_te = bm_http_codec.HttpResponse.get_header(resp, "transfer-encoding") is .Some(_)
+                        if has_cl || has_te {
+                            if resp.status_code != 200u16 {
+                                break .Err(.HttpStatus { code: resp.status_code })
+                            }
+                            if resp.body.len() > policy.max_xml_bytes {
+                                break .Err(.BodyTooLarge)
+                            }
+                            break vec_to_str_strict(resp.body)
+                        }
+                    },
+                    .Err(.Truncated) => {},
+                    .Err(e) => break .Err(map_http_err(e)),
+                }
+            },
+            .None => {
+                if buf.len() > policy.max_header_bytes {
+                    break .Err(.HeaderTooLarge)
+                }
+            },
+        }
+    }
+    close_raw_fd(raw)
+    match res {
+        .Ok(body) => .Ok((loc, body)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Fetches a UPnP device description XML document over a real non-blocking OS
+/// TCP HTTP/1.1 connection, enforcing `policy` and redacting credentials.
+pub fn fetch_device_xml(
+    raw_url: str,
+    policy: FetchPolicy,
+) -> Result<(ValidatedLocation, str), UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pending = open_and_send_xml_request(raw_url, policy)?
+    finish_xml_fetch(move pending)
+}
+
+/// Accepts one TCP connection on `listener_fd`, validates the HTTP/1.1 request
+/// via `bm_http_codec`, sends an HTTP/1.1 response carrying `xml_body` (with
+/// optional chunked transfer encoding), and closes the client socket.
+pub fn serve_upnp_xml_once(
+    listener_fd: i32,
+    status_code: u16,
+    content_type: str,
+    xml_body: str,
+    chunked: bool,
+    timeout_ms: u64,
+) -> Result<bm_http_codec.HttpRequest, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let client = accept_tcp_nonblocking(listener_fd, deadline_ns)?
+    let limits = bm_http_codec.HttpLimits {
+        max_headers: MAX_HTTP_HEADERS,
+        max_line_bytes: MAX_HTTP_LINE_BYTES,
+        max_body_bytes: MAX_XML_BODY_BYTES,
+    }
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    let req_res: Result<bm_http_codec.HttpRequest, UpnpError> = loop {
+        let n = match tcp_recv_more_fd(client, mut buf, IO_CHUNK_BYTES, deadline_ns) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        if n == 0u64 {
+            break .Err(.UnexpectedEof)
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            break .Err(.HeaderTooLarge)
+        }
+        match find_header_end(buf) {
+            .Some(_) => match bm_http_codec.parse_http_request(buf, limits) {
+                .Ok((req, _consumed)) => break .Ok(req),
+                .Err(.Truncated) => {},
+                .Err(e) => break .Err(map_http_err(e)),
+            },
+            .None => {},
+        }
+    }
+    let req = match req_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            close_raw_fd(client)
+            return .Err(e)
+        },
+    }
+    let reason = if status_code == 200u16 {
+        "OK"
+    } else if status_code == 404u16 {
+        "Not Found"
+    } else if status_code == 500u16 {
+        "Internal Server Error"
+    } else {
+        "Status"
+    }
+    let headers: Vec<bm_http_codec.HttpHeader> = [
+        bm_http_codec.HttpHeader { name: "Content-Type", value: content_type.clone() },
+        bm_http_codec.HttpHeader { name: "Connection", value: "close" },
+    ]
+    if chunked {
+        headers.push(bm_http_codec.HttpHeader { name: "Transfer-Encoding", value: "chunked" })
+    }
+    let resp = bm_http_codec.HttpResponse {
+        version: "HTTP/1.1",
+        status_code: status_code,
+        reason: reason,
+        headers: headers,
+        body: str_to_vec(xml_body),
+    }
+    let wire_res = bm_http_codec.serialize_http_response(resp, limits)
+    let send_res: Result<(), UpnpError> = match wire_res {
+        .Ok(w) => tcp_write_all_fd(client, w, deadline_ns),
+        .Err(e) => .Err(map_http_err(e)),
+    }
+    close_raw_fd(client)
+    send_res?
+    .Ok(req)
+}
+
+/// Accepts one TCP connection on `listener_fd`, drains the request headers,
+/// writes raw bytes `raw_response`, and closes the client socket. Used to test
+/// malformed HTTP, CRLF smuggling, and oversized responses over real TCP.
+pub fn serve_raw_tcp_once(
+    listener_fd: i32,
+    raw_response: [u8],
+    timeout_ms: u64,
+) -> Result<(), UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let client = accept_tcp_nonblocking(listener_fd, deadline_ns)?
+    let buf: Vec<u8> = Vec.with_capacity(512u64)
+    let _drain: Result<(), UpnpError> = loop {
+        let n = match tcp_recv_more_fd(client, mut buf, IO_CHUNK_BYTES, deadline_ns) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        if n == 0u64 || buf.len() > MAX_HTTP_HEADER_BYTES {
+            break .Ok(())
+        }
+        if find_header_end(buf) is .Some(_) {
+            break .Ok(())
+        }
+    }
+    let write_res = tcp_write_all_fd(client, raw_response, deadline_ns)
+    close_raw_fd(client)
+    write_res
+}
+
+priv fn extract_service_types(xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = xml.len()
+    let pos = 0u64
+    let open_needle = "<serviceType>"
+    let close_needle = "</serviceType>"
+    while pos < n && out.len() < MAX_SERVICE_TYPES {
+        let found_open = match find_substr_from(xml, pos, open_needle) {
+            .Some(idx) => idx,
+            .None => break,
+        }
+        let val_start = found_open.wrapping_add(open_needle.len())
+        let found_close = match find_substr_from(xml, val_start, close_needle) {
+            .Some(idx) => idx,
+            .None => break,
+        }
+        let raw_val = match slice_str(xml, val_start, found_close) {
+            .Ok(v) => v.trim(),
+            .Err(_) => "",
+        }
+        if !raw_val.is_empty() {
+            let dup = for i in 0u64..out.len() {
+                if out[i] == raw_val {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                out.push(raw_val)
+            }
+        }
+        pos = found_close.wrapping_add(close_needle.len())
+    }
+    out
+}
+
+/// Validates UPnP device XML strictly (DTD/XXE/entity/depth/size rejected via
+/// `bm_device_discovery.parse_upnp_device_xml`) and extracts unique `<serviceType>` URNs.
+pub fn parse_upnp_description(xml_body: str) -> Result<(bm_device_discovery.UpnpDeviceInfo, Vec<str>), UpnpError> {
+    let info = match bm_device_discovery.parse_upnp_device_xml(xml_body) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(.Discovery(e)) },
+    }
+    let services = extract_service_types(xml_body)
+    .Ok((info, services))
+}
+
+/// Builds a redacted `UpnpDeviceRecord` from a Stage 1 SSDP response and a
+/// Stage 2 XML description validated by `bm_device_discovery`.
+pub fn build_device_record(
+    ssdp: SsdpLocationResponse,
+    xml_body: str,
+    elapsed_ms: u64,
+) -> Result<UpnpDeviceRecord, UpnpError> {
+    let (info, services) = parse_upnp_description(xml_body)?
+    let safe_loc = bm_device_discovery.redact_connection_uri(ssdp.safe_location)
+    .Ok(UpnpDeviceRecord {
+        safe_location: safe_loc,
+        friendly_name: info.friendly_name,
+        manufacturer: info.manufacturer,
+        model_name: info.model_name,
+        device_type: info.device_type,
+        udn: info.udn,
+        service_types: services,
+        st: ssdp.st.clone(),
+        usn: ssdp.usn.clone(),
+        server: ssdp.server.clone(),
+        max_age_s: ssdp.max_age_s,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Executes full two-stage UPnP discovery: real UDP SSDP `M-SEARCH` to
+/// `ssdp_target`, strict `LOCATION` validation with credential redaction, real
+/// non-blocking TCP HTTP/1.1 XML fetch, and XXE-proof description parsing.
+pub fn discover_and_describe_device(
+    ssdp_target: std.sys.SocketAddr,
+    host_header: str,
+    st: str,
+    mx_s: u32,
+    policy: FetchPolicy,
+) -> Result<UpnpDeviceRecord, UpnpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let (ssdp, raw_location) = send_msearch_once_internal(ssdp_target, host_header, st, mx_s, policy.timeout_ms)?
+    let (_loc, xml_body) = fetch_device_xml(raw_location, policy)?
+    let total_ms = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    build_device_record(ssdp, xml_body, total_ms)
+}
+
+/// Serializes an `UpnpDeviceRecord` to deterministic escaped JSON (`upnp_device.v1`).
+pub fn UpnpDeviceRecord.snapshot_json(rec: UpnpDeviceRecord) -> str {
+    let safe_loc = bm_device_discovery.redact_connection_uri(rec.safe_location)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":\"upnp_device.v1\",")
+    push_json_kv_str(mut out, "safe_location", safe_loc)
+    out.push_byte(44u8)
+    push_json_kv_str(mut out, "friendly_name", rec.friendly_name)
+    out.push_byte(44u8)
+    push_json_kv_str(mut out, "manufacturer", rec.manufacturer)
+    out.push_byte(44u8)
+    push_json_kv_str(mut out, "model_name", rec.model_name)
+    out.push_byte(44u8)
+    push_json_kv_str(mut out, "device_type", rec.device_type)
+    out.push_byte(44u8)
+    push_json_kv_str(mut out, "udn", rec.udn)
+    out.push_str(",\"service_types\":[")
+    for i in 0u64..rec.service_types.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(34u8)
+        push_escaped_json(mut out, rec.service_types[i])
+        out.push_byte(34u8)
+    }
+    out.push_str("],")
+    push_json_kv_str(mut out, "st", rec.st)
+    out.push_byte(44u8)
+    push_json_kv_str(mut out, "usn", rec.usn)
+    out.push_byte(44u8)
+    push_json_kv_str(mut out, "server", rec.server)
+    out.push_str(",\"max_age_s\":")
+    push_u64_dec(mut out, rec.max_age_s.to_u64())
+    out.push_str(",\"elapsed_ms\":")
+    push_u64_dec(mut out, rec.elapsed_ms)
+    out.push_byte(125u8)
+    match bytes_to_str_strict(out) {
+        .Ok(s) => s,
+        .Err(_) => "{\"schema\":\"upnp_device.v1\",\"error\":\"invalid_utf8\"}",
+    }
+}

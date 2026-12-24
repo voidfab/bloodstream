@@ -28,6 +28,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_keychain_live` | `[.Fs, .Clock]` + POSIX C11 FFI (`arc4random_buf`/`getrandom`, `0600` atomic write) | `bm_crypto_hash` | Real on-disk `0600`-permission authenticated encrypted secret vault (`BLKV` v1: HKDF-SHA256 + SHA-256 CTR + HMAC-SHA256 via `ct_eq`, zero blocking Keychain modals) |
 | `libs/bs_dns_server` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_dns_wire`, `bm_pcap_inspect` | Real OS UDP authoritative DNS/mDNS zone server (`A`/`AAAA`/`TXT`/`SRV`/`CNAME`/`PTR`/`NXDOMAIN`/`REFUSED`) with live Ethernet+IPv4+UDP `.pcap` recording |
 | `libs/bs_metrics_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_timeseries_db` | Real live OS UDP StatsD receiver (`c`/`g`/`ms` + `@rate`) -> Gorilla DoD+XOR/Welford series -> live TCP Prometheus `/metrics` HTTP exposition server |
+| `libs/bs_audio_vqe_live` | `[.Fs, .Clock]` | `bm_audio_vqe`, `bm_audio_spectral`, `bm_audio_ab_compare`, `bm_audio_io` | Real on-disk WAV/AIFF VQE pipeline (NLMS AEC, AGC2, de-esser, dereverb, GCC-PHAT DOA, Mel/MFCC, YIN F0, LPC formants, SI-SDR/MCD audit) with atomic WAV + JSON/MD receipt output |
+| `libs/bs_hls_live` | `[.Net, .Process, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_media_ingest` | Real live HTTP/1.1 HLS (`.m3u8` + MPEG-TS `.ts`) client & loopback origin server with `0x47` 188B sync verification, `ffprobe` codec check, credential redaction & `403` traversal guards |
+| `libs/bs_upnp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_device_discovery` | Real two-stage UDP SSDP `M-SEARCH` -> SSRF-guarded HTTP/1.1 XML device-description fetcher with XXE rejection, credential redaction & `<serviceType>` extraction |
+| `libs/bs_stun_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_crypto_hash` | Real RFC 5389/8489 STUN wire codec (`XOR-MAPPED-ADDRESS` IPv4/IPv6, `MESSAGE-INTEGRITY-SHA256`, `FINGERPRINT` CRC32) + live OS UDP binding client & loopback server |
 
 ## Requirements
 
@@ -53,6 +57,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_camera_live` perform read-only `AVCaptureDeviceDiscoverySession` enumeration without requesting camera permission; `bs_serial_live` exercises real kernel PTY pairs; `bs_process_live` spawns real `/bin/cat`, `/usr/bin/false`, and `python3` MCP stdio child processes.
 - Automated tests in `bs_midi_live` perform read-only CoreMIDI enumeration + client create/dispose; `bs_sysinfo_live` samples live macOS host metrics; `bs_archive_live` packs/verifies/extracts/diffs real `/tmp/` directory trees; `bs_http_server` serves live `127.0.0.1:0` HTTP/SSE/static traffic with traversal tests.
 - Automated tests in `bs_clipboard_live` use private `[NSPasteboard pasteboardWithUniqueName]` instances (never modifying the system clipboard); `bs_keychain_live` verifies `0600` file mode and tamper rejection under `/tmp/`; `bs_dns_server` records and re-decodes live loopback DNS `.pcap` captures; `bs_metrics_live` exercises real UDP StatsD + TCP `/metrics` sockets.
+- Automated tests in `bs_audio_vqe_live` process real `/tmp/` WAV/AIFF files and verify ERLE/F0/receipts; `bs_hls_live` generates real `ffmpeg` HLS playlists & `.ts` segments served over loopback TCP; `bs_upnp_live` exercises 2-stage UDP SSDP + TCP HTTP XML with XXE/SSRF blocks; `bs_stun_live` verifies live UDP STUN bindings and HMAC-SHA256 integrity.
 
 ## License
 
