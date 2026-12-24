@@ -1,0 +1,536 @@
+namespace bs_dns_server
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(port)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_query_bytes(id: u16, name: str, qtype: u16, qclass: u16, opcode: u8) -> Vec<u8> {
+    let hdr = bm_dns_wire.DnsHeader.new_query(id, true)
+    hdr.opcode = opcode
+    let msg = bm_dns_wire.DnsMessage {
+        header: hdr,
+        questions: [
+            bm_dns_wire.DnsQuestion {
+                name: name.clone(),
+                qtype: qtype,
+                qclass: qclass,
+            }
+        ],
+        answers: [],
+        authorities: [],
+        additionals: [],
+    }
+    match bm_dns_wire.encode_message(msg) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn roundtrip_query(
+    mut srv: DnsServer,
+    cli_fd: i32,
+    query_bytes: [u8],
+) -> (ServeOutcome, bm_dns_wire.DnsMessage) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let port = DnsServer.local_port(srv)
+    assert send_udp_bytes(cli_fd, loopback(port), query_bytes) is .Ok(_)
+    let outcome = match DnsServer.serve_once(mut srv, 500u64) {
+        .Ok(o) => o,
+        .Err(_) => {
+            assert false
+            ServeOutcome.Malformed { peer: loopback(0u16) }
+        },
+    }
+    let (_, resp_raw) = match recv_udp_bytes(cli_fd, MAX_UDP_DATAGRAM_BYTES, 500u64) {
+        .Ok(pair) => pair,
+        .Err(_) => {
+            assert false
+            let empty: Vec<u8> = []
+            (loopback(0u16), empty)
+        },
+    }
+    let resp = match bm_dns_wire.decode_message(resp_raw) {
+        .Ok(m) => m,
+        .Err(_) => {
+            assert false
+            bm_dns_wire.DnsMessage {
+                header: bm_dns_wire.DnsHeader.new_response(0u16, RCODE_REFUSED),
+                questions: [],
+                answers: [],
+                authorities: [],
+                additionals: [],
+            }
+        },
+    }
+    (outcome, resp)
+}
+
+priv fn sample_zone(mdns_enabled: bool) -> DnsZone {
+    let zone = DnsZone.new(mdns_enabled)
+    assert DnsZone.add_a(mut zone, "node.home.lan", 60u32, [192u8, 168u8, 1u8, 42u8]) is .Ok(())
+    assert DnsZone.add_aaaa(
+        mut zone,
+        "node6.home.lan",
+        120u32,
+        [0xfdu8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x42u8],
+    ) is .Ok(())
+    assert DnsZone.add_txt(mut zone, "meta.home.lan", 90u32, ["role=sensor", "v=1"]) is .Ok(())
+    assert DnsZone.add_srv(
+        mut zone,
+        "_api._tcp.home.lan",
+        45u32,
+        bm_dns_wire.SrvData {
+            priority: 10u16,
+            weight: 5u16,
+            port: 8443u16,
+            target: "node.home.lan",
+        },
+    ) is .Ok(())
+    assert DnsZone.add_cname(mut zone, "alias.home.lan", 30u32, "node.home.lan") is .Ok(())
+    assert DnsZone.add_ptr(mut zone, "42.1.168.192.in-addr.arpa", 300u32, "node.home.lan") is .Ok(())
+    assert DnsZone.add_a(mut zone, "printer.local", 120u32, [10u8, 0u8, 0u8, 9u8]) is .Ok(())
+    zone
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "live UDP A record round-trip over loopback" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1001u16, "node.home.lan", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (outcome, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert outcome is .Served { rcode: 0u8, answer_count: 1u64, is_mdns: false, .. }
+        assert resp.header.id == 0x1001u16
+        assert resp.header.qr
+        assert resp.header.aa
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.answers.len() == 1u64
+        assert resp.answers[0u64].ttl == 60u32
+        match resp.answers[0u64].rdata {
+            .A(oct) => assert oct[0u64] == 192u8 && oct[1u64] == 168u8 && oct[2u64] == 1u8 && oct[3u64] == 42u8,
+            _ => assert false,
+        }
+    }
+}
+
+test "live UDP AAAA record round-trip over loopback" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1002u16, "node6.home.lan", bm_dns_wire.DNS_TYPE_AAAA, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.answers.len() == 1u64
+        assert resp.answers[0u64].ttl == 120u32
+        match resp.answers[0u64].rdata {
+            .Aaaa(oct) => assert oct[0u64] == 0xfdu8 && oct[15u64] == 0x42u8,
+            _ => assert false,
+        }
+    }
+}
+
+test "live UDP TXT record round-trip over loopback" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1003u16, "meta.home.lan", bm_dns_wire.DNS_TYPE_TXT, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.answers.len() == 1u64
+        match resp.answers[0u64].rdata {
+            .Txt(items) => {
+                assert items.len() == 2u64
+                assert items[0u64] == "role=sensor"
+                assert items[1u64] == "v=1"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "live UDP SRV record round-trip over loopback" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1004u16, "_api._tcp.home.lan", bm_dns_wire.DNS_TYPE_SRV, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.answers.len() == 1u64
+        match resp.answers[0u64].rdata {
+            .Srv(data) => {
+                assert data.priority == 10u16
+                assert data.weight == 5u16
+                assert data.port == 8443u16
+                assert data.target == "node.home.lan"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "live UDP CNAME record round-trip over loopback" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1005u16, "alias.home.lan", bm_dns_wire.DNS_TYPE_CNAME, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.answers.len() == 1u64
+        match resp.answers[0u64].rdata {
+            .Cname(target) => assert target == "node.home.lan",
+            _ => assert false,
+        }
+    }
+}
+
+test "live UDP PTR record round-trip over loopback" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1006u16, "42.1.168.192.in-addr.arpa", bm_dns_wire.DNS_TYPE_PTR, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.answers.len() == 1u64
+        match resp.answers[0u64].rdata {
+            .Ptr(target) => assert target == "node.home.lan",
+            _ => assert false,
+        }
+    }
+}
+
+test "live UDP case-insensitive domain lookup with trailing dot" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1007u16, "NoDe.HoMe.LaN.", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.answers.len() == 1u64
+        match resp.answers[0u64].rdata {
+            .A(oct) => assert oct[3u64] == 42u8,
+            _ => assert false,
+        }
+    }
+}
+
+test "live UDP NXDOMAIN for missing domain name" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1008u16, "missing.home.lan", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (outcome, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert outcome is .Served { rcode: 3u8, answer_count: 0u64, .. }
+        assert resp.header.rcode == RCODE_NXDOMAIN
+        assert resp.header.aa
+        assert resp.answers.is_empty()
+        assert srv.stats.nxdomain_count == 1u64
+    }
+}
+
+test "live UDP NOERROR empty answer for known name with unmatched type" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x1009u16, "node.home.lan", bm_dns_wire.DNS_TYPE_TXT, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, q)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert resp.header.aa
+        assert resp.answers.is_empty()
+        assert srv.stats.nxdomain_count == 0u64
+    }
+}
+
+test "live UDP REFUSED for disallowed opcode and class" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let bad_opcode = make_query_bytes(0x100au16, "node.home.lan", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, 2u8)
+        let (_, r1) = roundtrip_query(mut srv, cli_fd, bad_opcode)
+        assert r1.header.rcode == RCODE_REFUSED
+        let bad_class = make_query_bytes(0x100bu16, "node.home.lan", bm_dns_wire.DNS_TYPE_A, 3u16, OPCODE_QUERY)
+        let (_, r2) = roundtrip_query(mut srv, cli_fd, bad_class)
+        assert r2.header.rcode == RCODE_REFUSED
+        assert srv.stats.refused_count == 2u64
+    }
+}
+
+test "live UDP mDNS .local query served when enabled and refused when disabled" {
+    provide { std.sys.Host } {
+        let srv_on = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv_on)
+        let srv_off = match DnsServer.bind_loopback(0u16, sample_zone(false), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv_off)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let qclass = bm_dns_wire.DNS_CLASS_IN | bm_dns_wire.DNS_MDNS_QU_FLAG
+        let q = make_query_bytes(0x100cu16, "printer.local", bm_dns_wire.DNS_TYPE_A, qclass, OPCODE_QUERY)
+        let (o1, r1) = roundtrip_query(mut srv_on, cli_fd, q)
+        assert o1 is .Served { rcode: 0u8, answer_count: 1u64, is_mdns: true, .. }
+        assert r1.header.rcode == RCODE_NOERROR
+        assert r1.answers.len() == 1u64
+        assert srv_on.stats.mdns_queries == 1u64
+        let (o2, r2) = roundtrip_query(mut srv_off, cli_fd, q)
+        assert o2 is .Served { rcode: 5u8, answer_count: 0u64, is_mdns: true, .. }
+        assert r2.header.rcode == RCODE_REFUSED
+        assert srv_off.stats.refused_count == 1u64
+    }
+}
+
+test "live UDP malformed and compression pointer-loop queries dropped safely" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let port = DnsServer.local_port(srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let truncated: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+        assert send_udp_bytes(cli_fd, loopback(port), truncated) is .Ok(_)
+        assert DnsServer.serve_once(mut srv, 500u64) is .Ok(.Malformed { .. })
+        // Pointer at offset 12 jumps straight back to offset 12 (self-referential DoS loop).
+        let loop_pkt: Vec<u8> = [
+            0x00u8, 0x55u8, 0x01u8, 0x00u8,
+            0x00u8, 0x01u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0xc0u8, 0x0cu8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+        ]
+        assert send_udp_bytes(cli_fd, loopback(port), loop_pkt) is .Ok(_)
+        assert DnsServer.serve_once(mut srv, 500u64) is .Ok(.Malformed { .. })
+        assert srv.stats.malformed_count == 2u64
+        let good = make_query_bytes(0x100du16, "node.home.lan", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, resp) = roundtrip_query(mut srv, cli_fd, good)
+        assert resp.header.rcode == RCODE_NOERROR
+        assert srv.stats.queries_served == 1u64
+    }
+}
+
+test "live pcap file write and re-decode verifies DNS UDP frames and IPv4 checksums" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let port = DnsServer.local_port(srv)
+        let (cli_fd, cli_port) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q = make_query_bytes(0x2001u16, "node.home.lan", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, _) = roundtrip_query(mut srv, cli_fd, q)
+        let pcap_path = "/tmp/bs_dns_server_live_capture.pcap"
+        remove_quiet(pcap_path)
+        defer remove_quiet(pcap_path)
+        let written = match DnsServer.write_pcap_file(srv, pcap_path) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        assert written > bm_pcap_inspect.PCAP_GLOBAL_HEADER_LEN
+        let raw_file = try {
+            std.sys.Fs.read(pcap_path)?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let decoded = match bm_pcap_inspect.decode_pcap(raw_file, 64u64) {
+            .Ok(f) => f,
+            .Err(_) => { assert false; return },
+        }
+        assert decoded.packets.len() == 2u64
+        let d0 = match bm_pcap_inspect.dissect_packet(decoded.packets[0u64].data) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert d0.has_ipv4 && d0.ipv4.checksum_valid
+        assert d0.has_udp && d0.udp.dst_port == port && d0.udp.src_port == cli_port
+        let q_slice = decoded.packets[0u64].data.slice(d0.udp.payload_offset, decoded.packets[0u64].data.len())
+        let q_msg = match bm_dns_wire.decode_message(q_slice) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert !q_msg.header.qr && q_msg.header.id == 0x2001u16
+        let d1 = match bm_pcap_inspect.dissect_packet(decoded.packets[1u64].data) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert d1.has_ipv4 && d1.ipv4.checksum_valid
+        assert d1.has_udp && d1.udp.src_port == port && d1.udp.dst_port == cli_port
+        let r_slice = decoded.packets[1u64].data.slice(d1.udp.payload_offset, decoded.packets[1u64].data.len())
+        let r_msg = match bm_dns_wire.decode_message(r_slice) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert r_msg.header.qr && r_msg.header.id == 0x2001u16 && r_msg.answers.len() == 1u64
+    }
+}
+
+test "write_pcap_file rejects traversal, NUL, and CRLF paths" {
+    provide { std.sys.Host } {
+        let rec = PcapRecorder.new(8u64)
+        assert PcapRecorder.write_pcap_file(rec, "") is .Err(.InvalidPath)
+        assert PcapRecorder.write_pcap_file(rec, "/tmp/../bs_dns_server_bad.pcap") is .Err(.InvalidPath)
+        assert PcapRecorder.write_pcap_file(rec, "/tmp/./bs_dns_server_bad.pcap") is .Err(.InvalidPath)
+        assert PcapRecorder.write_pcap_file(rec, "/tmp/bad\\file.pcap") is .Err(.InvalidPath)
+        assert PcapRecorder.write_pcap_file(rec, "/tmp/bad\nfile.pcap") is .Err(.InvalidPath)
+        assert PcapRecorder.write_pcap_file(rec, "/tmp/bad\rfile.pcap") is .Err(.InvalidPath)
+        assert PcapRecorder.write_pcap_file(rec, "/tmp/bad\0file.pcap") is .Err(.InvalidPath)
+    }
+}
+
+test "snapshot_json reports deterministic counters after live UDP traffic" {
+    provide { std.sys.Host } {
+        let srv = match DnsServer.bind_loopback(0u16, sample_zone(true), 64u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer DnsServer.close(mut srv)
+        let (cli_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        defer close_raw_fd(cli_fd)
+        let q_ok = make_query_bytes(0x3001u16, "printer.local", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, _) = roundtrip_query(mut srv, cli_fd, q_ok)
+        let q_nx = make_query_bytes(0x3002u16, "nope.home.lan", bm_dns_wire.DNS_TYPE_A, bm_dns_wire.DNS_CLASS_IN, OPCODE_QUERY)
+        let (_, _) = roundtrip_query(mut srv, cli_fd, q_nx)
+        let q_ref = make_query_bytes(0x3003u16, "node.home.lan", bm_dns_wire.DNS_TYPE_A, 3u16, OPCODE_QUERY)
+        let (_, _) = roundtrip_query(mut srv, cli_fd, q_ref)
+        let bad: Vec<u8> = [0xffu8]
+        assert send_udp_bytes(cli_fd, loopback(DnsServer.local_port(srv)), bad) is .Ok(_)
+        assert DnsServer.serve_once(mut srv, 500u64) is .Ok(.Malformed { .. })
+        let snap1 = DnsServer.snapshot_json(srv)
+        let snap2 = DnsServer.snapshot_json(srv)
+        assert snap1 == snap2
+        assert str_contains(snap1, "\"queries_served\":3")
+        assert str_contains(snap1, "\"nxdomain_count\":1")
+        assert str_contains(snap1, "\"refused_count\":1")
+        assert str_contains(snap1, "\"malformed_count\":1")
+        assert str_contains(snap1, "\"mdns_queries\":1")
+        assert str_contains(snap1, "\"captured_packets\":7")
+        assert str_contains(snap1, "\"zone_records\":7")
+        assert str_contains(snap1, "\"mdns_enabled\":true")
+    }
+}

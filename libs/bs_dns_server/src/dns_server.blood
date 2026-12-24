@@ -1,0 +1,881 @@
+namespace bs_dns_server
+
+/// Maximum byte length allowed for a DNS/mDNS UDP datagram.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 4096u64
+/// Maximum permitted poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default poll timeout in milliseconds for live socket operations.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Default maximum packets retained by a `PcapRecorder`.
+pub const DEFAULT_MAX_CAPTURED_PACKETS: u64 = 1024u64
+/// Maximum resource records accepted in a single `DnsZone`.
+pub const MAX_ZONE_RECORDS: u64 = 4096u64
+/// Maximum byte length accepted for a `.pcap` output file path.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// DNS query opcode (`QUERY`, RFC 1035).
+pub const OPCODE_QUERY: u8 = 0u8
+/// DNS response code for no error (`NOERROR`).
+pub const RCODE_NOERROR: u8 = 0u8
+/// DNS response code for non-existent domain (`NXDOMAIN`).
+pub const RCODE_NXDOMAIN: u8 = 3u8
+/// DNS response code for refused query (`REFUSED`).
+pub const RCODE_REFUSED: u8 = 5u8
+/// Wildcard DNS query type (`ANY`, RFC 1035).
+pub const DNS_TYPE_ANY: u16 = 255u16
+/// Byte length of an Ethernet II frame header without VLAN tag.
+pub const ETH_HEADER_LEN: u64 = 14u64
+/// Byte length of an IPv4 header without options.
+pub const IPV4_HEADER_LEN: u64 = 20u64
+/// Byte length of a UDP header.
+pub const UDP_HEADER_LEN: u64 = 8u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const NS_PER_USEC: u64 = 1_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const B_NUL: u8 = 0u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_LOWER_DELTA: u8 = 32u8
+
+/// Errors returned by `DnsZone`, `PcapRecorder`, and `DnsServer`.
+@derive(Copy)
+pub enum DnsServerError {
+    InvalidInput,
+    InvalidPath,
+    InvalidTimeout,
+    TimedOut,
+    DatagramTooLarge,
+    ZoneFull,
+    CaptureFull,
+    ServerClosed,
+    NetworkError,
+    IoError,
+    DnsError(bm_dns_wire.DnsError),
+    PcapError(bm_pcap_inspect.PcapError),
+}
+
+/// Returns a short stable label for a `DnsServerError`.
+pub fn DnsServerError.label(err: DnsServerError) -> str {
+    match err {
+        .InvalidInput => "invalid_input",
+        .InvalidPath => "invalid_path",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .DatagramTooLarge => "datagram_too_large",
+        .ZoneFull => "zone_full",
+        .CaptureFull => "capture_full",
+        .ServerClosed => "server_closed",
+        .NetworkError => "network_error",
+        .IoError => "io_error",
+        .DnsError(e) => e.label(),
+        .PcapError(_) => "pcap_error",
+    }
+}
+
+/// Authoritative DNS/mDNS zone storing typed resource records.
+pub struct DnsZone {
+    /// Stored DNS resource records.
+    pub records: Vec<bm_dns_wire.DnsRecord>,
+    /// True when `.local` mDNS queries are accepted and answered authoritatively.
+    pub mdns_enabled: bool,
+}
+
+/// In-memory PCAP frame recorder synthesizing Ethernet II + IPv4 + UDP headers.
+pub struct PcapRecorder {
+    /// Captured PCAP packet records in arrival order.
+    pub packets: Vec<bm_pcap_inspect.PcapPacket>,
+    /// Maximum number of packets retained before returning `CaptureFull`.
+    pub max_packets: u64,
+    /// Monotonic IPv4 identification counter for synthesized frames.
+    pub next_ip_id: u16,
+}
+
+/// Counters emitted by `DnsServer.snapshot_json`.
+@derive(Copy)
+pub struct DnsServerStats {
+    /// Total valid DNS query messages answered.
+    pub queries_served: u64,
+    /// Total queries answered with `NXDOMAIN`.
+    pub nxdomain_count: u64,
+    /// Total queries answered with `REFUSED`.
+    pub refused_count: u64,
+    /// Total malformed or pointer-loop datagrams safely dropped.
+    pub malformed_count: u64,
+    /// Total `.local` mDNS queries processed.
+    pub mdns_queries: u64,
+}
+
+/// Outcome of a single `DnsServer.serve_once` call.
+@derive(Copy)
+pub enum ServeOutcome {
+    Served {
+        peer: std.sys.SocketAddr,
+        rcode: u8,
+        answer_count: u64,
+        is_mdns: bool,
+    },
+    Malformed {
+        peer: std.sys.SocketAddr,
+    },
+}
+
+/// Live non-blocking UDP authoritative DNS/mDNS server with integrated `.pcap` recorder.
+pub struct DnsServer {
+    /// Underlying OS UDP socket descriptor (`-1` when closed).
+    pub fd: i32,
+    /// Bound local UDP port.
+    pub port: u16,
+    /// True after `close` has released the OS descriptor.
+    pub closed: bool,
+    /// Authoritative zone used to answer incoming queries.
+    pub zone: DnsZone,
+    /// Live packet capture recorder storing synthesized Ethernet+IPv4+UDP frames.
+    pub recorder: PcapRecorder,
+    /// Runtime query and error counters.
+    pub stats: DnsServerStats,
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, DnsServerError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8u16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_mac(mut out: Vec<u8>, last_byte: u8) {
+    out.push(0x02u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(last_byte)
+}
+
+priv fn socket_addr_ipv4(addr: std.sys.SocketAddr) -> [u8; 4] {
+    match addr {
+        .V4 { ip, port: _ } => [
+            ((ip.addr >> 24u32) & 0xffu32).to_u8(),
+            ((ip.addr >> 16u32) & 0xffu32).to_u8(),
+            ((ip.addr >> 8u32) & 0xffu32).to_u8(),
+            (ip.addr & 0xffu32).to_u8(),
+        ],
+        .V6 { .. } => [127u8, 0u8, 0u8, 1u8],
+    }
+}
+
+priv fn socket_addr_port(addr: std.sys.SocketAddr) -> u16 {
+    match addr {
+        .V4 { ip: _, port } => port,
+        .V6 { ip: _, port, scope_id: _ } => port,
+    }
+}
+
+priv fn clock_to_pcap_ts(now_ns: u64) -> (u32, u32) {
+    let sec = (now_ns / NS_PER_SEC).to_u32()
+    let usec = ((now_ns % NS_PER_SEC) / NS_PER_USEC).to_u32()
+    (sec, usec)
+}
+
+/// Normalizes a domain name to lowercase ASCII without trailing dots.
+pub fn normalize_domain(name: str) -> str {
+    let end = name.len()
+    while end > 0u64 && name.byte(end - 1u64) == B_DOT {
+        end = end - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        let b = name.byte(i)
+        let lo = if b >= B_UPPER_A && b <= B_UPPER_Z {
+            b.wrapping_add(B_LOWER_DELTA)
+        } else {
+            b
+        }
+        out.push_byte(lo)
+    }
+    out.into_str_lossy()
+}
+
+/// Validates a filesystem output path, rejecting empty, oversized, NUL/CRLF, backslash, and traversal segments.
+pub fn validate_pcap_path(path: str) -> Result<(), DnsServerError> {
+    let n = path.len()
+    if n == 0u64 || n > MAX_PATH_BYTES {
+        return .Err(.InvalidPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_CR || b == B_LF || b == B_BSLASH {
+            return .Err(.InvalidPath)
+        }
+    }
+    let pos = 0u64
+    let saw_segment = false
+    while pos < n {
+        while pos < n && path.byte(pos) == B_SLASH {
+            pos = pos + 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let end = pos
+        while end < n && path.byte(end) != B_SLASH {
+            end = end + 1u64
+        }
+        let seg_len = end - pos
+        if seg_len == 1u64 && path.byte(pos) == B_DOT {
+            return .Err(.InvalidPath)
+        }
+        if seg_len == 2u64 && path.byte(pos) == B_DOT && path.byte(pos + 1u64) == B_DOT {
+            return .Err(.InvalidPath)
+        }
+        saw_segment = true
+        pos = end
+    }
+    if !saw_segment {
+        return .Err(.InvalidPath)
+    }
+    if path.byte(n - 1u64) == B_SLASH {
+        return .Err(.InvalidPath)
+    }
+    .Ok(())
+}
+
+/// Creates an empty `DnsZone`.
+pub fn DnsZone.new(mdns_enabled: bool) -> DnsZone {
+    DnsZone {
+        records: [],
+        mdns_enabled: mdns_enabled,
+    }
+}
+
+/// Adds a validated resource record to `zone`.
+pub fn DnsZone.add_record(mut zone: DnsZone, rec: bm_dns_wire.DnsRecord) -> Result<(), DnsServerError> {
+    if zone.records.len() >= MAX_ZONE_RECORDS {
+        return .Err(.ZoneFull)
+    }
+    if normalize_domain(rec.name).is_empty() {
+        return .Err(.InvalidInput)
+    }
+    zone.records.push(rec.clone())
+    .Ok(())
+}
+
+/// Adds an `A` record to `zone`.
+pub fn DnsZone.add_a(mut zone: DnsZone, name: str, ttl: u32, octets: [u8; 4]) -> Result<(), DnsServerError> {
+    DnsZone.add_record(mut zone, bm_dns_wire.DnsRecord {
+        name: name.clone(),
+        rtype: bm_dns_wire.DNS_TYPE_A,
+        rclass: bm_dns_wire.DNS_CLASS_IN,
+        ttl: ttl,
+        rdata: bm_dns_wire.DnsRData.A(octets),
+    })
+}
+
+/// Adds an `AAAA` record to `zone`.
+pub fn DnsZone.add_aaaa(mut zone: DnsZone, name: str, ttl: u32, octets: [u8; 16]) -> Result<(), DnsServerError> {
+    DnsZone.add_record(mut zone, bm_dns_wire.DnsRecord {
+        name: name.clone(),
+        rtype: bm_dns_wire.DNS_TYPE_AAAA,
+        rclass: bm_dns_wire.DNS_CLASS_IN,
+        ttl: ttl,
+        rdata: bm_dns_wire.DnsRData.Aaaa(octets),
+    })
+}
+
+/// Adds a `TXT` record to `zone`.
+pub fn DnsZone.add_txt(mut zone: DnsZone, name: str, ttl: u32, strings: Vec<str>) -> Result<(), DnsServerError> {
+    DnsZone.add_record(mut zone, bm_dns_wire.DnsRecord {
+        name: name.clone(),
+        rtype: bm_dns_wire.DNS_TYPE_TXT,
+        rclass: bm_dns_wire.DNS_CLASS_IN,
+        ttl: ttl,
+        rdata: bm_dns_wire.DnsRData.Txt(strings.clone()),
+    })
+}
+
+/// Adds an `SRV` record to `zone`.
+pub fn DnsZone.add_srv(
+    mut zone: DnsZone,
+    name: str,
+    ttl: u32,
+    srv: bm_dns_wire.SrvData,
+) -> Result<(), DnsServerError> {
+    DnsZone.add_record(mut zone, bm_dns_wire.DnsRecord {
+        name: name.clone(),
+        rtype: bm_dns_wire.DNS_TYPE_SRV,
+        rclass: bm_dns_wire.DNS_CLASS_IN,
+        ttl: ttl,
+        rdata: bm_dns_wire.DnsRData.Srv(srv.clone()),
+    })
+}
+
+/// Adds a `CNAME` record to `zone`.
+pub fn DnsZone.add_cname(mut zone: DnsZone, name: str, ttl: u32, target: str) -> Result<(), DnsServerError> {
+    DnsZone.add_record(mut zone, bm_dns_wire.DnsRecord {
+        name: name.clone(),
+        rtype: bm_dns_wire.DNS_TYPE_CNAME,
+        rclass: bm_dns_wire.DNS_CLASS_IN,
+        ttl: ttl,
+        rdata: bm_dns_wire.DnsRData.Cname(target.clone()),
+    })
+}
+
+/// Adds a `PTR` record to `zone`.
+pub fn DnsZone.add_ptr(mut zone: DnsZone, name: str, ttl: u32, target: str) -> Result<(), DnsServerError> {
+    DnsZone.add_record(mut zone, bm_dns_wire.DnsRecord {
+        name: name.clone(),
+        rtype: bm_dns_wire.DNS_TYPE_PTR,
+        rclass: bm_dns_wire.DNS_CLASS_IN,
+        ttl: ttl,
+        rdata: bm_dns_wire.DnsRData.Ptr(target.clone()),
+    })
+}
+
+/// Returns true if any record in `zone` matches `name` case-insensitively.
+pub fn DnsZone.has_name(zone: DnsZone, name: str) -> bool {
+    let want = normalize_domain(name)
+    if want.is_empty() {
+        return false
+    }
+    for i in 0u64..zone.records.len() {
+        if normalize_domain(zone.records[i].name) == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks up records matching `name` (case-insensitive) and `qtype` (or `DNS_TYPE_ANY`).
+pub fn DnsZone.lookup(zone: DnsZone, name: str, qtype: u16) -> Vec<bm_dns_wire.DnsRecord> {
+    let want = normalize_domain(name)
+    let out: Vec<bm_dns_wire.DnsRecord> = []
+    if want.is_empty() {
+        return out
+    }
+    for i in 0u64..zone.records.len() {
+        let rec = zone.records[i].clone()
+        if normalize_domain(rec.name) == want && (qtype == DNS_TYPE_ANY || rec.rtype == qtype) {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+priv fn build_response_msg(
+    query: bm_dns_wire.DnsMessage,
+    rcode: u8,
+    aa: bool,
+    answers: Vec<bm_dns_wire.DnsRecord>,
+) -> bm_dns_wire.DnsMessage {
+    let hdr = bm_dns_wire.DnsHeader.new_response(query.header.id, rcode)
+    hdr.aa = aa
+    hdr.rd = query.header.rd
+    hdr.ra = false
+    hdr.qdcount = query.questions.len().to_u16()
+    hdr.ancount = answers.len().to_u16()
+    bm_dns_wire.DnsMessage {
+        header: hdr,
+        questions: query.questions.clone(),
+        answers: answers.clone(),
+        authorities: [],
+        additionals: [],
+    }
+}
+
+/// Resolves a decoded DNS query message against `zone` and builds an authoritative response.
+pub fn DnsZone.resolve_query(zone: DnsZone, query: bm_dns_wire.DnsMessage) -> bm_dns_wire.DnsMessage {
+    if query.header.opcode != OPCODE_QUERY || query.questions.is_empty() {
+        return build_response_msg(query, RCODE_REFUSED, false, [])
+    }
+    let q = query.questions[0u64].clone()
+    let base_class = q.qclass & 0x7fffu16
+    if base_class != bm_dns_wire.DNS_CLASS_IN && base_class != bm_dns_wire.DNS_CLASS_ANY {
+        return build_response_msg(query, RCODE_REFUSED, false, [])
+    }
+    let is_mdns = bm_dns_wire.is_mdns_local_name(q.name)
+    if is_mdns && !zone.mdns_enabled {
+        return build_response_msg(query, RCODE_REFUSED, false, [])
+    }
+    let matches = DnsZone.lookup(zone, q.name, q.qtype)
+    if !matches.is_empty() {
+        return build_response_msg(query, RCODE_NOERROR, true, matches)
+    }
+    if q.qtype != bm_dns_wire.DNS_TYPE_CNAME && q.qtype != DNS_TYPE_ANY {
+        let cnames = DnsZone.lookup(zone, q.name, bm_dns_wire.DNS_TYPE_CNAME)
+        if !cnames.is_empty() {
+            return build_response_msg(query, RCODE_NOERROR, true, cnames)
+        }
+    }
+    if DnsZone.has_name(zone, q.name) {
+        return build_response_msg(query, RCODE_NOERROR, true, [])
+    }
+    build_response_msg(query, RCODE_NXDOMAIN, true, [])
+}
+
+/// Creates a bounded `PcapRecorder`.
+pub fn PcapRecorder.new(max_packets: u64) -> PcapRecorder {
+    PcapRecorder {
+        packets: [],
+        max_packets: max_packets,
+        next_ip_id: 1u16,
+    }
+}
+
+/// Returns the number of packets currently held in `recorder`.
+pub fn PcapRecorder.packet_count(recorder: PcapRecorder) -> u64 {
+    recorder.packets.len()
+}
+
+/// Synthesizes an Ethernet II + IPv4 + UDP frame with a valid RFC 1071 IPv4 checksum.
+pub fn synthesize_ipv4_udp_frame(
+    src_ip: [u8; 4],
+    src_port: u16,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    payload: [u8],
+    ip_id: u16,
+) -> Result<Vec<u8>, DnsServerError> {
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let udp_len = UDP_HEADER_LEN.wrapping_add(payload.len())
+    let ip_total_len = IPV4_HEADER_LEN.wrapping_add(udp_len)
+    let frame_len = ETH_HEADER_LEN.wrapping_add(ip_total_len)
+    let frame: Vec<u8> = Vec.with_capacity(frame_len)
+    push_mac(mut frame, 0x02u8)
+    push_mac(mut frame, 0x01u8)
+    push_u16_be(mut frame, bm_pcap_inspect.ETHERTYPE_IPV4)
+    // IPv4 header: version 4, IHL 5 (20 bytes), DF flag set, TTL 64, protocol UDP (17).
+    frame.push(0x45u8)
+    frame.push(0x00u8)
+    push_u16_be(mut frame, ip_total_len.to_u16())
+    push_u16_be(mut frame, ip_id)
+    push_u16_be(mut frame, 0x4000u16)
+    frame.push(64u8)
+    frame.push(bm_pcap_inspect.IP_PROTO_UDP)
+    frame.push(0u8)
+    frame.push(0u8)
+    for i in 0u64..4u64 {
+        frame.push(src_ip[i])
+    }
+    for i in 0u64..4u64 {
+        frame.push(dst_ip[i])
+    }
+    let csum = match bm_pcap_inspect.ipv4_header_checksum(frame, ETH_HEADER_LEN, IPV4_HEADER_LEN) {
+        .Ok(c) => c,
+        .Err(e) => { return .Err(.PcapError(e)) },
+    }
+    frame[24u64] = (csum >> 8u16).to_u8()
+    frame[25u64] = (csum & 0xffu16).to_u8()
+    push_u16_be(mut frame, src_port)
+    push_u16_be(mut frame, dst_port)
+    push_u16_be(mut frame, udp_len.to_u16())
+    push_u16_be(mut frame, 0u16)
+    for i in 0u64..payload.len() {
+        frame.push(payload[i])
+    }
+    .Ok(frame)
+}
+
+/// Records a synthesized Ethernet II + IPv4 + UDP packet carrying `payload`.
+pub fn PcapRecorder.record_udp_packet(
+    mut recorder: PcapRecorder,
+    src_ip: [u8; 4],
+    src_port: u16,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+    payload: [u8],
+    ts_sec: u32,
+    ts_usec: u32,
+) -> Result<(), DnsServerError> {
+    if recorder.packets.len() >= recorder.max_packets {
+        return .Err(.CaptureFull)
+    }
+    let ip_id = recorder.next_ip_id
+    recorder.next_ip_id = recorder.next_ip_id.wrapping_add(1u16)
+    let frame = synthesize_ipv4_udp_frame(src_ip, src_port, dst_ip, dst_port, payload, ip_id)?
+    recorder.packets.push(bm_pcap_inspect.PcapPacket.new(ts_sec, ts_usec, frame))
+    .Ok(())
+}
+
+/// Encodes all captured packets into classic little-endian microsecond PCAP bytes.
+pub fn PcapRecorder.encode(recorder: PcapRecorder) -> Result<Vec<u8>, DnsServerError> {
+    let header = bm_pcap_inspect.PcapGlobalHeader.new(
+        bm_pcap_inspect.PcapByteOrder.LittleEndian,
+        bm_pcap_inspect.PcapTimestampUnit.Microseconds,
+        bm_pcap_inspect.DEFAULT_SNAPLEN,
+        bm_pcap_inspect.LINKTYPE_ETHERNET,
+    )
+    let file = bm_pcap_inspect.PcapFile {
+        header: header,
+        packets: recorder.packets.clone(),
+    }
+    let cap = if recorder.max_packets > bm_pcap_inspect.DEFAULT_MAX_PACKETS {
+        recorder.max_packets
+    } else {
+        bm_pcap_inspect.DEFAULT_MAX_PACKETS
+    }
+    match bm_pcap_inspect.encode_pcap(file, cap) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => .Err(.PcapError(e)),
+    }
+}
+
+/// Validates `path` and writes the encoded `.pcap` capture to disk without following symlinks or overwriting.
+pub fn PcapRecorder.write_pcap_file(recorder: PcapRecorder, path: str) -> Result<u64, DnsServerError> needs { std.sys.Fs } {
+    validate_pcap_path(path)?
+    let bytes = PcapRecorder.encode(recorder)?
+    let byte_len = bytes.len()
+    let fd_res: Result<std.os.Fd, DnsServerError> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.IoError),
+    }
+    let fd = fd_res?
+    defer std.sys.Fs.close_quiet(move fd)
+    let write_res: Result<(), DnsServerError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.IoError),
+    }
+    write_res?
+    .Ok(byte_len)
+}
+
+/// Closes a raw socket descriptor quietly via `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Binds a non-blocking UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(addr: std.sys.SocketAddr) -> Result<(i32, u16), DnsServerError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, DnsServerError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, DnsServerError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, DnsServerError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => { return .Err(.NetworkError) },
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, DnsServerError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Sends a bounded UDP payload to `target` from raw socket descriptor `raw`.
+pub fn send_udp_bytes(raw: i32, target: std.sys.SocketAddr, payload: [u8]) -> Result<u64, DnsServerError> needs { std.sys.Net } {
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, DnsServerError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one bounded UDP datagram on `raw`, polling up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), DnsServerError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_bytes == 0u64 || max_bytes > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = if max_bytes < MAX_UDP_DATAGRAM_BYTES {
+        max_bytes.wrapping_add(1u64)
+    } else {
+        max_bytes
+    }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.DatagramTooLarge)
+                }
+                return .Ok((info.addr, copy_bytes_to_vec(buf, info.len)))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(raw, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Binds a live non-blocking `DnsServer` on loopback (`127.0.0.1:port`).
+pub fn DnsServer.bind_loopback(
+    port: u16,
+    zone: DnsZone,
+    max_captured_packets: u64,
+) -> Result<DnsServer, DnsServerError> needs { std.sys.Net } {
+    let (fd, bound_port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(port))?
+    .Ok(DnsServer {
+        fd: fd,
+        port: bound_port,
+        closed: false,
+        zone: zone.clone(),
+        recorder: PcapRecorder.new(max_captured_packets),
+        stats: DnsServerStats {
+            queries_served: 0u64,
+            nxdomain_count: 0u64,
+            refused_count: 0u64,
+            malformed_count: 0u64,
+            mdns_queries: 0u64,
+        },
+    })
+}
+
+/// Returns the bound local UDP port of `srv`.
+pub fn DnsServer.local_port(srv: DnsServer) -> u16 {
+    srv.port
+}
+
+/// Closes the underlying OS UDP socket of `srv` if still open.
+pub fn DnsServer.close(mut srv: DnsServer) needs { std.sys.Net } {
+    if !srv.closed {
+        srv.closed = true
+        close_raw_fd(srv.fd)
+        srv.fd = -1i32
+    }
+}
+
+/// Receives, records, resolves, and replies to a single live UDP DNS/mDNS query.
+pub fn DnsServer.serve_once(
+    mut srv: DnsServer,
+    timeout_ms: u64,
+) -> Result<ServeOutcome, DnsServerError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if srv.closed {
+        return .Err(.ServerClosed)
+    }
+    let (peer, raw_bytes) = recv_udp_bytes(srv.fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let peer_ip = socket_addr_ipv4(peer)
+    let peer_port = socket_addr_port(peer)
+    let local_ip = [127u8, 0u8, 0u8, 1u8]
+    let (q_sec, q_usec) = clock_to_pcap_ts(std.sys.Clock.now())
+    let _ = PcapRecorder.record_udp_packet(
+        mut srv.recorder,
+        peer_ip,
+        peer_port,
+        local_ip,
+        srv.port,
+        raw_bytes,
+        q_sec,
+        q_usec,
+    )
+    let query = match bm_dns_wire.decode_message(raw_bytes) {
+        .Ok(m) => m,
+        .Err(_) => {
+            srv.stats.malformed_count = srv.stats.malformed_count.wrapping_add(1u64)
+            return .Ok(.Malformed { peer: peer })
+        },
+    }
+    let is_mdns = if !query.questions.is_empty() {
+        bm_dns_wire.is_mdns_local_name(query.questions[0u64].name)
+    } else {
+        false
+    }
+    if is_mdns {
+        srv.stats.mdns_queries = srv.stats.mdns_queries.wrapping_add(1u64)
+    }
+    let resp = DnsZone.resolve_query(srv.zone, query)
+    let rcode = resp.header.rcode
+    let answer_count = resp.answers.len()
+    let resp_bytes = match bm_dns_wire.encode_message(resp) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.DnsError(e)) },
+    }
+    let (r_sec, r_usec) = clock_to_pcap_ts(std.sys.Clock.now())
+    let _ = PcapRecorder.record_udp_packet(
+        mut srv.recorder,
+        local_ip,
+        srv.port,
+        peer_ip,
+        peer_port,
+        resp_bytes,
+        r_sec,
+        r_usec,
+    )
+    let _ = send_udp_bytes(srv.fd, peer, resp_bytes)?
+    srv.stats.queries_served = srv.stats.queries_served.wrapping_add(1u64)
+    if rcode == RCODE_NXDOMAIN {
+        srv.stats.nxdomain_count = srv.stats.nxdomain_count.wrapping_add(1u64)
+    } else if rcode == RCODE_REFUSED {
+        srv.stats.refused_count = srv.stats.refused_count.wrapping_add(1u64)
+    }
+    .Ok(.Served {
+        peer: peer,
+        rcode: rcode,
+        answer_count: answer_count,
+        is_mdns: is_mdns,
+    })
+}
+
+/// Writes the server's captured DNS traffic to a validated `.pcap` file path.
+pub fn DnsServer.write_pcap_file(srv: DnsServer, path: str) -> Result<u64, DnsServerError> needs { std.sys.Fs } {
+    PcapRecorder.write_pcap_file(srv.recorder, path)
+}
+
+/// Emits a deterministic JSON snapshot of server counters, zone size, and captured packet count.
+pub fn DnsServer.snapshot_json(srv: DnsServer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"port\":")
+    out.push_u64(srv.port.to_u64())
+    out.push_str(",\"queries_served\":")
+    out.push_u64(srv.stats.queries_served)
+    out.push_str(",\"nxdomain_count\":")
+    out.push_u64(srv.stats.nxdomain_count)
+    out.push_str(",\"refused_count\":")
+    out.push_u64(srv.stats.refused_count)
+    out.push_str(",\"malformed_count\":")
+    out.push_u64(srv.stats.malformed_count)
+    out.push_str(",\"mdns_queries\":")
+    out.push_u64(srv.stats.mdns_queries)
+    out.push_str(",\"captured_packets\":")
+    out.push_u64(srv.recorder.packets.len())
+    out.push_str(",\"zone_records\":")
+    out.push_u64(srv.zone.records.len())
+    out.push_str(",\"mdns_enabled\":")
+    out.push_str(if srv.zone.mdns_enabled { "true" } else { "false" })
+    out.push_str("}")
+    out.into_str_lossy()
+}

@@ -1,0 +1,820 @@
+/// `bs_keychain_live`: pure-Blood authenticated on-disk `0600` secret vault primitive.
+/// Implements `BLKV` v1 (HKDF-SHA256 key derivation + iterated key strengthening +
+/// SHA-256 CTR encryption + HMAC-SHA256 Encrypt-then-MAC with OS CSPRNG salt and nonce),
+/// verified in constant time via `bm_crypto_hash.ct_eq` before decryption.
+/// Zero blocking Keychain UI modals.
+namespace bs_keychain_live
+
+/// Native POSIX/Darwin extern service backed by `shim/keychain_live_shim.c`.
+pub shareable extern service KeychainLiveSys {
+    priv fn bs_keychain_live_last_error(mut buf: [u8]) -> u64 = "bs_keychain_live_last_error";
+    priv fn bs_keychain_live_csprng_fill(mut out: [u8]) -> i32 = "bs_keychain_live_csprng_fill";
+    priv fn bs_keychain_live_write_atomic_0600(path: [u8], data: [u8]) -> i32 = "bs_keychain_live_write_atomic_0600";
+    priv fn bs_keychain_live_file_mode(path: [u8], mut out_mode: u32) -> i32 = "bs_keychain_live_file_mode";
+    priv fn bs_keychain_live_secure_zero(mut buf: [u8]) = "bs_keychain_live_secure_zero";
+}
+
+/// Format version byte value for `BLKV` v1 vault envelopes.
+pub const VAULT_FORMAT_VERSION: u32 = 1u32
+/// Default iterated HMAC-SHA256 key-strengthening round count.
+pub const DEFAULT_KDF_ROUNDS: u32 = 2048u32
+/// Maximum accepted key-strengthening round count when reading or writing.
+pub const MAX_KDF_ROUNDS: u32 = 1_000_000u32
+/// Random salt size in bytes.
+pub const SALT_BYTES: u64 = 32u64
+/// Random nonce size in bytes.
+pub const NONCE_BYTES: u64 = 16u64
+/// HMAC-SHA256 authentication tag size in bytes.
+pub const TAG_BYTES: u64 = 32u64
+/// Fixed `BLKV` v1 header size in bytes (4 magic + 4 version + 4 rounds + 32 salt + 16 nonce + 8 ct_len).
+pub const HEADER_BYTES: u64 = 68u64
+/// Maximum accepted filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Maximum accepted passphrase length in bytes.
+pub const MAX_PASSPHRASE_BYTES: u64 = 4096u64
+/// Maximum accepted entry key length in bytes.
+pub const MAX_KEY_BYTES: u64 = 256u64
+/// Maximum accepted single secret value length in bytes (1 MiB).
+pub const MAX_VALUE_BYTES: u64 = 1_048_576u64
+/// Maximum number of entries in a single vault.
+pub const MAX_ENTRIES: u64 = 4096u64
+/// Maximum accepted serialized vault file size in bytes (16 MiB).
+pub const MAX_VAULT_FILE_BYTES: u64 = 16_777_216u64
+
+/// Error code for invalid input, path traversal, or control bytes.
+pub const ERR_INVALID: i32 = 1i32
+/// Error code for out-of-range length, count, or KDF round parameter.
+pub const ERR_RANGE: i32 = 2i32
+/// Error code for native OS / filesystem failure.
+pub const ERR_OS: i32 = 3i32
+/// Error code for malformed magic, version, truncation, or payload framing.
+pub const ERR_FORMAT: i32 = 10i32
+/// Error code for HMAC authentication mismatch (wrong passphrase or tampered envelope).
+pub const ERR_AUTH: i32 = 11i32
+
+priv const ERROR_BUF_BYTES: u64 = 512u64
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const KEY_BYTES: u64 = 32u64
+priv const B_MAGIC_B: u8 = 66u8
+priv const B_MAGIC_L: u8 = 76u8
+priv const B_MAGIC_K: u8 = 75u8
+priv const B_MAGIC_V: u8 = 86u8
+priv const B_NUL: u8 = 0u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_BSLASH: u8 = 92u8
+
+/// Error returned by vault validation, cryptography, or persistence operations.
+@derive(Eq, Show)
+pub struct VaultError {
+    pub code: i32
+    pub message: str
+}
+
+/// Single in-memory secret entry.
+priv struct VaultEntry {
+    key: str
+    value: Vec<u8>
+}
+
+/// Authenticated encrypted on-disk secret vault holding key/byte-value entries.
+pub struct SecretVault {
+    entries: Vec<VaultEntry>
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn vec_copy(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn vec_zero_local(mut v: Vec<u8>) {
+    for elem in mut v {
+        elem = 0u8
+    }
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn secure_wipe_vec(mut v: Vec<u8>) needs { KeychainLiveSys } {
+    let n = v.len()
+    if n == 0u64 {
+        return
+    }
+    let tmp = std.bytes.Bytes.zeroed(n)
+    let dst = tmp.slice_mut(0u64, n)
+    for i in 0u64..n {
+        dst[i] = v[i]
+        v[i] = 0u8
+    }
+    KeychainLiveSys.bs_keychain_live_secure_zero(mut dst)
+}
+
+priv fn take_error(code: i32) -> VaultError needs { KeychainLiveSys } {
+    let raw = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst = raw.slice_mut(0u64, ERROR_BUF_BYTES)
+    let n = KeychainLiveSys.bs_keychain_live_last_error(mut dst)
+    let m = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg = if m == 0u64 {
+        "keychain live call failed"
+    } else {
+        std.text.from_utf8_slice(dst[0u64..m]) ?? "keychain live call failed"
+    }
+    VaultError { code: code, message: msg }
+}
+
+priv fn has_traversal_segment(path: str) -> bool {
+    let n = path.len()
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && path.byte(i) != B_SLASH {
+            i = i + 1u64
+        }
+        if i - start == 2u64 && path.byte(start) == B_DOT && path.byte(start + 1u64) == B_DOT {
+            return true
+        }
+        if i < n && path.byte(i) == B_SLASH {
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn validate_path(path: str) -> Result<bool, VaultError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(VaultError { code: ERR_INVALID, message: "vault path is empty" })
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(VaultError { code: ERR_RANGE, message: "vault path exceeds maximum length" })
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_CR || b == B_LF {
+            return .Err(VaultError { code: ERR_INVALID, message: "vault path contains forbidden control byte" })
+        }
+    }
+    if has_traversal_segment(path) {
+        return .Err(VaultError { code: ERR_INVALID, message: "vault path contains traversal segment" })
+    }
+    if path.byte(n - 1u64) == B_SLASH {
+        return .Err(VaultError { code: ERR_INVALID, message: "vault path must not end with slash" })
+    }
+    .Ok(true)
+}
+
+priv fn validate_key(key: str) -> Result<bool, VaultError> {
+    let n = key.len()
+    if n == 0u64 {
+        return .Err(VaultError { code: ERR_INVALID, message: "secret key is empty" })
+    }
+    if n > MAX_KEY_BYTES {
+        return .Err(VaultError { code: ERR_RANGE, message: "secret key exceeds maximum length" })
+    }
+    for i in 0u64..n {
+        let b = key.byte(i)
+        if b == B_NUL || b == B_CR || b == B_LF {
+            return .Err(VaultError { code: ERR_INVALID, message: "secret key contains forbidden control byte" })
+        }
+    }
+    .Ok(true)
+}
+
+priv fn validate_passphrase(passphrase: str) -> Result<bool, VaultError> {
+    let n = passphrase.len()
+    if n == 0u64 {
+        return .Err(VaultError { code: ERR_INVALID, message: "passphrase is empty" })
+    }
+    if n > MAX_PASSPHRASE_BYTES {
+        return .Err(VaultError { code: ERR_RANGE, message: "passphrase exceeds maximum length" })
+    }
+    for i in 0u64..n {
+        if passphrase.byte(i) == B_NUL {
+            return .Err(VaultError { code: ERR_INVALID, message: "passphrase contains embedded NUL byte" })
+        }
+    }
+    .Ok(true)
+}
+
+priv fn validate_kdf_rounds(kdf_rounds: u32) -> Result<bool, VaultError> {
+    if kdf_rounds == 0u32 || kdf_rounds > MAX_KDF_ROUNDS {
+        return .Err(VaultError { code: ERR_RANGE, message: "kdf_rounds out of valid range" })
+    }
+    .Ok(true)
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        out.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+priv fn read_u64_be(bytes: [u8], off: u64) -> u64 {
+    let out = 0u64
+    for i in 0u64..8u64 {
+        out = (out << 8u64) | bytes[off + i].to_u64()
+    }
+    out
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let min_len = if la < lb { la } else { lb }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    la < lb
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_lt(cur, xs[j - 1u64]) {
+            let prev = xs[j - 1u64].clone()
+            xs[j] = prev
+            j = j - 1u64
+        }
+        xs[j] = cur
+    }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b < 32u8 {
+            out.push_str("?")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn csprng_vec(len: u64) -> Result<Vec<u8>, VaultError> needs { KeychainLiveSys } {
+    let raw = std.bytes.Bytes.zeroed(len)
+    let dst = raw.slice_mut(0u64, len)
+    let rc = KeychainLiveSys.bs_keychain_live_csprng_fill(mut dst)
+    if rc != 0i32 {
+        return .Err(take_error(rc))
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(dst[i])
+    }
+    KeychainLiveSys.bs_keychain_live_secure_zero(mut dst)
+    .Ok(out)
+}
+
+priv fn derive_keys(passphrase_bytes: [u8], salt: [u8], kdf_rounds: u32) -> Result<(Vec<u8>, Vec<u8>), VaultError> needs { KeychainLiveSys } {
+    let salt_block = vec_copy(salt)
+    push_u32_be(mut salt_block, 1u32)
+    let u = bm_crypto_hash.hmac_sha256(passphrase_bytes, salt_block)
+    let acc = vec_copy(u)
+    let r = 1u32
+    while r < kdf_rounds {
+        let next_u = bm_crypto_hash.hmac_sha256(passphrase_bytes, u)
+        for i in 0u64..KEY_BYTES {
+            acc[i] = acc[i] ^ next_u[i]
+        }
+        secure_wipe_vec(mut u)
+        u = next_u
+        r = r + 1u32
+    }
+    secure_wipe_vec(mut u)
+    let prk = bm_crypto_hash.hkdf_extract(salt, acc)
+    secure_wipe_vec(mut acc)
+    let enc_info = str_to_vec("bs_keychain_live:v1:enc")
+    let mac_info = str_to_vec("bs_keychain_live:v1:mac")
+    let enc_key = match bm_crypto_hash.hkdf_expand(prk, enc_info, KEY_BYTES) {
+        .Ok(k) => k,
+        .Err(_) => {
+            secure_wipe_vec(mut prk)
+            return .Err(VaultError { code: ERR_FORMAT, message: "hkdf enc key expansion failed" })
+        }
+    }
+    let mac_key = match bm_crypto_hash.hkdf_expand(prk, mac_info, KEY_BYTES) {
+        .Ok(k) => k,
+        .Err(_) => {
+            secure_wipe_vec(mut prk)
+            secure_wipe_vec(mut enc_key)
+            return .Err(VaultError { code: ERR_FORMAT, message: "hkdf mac key expansion failed" })
+        }
+    }
+    secure_wipe_vec(mut prk)
+    .Ok((enc_key, mac_key))
+}
+
+priv fn sha256_ctr_xor(enc_key: [u8], nonce: [u8], input: [u8]) -> Vec<u8> {
+    let n = input.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let ctr = 0u64
+    let off = 0u64
+    while off < n {
+        let ks_in: Vec<u8> = Vec.with_capacity(KEY_BYTES + NONCE_BYTES + 8u64)
+        for i in 0u64..enc_key.len() {
+            ks_in.push(enc_key[i])
+        }
+        for i in 0u64..nonce.len() {
+            ks_in.push(nonce[i])
+        }
+        push_u64_be(mut ks_in, ctr)
+        let block = bm_crypto_hash.sha256(ks_in)
+        let rem = n - off
+        let take = if rem < KEY_BYTES { rem } else { KEY_BYTES }
+        for j in 0u64..take {
+            out.push(input[off + j] ^ block[j])
+        }
+        off = off + take
+        ctr = ctr + 1u64
+    }
+    out
+}
+
+priv fn serialize_entries(vault: SecretVault) -> Result<Vec<u8>, VaultError> {
+    let keys = vault.list_keys()
+    let out: Vec<u8> = Vec.new()
+    push_u32_be(mut out, keys.len().to_u32())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let _ok = match validate_key(k) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        match vault.get(k) {
+            .Some(val) => {
+                if val.len() > MAX_VALUE_BYTES {
+                    return .Err(VaultError { code: ERR_RANGE, message: "secret value exceeds maximum length" })
+                }
+                push_u32_be(mut out, k.len().to_u32())
+                for j in 0u64..k.len() {
+                    out.push(k.byte(j))
+                }
+                push_u32_be(mut out, val.len().to_u32())
+                for j in 0u64..val.len() {
+                    out.push(val[j])
+                }
+            }
+            .None => {}
+        }
+    }
+    if out.len() > MAX_VAULT_FILE_BYTES - HEADER_BYTES - TAG_BYTES {
+        return .Err(VaultError { code: ERR_RANGE, message: "vault payload exceeds maximum size" })
+    }
+    .Ok(out)
+}
+
+priv fn deserialize_entries(plain: [u8]) -> Result<SecretVault, VaultError> {
+    let n = plain.len()
+    if n < 4u64 {
+        return .Err(VaultError { code: ERR_FORMAT, message: "truncated vault payload header" })
+    }
+    let count = read_u32_be(plain, 0u64).to_u64()
+    if count > MAX_ENTRIES {
+        return .Err(VaultError { code: ERR_FORMAT, message: "vault entry count exceeds maximum" })
+    }
+    let vault = SecretVault.new()
+    let pos = 4u64
+    for _i in 0u64..count {
+        if pos + 4u64 > n {
+            return .Err(VaultError { code: ERR_FORMAT, message: "truncated entry key length" })
+        }
+        let klen = read_u32_be(plain, pos).to_u64()
+        pos = pos + 4u64
+        if klen == 0u64 || klen > MAX_KEY_BYTES || pos + klen > n {
+            return .Err(VaultError { code: ERR_FORMAT, message: "invalid entry key length" })
+        }
+        let kb = std.bytes.Bytes.with_capacity(klen)
+        for j in 0u64..klen {
+            kb.push_byte(plain[pos + j])
+        }
+        pos = pos + klen
+        let key = try {
+            kb.to_str()?
+        } catch {
+            std.Malformed { .. } => return .Err(VaultError { code: ERR_FORMAT, message: "entry key is not valid UTF-8" }),
+        }
+        match validate_key(key) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        if vault.contains(key) {
+            return .Err(VaultError { code: ERR_FORMAT, message: "duplicate entry key in vault payload" })
+        }
+        if pos + 4u64 > n {
+            return .Err(VaultError { code: ERR_FORMAT, message: "truncated entry value length" })
+        }
+        let vlen = read_u32_be(plain, pos).to_u64()
+        pos = pos + 4u64
+        if vlen > MAX_VALUE_BYTES || pos + vlen > n {
+            return .Err(VaultError { code: ERR_FORMAT, message: "invalid entry value length" })
+        }
+        let val: Vec<u8> = Vec.with_capacity(vlen)
+        for j in 0u64..vlen {
+            val.push(plain[pos + j])
+        }
+        pos = pos + vlen
+        vault.entries.push(VaultEntry { key: key, value: val })
+    }
+    if pos != n {
+        return .Err(VaultError { code: ERR_FORMAT, message: "unexpected trailing bytes in vault payload" })
+    }
+    .Ok(vault)
+}
+
+priv fn read_regular_file_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, VaultError> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            return .Err(VaultError { code: ERR_OS, message: kind.message() })
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            return .Err(VaultError { code: ERR_OS, message: kind.message() })
+        }
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(VaultError { code: ERR_INVALID, message: "vault path is a directory" }),
+        _ => return .Err(VaultError { code: ERR_INVALID, message: "vault path is not a regular file" }),
+    }
+    if st.len > max_bytes {
+        return .Err(VaultError { code: ERR_RANGE, message: "vault file exceeds maximum size" })
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                return .Err(VaultError { code: ERR_OS, message: kind.message() })
+            }
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+/// Queries the POSIX permission bits (`st_mode & 0o7777`) of `path` using `lstat`.
+pub fn vault_file_mode(path: str) -> Result<u32, VaultError> needs { KeychainLiveSys } {
+    match validate_path(path) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let path_bytes = str_to_vec(path)
+    let mode = 0u32
+    let rc = KeychainLiveSys.bs_keychain_live_file_mode(path_bytes, mut mode)
+    if rc != 0i32 {
+        return .Err(take_error(rc))
+    }
+    .Ok(mode)
+}
+
+/// Creates a new empty `SecretVault`.
+pub fn SecretVault.new() -> SecretVault {
+    SecretVault { entries: Vec.new() }
+}
+
+/// Returns the number of secret entries stored in the vault.
+pub fn SecretVault.len(vault: SecretVault) -> u64 {
+    vault.entries.len()
+}
+
+/// Returns `true` if the vault contains an entry for `key`.
+pub fn SecretVault.contains(vault: SecretVault, key: str) -> bool {
+    for i in 0u64..vault.entries.len() {
+        if vault.entries[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Inserts or overwrites `key` with a copy of `secret_bytes`.
+/// Returns `.Ok(true)` if inserted as a new key, or `.Ok(false)` if overwritten.
+pub fn SecretVault.set(mut vault: SecretVault, key: str, secret_bytes: [u8]) -> Result<bool, VaultError> {
+    match validate_key(key) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if secret_bytes.len() > MAX_VALUE_BYTES {
+        return .Err(VaultError { code: ERR_RANGE, message: "secret value exceeds maximum length" })
+    }
+    for i in 0u64..vault.entries.len() {
+        if vault.entries[i].key == key {
+            vec_zero_local(mut vault.entries[i].value)
+            vault.entries[i].value = vec_copy(secret_bytes)
+            return .Ok(false)
+        }
+    }
+    if vault.entries.len() >= MAX_ENTRIES {
+        return .Err(VaultError { code: ERR_RANGE, message: "vault entry limit reached" })
+    }
+    vault.entries.push(VaultEntry { key: key.clone(), value: vec_copy(secret_bytes) })
+    .Ok(true)
+}
+
+/// Returns a copy of the secret bytes for `key`, or `.None` if absent.
+pub fn SecretVault.get(vault: SecretVault, key: str) -> Option<Vec<u8>> {
+    for i in 0u64..vault.entries.len() {
+        if vault.entries[i].key == key {
+            return .Some(vec_copy(vault.entries[i].value))
+        }
+    }
+    .None
+}
+
+/// Wipes and removes the entry for `key`, returning `true` if it existed.
+pub fn SecretVault.delete(mut vault: SecretVault, key: str) -> bool {
+    let n = vault.entries.len()
+    for i in 0u64..n {
+        if vault.entries[i].key == key {
+            vec_zero_local(mut vault.entries[i].value)
+            let last = n - 1u64
+            if i < last {
+                let last_key = vault.entries[last].key.clone()
+                let last_val = vec_copy(vault.entries[last].value)
+                vault.entries[i] = VaultEntry { key: last_key, value: last_val }
+            }
+            let _popped = try {
+                let _dropped = vault.entries.pop()?
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Returns all stored key names in lexicographically sorted order (never secret values).
+pub fn SecretVault.list_keys(vault: SecretVault) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(vault.entries.len())
+    for i in 0u64..vault.entries.len() {
+        keys.push(vault.entries[i].key.clone())
+    }
+    sort_strings(mut keys)
+    keys
+}
+
+/// Serializes, encrypts, authenticates, and atomically writes the vault to `path` with mode `0600`
+/// using an explicit `kdf_rounds` count. Returns the total envelope size in bytes.
+pub fn SecretVault.save_to_file_with_rounds(
+    vault: SecretVault,
+    path: str,
+    passphrase: str,
+    kdf_rounds: u32,
+) -> Result<u64, VaultError> needs { KeychainLiveSys } {
+    match validate_path(path) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match validate_passphrase(passphrase) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match validate_kdf_rounds(kdf_rounds) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let plain = match serialize_entries(vault) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let salt = match csprng_vec(SALT_BYTES) {
+        .Ok(s) => s,
+        .Err(e) => {
+            secure_wipe_vec(mut plain)
+            return .Err(e)
+        }
+    }
+    let nonce = match csprng_vec(NONCE_BYTES) {
+        .Ok(n) => n,
+        .Err(e) => {
+            secure_wipe_vec(mut plain)
+            return .Err(e)
+        }
+    }
+    let pass_bytes = str_to_vec(passphrase)
+    let (enc_key, mac_key) = match derive_keys(pass_bytes, salt, kdf_rounds) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            secure_wipe_vec(mut pass_bytes)
+            secure_wipe_vec(mut plain)
+            return .Err(e)
+        }
+    }
+    secure_wipe_vec(mut pass_bytes)
+
+    let ct = sha256_ctr_xor(enc_key, nonce, plain)
+    secure_wipe_vec(mut plain)
+    secure_wipe_vec(mut enc_key)
+
+    let envelope: Vec<u8> = Vec.with_capacity(HEADER_BYTES + ct.len() + TAG_BYTES)
+    envelope.push(B_MAGIC_B)
+    envelope.push(B_MAGIC_L)
+    envelope.push(B_MAGIC_K)
+    envelope.push(B_MAGIC_V)
+    push_u32_be(mut envelope, VAULT_FORMAT_VERSION)
+    push_u32_be(mut envelope, kdf_rounds)
+    for i in 0u64..SALT_BYTES {
+        envelope.push(salt[i])
+    }
+    for i in 0u64..NONCE_BYTES {
+        envelope.push(nonce[i])
+    }
+    push_u64_be(mut envelope, ct.len())
+    for i in 0u64..ct.len() {
+        envelope.push(ct[i])
+    }
+    let tag = bm_crypto_hash.hmac_sha256(mac_key, envelope)
+    secure_wipe_vec(mut mac_key)
+    for i in 0u64..TAG_BYTES {
+        envelope.push(tag[i])
+    }
+
+    let path_bytes = str_to_vec(path)
+    let rc = KeychainLiveSys.bs_keychain_live_write_atomic_0600(path_bytes, envelope)
+    if rc != 0i32 {
+        return .Err(take_error(rc))
+    }
+    .Ok(envelope.len())
+}
+
+/// Serializes, encrypts, authenticates, and atomically writes the vault to `path` with mode `0600`
+/// using `DEFAULT_KDF_ROUNDS`. Returns the total envelope size in bytes.
+pub fn SecretVault.save_to_file(vault: SecretVault, path: str, passphrase: str) -> Result<u64, VaultError> needs { KeychainLiveSys } {
+    vault.save_to_file_with_rounds(path, passphrase, DEFAULT_KDF_ROUNDS)
+}
+
+/// Loads, authenticates (via `bm_crypto_hash.ct_eq` BEFORE decryption), decrypts, and validates
+/// a `BLKV` v1 vault file from `path`.
+pub fn SecretVault.load_from_file(path: str, passphrase: str) -> Result<SecretVault, VaultError> needs { KeychainLiveSys, std.sys.Fs } {
+    match validate_path(path) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match validate_passphrase(passphrase) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let raw = match read_regular_file_bounded(path, MAX_VAULT_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let total = raw.len()
+    if total < HEADER_BYTES + TAG_BYTES {
+        return .Err(VaultError { code: ERR_FORMAT, message: "vault file is truncated" })
+    }
+    if raw[0u64] != B_MAGIC_B || raw[1u64] != B_MAGIC_L || raw[2u64] != B_MAGIC_K || raw[3u64] != B_MAGIC_V {
+        return .Err(VaultError { code: ERR_FORMAT, message: "invalid vault magic header" })
+    }
+    let version = read_u32_be(raw, 4u64)
+    if version != VAULT_FORMAT_VERSION {
+        return .Err(VaultError { code: ERR_FORMAT, message: "unsupported vault format version" })
+    }
+    let kdf_rounds = read_u32_be(raw, 8u64)
+    match validate_kdf_rounds(kdf_rounds) {
+        .Ok(_) => {},
+        .Err(_) => return .Err(VaultError { code: ERR_FORMAT, message: "invalid vault kdf_rounds" }),
+    }
+    let ct_len = read_u64_be(raw, 60u64)
+    if ct_len > MAX_VAULT_FILE_BYTES - HEADER_BYTES - TAG_BYTES {
+        return .Err(VaultError { code: ERR_FORMAT, message: "vault ciphertext length exceeds limit" })
+    }
+    if total != HEADER_BYTES + ct_len + TAG_BYTES {
+        return .Err(VaultError { code: ERR_FORMAT, message: "vault file length does not match header" })
+    }
+
+    let salt: Vec<u8> = Vec.with_capacity(SALT_BYTES)
+    for i in 0u64..SALT_BYTES {
+        salt.push(raw[12u64 + i])
+    }
+    let nonce: Vec<u8> = Vec.with_capacity(NONCE_BYTES)
+    for i in 0u64..NONCE_BYTES {
+        nonce.push(raw[44u64 + i])
+    }
+    let signed_len = HEADER_BYTES + ct_len
+    let signed: Vec<u8> = Vec.with_capacity(signed_len)
+    for i in 0u64..signed_len {
+        signed.push(raw[i])
+    }
+    let stored_tag: Vec<u8> = Vec.with_capacity(TAG_BYTES)
+    for i in 0u64..TAG_BYTES {
+        stored_tag.push(raw[signed_len + i])
+    }
+
+    let pass_bytes = str_to_vec(passphrase)
+    let (enc_key, mac_key) = match derive_keys(pass_bytes, salt, kdf_rounds) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            secure_wipe_vec(mut pass_bytes)
+            return .Err(e)
+        }
+    }
+    secure_wipe_vec(mut pass_bytes)
+
+    let expected_tag = bm_crypto_hash.hmac_sha256(mac_key, signed)
+    secure_wipe_vec(mut mac_key)
+    if !bm_crypto_hash.ct_eq(expected_tag, stored_tag) {
+        secure_wipe_vec(mut enc_key)
+        return .Err(VaultError { code: ERR_AUTH, message: "vault authentication failed" })
+    }
+
+    let ct: Vec<u8> = Vec.with_capacity(ct_len)
+    for i in 0u64..ct_len {
+        ct.push(raw[HEADER_BYTES + i])
+    }
+    let plain = sha256_ctr_xor(enc_key, nonce, ct)
+    secure_wipe_vec(mut enc_key)
+    let res = deserialize_entries(plain)
+    secure_wipe_vec(mut plain)
+    res
+}
+
+/// Returns a JSON metadata snapshot containing format version, entry count, and sorted key names only.
+/// Secret values are never included.
+pub fn SecretVault.snapshot_json(vault: SecretVault) -> str {
+    let keys = vault.list_keys()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":\"BLKV\",\"version\":")
+    out.push_u64(VAULT_FORMAT_VERSION.to_u64())
+    out.push_str(",\"entry_count\":")
+    out.push_u64(keys.len())
+    out.push_str(",\"keys\":[")
+    for i in 0u64..keys.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("\"")
+        push_escaped_json(mut out, keys[i])
+        out.push_str("\"")
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}

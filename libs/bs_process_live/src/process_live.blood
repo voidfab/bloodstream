@@ -1,0 +1,1203 @@
+namespace bs_process_live
+
+/// Default maximum stdout line length in bytes (1 MiB).
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 1_048_576u64
+/// Default maximum stderr capture buffer in bytes (64 KiB).
+pub const DEFAULT_MAX_STDERR_BYTES: u64 = 65_536u64
+/// Default per-read wait timeout in nanoseconds (10 seconds).
+pub const DEFAULT_READ_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Internal read chunk size for draining child stdout pipes.
+priv const PIPE_READ_CHUNK_BYTES: u64 = 65_536u64
+/// Maximum JSON nesting depth accepted by the response parser.
+priv const MAX_JSON_DEPTH: u64 = 32u64
+/// Maximum object field count accepted per JSON object.
+priv const MAX_JSON_FIELDS: u64 = 128u64
+
+/// Errors returned by subprocess validation, pipe I/O, and JSON-RPC 2.0 / MCP calls.
+@derive(Eq, Show)
+pub enum ProcessError {
+    /// Executable program name is empty or whitespace-only.
+    InvalidProgram { detail: str }
+    /// Executable program name begins with `-` and could be parsed as an option flag.
+    OptionInjection { program: str }
+    /// Executable name or outgoing line contains forbidden control bytes (NUL, CR, or LF).
+    ControlByte { detail: str }
+    /// Argument contains an embedded NUL byte.
+    InvalidArg { index: u64, detail: str }
+    /// Spawning the OS child process failed.
+    SpawnFailed { program: str, detail: str }
+    /// Stdout or outgoing line exceeded `max_line_bytes`.
+    LineTooLarge { bytes: u64, max_bytes: u64 }
+    /// Operation attempted on a closed stdin or stdout pipe.
+    PipeClosed { detail: str }
+    /// Child closed stdout before delivering a required response line.
+    UnexpectedEof { detail: str }
+    /// Underlying pipe read/write or close failed.
+    IoFailed { detail: str }
+    /// Waiting for stdout bytes exceeded the configured timeout.
+    TimedOut { timeout_ns: u64 }
+    /// JSON-RPC 2.0 framing or envelope validation failed.
+    InvalidResponse { detail: str }
+    /// Response `id` did not match the outgoing request `id`.
+    IdMismatch { expected_id: str, got_id: str }
+    /// Server returned a structured JSON-RPC 2.0 error object.
+    RpcError { code: i32, message: str, data_json: str }
+}
+
+/// Strict argv-only subprocess specification with no shell interpolation.
+pub struct ProcessSpec {
+    /// Executable path or name passed directly as `argv[0]`.
+    pub program: str
+    /// Explicit argument list passed verbatim after `argv[0]`.
+    pub args: Vec<str>
+    /// Maximum allowed stdout/stdin line length in bytes (`0` uses `DEFAULT_MAX_LINE_BYTES`).
+    pub max_line_bytes: u64
+    /// Maximum allowed stderr bytes retained in bounded reports (`0` uses `DEFAULT_MAX_STDERR_BYTES`).
+    pub max_stderr_bytes: u64
+}
+
+/// Construct a `ProcessSpec` with default line and stderr byte limits.
+pub fn ProcessSpec.new(program: str, args: Vec<str>) -> ProcessSpec {
+    let args_copy: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        args_copy.push(args[i].clone())
+    }
+    ProcessSpec {
+        program: program.clone(),
+        args: args_copy,
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        max_stderr_bytes: DEFAULT_MAX_STDERR_BYTES,
+    }
+}
+
+/// Linear supervisor owning a live OS child process speaking line-framed I/O or JSON-RPC 2.0 / MCP.
+pub linear struct StdioRpcClient {
+    child: std.sys.IoChild
+    scratch: std.bytes.Bytes
+    pending: Vec<u8>
+    pending_off: u64
+    program: str
+    pid: u32
+    max_line_bytes: u64
+    max_stderr_bytes: u64
+    timeout_ns: u64
+    lines_sent: u64
+    lines_recv: u64
+    bytes_sent: u64
+    bytes_recv: u64
+    next_id: i64
+    eof: bool
+    stdin_closed: bool
+    started_ns: u64
+    initialized: bool
+    protocol_version: str
+    server_name: str
+    server_version: str
+}
+
+/// Result of closing a child process with its exit status and bounded stderr capture.
+pub struct CloseReport {
+    /// Real OS exit status returned by waiting on the child process.
+    pub status: std.sys.Exit
+    /// Captured stderr output truncated to `max_stderr_bytes`.
+    pub stderr: str
+    /// True when raw stderr exceeded `max_stderr_bytes` and was truncated.
+    pub stderr_truncated: bool
+}
+
+priv struct JsonField {
+    key: str
+    raw: str
+    str_val: str
+    is_string: bool
+}
+
+@derive(Copy)
+priv struct JsonCursor {
+    bs: [u8]
+    len: u64
+    pos: u64
+}
+
+priv fn effective_max_line(spec: ProcessSpec) -> u64 {
+    if spec.max_line_bytes == 0u64 { DEFAULT_MAX_LINE_BYTES } else { spec.max_line_bytes }
+}
+
+priv fn effective_max_stderr(spec: ProcessSpec) -> u64 {
+    if spec.max_stderr_bytes == 0u64 { DEFAULT_MAX_STDERR_BYTES } else { spec.max_stderr_bytes }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn sanitize_text(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 {
+            out.push_byte('?')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(bm_mcp_server.escape_json_str(s))
+}
+
+priv fn push_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        let mag = if v == -9223372036854775808i64 {
+            9223372036854775808u64
+        } else {
+            (0i64 - v).to_u64()
+        }
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_id_json(mut out: std.bytes.Bytes, id: bm_mcp_server.McpId) {
+    match id {
+        bm_mcp_server.McpId.None => out.push_str("null"),
+        bm_mcp_server.McpId.Int { value } => push_i64(mut out, value),
+        bm_mcp_server.McpId.Str { value } => {
+            out.push_byte('"')
+            push_json_escaped(mut out, value)
+            out.push_byte('"')
+        }
+    }
+}
+
+priv fn clone_id(id: bm_mcp_server.McpId) -> bm_mcp_server.McpId {
+    match id {
+        bm_mcp_server.McpId.None => bm_mcp_server.McpId.None,
+        bm_mcp_server.McpId.Int { value } => bm_mcp_server.McpId.Int { value },
+        bm_mcp_server.McpId.Str { value } => bm_mcp_server.McpId.Str { value: value.clone() },
+    }
+}
+
+/// Format a `bm_mcp_server.McpId` into a compact JSON representation for diagnostics and mismatch errors.
+pub fn format_id(id: bm_mcp_server.McpId) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_id_json(mut out, id)
+    out.into_str_lossy()
+}
+
+/// Return true if two JSON-RPC 2.0 request/response identifiers are strictly equal.
+pub fn ids_equal(a: bm_mcp_server.McpId, b: bm_mcp_server.McpId) -> bool {
+    match (a, b) {
+        (bm_mcp_server.McpId.None, bm_mcp_server.McpId.None) => true
+        (bm_mcp_server.McpId.Int { value: av }, bm_mcp_server.McpId.Int { value: bv }) => av == bv
+        (bm_mcp_server.McpId.Str { value: av }, bm_mcp_server.McpId.Str { value: bv }) => av == bv
+        _ => false
+    }
+}
+
+/// Validate a `ProcessSpec` before spawning: non-empty program, no NUL/CR/LF, no leading `-`, no NUL args.
+pub fn validate_process_spec(spec: ProcessSpec) fails { ProcessError } {
+    let pbs: [u8] = spec.program
+    if pbs.len == 0u64 {
+        fail ProcessError.InvalidProgram { detail: "program must not be empty" }
+    }
+    let first_non_ws = pbs.len
+    for i in 0u64..pbs.len {
+        let b = pbs[i]
+        if b == 0u8 || b == 13u8 || b == 10u8 {
+            fail ProcessError.ControlByte { detail: "program contains NUL, CR, or LF" }
+        }
+        if first_non_ws == pbs.len && b != 32u8 && b != 9u8 {
+            first_non_ws = i
+        }
+    }
+    if first_non_ws == pbs.len {
+        fail ProcessError.InvalidProgram { detail: "program must not be whitespace-only" }
+    }
+    if pbs[first_non_ws] == '-' {
+        fail ProcessError.OptionInjection { program: sanitize_text(spec.program) }
+    }
+    for i in 0u64..spec.args.len() {
+        let abs: [u8] = spec.args[i]
+        for j in 0u64..abs.len {
+            if abs[j] == 0u8 {
+                fail ProcessError.InvalidArg { index: i, detail: "argument contains NUL byte" }
+            }
+        }
+    }
+}
+
+priv fn slice_to_str(bs: [u8], start: u64, end: u64) -> str {
+    let cap = if end > start { end - start } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in start..end {
+        out.push_byte(bs[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn skip_ws(mut c: JsonCursor) {
+    while c.pos < c.len && is_ws(c.bs[c.pos]) {
+        c.pos += 1u64
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        Option.Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        Option.Some((b - 'a').to_u32() + 10u32)
+    } else if b >= 'A' && b <= 'F' {
+        Option.Some((b - 'A').to_u32() + 10u32)
+    } else {
+        Option.None
+    }
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte('?')
+    }
+}
+
+priv fn parse_hex4(mut c: JsonCursor) -> u32 fails { ProcessError } {
+    if c.pos + 4u64 > c.len {
+        fail ProcessError.InvalidResponse { detail: "truncated unicode escape" }
+    }
+    let acc = 0u32
+    for i in 0u64..4u64 {
+        let d = match hex_val(c.bs[c.pos + i]) {
+            Option.Some(v) => v
+            Option.None => fail ProcessError.InvalidResponse { detail: "invalid unicode escape" }
+        }
+        acc = (acc << 4u32) | d
+    }
+    c.pos += 4u64
+    acc
+}
+
+priv fn parse_json_string(mut c: JsonCursor) -> str fails { ProcessError } {
+    if c.pos >= c.len || c.bs[c.pos] != '"' {
+        fail ProcessError.InvalidResponse { detail: "expected JSON string" }
+    }
+    c.pos += 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    while c.pos < c.len {
+        let b = c.bs[c.pos]
+        c.pos += 1u64
+        if b == '"' {
+            return out.into_str_lossy()
+        }
+        if b == '\\' {
+            if c.pos >= c.len {
+                fail ProcessError.InvalidResponse { detail: "unterminated escape sequence" }
+            }
+            let esc = c.bs[c.pos]
+            c.pos += 1u64
+            if esc == '"' {
+                out.push_byte('"')
+            } else if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == '/' {
+                out.push_byte('/')
+            } else if esc == 'b' {
+                out.push_byte(8u8)
+            } else if esc == 'f' {
+                out.push_byte(12u8)
+            } else if esc == 'n' {
+                out.push_byte(10u8)
+            } else if esc == 'r' {
+                out.push_byte(13u8)
+            } else if esc == 't' {
+                out.push_byte(9u8)
+            } else if esc == 'u' {
+                let code = parse_hex4(mut c)?
+                push_utf8(mut out, code)
+            } else {
+                fail ProcessError.InvalidResponse { detail: "invalid escape character" }
+            }
+        } else if b < 32u8 {
+            fail ProcessError.InvalidResponse { detail: "unescaped control byte in JSON string" }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail ProcessError.InvalidResponse { detail: "unterminated JSON string" }
+}
+
+priv fn skip_json_value(mut c: JsonCursor, depth: u64) fails { ProcessError } {
+    if depth > MAX_JSON_DEPTH {
+        fail ProcessError.InvalidResponse { detail: "JSON nesting depth exceeded" }
+    }
+    skip_ws(mut c)
+    if c.pos >= c.len {
+        fail ProcessError.InvalidResponse { detail: "unexpected end of JSON value" }
+    }
+    let b = c.bs[c.pos]
+    if b == '"' {
+        let _ = parse_json_string(mut c)?
+        return
+    }
+    if b == '{' {
+        c.pos += 1u64
+        skip_ws(mut c)
+        if c.pos < c.len && c.bs[c.pos] == '}' {
+            c.pos += 1u64
+            return
+        }
+        let fields = 0u64
+        while true {
+            fields += 1u64
+            if fields > MAX_JSON_FIELDS {
+                fail ProcessError.InvalidResponse { detail: "JSON object field limit exceeded" }
+            }
+            skip_ws(mut c)
+            let _ = parse_json_string(mut c)?
+            skip_ws(mut c)
+            if c.pos >= c.len || c.bs[c.pos] != ':' {
+                fail ProcessError.InvalidResponse { detail: "expected ':' in JSON object" }
+            }
+            c.pos += 1u64
+            skip_json_value(mut c, depth + 1u64)?
+            skip_ws(mut c)
+            if c.pos >= c.len {
+                fail ProcessError.InvalidResponse { detail: "unterminated JSON object" }
+            }
+            if c.bs[c.pos] == ',' {
+                c.pos += 1u64
+            } else if c.bs[c.pos] == '}' {
+                c.pos += 1u64
+                return
+            } else {
+                fail ProcessError.InvalidResponse { detail: "expected ',' or '}' in JSON object" }
+            }
+        }
+    }
+    if b == '[' {
+        c.pos += 1u64
+        skip_ws(mut c)
+        if c.pos < c.len && c.bs[c.pos] == ']' {
+            c.pos += 1u64
+            return
+        }
+        while true {
+            skip_json_value(mut c, depth + 1u64)?
+            skip_ws(mut c)
+            if c.pos >= c.len {
+                fail ProcessError.InvalidResponse { detail: "unterminated JSON array" }
+            }
+            if c.bs[c.pos] == ',' {
+                c.pos += 1u64
+            } else if c.bs[c.pos] == ']' {
+                c.pos += 1u64
+                return
+            } else {
+                fail ProcessError.InvalidResponse { detail: "expected ',' or ']' in JSON array" }
+            }
+        }
+    }
+    while c.pos < c.len {
+        let ch = c.bs[c.pos]
+        if ch == ',' || ch == '}' || ch == ']' || is_ws(ch) {
+            return
+        }
+        c.pos += 1u64
+    }
+}
+
+priv fn parse_json_object_fields(src: str) -> Vec<JsonField> fails { ProcessError } {
+    let bs: [u8] = src
+    let c = JsonCursor { bs, len: bs.len, pos: 0u64 }
+    skip_ws(mut c)
+    if c.pos >= c.len || c.bs[c.pos] != '{' {
+        fail ProcessError.InvalidResponse { detail: "expected JSON object" }
+    }
+    c.pos += 1u64
+    skip_ws(mut c)
+    let out: Vec<JsonField> = Vec.new()
+    if c.pos < c.len && c.bs[c.pos] == '}' {
+        c.pos += 1u64
+        skip_ws(mut c)
+        if c.pos != c.len {
+            fail ProcessError.InvalidResponse { detail: "trailing characters after JSON object" }
+        }
+        return out
+    }
+    while true {
+        if out.len() >= MAX_JSON_FIELDS {
+            fail ProcessError.InvalidResponse { detail: "JSON object field limit exceeded" }
+        }
+        skip_ws(mut c)
+        let key = parse_json_string(mut c)?
+        skip_ws(mut c)
+        if c.pos >= c.len || c.bs[c.pos] != ':' {
+            fail ProcessError.InvalidResponse { detail: "expected ':' after key" }
+        }
+        c.pos += 1u64
+        skip_ws(mut c)
+        if c.pos >= c.len {
+            fail ProcessError.InvalidResponse { detail: "missing value after ':'" }
+        }
+        let val_start = c.pos
+        let is_string = c.bs[c.pos] == '"'
+        let str_val = ""
+        if is_string {
+            str_val = parse_json_string(mut c)?
+        } else {
+            skip_json_value(mut c, 1u64)?
+        }
+        let raw = slice_to_str(c.bs, val_start, c.pos)
+        out.push(JsonField { key, raw, str_val, is_string })
+        skip_ws(mut c)
+        if c.pos >= c.len {
+            fail ProcessError.InvalidResponse { detail: "unterminated JSON object" }
+        }
+        if c.bs[c.pos] == ',' {
+            c.pos += 1u64
+        } else if c.bs[c.pos] == '}' {
+            c.pos += 1u64
+            skip_ws(mut c)
+            if c.pos != c.len {
+                fail ProcessError.InvalidResponse { detail: "trailing characters after JSON object" }
+            }
+            return out
+        } else {
+            fail ProcessError.InvalidResponse { detail: "expected ',' or '}' in JSON object" }
+        }
+    }
+    out
+}
+
+priv fn parse_json_array_elements(src: str) -> Vec<str> fails { ProcessError } {
+    let bs: [u8] = src
+    let c = JsonCursor { bs, len: bs.len, pos: 0u64 }
+    skip_ws(mut c)
+    if c.pos >= c.len || c.bs[c.pos] != '[' {
+        fail ProcessError.InvalidResponse { detail: "expected JSON array" }
+    }
+    c.pos += 1u64
+    skip_ws(mut c)
+    let out: Vec<str> = Vec.new()
+    if c.pos < c.len && c.bs[c.pos] == ']' {
+        c.pos += 1u64
+        return out
+    }
+    while true {
+        skip_ws(mut c)
+        let start = c.pos
+        skip_json_value(mut c, 1u64)?
+        out.push(slice_to_str(c.bs, start, c.pos))
+        skip_ws(mut c)
+        if c.pos >= c.len {
+            fail ProcessError.InvalidResponse { detail: "unterminated JSON array" }
+        }
+        if c.bs[c.pos] == ',' {
+            c.pos += 1u64
+        } else if c.bs[c.pos] == ']' {
+            c.pos += 1u64
+            return out
+        } else {
+            fail ProcessError.InvalidResponse { detail: "expected ',' or ']' in JSON array" }
+        }
+    }
+    out
+}
+
+priv fn find_field_idx(fields: Vec<JsonField>, name: str) -> Option<u64> {
+    for i in 0u64..fields.len() {
+        if fields[i].key == name {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn parse_i64_strict(raw: str) -> Option<i64> {
+    let bs: [u8] = raw
+    if bs.len == 0u64 {
+        return Option.None
+    }
+    let idx = 0u64
+    let neg = false
+    if bs[0u64] == '-' {
+        neg = true
+        idx = 1u64
+    }
+    if idx >= bs.len {
+        return Option.None
+    }
+    let acc = 0u64
+    let limit = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    for i in idx..bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' {
+            return Option.None
+        }
+        let d = (b - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            return Option.None
+        }
+        acc = acc * 10u64 + d
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            Option.Some(-9223372036854775808i64)
+        } else {
+            Option.Some(0i64 - acc.to_i64())
+        }
+    } else {
+        Option.Some(acc.to_i64())
+    }
+}
+
+/// Build and validate a single-line JSON-RPC 2.0 request using `bm_mcp_server.parse_jsonrpc_line`.
+pub fn build_jsonrpc_request(
+    id: bm_mcp_server.McpId,
+    method: str,
+    params_json: str,
+    max_line_bytes: u64,
+) -> str fails { ProcessError } {
+    let cap = if max_line_bytes == 0u64 { DEFAULT_MAX_LINE_BYTES } else { max_line_bytes }
+    let params = params_json.trim()
+    let effective_params = if params.is_empty() { "{}" } else { params }
+    let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + effective_params.len())
+    out.push_str("{\"jsonrpc\":\"")
+    out.push_str(bm_mcp_server.JSONRPC_VERSION)
+    out.push_str("\",\"id\":")
+    push_id_json(mut out, clone_id(id))
+    out.push_str(",\"method\":\"")
+    push_json_escaped(mut out, method)
+    out.push_str("\",\"params\":")
+    out.push_str(effective_params)
+    out.push_byte('}')
+    let line = out.into_str_lossy()
+    match bm_mcp_server.parse_jsonrpc_line(line, cap) {
+        Result.Ok(_) => line
+        Result.Err(err) => {
+            if err.code == bm_mcp_server.ERR_INVALID_REQUEST && line.len() > cap {
+                fail ProcessError.LineTooLarge { bytes: line.len(), max_bytes: cap }
+            }
+            fail ProcessError.InvalidResponse { detail: "invalid outgoing jsonrpc request: ${err.message}" }
+        }
+    }
+}
+
+/// Build a single-line JSON-RPC 2.0 notification (no `id` field) validated with `bm_mcp_server`.
+pub fn build_jsonrpc_notification(
+    method: str,
+    params_json: str,
+    max_line_bytes: u64,
+) -> str fails { ProcessError } {
+    let cap = if max_line_bytes == 0u64 { DEFAULT_MAX_LINE_BYTES } else { max_line_bytes }
+    let params = params_json.trim()
+    let effective_params = if params.is_empty() { "{}" } else { params }
+    let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + effective_params.len())
+    out.push_str("{\"jsonrpc\":\"")
+    out.push_str(bm_mcp_server.JSONRPC_VERSION)
+    out.push_str("\",\"method\":\"")
+    push_json_escaped(mut out, method)
+    out.push_str("\",\"params\":")
+    out.push_str(effective_params)
+    out.push_byte('}')
+    let line = out.into_str_lossy()
+    match bm_mcp_server.parse_jsonrpc_line(line, cap) {
+        Result.Ok(_) => line
+        Result.Err(err) => {
+            fail ProcessError.InvalidResponse { detail: "invalid outgoing jsonrpc notification: ${err.message}" }
+        }
+    }
+}
+
+/// Parse a JSON-RPC 2.0 response line into a `bm_mcp_server.McpResponse`.
+pub fn parse_jsonrpc_response(line: str, max_line_bytes: u64) -> bm_mcp_server.McpResponse fails { ProcessError } {
+    let cap = if max_line_bytes == 0u64 { DEFAULT_MAX_LINE_BYTES } else { max_line_bytes }
+    if line.len() > cap {
+        fail ProcessError.LineTooLarge { bytes: line.len(), max_bytes: cap }
+    }
+    let fields = parse_json_object_fields(line)?
+    let rpc_idx = match find_field_idx(fields, "jsonrpc") {
+        Option.Some(i) => i
+        Option.None => fail ProcessError.InvalidResponse { detail: "missing jsonrpc field" }
+    }
+    if !fields[rpc_idx].is_string || fields[rpc_idx].str_val != bm_mcp_server.JSONRPC_VERSION {
+        fail ProcessError.InvalidResponse { detail: "jsonrpc must be '2.0'" }
+    }
+    let id = match find_field_idx(fields, "id") {
+        Option.Some(i) => {
+            if fields[i].is_string {
+                bm_mcp_server.McpId.Str { value: fields[i].str_val.clone() }
+            } else if fields[i].raw == "null" {
+                bm_mcp_server.McpId.None
+            } else {
+                match parse_i64_strict(fields[i].raw) {
+                    Option.Some(v) => bm_mcp_server.McpId.Int { value: v }
+                    Option.None => fail ProcessError.InvalidResponse { detail: "id must be integer, string, or null" }
+                }
+            }
+        }
+        Option.None => fail ProcessError.InvalidResponse { detail: "missing id field" }
+    }
+    let res_opt = find_field_idx(fields, "result")
+    let err_opt = find_field_idx(fields, "error")
+    match (res_opt, err_opt) {
+        (Option.Some(ri), Option.None) => bm_mcp_server.McpResponse.ok(id, fields[ri].raw),
+        (Option.None, Option.Some(ei)) => {
+            let efields = parse_json_object_fields(fields[ei].raw)?
+            let code_idx = match find_field_idx(efields, "code") {
+                Option.Some(i) => i
+                Option.None => fail ProcessError.InvalidResponse { detail: "error missing code" }
+            }
+            let code_i64 = match parse_i64_strict(efields[code_idx].raw) {
+                Option.Some(v) => v
+                Option.None => fail ProcessError.InvalidResponse { detail: "error code must be integer" }
+            }
+            if code_i64 < -2147483648i64 || code_i64 > 2147483647i64 {
+                fail ProcessError.InvalidResponse { detail: "error code out of i32 range" }
+            }
+            let msg = match find_field_idx(efields, "message") {
+                Option.Some(i) => {
+                    if !efields[i].is_string {
+                        fail ProcessError.InvalidResponse { detail: "error message must be string" }
+                    }
+                    efields[i].str_val.clone()
+                }
+                Option.None => fail ProcessError.InvalidResponse { detail: "error missing message" }
+            }
+            let data_json = match find_field_idx(efields, "data") {
+                Option.Some(i) => efields[i].raw.clone()
+                Option.None => ""
+            }
+            bm_mcp_server.McpResponse.err(id, bm_mcp_server.McpError.with_data(code_i64.to_i32(), msg, data_json))
+        }
+        (Option.Some(_), Option.Some(_)) => fail ProcessError.InvalidResponse { detail: "response contains both result and error" },
+        (Option.None, Option.None) => fail ProcessError.InvalidResponse { detail: "response missing both result and error" },
+    }
+}
+
+/// Spawn a real OS child process with piped stdin/stdout/stderr using `std.sys.spawn_io`.
+pub fn StdioRpcClient.spawn(spec: ProcessSpec) -> StdioRpcClient needs { std.sys.Process, std.sys.Clock } fails { ProcessError } {
+    StdioRpcClient.spawn_with_timeout(spec, DEFAULT_READ_TIMEOUT_NS)?
+}
+
+/// Spawn a real OS child process with an explicit per-read timeout in nanoseconds (`0` waits indefinitely).
+pub fn StdioRpcClient.spawn_with_timeout(
+    spec: ProcessSpec,
+    timeout_ns: u64,
+) -> StdioRpcClient needs { std.sys.Process, std.sys.Clock } fails { ProcessError } {
+    validate_process_spec(spec)?
+    let max_line = effective_max_line(spec)
+    let max_stderr = effective_max_stderr(spec)
+    let args_copy: Vec<str> = Vec.with_capacity(spec.args.len())
+    for i in 0u64..spec.args.len() {
+        args_copy.push(spec.args[i].clone())
+    }
+    let cmd = std.sys.Command {
+        program: spec.program.clone(),
+        args: args_copy,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let started_ns = std.sys.Clock.now()
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        e => {
+            fail ProcessError.SpawnFailed {
+                program: sanitize_text(spec.program),
+                detail: "${e.kind.message()} ${e.path}",
+            }
+        }
+    }
+    let pid = child.pid()
+    StdioRpcClient {
+        child,
+        scratch: std.bytes.Bytes.with_capacity(PIPE_READ_CHUNK_BYTES),
+        pending: Vec.new(),
+        pending_off: 0u64,
+        program: sanitize_text(spec.program),
+        pid,
+        max_line_bytes: max_line,
+        max_stderr_bytes: max_stderr,
+        timeout_ns,
+        lines_sent: 0u64,
+        lines_recv: 0u64,
+        bytes_sent: 0u64,
+        bytes_recv: 0u64,
+        next_id: 1i64,
+        eof: false,
+        stdin_closed: false,
+        started_ns,
+        initialized: false,
+        protocol_version: "",
+        server_name: "",
+        server_version: "",
+    }
+}
+
+/// Return the OS process identifier of the supervised child.
+pub fn StdioRpcClient.pid(client: StdioRpcClient) -> u32 {
+    client.pid
+}
+
+/// Close the child process stdin pipe so filters such as `/bin/cat` observe clean EOF.
+pub fn StdioRpcClient.close_stdin(mut client: StdioRpcClient) needs { std.sys.Process } {
+    if !client.stdin_closed {
+        client.child.close_stdin()
+        client.stdin_closed = true
+    }
+}
+
+/// Write one NDJSON/LF-framed line to the child process stdin using `bm_mcp_server.frame_ndjson`.
+pub fn StdioRpcClient.send_line(mut client: StdioRpcClient, line: str) fails { ProcessError } {
+    if client.stdin_closed {
+        fail ProcessError.PipeClosed { detail: "stdin already closed" }
+    }
+    let bs: [u8] = line
+    if bs.len > client.max_line_bytes {
+        fail ProcessError.LineTooLarge { bytes: bs.len, max_bytes: client.max_line_bytes }
+    }
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail ProcessError.ControlByte { detail: "outgoing line contains NUL, CR, or LF" }
+        }
+    }
+    let framed = bm_mcp_server.frame_ndjson(line)
+    let fbs: [u8] = framed
+    try {
+        client.child.write_all(fbs)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail ProcessError.IoFailed { detail: "write stdin failed: ${kind.message()}" }
+        }
+    }
+    client.lines_sent += 1u64
+    client.bytes_sent += fbs.len
+}
+
+priv fn finalize_line(move acc: std.bytes.Bytes) -> str {
+    let view: [u8] = acc.view_of()
+    if view.len > 0u64 && view[view.len - 1u64] == 13u8 {
+        let trimmed = std.bytes.Bytes.with_capacity(view.len - 1u64)
+        for i in 0u64..(view.len - 1u64) {
+            trimmed.push_byte(view[i])
+        }
+        return trimmed.into_str_lossy()
+    }
+    acc.into_str_lossy()
+}
+
+/// Read one LF-terminated line from child stdout, enforcing `max_line_bytes` and returning `None` on clean EOF.
+pub fn StdioRpcClient.recv_line(mut client: StdioRpcClient) -> Option<str> fails { ProcessError } {
+    if client.eof {
+        return Option.None
+    }
+    let acc = std.bytes.Bytes.with_capacity(256u64)
+    while true {
+        if client.pending_off < client.pending.len() {
+            let found_nl = false
+            let nl_idx = 0u64
+            let plen = client.pending.len()
+            for i in client.pending_off..plen {
+                let b = client.pending[i]
+                if b == 10u8 {
+                    found_nl = true
+                    nl_idx = i
+                    break
+                }
+                if acc.len() >= client.max_line_bytes {
+                    let excess = acc.len() + 1u64
+                    client.eof = true
+                    fail ProcessError.LineTooLarge { bytes: excess, max_bytes: client.max_line_bytes }
+                }
+                acc.push_byte(b)
+            }
+            if found_nl {
+                client.pending_off = nl_idx + 1u64
+                if client.pending_off >= plen {
+                    client.pending.clear()
+                    client.pending_off = 0u64
+                }
+                let out = finalize_line(move acc)
+                client.lines_recv += 1u64
+                client.bytes_recv += out.len() + 1u64
+                return Option.Some(out)
+            }
+            client.pending.clear()
+            client.pending_off = 0u64
+        } else {
+            client.scratch.clear()
+            let got = try {
+                if client.timeout_ns > 0u64 {
+                    client.child.read_stdout_within(mut client.scratch, client.timeout_ns)?
+                } else {
+                    client.child.read_stdout_some(mut client.scratch)?
+                }
+            } catch {
+                std.sys.IoError { kind, path: _ } => {
+                    match kind {
+                        std.sys.IoKind.TimedOut => {
+                            fail ProcessError.TimedOut { timeout_ns: client.timeout_ns }
+                        }
+                        _ => {
+                            client.eof = true
+                            fail ProcessError.IoFailed { detail: "read stdout failed: ${kind.message()}" }
+                        }
+                    }
+                }
+            }
+            if got == 0u64 {
+                client.eof = true
+                if acc.len() == 0u64 {
+                    return Option.None
+                }
+                let out = finalize_line(move acc)
+                client.lines_recv += 1u64
+                client.bytes_recv += out.len()
+                return Option.Some(out)
+            }
+            let chunk: [u8] = client.scratch.view_of()
+            let clen = chunk.len()
+            let found_nl = false
+            let nl_idx = 0u64
+            for i in 0u64..clen {
+                let b = chunk[i]
+                if b == 10u8 {
+                    found_nl = true
+                    nl_idx = i
+                    break
+                }
+                if acc.len() >= client.max_line_bytes {
+                    let excess = acc.len() + 1u64
+                    client.eof = true
+                    fail ProcessError.LineTooLarge { bytes: excess, max_bytes: client.max_line_bytes }
+                }
+                acc.push_byte(b)
+            }
+            if found_nl {
+                let next = nl_idx + 1u64
+                if next < clen {
+                    client.pending.clear()
+                    client.pending_off = 0u64
+                    for i in next..clen {
+                        client.pending.push(chunk[i])
+                    }
+                }
+                let out = finalize_line(move acc)
+                client.lines_recv += 1u64
+                client.bytes_recv += out.len() + 1u64
+                return Option.Some(out)
+            }
+        }
+    }
+    Option.None
+}
+
+/// Send a JSON-RPC 2.0 notification line without expecting a response.
+pub fn StdioRpcClient.notify_jsonrpc(
+    mut client: StdioRpcClient,
+    method: str,
+    params_json: str,
+) fails { ProcessError } {
+    let req_line = build_jsonrpc_notification(method, params_json, client.max_line_bytes)?
+    client.send_line(req_line)?
+}
+
+/// Perform one synchronous JSON-RPC 2.0 request/response round-trip and verify strict `id` matching.
+pub fn StdioRpcClient.call_jsonrpc(
+    mut client: StdioRpcClient,
+    id: bm_mcp_server.McpId,
+    method: str,
+    params_json: str,
+) -> bm_mcp_server.McpResponse fails { ProcessError } {
+    let req_line = build_jsonrpc_request(clone_id(id), method, params_json, client.max_line_bytes)?
+    client.send_line(req_line)?
+    let resp_line = match client.recv_line()? {
+        Option.Some(s) => s
+        Option.None => fail ProcessError.UnexpectedEof { detail: "eof waiting for jsonrpc response" }
+    }
+    let resp = parse_jsonrpc_response(resp_line, client.max_line_bytes)?
+    if !ids_equal(id, resp.id) {
+        fail ProcessError.IdMismatch {
+            expected_id: format_id(id),
+            got_id: format_id(resp.id),
+        }
+    }
+    resp
+}
+
+priv fn alloc_id(mut client: StdioRpcClient) -> bm_mcp_server.McpId {
+    let id = bm_mcp_server.McpId.Int { value: client.next_id }
+    client.next_id += 1i64
+    id
+}
+
+/// Execute the MCP `2024-11-05` `initialize` handshake and send `notifications/initialized`.
+pub fn StdioRpcClient.mcp_initialize(
+    mut client: StdioRpcClient,
+    client_name: str,
+    client_version: str,
+) -> bm_mcp_server.McpResponse fails { ProcessError } {
+    let pbuf = std.bytes.Bytes.with_capacity(128u64 + client_name.len() + client_version.len())
+    pbuf.push_str("{\"protocolVersion\":\"")
+    push_json_escaped(mut pbuf, bm_mcp_server.MCP_PROTOCOL_VERSION)
+    pbuf.push_str("\",\"capabilities\":{},\"clientInfo\":{\"name\":\"")
+    push_json_escaped(mut pbuf, client_name)
+    pbuf.push_str("\",\"version\":\"")
+    push_json_escaped(mut pbuf, client_version)
+    pbuf.push_str("\"}}")
+    let id = alloc_id(mut client)
+    let resp = client.call_jsonrpc(id, "initialize", pbuf.into_str_lossy())?
+    if resp.has_error {
+        fail ProcessError.RpcError {
+            code: resp.error.code,
+            message: resp.error.message,
+            data_json: resp.error.data_json,
+        }
+    }
+    let rfields = parse_json_object_fields(resp.result_json)?
+    if find_field_idx(rfields, "protocolVersion") is Option.Some(pi) && rfields[pi].is_string {
+        client.protocol_version = rfields[pi].str_val.clone()
+    }
+    if find_field_idx(rfields, "serverInfo") is Option.Some(si) {
+        let sfields = parse_json_object_fields(rfields[si].raw)?
+        if find_field_idx(sfields, "name") is Option.Some(ni) && sfields[ni].is_string {
+            client.server_name = sfields[ni].str_val.clone()
+        }
+        if find_field_idx(sfields, "version") is Option.Some(vi) && sfields[vi].is_string {
+            client.server_version = sfields[vi].str_val.clone()
+        }
+    }
+    client.initialized = true
+    client.notify_jsonrpc("notifications/initialized", "{}")?
+    resp
+}
+
+/// Invoke MCP `tools/list` and decode the returned tool descriptors into `Vec<bm_mcp_server.McpToolSpec>`.
+pub fn StdioRpcClient.mcp_list_tools(mut client: StdioRpcClient) -> Vec<bm_mcp_server.McpToolSpec> fails { ProcessError } {
+    let id = alloc_id(mut client)
+    let resp = client.call_jsonrpc(id, "tools/list", "{}")?
+    if resp.has_error {
+        fail ProcessError.RpcError {
+            code: resp.error.code,
+            message: resp.error.message,
+            data_json: resp.error.data_json,
+        }
+    }
+    let rfields = parse_json_object_fields(resp.result_json)?
+    let tools_idx = match find_field_idx(rfields, "tools") {
+        Option.Some(i) => i
+        Option.None => fail ProcessError.InvalidResponse { detail: "tools/list result missing tools array" }
+    }
+    let elems = parse_json_array_elements(rfields[tools_idx].raw)?
+    let tools: Vec<bm_mcp_server.McpToolSpec> = Vec.with_capacity(elems.len())
+    for i in 0u64..elems.len() {
+        let tfields = parse_json_object_fields(elems[i])?
+        let name = match find_field_idx(tfields, "name") {
+            Option.Some(ni) => {
+                if !tfields[ni].is_string {
+                    fail ProcessError.InvalidResponse { detail: "tool name must be string" }
+                }
+                tfields[ni].str_val.clone()
+            }
+            Option.None => fail ProcessError.InvalidResponse { detail: "tool entry missing name" }
+        }
+        let desc = match find_field_idx(tfields, "description") {
+            Option.Some(di) => if tfields[di].is_string { tfields[di].str_val.clone() } else { "" }
+            Option.None => ""
+        }
+        let schema = match find_field_idx(tfields, "inputSchema") {
+            Option.Some(si) => tfields[si].raw.clone()
+            Option.None => "{\"type\":\"object\",\"properties\":{}}"
+        }
+        tools.push(bm_mcp_server.McpToolSpec.new(name, desc, schema, bm_mcp_server.CAP_NONE))
+    }
+    tools
+}
+
+/// Invoke MCP `tools/call` and decode the text payload and `isError` flag into `bm_mcp_server.McpToolCallResult`.
+pub fn StdioRpcClient.mcp_call_tool(
+    mut client: StdioRpcClient,
+    name: str,
+    args_json: str,
+) -> bm_mcp_server.McpToolCallResult fails { ProcessError } {
+    let args = args_json.trim()
+    let effective_args = if args.is_empty() { "{}" } else { args }
+    let pbuf = std.bytes.Bytes.with_capacity(64u64 + name.len() + effective_args.len())
+    pbuf.push_str("{\"name\":\"")
+    push_json_escaped(mut pbuf, name)
+    pbuf.push_str("\",\"arguments\":")
+    pbuf.push_str(effective_args)
+    pbuf.push_byte('}')
+    let id = alloc_id(mut client)
+    let resp = client.call_jsonrpc(id, "tools/call", pbuf.into_str_lossy())?
+    if resp.has_error {
+        fail ProcessError.RpcError {
+            code: resp.error.code,
+            message: resp.error.message,
+            data_json: resp.error.data_json,
+        }
+    }
+    let rfields = parse_json_object_fields(resp.result_json)?
+    let is_error = match find_field_idx(rfields, "isError") {
+        Option.Some(i) => rfields[i].raw == "true"
+        Option.None => false
+    }
+    let text_out = std.bytes.Bytes.with_capacity(64u64)
+    if find_field_idx(rfields, "content") is Option.Some(ci) {
+        let items = parse_json_array_elements(rfields[ci].raw)?
+        let wrote = false
+        for i in 0u64..items.len() {
+            let ifields = parse_json_object_fields(items[i])?
+            if find_field_idx(ifields, "text") is Option.Some(ti) && ifields[ti].is_string {
+                if wrote {
+                    text_out.push_byte('\n')
+                }
+                text_out.push_str(ifields[ti].str_val)
+                wrote = true
+            }
+        }
+    } else {
+        text_out.push_str(resp.result_json)
+    }
+    bm_mcp_server.McpToolCallResult {
+        text: text_out.into_str_lossy(),
+        is_error,
+    }
+}
+
+/// Close stdin if still open, wait for child exit, and return its real exit status with bounded stderr.
+pub fn StdioRpcClient.close_report(move client: StdioRpcClient) -> CloseReport needs { std.sys.Process } fails { ProcessError } {
+    let StdioRpcClient {
+        child,
+        scratch: _,
+        pending: _,
+        pending_off: _,
+        program: _,
+        pid: _,
+        max_line_bytes: _,
+        max_stderr_bytes,
+        timeout_ns: _,
+        lines_sent: _,
+        lines_recv: _,
+        bytes_sent: _,
+        bytes_recv: _,
+        next_id: _,
+        eof: _,
+        stdin_closed,
+        started_ns: _,
+        initialized: _,
+        protocol_version: _,
+        server_name: _,
+        server_version: _,
+    } = client
+    if !stdin_closed {
+        child.close_stdin()
+    }
+    let out = try {
+        child.close()?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail ProcessError.IoFailed { detail: "close failed: ${kind.message()}" }
+        }
+    }
+    let sbs: [u8] = out.stderr
+    let truncated = sbs.len > max_stderr_bytes
+    let take = if truncated { max_stderr_bytes } else { sbs.len }
+    let capped = slice_to_str(sbs, 0u64, take)
+    CloseReport {
+        status: out.status,
+        stderr: capped,
+        stderr_truncated: truncated,
+    }
+}
+
+/// Close stdin if still open, wait for child exit, and return its real `std.sys.Exit` status.
+pub fn StdioRpcClient.close(move client: StdioRpcClient) -> std.sys.Exit needs { std.sys.Process } fails { ProcessError } {
+    let report = client.close_report()?
+    report.status
+}
+
+/// Forcibly terminate the supervised OS child process without waiting for a clean status.
+pub fn StdioRpcClient.abort(move client: StdioRpcClient) needs { std.sys.Process } {
+    let StdioRpcClient {
+        child,
+        scratch: _,
+        pending: _,
+        pending_off: _,
+        program: _,
+        pid: _,
+        max_line_bytes: _,
+        max_stderr_bytes: _,
+        timeout_ns: _,
+        lines_sent: _,
+        lines_recv: _,
+        bytes_sent: _,
+        bytes_recv: _,
+        next_id: _,
+        eof: _,
+        stdin_closed: _,
+        started_ns: _,
+        initialized: _,
+        protocol_version: _,
+        server_name: _,
+        server_version: _,
+    } = client
+    child.abort()
+}
+
+/// Serialize supervisor counters and handshake state to JSON without exposing raw arguments.
+pub fn StdioRpcClient.snapshot_json(client: StdioRpcClient) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"program\":\"")
+    push_json_escaped(mut out, client.program)
+    out.push_str("\",\"pid\":")
+    out.push_u64(client.pid.to_u64())
+    out.push_str(",\"max_line_bytes\":")
+    out.push_u64(client.max_line_bytes)
+    out.push_str(",\"max_stderr_bytes\":")
+    out.push_u64(client.max_stderr_bytes)
+    out.push_str(",\"lines_sent\":")
+    out.push_u64(client.lines_sent)
+    out.push_str(",\"lines_recv\":")
+    out.push_u64(client.lines_recv)
+    out.push_str(",\"bytes_sent\":")
+    out.push_u64(client.bytes_sent)
+    out.push_str(",\"bytes_recv\":")
+    out.push_u64(client.bytes_recv)
+    out.push_str(",\"stdin_closed\":")
+    out.push_str(if client.stdin_closed { "true" } else { "false" })
+    out.push_str(",\"eof\":")
+    out.push_str(if client.eof { "true" } else { "false" })
+    out.push_str(",\"initialized\":")
+    out.push_str(if client.initialized { "true" } else { "false" })
+    out.push_str(",\"protocol_version\":\"")
+    push_json_escaped(mut out, client.protocol_version)
+    out.push_str("\",\"server_name\":\"")
+    push_json_escaped(mut out, client.server_name)
+    out.push_str("\",\"server_version\":\"")
+    push_json_escaped(mut out, client.server_version)
+    out.push_str("\"}")
+    out.into_str_lossy()
+}

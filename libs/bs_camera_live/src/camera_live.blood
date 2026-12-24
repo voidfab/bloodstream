@@ -1,0 +1,630 @@
+/// `bs_camera_live`: typed Blood wrappers over read-only macOS AVFoundation camera
+/// enumeration and a validated ffmpeg capture argv builder integrated with `bm_media_ingest`.
+namespace bs_camera_live
+
+/// Native AVFoundation extern service backed by `shim/camera_live_shim.m`.
+pub shareable extern service CameraLiveSys {
+    priv fn bs_camera_live_last_error(mut buf: [u8]) -> u64 = "bs_camera_live_last_error";
+    priv fn bs_camera_live_device_count() -> i32 = "bs_camera_live_device_count";
+    priv fn bs_camera_live_device_info(
+        index: u32,
+        mut out_pos: i32,
+        mut out_fmt_count: u32,
+        mut out_max_w: u32,
+        mut out_max_h: u32,
+        mut out_max_fps_x100: u32,
+        mut out_uid: [u8],
+        mut out_name: [u8],
+    ) -> i32 = "bs_camera_live_device_info";
+    priv fn bs_camera_live_format_info(
+        dev_index: u32,
+        fmt_index: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_min_fps_x100: u32,
+        mut out_max_fps_x100: u32,
+        mut out_fourcc: u32,
+    ) -> i32 = "bs_camera_live_format_info";
+}
+
+/// Maximum supported capture width in pixels (8K UHD).
+pub const MAX_WIDTH: u32 = 7680u32
+/// Maximum supported capture height in pixels (8K UHD).
+pub const MAX_HEIGHT: u32 = 4320u32
+/// Minimum supported frame rate scaled by 100 (1.00 fps).
+pub const MIN_FPS_X100: u32 = 100u32
+/// Maximum supported frame rate scaled by 100 (240.00 fps).
+pub const MAX_FPS_X100: u32 = 24000u32
+/// Maximum allowed AVFoundation device index.
+pub const MAX_DEVICE_INDEX: u32 = 128u32
+/// Maximum raw frame byte footprint allowed for a capture spec (64 MiB).
+pub const MAX_FRAME_BYTES: u64 = 67_108_864u64
+
+priv const ERROR_BUF_BYTES: u64 = 512u64
+priv const UID_BUF_BYTES: u64 = 256u64
+priv const NAME_BUF_BYTES: u64 = 256u64
+priv const MAX_PATH_BYTES: u64 = 64u64
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+
+/// Error returned by native camera discovery or capture specification validation.
+@derive(Eq, Show)
+pub struct CameraError {
+    /// Numeric error code (negative shim status codes negated, or positive validation codes).
+    pub code: i32
+    /// Human-readable diagnostic message.
+    pub message: str
+}
+
+/// Physical mounting position reported for a video capture device.
+@derive(Copy, Eq, Show)
+pub enum CameraPosition {
+    /// Unspecified or external camera position.
+    Unspecified,
+    /// Rear-facing camera.
+    Back,
+    /// Front-facing camera.
+    Front,
+}
+
+/// Returns the stable lowercase label for a `CameraPosition`.
+pub fn CameraPosition.label(pos: CameraPosition) -> str {
+    match pos {
+        .Unspecified => "unspecified",
+        .Back => "back",
+        .Front => "front",
+    }
+}
+
+/// Supported pixel format and frame-rate range for a camera device format entry.
+@derive(Copy, Eq, Show)
+pub struct CameraFormat {
+    /// Frame width in pixels.
+    pub width: u32
+    /// Frame height in pixels.
+    pub height: u32
+    /// Minimum supported frame rate scaled by 100.
+    pub min_fps_x100: u32
+    /// Maximum supported frame rate scaled by 100.
+    pub max_fps_x100: u32
+    /// FourCC media subtype code (`CMFormatDescriptionGetMediaSubType`).
+    pub fourcc: u32
+}
+
+/// Formats `fmt.fourcc` as a 4-character printable ASCII string (`.` for non-printable bytes).
+pub fn CameraFormat.fourcc_str(fmt: CameraFormat) -> str {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    let shifts: [u32; 4] = [24u32, 16u32, 8u32, 0u32]
+    for i in 0u64..4u64 {
+        let b = ((fmt.fourcc >> shifts[i]) & 0xffu32).to_u8()
+        if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(B_DOT)
+        }
+    }
+    bytes_to_str(out)
+}
+
+/// Maps common AVFoundation FourCC codes to `bm_media_ingest.PixelFormat` when representable.
+pub fn CameraFormat.ingest_pixel_format(fmt: CameraFormat) -> Option<bm_media_ingest.PixelFormat> {
+    let tag = CameraFormat.fourcc_str(fmt)
+    if tag == "420v" || tag == "420f" || tag == "NV12" {
+        Option.Some(bm_media_ingest.PixelFormat.Nv12)
+    } else if tag == "2vuy" || tag == "UYVY" {
+        Option.Some(bm_media_ingest.PixelFormat.Uyvy422)
+    } else if tag == "BGRA" {
+        Option.Some(bm_media_ingest.PixelFormat.Bgra8)
+    } else if tag == "RGBA" {
+        Option.Some(bm_media_ingest.PixelFormat.Rgba8)
+    } else if tag == "y420" || tag == "I420" {
+        Option.Some(bm_media_ingest.PixelFormat.Yuv420p)
+    } else if tag == "x420" || tag == "xf20" {
+        Option.Some(bm_media_ingest.PixelFormat.P010)
+    } else {
+        Option.None
+    }
+}
+
+/// Metadata for a discovered video capture device.
+pub struct CameraDeviceInfo {
+    /// Zero-based discovery index.
+    pub index: u32
+    /// Platform-unique device identifier.
+    pub uid: str
+    /// Localized display name.
+    pub name: str
+    /// Physical mounting position.
+    pub position: CameraPosition
+    /// Number of exposed capture formats.
+    pub format_count: u32
+    /// Largest frame width across reported formats.
+    pub max_width: u32
+    /// Largest frame height across reported formats.
+    pub max_height: u32
+    /// Highest frame rate (scaled by 100) across reported formats.
+    pub max_fps_x100: u32
+}
+
+/// Serializes a `CameraDeviceInfo` to deterministic JSON.
+pub fn CameraDeviceInfo.snapshot_json(dev: CameraDeviceInfo) -> str {
+    let out = std.bytes.Bytes.new()
+    push_device_json(mut out, dev)
+    bytes_to_str(out)
+}
+
+/// Serializes a slice of `CameraDeviceInfo` values to deterministic JSON.
+pub fn devices_snapshot_json(devices: [CameraDeviceInfo]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(B_LBRACE)
+    out.push_str("\"count\":")
+    out.push_u64(devices.len())
+    out.push_str(",\"devices\":")
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..devices.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_device_json(mut out, devices[i])
+    }
+    out.push_byte(B_RBRACKET)
+    out.push_byte(B_RBRACE)
+    bytes_to_str(out)
+}
+
+/// Platform capture demuxer backend supported by `build_ffmpeg_capture_argv`.
+@derive(Copy, Eq, Show)
+pub enum CaptureBackend {
+    /// macOS AVFoundation demuxer (`-f avfoundation`).
+    AvFoundation,
+    /// Linux Video4Linux2 demuxer (`-f v4l2`).
+    V4l2,
+}
+
+/// Returns the ffmpeg `-f` demuxer token for a `CaptureBackend`.
+pub fn CaptureBackend.ffmpeg_format(backend: CaptureBackend) -> str {
+    match backend {
+        .AvFoundation => "avfoundation",
+        .V4l2 => "v4l2",
+    }
+}
+
+/// Validated specification used to construct a safe ffmpeg camera capture command line.
+pub struct CaptureSpec {
+    /// Target platform capture backend.
+    pub backend: CaptureBackend
+    /// Video device index for AVFoundation (`-i "<idx>:none"`).
+    pub device_index: u32
+    /// Device node path for V4L2 (must match `/dev/video<digits>`).
+    pub device_path: str
+    /// Requested capture width in pixels.
+    pub width: u32
+    /// Requested capture height in pixels.
+    pub height: u32
+    /// Requested frame rate scaled by 100 (for example `3000` for `30` fps, `2997` for `29.97` fps).
+    pub fps_x100: u32
+    /// Requested pixel format classified via `bm_media_ingest.PixelFormat`.
+    pub pixel_format: bm_media_ingest.PixelFormat
+}
+
+/// Builds a default AVFoundation `CaptureSpec` using `Nv12`.
+pub fn CaptureSpec.avfoundation(device_index: u32, width: u32, height: u32, fps_x100: u32) -> CaptureSpec {
+    CaptureSpec {
+        backend: .AvFoundation
+        device_index: device_index
+        device_path: ""
+        width: width
+        height: height
+        fps_x100: fps_x100
+        pixel_format: bm_media_ingest.PixelFormat.Nv12
+    }
+}
+
+/// Builds a default V4L2 `CaptureSpec` using `Nv12`.
+pub fn CaptureSpec.v4l2(device_path: str, width: u32, height: u32, fps_x100: u32) -> CaptureSpec {
+    CaptureSpec {
+        backend: .V4l2
+        device_index: 0u32
+        device_path: device_path.clone()
+        width: width
+        height: height
+        fps_x100: fps_x100
+        pixel_format: bm_media_ingest.PixelFormat.Nv12
+    }
+}
+
+/// Classifies the raw capture stream protocol via `bm_media_ingest.classify_media_uri`.
+pub fn CaptureSpec.stream_protocol(spec: CaptureSpec) -> bm_media_ingest.StreamProtocol {
+    match spec.pixel_format {
+        .Nv12 | .Yuv420p | .Uyvy422 | .P010 | .Bgra8 | .Rgba8 => bm_media_ingest.classify_media_uri("capture.yuv"),
+    }
+}
+
+/// Serializes a `CaptureSpec` to deterministic JSON including `bm_media_ingest` metadata.
+pub fn CaptureSpec.snapshot_json(spec: CaptureSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    let frame_bytes = bm_media_ingest.PixelFormat.bytes_for_frame(spec.pixel_format, spec.width, spec.height)
+    let proto = bm_media_ingest.StreamProtocol.scheme_label(CaptureSpec.stream_protocol(spec))
+    out.push_byte(B_LBRACE)
+    push_json_str(mut out, "backend", CaptureBackend.ffmpeg_format(spec.backend))
+    out.push_byte(B_COMMA)
+    out.push_str("\"device_index\":")
+    out.push_u64(spec.device_index.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "device_path", spec.device_path)
+    out.push_byte(B_COMMA)
+    out.push_str("\"width\":")
+    out.push_u64(spec.width.to_u64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"height\":")
+    out.push_u64(spec.height.to_u64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"fps_x100\":")
+    out.push_u64(spec.fps_x100.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "pixel_format", pixel_format_ffmpeg_name(spec.pixel_format))
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "stream_protocol", proto)
+    out.push_byte(B_COMMA)
+    out.push_str("\"frame_bytes\":")
+    out.push_u64(frame_bytes)
+    out.push_byte(B_RBRACE)
+    bytes_to_str(out)
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn cstr_buf_to_str(buf: [u8]) -> str {
+    let n = buf.len
+    let end: u64 = 0u64
+    while end < n && buf[end] != 0u8 {
+        end = end + 1u64
+    }
+    if end == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_slice(buf[0u64..end]) ?? "<invalid_utf8>"
+    }
+}
+
+priv fn take_error(code: i32) -> CameraError needs { CameraLiveSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0u64, ERROR_BUF_BYTES)
+    let n: u64 = CameraLiveSys.bs_camera_live_last_error(mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg: str = if m == 0u64 {
+        "AVFoundation camera discovery call failed"
+    } else {
+        std.text.from_utf8_slice(dst[0u64..m]) ?? "AVFoundation camera discovery call failed"
+    }
+    CameraError { code: code, message: msg }
+}
+
+priv fn pos_from_i32(v: i32) -> CameraPosition {
+    if v == 1 {
+        .Back
+    } else if v == 2 {
+        .Front
+    } else {
+        .Unspecified
+    }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_device_json(mut out: std.bytes.Bytes, dev: CameraDeviceInfo) {
+    out.push_byte(B_LBRACE)
+    out.push_str("\"index\":")
+    out.push_u64(dev.index.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "uid", dev.uid)
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "name", dev.name)
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "position", CameraPosition.label(dev.position))
+    out.push_byte(B_COMMA)
+    out.push_str("\"format_count\":")
+    out.push_u64(dev.format_count.to_u64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"max_width\":")
+    out.push_u64(dev.max_width.to_u64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"max_height\":")
+    out.push_u64(dev.max_height.to_u64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"max_fps_x100\":")
+    out.push_u64(dev.max_fps_x100.to_u64())
+    out.push_byte(B_RBRACE)
+}
+
+priv fn pixel_format_ffmpeg_name(fmt: bm_media_ingest.PixelFormat) -> str {
+    match fmt {
+        .Bgra8 => "bgra",
+        .Rgba8 => "rgba",
+        .Nv12 => "nv12",
+        .Yuv420p => "yuv420p",
+        .Uyvy422 => "uyvy422",
+        .P010 => "p010le",
+    }
+}
+
+priv fn format_fps_x100(fps_x100: u32) -> str {
+    let whole = fps_x100 / 100u32
+    let frac = fps_x100 % 100u32
+    let out = std.bytes.Bytes.new()
+    out.push_u64(whole.to_u64())
+    if frac != 0u32 {
+        out.push_byte(B_DOT)
+        let d1 = frac / 10u32
+        let d2 = frac % 10u32
+        out.push_byte(B_ZERO + d1.to_u8())
+        if d2 != 0u32 {
+            out.push_byte(B_ZERO + d2.to_u8())
+        }
+    }
+    bytes_to_str(out)
+}
+
+priv fn format_dims(w: u32, h: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(w.to_u64())
+    out.push_str("x")
+    out.push_u64(h.to_u64())
+    bytes_to_str(out)
+}
+
+priv fn format_avfoundation_input(device_index: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(device_index.to_u64())
+    out.push_str(":none")
+    bytes_to_str(out)
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_v4l2_path(path: str) fails { CameraError } {
+    if path.len() == 0u64 {
+        fail CameraError { code: 10, message: "V4L2 device path is empty" }
+    }
+    if path.len() > MAX_PATH_BYTES {
+        fail CameraError { code: 11, message: "V4L2 device path exceeds length cap" }
+    }
+    if has_control_byte(path) {
+        fail CameraError { code: 12, message: "V4L2 device path contains control byte" }
+    }
+    if path.byte(0u64) == B_MINUS {
+        fail CameraError { code: 13, message: "V4L2 device path begins with '-'" }
+    }
+    let prefix = "/dev/video"
+    let plen = prefix.len()
+    if path.len() <= plen {
+        fail CameraError { code: 14, message: "V4L2 device path must match /dev/video<N>" }
+    }
+    for i in 0u64..plen {
+        if path.byte(i) != prefix.byte(i) {
+            fail CameraError { code: 14, message: "V4L2 device path must match /dev/video<N>" }
+        }
+    }
+    let digits = path.len() - plen
+    if digits > 4u64 {
+        fail CameraError { code: 15, message: "V4L2 device index has too many digits" }
+    }
+    for i in plen..path.len() {
+        let b = path.byte(i)
+        if b < B_ZERO || b > B_NINE {
+            fail CameraError { code: 16, message: "V4L2 device path suffix must be ASCII digits" }
+        }
+    }
+}
+
+/// Queries the number of video capture devices visible via read-only AVFoundation discovery.
+pub fn device_count() -> i32 needs { CameraLiveSys } {
+    CameraLiveSys.bs_camera_live_device_count()
+}
+
+/// Queries metadata for a single camera device by discovery index.
+pub fn query_camera_info(index: u32) -> CameraDeviceInfo needs { CameraLiveSys } fails { CameraError } {
+    let pos_raw: i32 = 0
+    let fmt_count: u32 = 0u32
+    let max_w: u32 = 0u32
+    let max_h: u32 = 0u32
+    let max_fps_x100: u32 = 0u32
+    let uid_bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(UID_BUF_BYTES)
+    let uid_buf: [u8] = uid_bytes.slice_mut(0u64, UID_BUF_BYTES)
+    let name_bytes: std.bytes.Bytes = std.bytes.Bytes.zeroed(NAME_BUF_BYTES)
+    let name_buf: [u8] = name_bytes.slice_mut(0u64, NAME_BUF_BYTES)
+    let rc = CameraLiveSys.bs_camera_live_device_info(
+        index,
+        mut pos_raw,
+        mut fmt_count,
+        mut max_w,
+        mut max_h,
+        mut max_fps_x100,
+        mut uid_buf,
+        mut name_buf,
+    )
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    CameraDeviceInfo {
+        index: index
+        uid: cstr_buf_to_str(uid_buf)
+        name: cstr_buf_to_str(name_buf)
+        position: pos_from_i32(pos_raw)
+        format_count: fmt_count
+        max_width: max_w
+        max_height: max_h
+        max_fps_x100: max_fps_x100
+    }
+}
+
+/// Enumerates all video capture devices without requesting TCC permission or opening capture sessions.
+pub fn enumerate_cameras() -> Vec<CameraDeviceInfo> needs { CameraLiveSys } {
+    let out: Vec<CameraDeviceInfo> = Vec.new<CameraDeviceInfo>()
+    let count = CameraLiveSys.bs_camera_live_device_count()
+    if count <= 0 {
+        return move out
+    }
+    for i in 0u64..count.to_u64() {
+        let maybe_info: Option<CameraDeviceInfo> = try {
+            .Some(query_camera_info(i.to_u32())?)
+        } catch {
+            CameraError { .. } => .None
+        }
+        match maybe_info {
+            .Some(info) => out.push(info)
+            .None => ()
+        }
+    }
+    move out
+}
+
+/// Queries a single format entry for the specified camera device and format index.
+pub fn query_camera_format(dev_index: u32, fmt_index: u32) -> CameraFormat needs { CameraLiveSys } fails { CameraError } {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let min_fps: u32 = 0u32
+    let max_fps: u32 = 0u32
+    let fourcc: u32 = 0u32
+    let rc = CameraLiveSys.bs_camera_live_format_info(
+        dev_index,
+        fmt_index,
+        mut w,
+        mut h,
+        mut min_fps,
+        mut max_fps,
+        mut fourcc,
+    )
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    CameraFormat {
+        width: w
+        height: h
+        min_fps_x100: min_fps
+        max_fps_x100: max_fps
+        fourcc: fourcc
+    }
+}
+
+/// Lists all reported capture formats for the camera device at `index`.
+pub fn list_camera_formats(index: u32) -> Vec<CameraFormat> needs { CameraLiveSys } fails { CameraError } {
+    let info = query_camera_info(index)?
+    let out: Vec<CameraFormat> = Vec.new<CameraFormat>()
+    for i in 0u64..info.format_count.to_u64() {
+        let fmt = query_camera_format(index, i.to_u32())?
+        out.push(fmt)
+    }
+    move out
+}
+
+/// Validates `spec` and builds a safe `ffmpeg` capture argv list with no shell interpolation.
+pub fn build_ffmpeg_capture_argv(spec: CaptureSpec) -> Vec<str> fails { CameraError } {
+    if spec.width == 0u32 || spec.height == 0u32 || spec.width > MAX_WIDTH || spec.height > MAX_HEIGHT {
+        fail CameraError { code: 20, message: "capture dimensions out of bounds" }
+    }
+    if spec.fps_x100 < MIN_FPS_X100 || spec.fps_x100 > MAX_FPS_X100 {
+        fail CameraError { code: 21, message: "capture framerate out of bounds" }
+    }
+    match spec.pixel_format {
+        .Nv12 | .Yuv420p | .P010 => {
+            if (spec.width % 2u32) != 0u32 || (spec.height % 2u32) != 0u32 {
+                fail CameraError { code: 22, message: "planar 4:2:0 pixel format requires even dimensions" }
+            }
+        }
+        .Uyvy422 => {
+            if (spec.width % 2u32) != 0u32 {
+                fail CameraError { code: 22, message: "uyvy422 pixel format requires even width" }
+            }
+        }
+        _ => ()
+    }
+    let frame_bytes = bm_media_ingest.PixelFormat.bytes_for_frame(spec.pixel_format, spec.width, spec.height)
+    if frame_bytes == 0u64 || frame_bytes > MAX_FRAME_BYTES {
+        fail CameraError { code: 23, message: "capture frame footprint exceeds limit" }
+    }
+    let input_arg: str = match spec.backend {
+        .AvFoundation => {
+            if spec.device_index > MAX_DEVICE_INDEX {
+                fail CameraError { code: 24, message: "AVFoundation device index out of bounds" }
+            }
+            if has_control_byte(spec.device_path) {
+                fail CameraError { code: 12, message: "device_path contains control byte" }
+            }
+            if spec.device_path.len() > 0u64 && spec.device_path.byte(0u64) == B_MINUS {
+                fail CameraError { code: 13, message: "device_path begins with '-'" }
+            }
+            format_avfoundation_input(spec.device_index)
+        }
+        .V4l2 => {
+            validate_v4l2_path(spec.device_path)?
+            spec.device_path.clone()
+        }
+    }
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("ffmpeg")
+    argv.push("-nostdin")
+    argv.push("-f")
+    argv.push(CaptureBackend.ffmpeg_format(spec.backend))
+    argv.push("-framerate")
+    argv.push(format_fps_x100(spec.fps_x100))
+    argv.push("-video_size")
+    argv.push(format_dims(spec.width, spec.height))
+    argv.push("-pixel_format")
+    argv.push(pixel_format_ffmpeg_name(spec.pixel_format))
+    argv.push("-i")
+    argv.push(input_arg)
+    move argv
+}

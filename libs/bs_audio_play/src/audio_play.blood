@@ -1,0 +1,591 @@
+/// `bs_audio_play`: typed Blood bindings over macOS AudioToolbox output queues and
+/// on-disk WAV/FLAC/AIFF probing, atomic PCM16 WAV export, and BS.1770-4 loudness auditing
+/// wired directly to `bm_audio_io` and `bm_audio_meter`.
+namespace bs_audio_play
+
+/// Native AudioToolbox output queue extern service backed by `shim/audio_play_shim.c`.
+pub shareable extern service AudioPlaySys {
+    priv fn bs_audio_play_last_error(mut buf: [u8]) -> u64 = "bs_audio_play_last_error";
+    priv fn bs_audio_play_open(
+        device_id: u32,
+        sample_rate: f64,
+        channels: u32,
+        buffer_frames: u32,
+        mut out_handle: u64,
+    ) -> i32 = "bs_audio_play_open";
+    priv fn bs_audio_play_set_gain(handle: u64, gain: f32) -> i32 = "bs_audio_play_set_gain";
+    priv fn bs_audio_play_enqueue_f32_samples(handle: u64, samples: [f32]) -> i32 = "bs_audio_play_enqueue_f32_samples";
+    priv fn bs_audio_play_queued_buffers(handle: u64) -> i32 = "bs_audio_play_queued_buffers";
+    priv fn bs_audio_play_stop(handle: u64) -> i32 = "bs_audio_play_stop";
+    priv fn bs_audio_play_close(handle: u64) -> i32 = "bs_audio_play_close";
+}
+
+/// Minimum supported playback/export sample rate in Hz.
+pub const MIN_SAMPLE_RATE: f64 = 8000.0f64
+/// Maximum supported playback/export sample rate in Hz.
+pub const MAX_SAMPLE_RATE: f64 = 384000.0f64
+/// Minimum supported output channel count.
+pub const MIN_CHANNELS: u32 = 1u32
+/// Maximum supported output channel count.
+pub const MAX_CHANNELS: u32 = 8u32
+/// Minimum supported output queue gain.
+pub const MIN_GAIN: f32 = 0.0f32
+/// Maximum supported output queue gain.
+pub const MAX_GAIN: f32 = 2.0f32
+/// Minimum supported frames per AudioQueue buffer.
+pub const MIN_BUFFER_FRAMES: u32 = 64u32
+/// Maximum supported frames per AudioQueue buffer.
+pub const MAX_BUFFER_FRAMES: u32 = 65536u32
+/// Maximum on-disk audio file size accepted by probe and analyze helpers (64 MiB).
+pub const MAX_AUDIO_FILE_BYTES: u64 = 67_108_864u64
+/// Maximum accepted filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+
+priv const ERROR_BUF_BYTES: u64 = 512u64
+priv const MAX_EXPORT_FRAMES: u64 = 16_777_216u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Error returned by output queue operations, path guards, or on-disk audio I/O.
+@derive(Eq, Show)
+pub struct PlayError {
+    pub code: i32
+    pub message: str
+}
+
+/// Handle to a real macOS AudioToolbox `AudioQueueNewOutput` session.
+@derive(Copy)
+pub struct AudioOutputQueue {
+    handle: u64
+    pub device_id: u32
+    pub sample_rate: f64
+    pub channels: u32
+    pub buffer_frames: u32
+    pub gain: f32
+    pub is_open: bool
+}
+
+/// On-disk audio file probe metadata paired with BS.1770-4 loudness and EBU R128 audit results.
+pub struct AudioFileReport {
+    pub path: str
+    pub format_name: str
+    pub encoding_name: str
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub total_frames: u64
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub has_bwf: bool
+    pub momentary_lufs: f64
+    pub short_term_lufs: f64
+    pub integrated_lufs: f64
+    pub loudness_range_lu: f64
+    pub true_peak_dbtp: f64
+    pub delta_lu: f64
+    pub loudness_ok: bool
+    pub peak_ok: bool
+    pub compliant: bool
+    pub target_name: str
+    pub timestamp_ns: u64
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn take_error(code: i32) -> PlayError needs { AudioPlaySys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0u64, ERROR_BUF_BYTES)
+    let n: u64 = AudioPlaySys.bs_audio_play_last_error(mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg: str = if m == 0u64 {
+        "AudioToolbox output queue call failed"
+    } else {
+        std.text.from_utf8_slice(dst[0u64..m]) ?? "AudioToolbox output queue call failed"
+    }
+    PlayError { code: code, message: msg }
+}
+
+priv fn format_label(fmt: bm_audio_io.AudioFormat) -> str {
+    match fmt {
+        .Wav => "wav"
+        .Rf64 => "rf64"
+        .Bwf => "bwf"
+        .Aiff => "aiff"
+        .AiffC => "aiff_c"
+        .Flac => "flac"
+        .Ogg => "ogg"
+        .Opus => "opus"
+        .Mp3 => "mp3"
+        .M4a => "m4a"
+        .Alac => "alac"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn encoding_label(enc: bm_audio_io.SampleEncoding) -> str {
+    match enc {
+        .Pcm8 => "pcm8"
+        .Pcm16 => "pcm16"
+        .Pcm24 => "pcm24"
+        .Pcm32 => "pcm32"
+        .Float32 => "float32"
+        .Float64 => "float64"
+    }
+}
+
+priv fn target_label(t: bm_audio_meter.LoudnessTarget) -> str {
+    match t {
+        .EbuR128 => "ebu_r128"
+        .AtscA85 => "atsc_a85"
+        .Streaming => "streaming"
+        .PodcastStereo => "podcast_stereo"
+        .PodcastMono => "podcast_mono"
+    }
+}
+
+priv fn io_error_label(err: bm_audio_io.AudioIoError) -> str {
+    match err {
+        .Truncated => "truncated audio data"
+        .BadMagic => "unrecognized audio magic bytes"
+        .UnsupportedFormat => "unsupported audio format"
+        .InvalidChannels => "invalid audio channel count"
+        .InvalidSampleRate => "invalid audio sample rate"
+        .CrcMismatch => "audio CRC mismatch"
+        .Overflow => "audio size overflow"
+        .CorruptFrame => "corrupt audio frame"
+    }
+}
+
+priv fn validate_audio_path(path: str) fails { PlayError } {
+    let n = path.len()
+    if n == 0u64 {
+        fail PlayError { code: 1, message: "audio path must not be empty" }
+    }
+    if n > MAX_PATH_BYTES {
+        fail PlayError { code: 2, message: "audio path exceeds maximum length" }
+    }
+    let seg_start: u64 = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail PlayError { code: 1, message: "audio path contains forbidden control byte" }
+        }
+        if b == B_SLASH || b == B_BSLASH {
+            if i - seg_start == 2u64 && path.byte(seg_start) == B_DOT && path.byte(seg_start + 1u64) == B_DOT {
+                fail PlayError { code: 1, message: "audio path contains parent traversal segment" }
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if n - seg_start == 2u64 && path.byte(seg_start) == B_DOT && path.byte(seg_start + 1u64) == B_DOT {
+        fail PlayError { code: 1, message: "audio path contains parent traversal segment" }
+    }
+}
+
+priv fn read_bounded_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { PlayError } {
+    validate_audio_path(path)?
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail PlayError { code: 3, message: "failed to stat audio file: ${kind.message()}" }
+        }
+    }
+    if st.len > MAX_AUDIO_FILE_BYTES {
+        fail PlayError { code: 2, message: "audio file exceeds maximum allowed size" }
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail PlayError { code: 3, message: "failed to read audio file: ${kind.message()}" }
+        }
+    }
+    if bytes.len() > MAX_AUDIO_FILE_BYTES {
+        fail PlayError { code: 2, message: "audio file exceeds maximum allowed size" }
+    }
+    move bytes
+}
+
+priv fn remove_temp_quiet(path: str) needs { std.sys.Fs } {
+    let _ignored = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let x = if std.f64.is_finite(v) {
+        if v < -1.0e9f64 { -1.0e9f64 } else if v > 1.0e9f64 { 1.0e9f64 } else { v }
+    } else {
+        0.0f64
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    if ax < 0.00005f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if x < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = (ax * 10000.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    out.push_byte(B_DOT)
+    let d1 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d3 = (frac / 10u64) % 10u64
+    let d4 = frac % 10u64
+    out.push_byte(B_ZERO + d1.to_u8())
+    if d2 != 0u64 || d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d2.to_u8())
+    }
+    if d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d3.to_u8())
+    }
+    if d4 != 0u64 {
+        out.push_byte(B_ZERO + d4.to_u8())
+    }
+}
+
+/// Opens a real `AudioQueueNewOutput` handle initialized to muted gain (`0.0`).
+/// Pass `device_id = 0` to target the system default output device.
+pub fn AudioOutputQueue.open(
+    device_id: u32,
+    sample_rate: f64,
+    channels: u32,
+    buffer_frames: u32,
+) -> AudioOutputQueue needs { AudioPlaySys } fails { PlayError } {
+    if !std.f64.is_finite(sample_rate) || sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE {
+        fail PlayError { code: 2, message: "sample_rate out of range [8000, 384000]" }
+    }
+    if channels < MIN_CHANNELS || channels > MAX_CHANNELS {
+        fail PlayError { code: 2, message: "channels out of range [1, 8]" }
+    }
+    if buffer_frames < MIN_BUFFER_FRAMES || buffer_frames > MAX_BUFFER_FRAMES {
+        fail PlayError { code: 2, message: "buffer_frames out of range [64, 65536]" }
+    }
+    let handle: u64 = 0u64
+    let rc = AudioPlaySys.bs_audio_play_open(device_id, sample_rate, channels, buffer_frames, mut handle)
+    if rc != 0 || handle == 0u64 {
+        fail take_error(if rc == 0 { 3 } else { rc })
+    }
+    AudioOutputQueue {
+        handle: handle
+        device_id: device_id
+        sample_rate: sample_rate
+        channels: channels
+        buffer_frames: buffer_frames
+        gain: 0.0f32
+        is_open: true
+    }
+}
+
+/// Updates output queue volume gain (`0.0..=2.0`).
+pub fn AudioOutputQueue.set_gain(mut queue: AudioOutputQueue, gain: f32) needs { AudioPlaySys } fails { PlayError } {
+    if !queue.is_open || queue.handle == 0u64 {
+        fail PlayError { code: 5, message: "output queue handle is closed" }
+    }
+    if !std.f32.is_finite(gain) || gain < MIN_GAIN || gain > MAX_GAIN {
+        fail PlayError { code: 2, message: "gain out of range [0.0, 2.0]" }
+    }
+    let rc = AudioPlaySys.bs_audio_play_set_gain(queue.handle, gain)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+    queue.gain = gain
+}
+
+/// Enqueues an interleaved `f32` PCM buffer into an available AudioQueue buffer slot.
+pub fn AudioOutputQueue.enqueue_f32(queue: AudioOutputQueue, samples: [f32]) needs { AudioPlaySys } fails { PlayError } {
+    if !queue.is_open || queue.handle == 0u64 {
+        fail PlayError { code: 5, message: "output queue handle is closed" }
+    }
+    let ch = queue.channels.to_u64()
+    if ch == 0u64 || samples.len() == 0u64 || (samples.len() % ch) != 0u64 {
+        fail PlayError { code: 2, message: "samples length must be a positive multiple of channels" }
+    }
+    let frames = samples.len() / ch
+    if frames > queue.buffer_frames.to_u64() {
+        fail PlayError { code: 2, message: "frame count exceeds queue buffer_frames" }
+    }
+    let rc = AudioPlaySys.bs_audio_play_enqueue_f32_samples(queue.handle, samples)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+}
+
+/// Returns the number of output buffers currently queued in AudioToolbox.
+pub fn AudioOutputQueue.queued_buffers(queue: AudioOutputQueue) -> i32 needs { AudioPlaySys } {
+    if !queue.is_open || queue.handle == 0u64 {
+        return 0
+    }
+    AudioPlaySys.bs_audio_play_queued_buffers(queue.handle)
+}
+
+/// Stops playback immediately and clears queued buffer accounting.
+pub fn AudioOutputQueue.stop(queue: AudioOutputQueue) needs { AudioPlaySys } fails { PlayError } {
+    if !queue.is_open || queue.handle == 0u64 {
+        fail PlayError { code: 5, message: "output queue handle is closed" }
+    }
+    let rc = AudioPlaySys.bs_audio_play_stop(queue.handle)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+}
+
+/// Disposes the underlying AudioQueue handle. Safe to call multiple times.
+pub fn AudioOutputQueue.close(mut queue: AudioOutputQueue) needs { AudioPlaySys } {
+    if queue.is_open && queue.handle != 0u64 {
+        let _rc = AudioPlaySys.bs_audio_play_close(queue.handle)
+    }
+    queue.handle = 0u64
+    queue.is_open = false
+}
+
+/// Reads an audio file from disk (with path and size guards) and probes its format via `bm_audio_io`.
+pub fn probe_audio_file(path: str) -> bm_audio_io.AudioProbeInfo needs { std.sys.Fs } fails { PlayError } {
+    let bytes = read_bounded_file(path)?
+    match bm_audio_io.probe_audio_bytes(bytes) {
+        .Ok(info) => info
+        .Err(err) => fail PlayError { code: 4, message: "probe failed: ${io_error_label(err)}" }
+    }
+}
+
+/// Reads and decodes a WAV, AIFF, or FLAC file from disk via `bm_audio_io`, then runs a real
+/// `bm_audio_meter` BS.1770-4 LUFS, 4x True Peak, and compliance audit against `target`.
+pub fn analyze_audio_file(
+    path: str,
+    target: bm_audio_meter.LoudnessTarget,
+) -> AudioFileReport needs { std.sys.Fs, std.sys.Clock } fails { PlayError } {
+    let bytes = read_bounded_file(path)?
+    let file_bytes = bytes.len()
+    let probe = match bm_audio_io.probe_audio_bytes(bytes) {
+        .Ok(info) => info
+        .Err(err) => fail PlayError { code: 4, message: "probe failed: ${io_error_label(err)}" }
+    }
+    let decoded: bm_audio_io.AudioBuffer = match probe.format {
+        .Wav | .Rf64 | .Bwf => match bm_audio_io.decode_wav(bytes) {
+            .Ok(tuple) => tuple.0
+            .Err(err) => fail PlayError { code: 4, message: "WAV decode failed: ${io_error_label(err)}" }
+        }
+        .Aiff | .AiffC => match bm_audio_io.decode_aiff(bytes) {
+            .Ok(buf) => buf
+            .Err(err) => fail PlayError { code: 4, message: "AIFF decode failed: ${io_error_label(err)}" }
+        }
+        .Flac => match bm_audio_io.decode_flac(bytes) {
+            .Ok(buf) => buf
+            .Err(err) => fail PlayError { code: 4, message: "FLAC decode failed: ${io_error_label(err)}" }
+        }
+        _ => fail PlayError { code: 6, message: "unsupported format for BS.1770-4 decode" }
+    }
+    if decoded.channels == 0u16 || decoded.sample_rate == 0u32 {
+        fail PlayError { code: 4, message: "decoded audio has invalid format" }
+    }
+    let ch = decoded.channels.to_u64()
+    let total_frames = decoded.samples.len() / ch
+    let meter = bm_audio_meter.LoudnessMeter.new(decoded.sample_rate.to_f64(), ch)
+    let block_frames: u64 = 1024u64
+    let pos: u64 = 0u64
+    while pos < total_frames {
+        let rem = total_frames - pos
+        let take = if rem < block_frames { rem } else { block_frames }
+        let start = pos * ch
+        let end = (pos + take) * ch
+        meter.process_interleaved(decoded.samples[start..end])
+        pos = pos + take
+    }
+    let report = meter.audit_compliance(target)
+    AudioFileReport {
+        path: path.clone()
+        format_name: format_label(probe.format)
+        encoding_name: encoding_label(probe.encoding)
+        sample_rate: decoded.sample_rate
+        channels: decoded.channels
+        bits_per_sample: probe.bits_per_sample
+        total_frames: total_frames
+        duration_ms: probe.duration_ms
+        file_bytes: file_bytes
+        has_bwf: probe.has_bwf
+        momentary_lufs: meter.momentary_lufs()
+        short_term_lufs: meter.short_term_lufs()
+        integrated_lufs: report.integrated_lufs
+        loudness_range_lu: report.lra_lu
+        true_peak_dbtp: report.true_peak_dbtp
+        delta_lu: report.delta_lu
+        loudness_ok: report.loudness_ok
+        peak_ok: report.peak_ok
+        compliant: report.compliant
+        target_name: target_label(target)
+        timestamp_ns: std.sys.Clock.now()
+    }
+}
+
+/// Encodes interleaved `f32` samples as PCM16 WAV bytes via `bm_audio_io` and writes them
+/// atomically to `path` using a sibling temp file and rename.
+pub fn write_wav_f32_file(
+    path: str,
+    samples: [f32],
+    sample_rate: u32,
+    channels: u16,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { PlayError } {
+    validate_audio_path(path)?
+    let sr_f = sample_rate.to_f64()
+    if sr_f < MIN_SAMPLE_RATE || sr_f > MAX_SAMPLE_RATE {
+        fail PlayError { code: 2, message: "sample_rate out of range [8000, 384000]" }
+    }
+    if channels == 0u16 || channels.to_u32() > MAX_CHANNELS {
+        fail PlayError { code: 2, message: "channels out of range [1, 8]" }
+    }
+    let ch = channels.to_u64()
+    if samples.len() == 0u64 || (samples.len() % ch) != 0u64 {
+        fail PlayError { code: 2, message: "samples length must be a positive multiple of channels" }
+    }
+    let frames = samples.len() / ch
+    if frames > MAX_EXPORT_FRAMES {
+        fail PlayError { code: 2, message: "frame count exceeds export limit" }
+    }
+    let owned: Vec<f32> = Vec.with_capacity<f32>(samples.len())
+    for i in 0u64..samples.len() {
+        owned.push(samples[i])
+    }
+    let buf = bm_audio_io.AudioBuffer {
+        sample_rate: sample_rate
+        channels: channels
+        frames: frames
+        samples: owned
+    }
+    let encoded = match bm_audio_io.encode_wav(buf, bm_audio_io.SampleEncoding.Pcm16, .None) {
+        .Ok(bytes) => bytes
+        .Err(err) => fail PlayError { code: 4, message: "WAV encode failed: ${io_error_label(err)}" }
+    }
+    let written = encoded.len()
+    let tmp_buf = std.bytes.Bytes.new()
+    tmp_buf.push_str(path)
+    tmp_buf.push_str(".tmp.")
+    tmp_buf.push_u64(std.sys.Clock.now())
+    let tmp_path = bytes_to_str(tmp_buf)
+    try {
+        std.sys.Fs.write(tmp_path, encoded)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            remove_temp_quiet(tmp_path)
+            fail PlayError { code: 3, message: "failed to write temp WAV file: ${kind.message()}" }
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            remove_temp_quiet(tmp_path)
+            fail PlayError { code: 3, message: "failed to rename temp WAV file: ${kind.message()}" }
+        }
+    }
+    written
+}
+
+/// Serializes an `AudioFileReport` into deterministic JSON (`audio_file_report.v1`).
+pub fn AudioFileReport.snapshot_json(report: AudioFileReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(B_LBRACE)
+    push_json_str(mut out, "schema", "audio_file_report.v1")
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "path", report.path)
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "format", report.format_name)
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "encoding", report.encoding_name)
+    out.push_str(",\"sample_rate\":")
+    out.push_u64(report.sample_rate.to_u64())
+    out.push_str(",\"channels\":")
+    out.push_u64(report.channels.to_u64())
+    out.push_str(",\"bits_per_sample\":")
+    out.push_u64(report.bits_per_sample.to_u64())
+    out.push_str(",\"total_frames\":")
+    out.push_u64(report.total_frames)
+    out.push_str(",\"duration_ms\":")
+    out.push_u64(report.duration_ms)
+    out.push_str(",\"file_bytes\":")
+    out.push_u64(report.file_bytes)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "has_bwf", report.has_bwf)
+    out.push_str(",\"momentary_lufs\":")
+    push_f64_fixed4(mut out, report.momentary_lufs)
+    out.push_str(",\"short_term_lufs\":")
+    push_f64_fixed4(mut out, report.short_term_lufs)
+    out.push_str(",\"integrated_lufs\":")
+    push_f64_fixed4(mut out, report.integrated_lufs)
+    out.push_str(",\"loudness_range_lu\":")
+    push_f64_fixed4(mut out, report.loudness_range_lu)
+    out.push_str(",\"true_peak_dbtp\":")
+    push_f64_fixed4(mut out, report.true_peak_dbtp)
+    out.push_str(",\"delta_lu\":")
+    push_f64_fixed4(mut out, report.delta_lu)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "loudness_ok", report.loudness_ok)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "peak_ok", report.peak_ok)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "compliant", report.compliant)
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "target", report.target_name)
+    out.push_str(",\"timestamp_ns\":")
+    out.push_u64(report.timestamp_ns)
+    out.push_byte(B_RBRACE)
+    bytes_to_str(out)
+}

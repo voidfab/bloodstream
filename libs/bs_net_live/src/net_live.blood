@@ -1,0 +1,1131 @@
+namespace bs_net_live
+
+/// Default maximum byte length for a single HTTP start line or chunk-size line.
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 8192u64
+/// Default maximum number of HTTP header fields accepted or sent.
+pub const DEFAULT_MAX_HEADERS: u64 = 128u64
+/// Default maximum byte length of an HTTP header block including CRLFCRLF.
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 16384u64
+/// Default maximum HTTP body byte length (1 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 1048576u64
+/// Default maximum WebSocket frame payload byte length (1 MiB).
+pub const DEFAULT_MAX_WS_FRAME_BYTES: u64 = 1048576u64
+/// Default maximum WireRPC payload byte length (1 MiB).
+pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: u64 = 1048576u64
+/// Default poll timeout in milliseconds for live socket operations.
+pub const DEFAULT_POLL_TIMEOUT_MS: u64 = 2000u64
+/// Default per-syscall read chunk size in bytes.
+pub const DEFAULT_IO_CHUNK_BYTES: u64 = 4096u64
+
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const WS_HEADER_OVERHEAD_MAX: u64 = 14u64
+priv const B_CR: u8 = 13u8
+priv const B_LF: u8 = 10u8
+priv const B_COLON: u8 = 58u8
+priv const B_SPACE: u8 = 32u8
+priv const B_TAB: u8 = 9u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const U32_MASK: u64 = 0xffffffffu64
+
+/// Errors returned by live TCP, HTTP/1.1, WebSocket, and WireRPC transport operations.
+@derive(Copy)
+pub enum NetLiveError {
+    IoFailed { code: i32 },
+    TimedOut,
+    Eof,
+    LineTooLong,
+    HeaderTooLarge,
+    BodyTooLarge,
+    FrameTooLarge,
+    HttpCodec { err: bm_http_codec.HttpError },
+    RpcCodec { err: bm_wire_rpc.RpcError },
+    WsHandshake,
+    PollFailed,
+}
+
+/// Bounds and timeouts enforced on live OS socket reads, writes, and codecs.
+@derive(Copy)
+pub struct NetLiveLimits {
+    pub max_line_bytes: u64,
+    pub max_headers: u64,
+    pub max_header_bytes: u64,
+    pub max_body_bytes: u64,
+    pub max_ws_frame_bytes: u64,
+    pub max_rpc_payload_bytes: u64,
+    pub poll_timeout_ms: u64,
+    pub io_chunk_bytes: u64,
+}
+
+/// Returns conservative default limits and timeouts for live socket transport.
+pub fn NetLiveLimits.default_limits() -> NetLiveLimits {
+    NetLiveLimits {
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        max_headers: DEFAULT_MAX_HEADERS,
+        max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        max_ws_frame_bytes: DEFAULT_MAX_WS_FRAME_BYTES,
+        max_rpc_payload_bytes: DEFAULT_MAX_RPC_PAYLOAD_BYTES,
+        poll_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
+        io_chunk_bytes: DEFAULT_IO_CHUNK_BYTES,
+    }
+}
+
+/// Converts transport limits to the HTTP/1.1 codec limits struct.
+pub fn NetLiveLimits.to_http_limits(limits: NetLiveLimits) -> bm_http_codec.HttpLimits {
+    bm_http_codec.HttpLimits {
+        max_headers: limits.max_headers,
+        max_line_bytes: limits.max_line_bytes,
+        max_body_bytes: limits.max_body_bytes,
+    }
+}
+
+/// Outcome of a single non-blocking socket read or write call.
+@derive(Copy)
+pub enum TcpStep {
+    Moved { n: u64 },
+    Blocked,
+    Ended,
+    Failed { code: i32 },
+}
+
+/// Non-blocking live OS TCP listener bound to a local address.
+pub linear struct TcpListener {
+    priv fd: i32,
+    pub port: u16,
+}
+
+/// Non-blocking live OS TCP stream connection.
+pub linear struct TcpConn {
+    priv fd: i32,
+}
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other(code) => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => -2i32,
+        .BrokenPipe => -3i32,
+        .UnexpectedEof => -4i32,
+        .Denied => -5i32,
+        .NotFound => -6i32,
+        _ => -1i32,
+    }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn step_of_io(err: std.sys.IoError) -> TcpStep {
+    if is_retryable(err) {
+        .Blocked
+    } else {
+        .Failed { code: io_error_code(err) }
+    }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    if MAX_U64 - now < delta { MAX_U64 } else { now + delta }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+/// Returns the raw OS descriptor backing a listener without transferring ownership.
+pub fn TcpListener.raw_fd(listener: TcpListener) -> i32 {
+    listener.fd
+}
+
+/// Returns the bound local TCP port assigned by the OS kernel.
+pub fn TcpListener.local_port(listener: TcpListener) -> u16 {
+    listener.port
+}
+
+/// Closes a live TCP listener cleanly via `std.sys.Net.close_quiet`.
+pub fn TcpListener.close(move listener: TcpListener) needs { std.sys.Net } {
+    let TcpListener { fd: raw, port: _ } = move listener
+    close_raw_fd(raw)
+}
+
+/// Returns the raw OS descriptor backing a connection without transferring ownership.
+pub fn TcpConn.raw_fd(conn: TcpConn) -> i32 {
+    conn.fd
+}
+
+/// Closes a live TCP connection cleanly via `std.sys.Net.close_quiet`.
+pub fn TcpConn.close(move conn: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd: raw } = move conn
+    close_raw_fd(raw)
+}
+
+/// Shuts down the write half of a live TCP connection cleanly.
+pub fn tcp_shutdown_write(conn: TcpConn) -> Result<(), NetLiveError> needs { std.sys.Net } {
+    let f = std.os.from_raw(conn.fd)
+    let res: Result<(), NetLiveError> = try {
+        std.sys.Net.shutdown_write(f)?
+        .Ok(())
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Opens a non-blocking OS TCP listener on `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn tcp_listen_loopback(port: u16) -> Result<TcpListener, NetLiveError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 })?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let setup_err: Option<NetLiveError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if setup_err is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(e)
+    }
+    let bound_port: Result<u16, NetLiveError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match bound_port {
+        .Ok(p) => {
+            let raw = std.os.into_raw(move listener)
+            .Ok(TcpListener { fd: raw, port: p })
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+/// Waits via `std.sys.Poll` (kqueue/epoll) until `fd` is ready for reading or writing.
+pub fn poll_fd_ready(fd: i32, want_write: bool, timeout_ms: u64) -> Result<bool, NetLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err(.PollFailed),
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    let reg_err: Option<NetLiveError> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if reg_err is .Some(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.PollFailed)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let out: Result<bool, NetLiveError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Ok(false)
+        }
+        let rem_ns = deadline - now
+        ready_events.clear()
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut ready_events, .Some(rem_ns))?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(count) => {
+                if count == 0u64 {
+                    break .Ok(false)
+                }
+                let hit = false
+                for i in 0u64..ready_events.len() {
+                    let ev = ready_events[i]
+                    if ev.token.raw == token.raw {
+                        if want_write && (ev.writable || ev.hangup || ev.error) {
+                            hit = true
+                        } else if !want_write && (ev.readable || ev.hangup || ev.error) {
+                            hit = true
+                        }
+                    }
+                }
+                if hit {
+                    break .Ok(true)
+                }
+                continue
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    continue
+                }
+                break .Err(.PollFailed)
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+/// Connects a non-blocking TCP socket to `127.0.0.1:port`, waiting up to `timeout_ms` via poll.
+pub fn tcp_connect_loopback(port: u16, timeout_ms: u64) -> Result<TcpConn, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_err: Option<NetLiveError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: std.os.into_raw(move fd) })
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<NetLiveError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            let raw_after = std.os.into_raw(move f)
+            if finish_err is .Some(e) {
+                close_raw_fd(raw_after)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: raw_after })
+        },
+    }
+}
+
+/// Attempts one non-blocking accept on `listener`, returning `None` when the backlog is empty.
+pub fn tcp_accept_now(listener: TcpListener) -> Result<Option<TcpConn>, NetLiveError> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener.fd)
+    let res: Result<Option<TcpConn>, NetLiveError> = try {
+        let client = std.sys.Net.accept_nonblocking(l)?
+        let nb_err: Option<NetLiveError> = try {
+            std.sys.Net.set_nonblocking(client, true)?
+            .None
+        } catch {
+            err => .Some(.IoFailed { code: io_error_code(err) }),
+        }
+        if nb_err is .Some(e) {
+            std.sys.Net.close_quiet(move client)
+            .Err(e)
+        } else {
+            .Ok(.Some(TcpConn { fd: std.os.into_raw(move client) }))
+        }
+    } catch {
+        err => {
+            if is_retryable(err) {
+                .Ok(.None)
+            } else {
+                .Err(.IoFailed { code: io_error_code(err) })
+            }
+        },
+    }
+    let _ = std.os.into_raw(move l)
+    res
+}
+
+/// Accepts one incoming TCP connection using `std.sys.Poll` up to `timeout_ms`.
+pub fn tcp_accept_poll(listener: TcpListener, timeout_ms: u64) -> Result<TcpConn, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(timeout_ms)
+    loop {
+        match tcp_accept_now(listener)? {
+            .Some(conn) => return .Ok(conn),
+            .None => (),
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err(.TimedOut)
+        }
+        let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+        if !poll_fd_ready(listener.fd, false, rem_ms)? {
+            return .Err(.TimedOut)
+        }
+    }
+}
+
+/// Performs one non-blocking receive up to `max_bytes`, appending to `into`.
+pub fn tcp_recv_step(conn: TcpConn, mut into: std.bytes.Bytes, max_bytes: u64) -> TcpStep needs { std.sys.Net } {
+    let f = std.os.from_raw(conn.fd)
+    let got: TcpStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0u64 { .Ended } else { .Moved { n: n } }
+    } catch {
+        err => step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Performs one non-blocking send of `tx[from..]`.
+pub fn tcp_send_step(conn: TcpConn, tx: std.bytes.Bytes, from: u64) -> TcpStep needs { std.sys.Net } {
+    let f = std.os.from_raw(conn.fd)
+    let put: TcpStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => step_of_io(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Writes all bytes of `data` over `conn`, handling partial writes, `WouldBlock`, and timeouts.
+pub fn tcp_write_all(conn: TcpConn, data: [u8], limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..total {
+        tx.push_byte(data[i])
+    }
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        match tcp_send_step(conn, tx, sent) {
+            .Moved { n } => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                sent = sent + n
+            },
+            .Blocked => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(conn.fd, true, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Ended => return .Err(.Eof),
+            .Failed { code } => return .Err(.IoFailed { code: code }),
+        }
+    }
+    .Ok(())
+}
+
+priv fn remaining_ms(deadline: u64) -> Result<u64, NetLiveError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline {
+        .Err(.TimedOut)
+    } else {
+        .Ok((deadline - now + NS_PER_MS - 1u64) / NS_PER_MS)
+    }
+}
+
+priv fn recv_more(conn: TcpConn, mut out: Vec<u8>, max_read: u64, deadline: u64) -> Result<u64, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(max_read)
+    loop {
+        match tcp_recv_step(conn, mut chunk, max_read) {
+            .Moved { n } => {
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+                return .Ok(n)
+            },
+            .Blocked => {
+                let rem_ms = remaining_ms(deadline)?
+                if !poll_fd_ready(conn.fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Ended => return .Ok(0u64),
+            .Failed { code } => return .Err(.IoFailed { code: code }),
+        }
+    }
+}
+
+/// Reads exactly `count` bytes from `conn`, handling partial reads and poll timeouts.
+pub fn tcp_read_exact(conn: TcpConn, count: u64, limits: NetLiveLimits) -> Result<Vec<u8>, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    if count == 0u64 {
+        return .Ok(out)
+    }
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    while out.len() < count {
+        let want = count - out.len()
+        let step = if want < chunk_cap { want } else { chunk_cap }
+        let n = recv_more(conn, mut out, step, deadline)?
+        if n == 0u64 {
+            return .Err(.Eof)
+        }
+    }
+    .Ok(out)
+}
+
+/// Reads all available bytes until clean EOF, enforcing `max_bytes` and `timeout_ms`.
+pub fn tcp_read_until_eof(conn: TcpConn, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let deadline = deadline_from_ms(timeout_ms)
+    loop {
+        if out.len() > max_bytes {
+            return .Err(.BodyTooLarge)
+        }
+        let room = max_bytes - out.len()
+        let ask = if room == 0u64 { 1u64 } else if room < DEFAULT_IO_CHUNK_BYTES { room } else { DEFAULT_IO_CHUNK_BYTES }
+        let n = recv_more(conn, mut out, ask, deadline)?
+        if n == 0u64 {
+            return .Ok(out)
+        }
+        if out.len() > max_bytes {
+            return .Err(.BodyTooLarge)
+        }
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    let i = 0u64
+    while i + 3u64 < n {
+        if buf[i] == B_CR && buf[i + 1u64] == B_LF && buf[i + 2u64] == B_CR && buf[i + 3u64] == B_LF {
+            return .Some(i + 4u64)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn bytes_eq_icase(buf: [u8], start: u64, end: u64, target: str) -> bool {
+    let len = end - start
+    if len != target.len() {
+        return false
+    }
+    for i in 0u64..len {
+        if ascii_lower_byte(buf[start + i]) != ascii_lower_byte(target.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_icase(buf: [u8], start: u64, end: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if end - start < nlen {
+        return false
+    }
+    let i = start
+    while i + nlen <= end {
+        if bytes_eq_icase(buf, i, i + nlen, needle) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn parse_status_from_head(buf: [u8], header_end: u64) -> Option<u16> {
+    let i = 0u64
+    while i < header_end && buf[i] != B_SPACE {
+        i = i + 1u64
+    }
+    if i + 4u64 >= header_end {
+        return .None
+    }
+    let d0 = buf[i + 1u64]
+    let d1 = buf[i + 2u64]
+    let d2 = buf[i + 3u64]
+    if d0 < B_ZERO || d0 > B_NINE || d1 < B_ZERO || d1 > B_NINE || d2 < B_ZERO || d2 > B_NINE {
+        return .None
+    }
+    let code = ((d0 - B_ZERO).to_u16() * 100u16) + ((d1 - B_ZERO).to_u16() * 10u16) + (d2 - B_ZERO).to_u16()
+    .Some(code)
+}
+
+priv fn is_close_delimited_response(buf: [u8], header_end: u64) -> bool {
+    match parse_status_from_head(buf, header_end) {
+        .Some(code) => {
+            if (code >= 100u16 && code < 200u16) || code == 204u16 || code == 304u16 {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    let pos = 0u64
+    while pos + 1u64 < header_end {
+        if buf[pos] == B_CR && buf[pos + 1u64] == B_LF {
+            pos = pos + 2u64
+            break
+        }
+        pos = pos + 1u64
+    }
+    let has_framing = false
+    while pos + 1u64 < header_end {
+        let line_end = pos
+        while line_end + 1u64 < header_end && !(buf[line_end] == B_CR && buf[line_end + 1u64] == B_LF) {
+            line_end = line_end + 1u64
+        }
+        if line_end == pos {
+            break
+        }
+        let colon = pos
+        while colon < line_end && buf[colon] != B_COLON {
+            colon = colon + 1u64
+        }
+        if colon < line_end {
+            if bytes_eq_icase(buf, pos, colon, "content-length") {
+                has_framing = true
+            } else if bytes_eq_icase(buf, pos, colon, "transfer-encoding") && bytes_contains_icase(buf, colon + 1u64, line_end, "chunked") {
+                has_framing = true
+            }
+        }
+        pos = line_end + 2u64
+    }
+    !has_framing
+}
+
+priv fn max_http_wire_bytes(limits: NetLiveLimits) -> u64 {
+    let h = limits.max_header_bytes
+    let b = limits.max_body_bytes
+    if MAX_U64 - h < b { MAX_U64 } else { h + b + 64u64 }
+}
+
+/// Serializes an HTTP/1.1 request via `bm_http_codec` and writes it to `conn`.
+pub fn http_send_request(conn: TcpConn, req: bm_http_codec.HttpRequest, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = match bm_http_codec.serialize_http_request(req, NetLiveLimits.to_http_limits(limits)) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.HttpCodec { err: err }),
+    }
+    tcp_write_all(conn, wire, limits)
+}
+
+/// Reads and parses a live HTTP/1.1 request via `bm_http_codec`, enforcing all size caps.
+pub fn http_recv_request(conn: TcpConn, limits: NetLiveLimits) -> Result<bm_http_codec.HttpRequest, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    let http_lim = NetLiveLimits.to_http_limits(limits)
+    let wire_cap = max_http_wire_bytes(limits)
+    let header_end: Option<u64> = .None
+
+    loop {
+        if header_end is .None {
+            header_end = find_header_end(buf)
+            if header_end is .None && buf.len() > limits.max_header_bytes {
+                return .Err(.HeaderTooLarge)
+            }
+        }
+        if header_end is .Some(he) {
+            if he > limits.max_header_bytes {
+                return .Err(.HeaderTooLarge)
+            }
+            match bm_http_codec.parse_http_request(buf, http_lim) {
+                .Ok((req, _consumed)) => return .Ok(req),
+                .Err(.Truncated) => (),
+                .Err(.BodyTooLarge) => return .Err(.BodyTooLarge),
+                .Err(.LineTooLong) => return .Err(.LineTooLong),
+                .Err(err) => return .Err(.HttpCodec { err: err }),
+            }
+        }
+        if buf.len() > wire_cap {
+            return .Err(.BodyTooLarge)
+        }
+        let n = recv_more(conn, mut buf, chunk_cap, deadline)?
+        if n == 0u64 {
+            return .Err(.Eof)
+        }
+    }
+}
+
+/// Serializes an HTTP/1.1 response via `bm_http_codec` and writes it to `conn`.
+pub fn http_send_response(conn: TcpConn, resp: bm_http_codec.HttpResponse, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = match bm_http_codec.serialize_http_response(resp, NetLiveLimits.to_http_limits(limits)) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.HttpCodec { err: err }),
+    }
+    tcp_write_all(conn, wire, limits)
+}
+
+/// Reads and parses a live HTTP/1.1 response via `bm_http_codec`, supporting chunked and EOF bodies.
+pub fn http_recv_response(conn: TcpConn, limits: NetLiveLimits) -> Result<bm_http_codec.HttpResponse, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    let http_lim = NetLiveLimits.to_http_limits(limits)
+    let wire_cap = max_http_wire_bytes(limits)
+    let header_end: Option<u64> = .None
+    let wait_eof = false
+
+    loop {
+        if header_end is .None {
+            header_end = find_header_end(buf)
+            match header_end {
+                .Some(he) => {
+                    if he > limits.max_header_bytes {
+                        return .Err(.HeaderTooLarge)
+                    }
+                    wait_eof = is_close_delimited_response(buf, he)
+                },
+                .None => {
+                    if buf.len() > limits.max_header_bytes {
+                        return .Err(.HeaderTooLarge)
+                    }
+                },
+            }
+        }
+        if header_end is .Some(he) && !wait_eof {
+            if buf.len() - he > limits.max_body_bytes + 64u64 {
+                match bm_http_codec.parse_http_response(buf, http_lim) {
+                    .Ok((resp, _consumed)) => return .Ok(resp),
+                    .Err(.BodyTooLarge) => return .Err(.BodyTooLarge),
+                    .Err(.LineTooLong) => return .Err(.LineTooLong),
+                    .Err(err) => return .Err(.HttpCodec { err: err }),
+                }
+            }
+            match bm_http_codec.parse_http_response(buf, http_lim) {
+                .Ok((resp, _consumed)) => return .Ok(resp),
+                .Err(.Truncated) => (),
+                .Err(.BodyTooLarge) => return .Err(.BodyTooLarge),
+                .Err(.LineTooLong) => return .Err(.LineTooLong),
+                .Err(err) => return .Err(.HttpCodec { err: err }),
+            }
+        }
+        if buf.len() > wire_cap {
+            return .Err(.BodyTooLarge)
+        }
+        let n = recv_more(conn, mut buf, chunk_cap, deadline)?
+        if n == 0u64 {
+            if header_end is .Some(_) && wait_eof {
+                match bm_http_codec.parse_http_response(buf, http_lim) {
+                    .Ok((resp, _consumed)) => return .Ok(resp),
+                    .Err(.BodyTooLarge) => return .Err(.BodyTooLarge),
+                    .Err(err) => return .Err(.HttpCodec { err: err }),
+                }
+            }
+            return .Err(.Eof)
+        }
+    }
+}
+
+/// Opens a loopback TCP connection, performs one HTTP/1.1 request/response, and closes cleanly.
+pub fn http_roundtrip(port: u16, req: bm_http_codec.HttpRequest, limits: NetLiveLimits) -> Result<bm_http_codec.HttpResponse, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = tcp_connect_loopback(port, limits.poll_timeout_ms)?
+    let res = match http_send_request(conn, req, limits) {
+        .Ok(()) => http_recv_response(conn, limits),
+        .Err(e) => .Err(e),
+    }
+    TcpConn.close(move conn)
+    res
+}
+
+/// Accepts one loopback HTTP/1.1 connection, runs `handler`, sends the response, and closes cleanly.
+pub fn http_serve_one(listener: TcpListener, handler: |bm_http_codec.HttpRequest| -> bm_http_codec.HttpResponse, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = tcp_accept_poll(listener, limits.poll_timeout_ms)?
+    let res: Result<(), NetLiveError> = match http_recv_request(conn, limits) {
+        .Ok(req) => {
+            let resp = handler(req)
+            http_send_response(conn, resp, limits)
+        },
+        .Err(e) => {
+            let bad = bm_http_codec.HttpResponse {
+                version: "HTTP/1.1",
+                status_code: 400u16,
+                reason: "Bad Request",
+                headers: [],
+                body: [],
+            }
+            let _ = http_send_response(conn, bad, limits)
+            .Err(e)
+        },
+    }
+    TcpConn.close(move conn)
+    res
+}
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    ((x.to_u64() << n.to_u64()) | (x.to_u64() >> (32u32 - n).to_u64())).to_u32()
+}
+
+priv fn sha1_digest(data: [u8]) -> [u8; 20] {
+    let msg: Vec<u8> = []
+    let orig_len = data.len()
+    for i in 0u64..orig_len {
+        msg.push(data[i])
+    }
+    msg.push(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push(0u8)
+    }
+    let bit_len = orig_len * 8u64
+    for s in 0u64..8u64 {
+        let shift = (7u64 - s) * 8u64
+        msg.push(((bit_len >> shift) & 0xffu64).to_u8())
+    }
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xefcdab89u32
+    let h2: u32 = 0x98badcfeu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xc3d2e1f0u32
+    let w: [u32; 80] = [0u32; 80]
+    let off = 0u64
+    while off < msg.len() {
+        for i in 0u64..16u64 {
+            let b = off + i * 4u64
+            w[i] = ((msg[b].to_u64() << 24u64)
+                | (msg[b + 1u64].to_u64() << 16u64)
+                | (msg[b + 2u64].to_u64() << 8u64)
+                | msg[b + 3u64].to_u64()).to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = rotl32(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0u64..80u64 {
+            let f: u32 = 0u32
+            let k: u32 = 0u32
+            if i < 20u64 {
+                f = (b & c) | ((b ^ 0xffffffffu32) & d)
+                k = 0x5a827999u32
+            } else if i < 40u64 {
+                f = b ^ c ^ d
+                k = 0x6ed9eba1u32
+            } else if i < 60u64 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdcu32
+            } else {
+                f = b ^ c ^ d
+                k = 0xca62c1d6u32
+            }
+            let tmp = rotl32(a, 5u32).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        off = off + 64u64
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let words: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0u64..5u64 {
+        let v = words[i].to_u64()
+        out[i * 4u64] = ((v >> 24u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 1u64] = ((v >> 16u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 2u64] = ((v >> 8u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 3u64] = (v & 0xffu64).to_u8()
+    }
+    out
+}
+
+priv fn b64_char(idx: u8) -> u8 {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    table.byte(idx.to_u64())
+}
+
+priv fn base64_encode(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i = 0u64
+    while i < n {
+        let b0 = bytes[i].to_u64()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { bytes[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { bytes[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(b64_char(((triple >> 18u64) & 63u64).to_u8()))
+        out.push_byte(b64_char(((triple >> 12u64) & 63u64).to_u8()))
+        if has1 {
+            out.push_byte(b64_char(((triple >> 6u64) & 63u64).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(b64_char((triple & 63u64).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        i = i + 3u64
+    }
+    out.into_str_lossy()
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` response value for `client_key`.
+pub fn ws_compute_accept(client_key: str) -> str {
+    let joined: Vec<u8> = []
+    for i in 0u64..client_key.len() {
+        joined.push(client_key.byte(i))
+    }
+    for i in 0u64..WS_GUID.len() {
+        joined.push(WS_GUID.byte(i))
+    }
+    let digest = sha1_digest(joined)
+    let dvec: Vec<u8> = []
+    for i in 0u64..20u64 {
+        dvec.push(digest[i])
+    }
+    base64_encode(dvec)
+}
+
+priv fn str_contains_icase(hay: str, needle: str) -> bool {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if hlen < nlen {
+        return false
+    }
+    let i = 0u64
+    while i + nlen <= hlen {
+        let match_ok = for j in 0u64..nlen {
+            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if match_ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Sends an RFC 6455 WebSocket HTTP/1.1 upgrade request over `conn`.
+pub fn ws_send_handshake_request(conn: TcpConn, target: str, host: str, key: str, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let headers: Vec<bm_http_codec.HttpHeader> = [
+        bm_http_codec.HttpHeader { name: "Host", value: host.clone() },
+        bm_http_codec.HttpHeader { name: "Upgrade", value: "websocket" },
+        bm_http_codec.HttpHeader { name: "Connection", value: "Upgrade" },
+        bm_http_codec.HttpHeader { name: "Sec-WebSocket-Key", value: key.clone() },
+        bm_http_codec.HttpHeader { name: "Sec-WebSocket-Version", value: "13" },
+    ]
+    let req = bm_http_codec.HttpRequest {
+        method: "GET",
+        target: target.clone(),
+        version: "HTTP/1.1",
+        headers: headers,
+        body: [],
+    }
+    http_send_request(conn, req, limits)
+}
+
+/// Receives and validates the server's RFC 6455 `101 Switching Protocols` response.
+pub fn ws_recv_handshake_response(conn: TcpConn, expected_key: str, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let resp = http_recv_response(conn, limits)?
+    if resp.status_code != 101u16 {
+        return .Err(.WsHandshake)
+    }
+    let upgrade = bm_http_codec.HttpResponse.get_header(resp, "Upgrade") ?? ""
+    if !bm_http_codec.ascii_eq_ignore_case(upgrade, "websocket") {
+        return .Err(.WsHandshake)
+    }
+    let conn_hdr = bm_http_codec.HttpResponse.get_header(resp, "Connection") ?? ""
+    if !str_contains_icase(conn_hdr, "upgrade") {
+        return .Err(.WsHandshake)
+    }
+    let accept = bm_http_codec.HttpResponse.get_header(resp, "Sec-WebSocket-Accept") ?? ""
+    let want = ws_compute_accept(expected_key)
+    if accept != want {
+        return .Err(.WsHandshake)
+    }
+    .Ok(())
+}
+
+/// Reads a client's RFC 6455 upgrade request and replies with `101 Switching Protocols`.
+pub fn ws_accept_handshake(conn: TcpConn, limits: NetLiveLimits) -> Result<str, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = http_recv_request(conn, limits)?
+    if req.method != "GET" {
+        return .Err(.WsHandshake)
+    }
+    let upgrade = bm_http_codec.HttpRequest.get_header(req, "Upgrade") ?? ""
+    if !bm_http_codec.ascii_eq_ignore_case(upgrade, "websocket") {
+        return .Err(.WsHandshake)
+    }
+    let conn_hdr = bm_http_codec.HttpRequest.get_header(req, "Connection") ?? ""
+    if !str_contains_icase(conn_hdr, "upgrade") {
+        return .Err(.WsHandshake)
+    }
+    let ver = bm_http_codec.HttpRequest.get_header(req, "Sec-WebSocket-Version") ?? ""
+    if ver != "13" {
+        return .Err(.WsHandshake)
+    }
+    let key = match bm_http_codec.HttpRequest.get_header(req, "Sec-WebSocket-Key") {
+        .Some(k) => k,
+        .None => return .Err(.WsHandshake),
+    }
+    if key.len() == 0u64 {
+        return .Err(.WsHandshake)
+    }
+    let accept = ws_compute_accept(key)
+    let resp = bm_http_codec.HttpResponse {
+        version: "HTTP/1.1",
+        status_code: 101u16,
+        reason: "Switching Protocols",
+        headers: [
+            bm_http_codec.HttpHeader { name: "Upgrade", value: "websocket" },
+            bm_http_codec.HttpHeader { name: "Connection", value: "Upgrade" },
+            bm_http_codec.HttpHeader { name: "Sec-WebSocket-Accept", value: accept },
+        ],
+        body: [],
+    }
+    http_send_response(conn, resp, limits)?
+    .Ok(key)
+}
+
+/// Encodes and sends a WebSocket frame via `bm_http_codec.encode_ws_frame`.
+pub fn ws_send_frame(conn: TcpConn, frame: bm_http_codec.WsFrame, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = match bm_http_codec.encode_ws_frame(frame, limits.max_ws_frame_bytes) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.HttpCodec { err: err }),
+    }
+    tcp_write_all(conn, raw, limits)
+}
+
+/// Receives and decodes a single WebSocket frame via `bm_http_codec.decode_ws_frame`.
+pub fn ws_recv_frame(conn: TcpConn, limits: NetLiveLimits) -> Result<bm_http_codec.WsFrame, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(limits.poll_timeout_ms)
+    let buf: Vec<u8> = Vec.with_capacity(128u64)
+    let cap = if MAX_U64 - WS_HEADER_OVERHEAD_MAX < limits.max_ws_frame_bytes {
+        MAX_U64
+    } else {
+        limits.max_ws_frame_bytes + WS_HEADER_OVERHEAD_MAX
+    }
+    let chunk_cap = if limits.io_chunk_bytes > 0u64 { limits.io_chunk_bytes } else { DEFAULT_IO_CHUNK_BYTES }
+    loop {
+        if buf.len() >= 2u64 {
+            match bm_http_codec.decode_ws_frame(buf, limits.max_ws_frame_bytes) {
+                .Ok((frame, _consumed)) => return .Ok(frame),
+                .Err(.WsTruncated) => (),
+                .Err(.WsPayloadTooLarge) => return .Err(.FrameTooLarge),
+                .Err(.WsControlTooLarge) => return .Err(.FrameTooLarge),
+                .Err(err) => return .Err(.HttpCodec { err: err }),
+            }
+        }
+        if buf.len() > cap {
+            return .Err(.FrameTooLarge)
+        }
+        let n = recv_more(conn, mut buf, chunk_cap, deadline)?
+        if n == 0u64 {
+            return .Err(.Eof)
+        }
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u64()
+        | (bytes[offset + 1u64].to_u64() << 8u64)
+        | (bytes[offset + 2u64].to_u64() << 16u64)
+        | (bytes[offset + 3u64].to_u64() << 24u64)).to_u32()
+}
+
+/// Encodes and sends a 19-byte header + CRC32C WireRPC frame via `bm_wire_rpc.encode_wire_frame`.
+pub fn rpc_send_frame(conn: TcpConn, frame: bm_wire_rpc.WireFrame, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = match bm_wire_rpc.encode_wire_frame(frame, limits.max_rpc_payload_bytes) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(.RpcCodec { err: err }),
+    }
+    tcp_write_all(conn, raw, limits)
+}
+
+/// Receives and CRC32C-verifies a WireRPC frame via `bm_wire_rpc.decode_wire_frame`.
+pub fn rpc_recv_frame(conn: TcpConn, limits: NetLiveLimits) -> Result<bm_wire_rpc.WireFrame, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let header = tcp_read_exact(conn, bm_wire_rpc.WIRE_HEADER_SIZE, limits)?
+    if read_u32_le(header, 0u64) != bm_wire_rpc.WIRE_MAGIC || header[4u64] != bm_wire_rpc.WIRE_VERSION {
+        return .Err(.RpcCodec { err: .BadMagic })
+    }
+    let payload_len = read_u32_le(header, 15u64).to_u64()
+    if payload_len > limits.max_rpc_payload_bytes {
+        return .Err(.FrameTooLarge)
+    }
+    let rest_len = payload_len + bm_wire_rpc.WIRE_TRAILER_SIZE
+    let rest = tcp_read_exact(conn, rest_len, limits)?
+    let full: Vec<u8> = Vec.with_capacity(bm_wire_rpc.WIRE_HEADER_SIZE + rest_len)
+    for i in 0u64..header.len() {
+        full.push(header[i])
+    }
+    for i in 0u64..rest.len() {
+        full.push(rest[i])
+    }
+    match bm_wire_rpc.decode_wire_frame(full, limits.max_rpc_payload_bytes) {
+        .Ok((frame, _consumed)) => .Ok(frame),
+        .Err(.OversizedFrame) => .Err(.FrameTooLarge),
+        .Err(err) => .Err(.RpcCodec { err: err }),
+    }
+}
+
+/// Sends one WireRPC request frame and reads the corresponding response frame over `conn`.
+pub fn rpc_call_once(conn: TcpConn, frame: bm_wire_rpc.WireFrame, limits: NetLiveLimits) -> Result<bm_wire_rpc.WireFrame, NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    rpc_send_frame(conn, frame, limits)?
+    rpc_recv_frame(conn, limits)
+}
+
+/// Accepts one WireRPC TCP connection, handles one frame with `handler`, replies, and closes cleanly.
+pub fn rpc_serve_one(listener: TcpListener, handler: |bm_wire_rpc.WireFrame| -> bm_wire_rpc.WireFrame, limits: NetLiveLimits) -> Result<(), NetLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = tcp_accept_poll(listener, limits.poll_timeout_ms)?
+    let res = match rpc_recv_frame(conn, limits) {
+        .Ok(req) => {
+            let resp = handler(req)
+            rpc_send_frame(conn, resp, limits)
+        },
+        .Err(e) => .Err(e),
+    }
+    TcpConn.close(move conn)
+    res
+}

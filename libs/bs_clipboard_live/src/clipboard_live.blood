@@ -1,0 +1,447 @@
+/// `bs_clipboard_live`: typed Blood wrapper over macOS AppKit `NSPasteboard`
+/// backed by a handle-table ObjC ARC shim and bridged to `bm_clipboard_dnd`.
+namespace bs_clipboard_live
+
+/// Native AppKit `NSPasteboard` extern service backed by `shim/clipboard_live_shim.m`.
+pub shareable extern service ClipboardLiveSys {
+    priv fn bs_clipboard_live_last_error(mut buf: [u8]) -> u64 = "bs_clipboard_live_last_error";
+    priv fn bs_clipboard_live_general_change_count() -> i64 = "bs_clipboard_live_general_change_count";
+    priv fn bs_clipboard_live_general_type_count() -> i32 = "bs_clipboard_live_general_type_count";
+    priv fn bs_clipboard_live_open_unique(mut out_handle: u64) -> i32 = "bs_clipboard_live_open_unique";
+    priv fn bs_clipboard_live_close(handle: u64) -> i32 = "bs_clipboard_live_close";
+    priv fn bs_clipboard_live_clear(handle: u64) -> i32 = "bs_clipboard_live_clear";
+    priv fn bs_clipboard_live_change_count(handle: u64, mut out_count: i64) -> i32 = "bs_clipboard_live_change_count";
+    priv fn bs_clipboard_live_set_bytes(handle: u64, uti: [u8], data: [u8]) -> i32 = "bs_clipboard_live_set_bytes";
+    priv fn bs_clipboard_live_get_bytes(
+        handle: u64,
+        uti: [u8],
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "bs_clipboard_live_get_bytes";
+    priv fn bs_clipboard_live_has_type(handle: u64, uti: [u8]) -> i32 = "bs_clipboard_live_has_type";
+    priv fn bs_clipboard_live_type_count(handle: u64) -> i32 = "bs_clipboard_live_type_count";
+}
+
+/// Invalid argument, UTI, or oversized payload error code.
+pub const ERR_INVALID: i32 = 1
+/// Invalid, closed, or stale pasteboard handle error code.
+pub const ERR_STATE: i32 = 2
+/// Requested UTI is not present on the pasteboard.
+pub const ERR_NOT_FOUND: i32 = 3
+/// Caller buffer capacity or pasteboard payload length out of range.
+pub const ERR_RANGE: i32 = 4
+/// Native handle table exhausted.
+pub const ERR_NO_SLOTS: i32 = 5
+/// Underlying AppKit `NSPasteboard` call failed.
+pub const ERR_OS: i32 = 6
+/// `NSPasteboard` unavailable on this platform.
+pub const ERR_UNSUPPORTED: i32 = 7
+
+/// Maximum single-item byte length permitted by the shim (16 MiB).
+pub const MAX_BYTES: u64 = 16_777_216u64
+/// Maximum UTI string length in bytes.
+pub const MAX_UTI_LEN: u64 = 256u64
+
+/// Standard UTI for UTF-8 plain text.
+pub const UTI_PLAIN_TEXT: str = "public.utf8-plain-text"
+/// Standard UTI for HTML markup.
+pub const UTI_HTML: str = "public.html"
+/// Standard UTI for JSON documents.
+pub const UTI_JSON: str = "public.json"
+/// Standard UTI for file URL lists.
+pub const UTI_FILE_URL: str = "public.file-url"
+/// Standard UTI for generic binary data.
+pub const UTI_DATA: str = "public.data"
+/// Standard UTI for PNG image bytes.
+pub const UTI_PNG: str = "public.png"
+/// Standard UTI for TIFF image bytes.
+pub const UTI_TIFF: str = "public.tiff"
+/// Standard UTI for JPEG image bytes.
+pub const UTI_JPEG: str = "public.jpeg"
+/// Custom UTI for raw BGRA image payloads used by `bm_clipboard_dnd`.
+pub const UTI_IMAGE_BGRA: str = "org.bloodlang.image-bgra"
+/// Custom UTI for serialized node payloads used by `bm_clipboard_dnd`.
+pub const UTI_BLOOD_NODE: str = "org.bloodlang.node"
+
+priv const ERROR_BUF_BYTES: u64 = 512u64
+priv const B_MINUS: u8 = 45u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Error returned by native pasteboard operations or `bm_clipboard_dnd` bridging.
+@derive(Eq, Show)
+pub struct ClipboardError {
+    /// Numeric error code matching `ERR_*` constants.
+    pub code: i32
+    /// Human-readable diagnostic message.
+    pub message: str
+}
+
+/// Opaque handle referencing a private `NSPasteboard` slot in the native handle table.
+@derive(Copy, Eq, Show)
+pub struct PasteboardHandle {
+    /// Non-zero generation-tagged handle value.
+    pub raw: u64
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_i64(mut out: std.bytes.Bytes, value: i64) {
+    if value < 0 {
+        out.push_byte(B_MINUS)
+        let mag: u64 = (0 - (value + 1)).to_u64() + 1u64
+        out.push_u64(mag)
+    } else {
+        out.push_u64(value.to_u64())
+    }
+}
+
+priv fn take_error(code: i32) -> ClipboardError needs { ClipboardLiveSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0u64, ERROR_BUF_BYTES)
+    let n: u64 = ClipboardLiveSys.bs_clipboard_live_last_error(mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg: str = if m == 0u64 {
+        "NSPasteboard call failed"
+    } else {
+        std.text.from_utf8_slice(dst[0u64..m]) ?? "NSPasteboard call failed"
+    }
+    ClipboardError { code: code, message: msg }
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    move b
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_uti(uti: str) fails { ClipboardError } {
+    if uti.len() == 0u64 || uti.len() > MAX_UTI_LEN {
+        fail ClipboardError { code: ERR_INVALID, message: "UTI length out of bounds" }
+    }
+    for i in 0u64..uti.len() {
+        let ch = uti.byte(i)
+        if ch < 32u8 || ch == 127u8 {
+            fail ClipboardError { code: ERR_INVALID, message: "UTI contains control byte" }
+        }
+    }
+}
+
+/// Reads the general system pasteboard change count without modifying clipboard contents.
+pub fn general_change_count() -> i64 needs { ClipboardLiveSys } {
+    ClipboardLiveSys.bs_clipboard_live_general_change_count()
+}
+
+/// Reads the general system pasteboard type count without modifying clipboard contents.
+pub fn general_type_count() -> i32 needs { ClipboardLiveSys } {
+    ClipboardLiveSys.bs_clipboard_live_general_type_count()
+}
+
+/// Maps common Apple UTIs to MIME type strings.
+pub fn uti_to_mime(uti: str) -> Option<str> {
+    if str_eq(uti, UTI_PLAIN_TEXT) || str_eq(uti, "public.plain-text") {
+        .Some("text/plain")
+    } else if str_eq(uti, UTI_HTML) {
+        .Some("text/html")
+    } else if str_eq(uti, UTI_JSON) {
+        .Some("application/json")
+    } else if str_eq(uti, UTI_FILE_URL) {
+        .Some("text/uri-list")
+    } else if str_eq(uti, UTI_PNG) {
+        .Some("image/png")
+    } else if str_eq(uti, UTI_TIFF) {
+        .Some("image/tiff")
+    } else if str_eq(uti, UTI_JPEG) {
+        .Some("image/jpeg")
+    } else if str_eq(uti, UTI_DATA) {
+        .Some("application/octet-stream")
+    } else {
+        .None
+    }
+}
+
+/// Maps common MIME type strings to Apple UTIs.
+pub fn mime_to_uti(mime: str) -> Option<str> {
+    if str_eq(mime, "text/plain") || str_eq(mime, "text/plain;charset=utf-8") {
+        .Some(UTI_PLAIN_TEXT)
+    } else if str_eq(mime, "text/html") || str_eq(mime, "text/html;charset=utf-8") {
+        .Some(UTI_HTML)
+    } else if str_eq(mime, "application/json") || str_eq(mime, "application/json;charset=utf-8") {
+        .Some(UTI_JSON)
+    } else if str_eq(mime, "text/uri-list") {
+        .Some(UTI_FILE_URL)
+    } else if str_eq(mime, "image/png") {
+        .Some(UTI_PNG)
+    } else if str_eq(mime, "image/tiff") {
+        .Some(UTI_TIFF)
+    } else if str_eq(mime, "image/jpeg") {
+        .Some(UTI_JPEG)
+    } else if str_eq(mime, "application/octet-stream") {
+        .Some(UTI_DATA)
+    } else {
+        .None
+    }
+}
+
+/// Maps a `bm_clipboard_dnd.MimeType` to its corresponding pasteboard UTI string.
+pub fn mime_type_to_uti(mime: bm_clipboard_dnd.MimeType) -> str {
+    match mime {
+        .TextPlain => UTI_PLAIN_TEXT,
+        .TextHtml => UTI_HTML,
+        .ImageBgra => UTI_IMAGE_BGRA,
+        .BloodNode => UTI_BLOOD_NODE,
+        .FileUriList => UTI_FILE_URL,
+    }
+}
+
+/// Maps a pasteboard UTI string to `bm_clipboard_dnd.MimeType` when representable.
+pub fn uti_to_mime_type(uti: str) -> Option<bm_clipboard_dnd.MimeType> {
+    if str_eq(uti, UTI_PLAIN_TEXT) || str_eq(uti, "public.plain-text") {
+        .Some(.TextPlain)
+    } else if str_eq(uti, UTI_HTML) {
+        .Some(.TextHtml)
+    } else if str_eq(uti, UTI_IMAGE_BGRA) {
+        .Some(.ImageBgra)
+    } else if str_eq(uti, UTI_BLOOD_NODE) {
+        .Some(.BloodNode)
+    } else if str_eq(uti, UTI_FILE_URL) {
+        .Some(.FileUriList)
+    } else {
+        .None
+    }
+}
+
+/// Allocates a private ephemeral `NSPasteboard` with a unique name and empty contents.
+pub fn PasteboardHandle.open_unique() -> PasteboardHandle needs { ClipboardLiveSys } fails { ClipboardError } {
+    let raw: u64 = 0u64
+    let rc = ClipboardLiveSys.bs_clipboard_live_open_unique(mut raw)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    PasteboardHandle { raw: raw }
+}
+
+/// Releases the private `NSPasteboard` globally and invalidates `pb`.
+pub fn PasteboardHandle.close(pb: PasteboardHandle) needs { ClipboardLiveSys } fails { ClipboardError } {
+    let rc = ClipboardLiveSys.bs_clipboard_live_close(pb.raw)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+}
+
+/// Clears all items and representations from `pb`.
+pub fn PasteboardHandle.clear(pb: PasteboardHandle) needs { ClipboardLiveSys } fails { ClipboardError } {
+    let rc = ClipboardLiveSys.bs_clipboard_live_clear(pb.raw)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+}
+
+/// Returns the current `changeCount` for `pb`.
+pub fn PasteboardHandle.change_count(pb: PasteboardHandle) -> i64 needs { ClipboardLiveSys } fails { ClipboardError } {
+    let count: i64 = 0
+    let rc = ClipboardLiveSys.bs_clipboard_live_change_count(pb.raw, mut count)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    count
+}
+
+/// Returns the number of advertised UTI types currently present on `pb`.
+pub fn PasteboardHandle.type_count(pb: PasteboardHandle) -> i32 needs { ClipboardLiveSys } fails { ClipboardError } {
+    let rc = ClipboardLiveSys.bs_clipboard_live_type_count(pb.raw)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    rc
+}
+
+/// Returns `true` if `uti` is currently advertised on `pb`.
+pub fn PasteboardHandle.has_type(pb: PasteboardHandle, uti: str) -> bool needs { ClipboardLiveSys } fails { ClipboardError } {
+    validate_uti(uti)?
+    let uti_buf = str_to_bytes(uti)
+    let uti_slice: [u8] = uti_buf.slice_mut(0u64, uti_buf.len())
+    let rc = ClipboardLiveSys.bs_clipboard_live_has_type(pb.raw, uti_slice)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    rc != 0
+}
+
+/// Writes raw bytes for `uti` onto `pb`.
+pub fn PasteboardHandle.set_bytes(pb: PasteboardHandle, uti: str, data: [u8]) needs { ClipboardLiveSys } fails { ClipboardError } {
+    validate_uti(uti)?
+    if data.len() > MAX_BYTES {
+        fail ClipboardError { code: ERR_INVALID, message: "payload exceeds 16 MiB cap" }
+    }
+    let uti_buf = str_to_bytes(uti)
+    let uti_slice: [u8] = uti_buf.slice_mut(0u64, uti_buf.len())
+    let rc = ClipboardLiveSys.bs_clipboard_live_set_bytes(pb.raw, uti_slice, data)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+}
+
+/// Writes a UTF-8 string payload for `uti` onto `pb`.
+pub fn PasteboardHandle.set_str(pb: PasteboardHandle, uti: str, value: str) needs { ClipboardLiveSys } fails { ClipboardError } {
+    let buf = str_to_bytes(value)
+    let slice: [u8] = buf.slice_mut(0u64, buf.len())
+    PasteboardHandle.set_bytes(pb, uti, slice)?
+}
+
+/// Reads bytes for `uti` from `pb` into a newly allocated buffer capped at `max_bytes`.
+pub fn PasteboardHandle.get_bytes(
+    pb: PasteboardHandle,
+    uti: str,
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { ClipboardLiveSys } fails { ClipboardError } {
+    validate_uti(uti)?
+    if max_bytes > MAX_BYTES {
+        fail ClipboardError { code: ERR_INVALID, message: "max_bytes exceeds 16 MiB cap" }
+    }
+    let uti_buf = str_to_bytes(uti)
+    let uti_slice: [u8] = uti_buf.slice_mut(0u64, uti_buf.len())
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(max_bytes)
+    let out_slice: [u8] = raw.slice_mut(0u64, max_bytes)
+    let actual: u64 = 0u64
+    let rc = ClipboardLiveSys.bs_clipboard_live_get_bytes(pb.raw, uti_slice, mut out_slice, mut actual)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    let res = std.bytes.Bytes.with_capacity(actual)
+    for i in 0u64..actual {
+        res.push_byte(out_slice[i])
+    }
+    move res
+}
+
+/// Clears `pb` and writes every entry in `bag` using its mapped UTI. Returns entry count written.
+pub fn write_payload_bag(
+    pb: PasteboardHandle,
+    bag: bm_clipboard_dnd.PayloadBag,
+) -> u32 needs { ClipboardLiveSys } fails { ClipboardError } {
+    PasteboardHandle.clear(pb)?
+    let written: u32 = 0u32
+    for i in 0u32..bag.count {
+        let entry = bag.entries[i.to_u64()]
+        let n = entry.len.to_u64()
+        let buf = std.bytes.Bytes.zeroed(n)
+        let slice: [u8] = buf.slice_mut(0u64, n)
+        for j in 0u64..n {
+            slice[j] = entry.data[j]
+        }
+        let uti = mime_type_to_uti(entry.mime)
+        PasteboardHandle.set_bytes(pb, uti, slice)?
+        written += 1u32
+    }
+    written
+}
+
+/// Reads matching UTIs from `pb` into a `bm_clipboard_dnd.PayloadBag`.
+pub fn read_payload_bag(
+    pb: PasteboardHandle,
+    utis: [str],
+) -> bm_clipboard_dnd.PayloadBag needs { ClipboardLiveSys } fails { ClipboardError } {
+    let bag = bm_clipboard_dnd.PayloadBag.empty()
+    for i in 0u64..utis.len() {
+        let uti = utis[i]
+        let maybe_mime = uti_to_mime_type(uti)
+        match maybe_mime {
+            .None => ()
+            .Some(mime) => {
+                if PasteboardHandle.has_type(pb, uti)? {
+                    let payload = PasteboardHandle.get_bytes(pb, uti, bm_clipboard_dnd.MAX_ENTRY_BYTES)?
+                    let slice: [u8] = payload.slice_mut(0u64, payload.len())
+                    let ok = try {
+                        bag.put_checked(mime, slice)?
+                        true
+                    } catch {
+                        bm_clipboard_dnd.ClipboardError.PayloadTooLarge { .. } => false
+                        bm_clipboard_dnd.ClipboardError.PayloadFull => false
+                        bm_clipboard_dnd.ClipboardError.InvalidMime { .. } => false
+                        bm_clipboard_dnd.ClipboardError.EmptyPayload => false
+                        bm_clipboard_dnd.ClipboardError.NoMatchingMime => false
+                        bm_clipboard_dnd.ClipboardError.TargetRegistryFull => false
+                        bm_clipboard_dnd.ClipboardError.TargetNotFound { .. } => false
+                        bm_clipboard_dnd.ClipboardError.InvalidBounds => false
+                    }
+                    if !ok {
+                        fail ClipboardError {
+                            code: ERR_RANGE,
+                            message: "pasteboard payload exceeds PayloadBag limits",
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bag
+}
+
+/// Negotiates the highest-priority format in `offered_formats` that is present on `pb`.
+pub fn negotiate_pasteboard_format(
+    pb: PasteboardHandle,
+    offered_formats: [bm_clipboard_dnd.MimeType],
+) -> Option<bm_clipboard_dnd.MimeType> needs { ClipboardLiveSys } fails { ClipboardError } {
+    let source_mask: u32 = 0u32
+    let target_mask: u32 = 0u32
+    for i in 0u64..offered_formats.len() {
+        let fmt = offered_formats[i]
+        target_mask = target_mask | bm_clipboard_dnd.MimeType.bit(fmt)
+        if PasteboardHandle.has_type(pb, mime_type_to_uti(fmt))? {
+            source_mask = source_mask | bm_clipboard_dnd.MimeType.bit(fmt)
+        }
+    }
+    let picked = bm_clipboard_dnd.negotiate_mime_masks(source_mask, target_mask)
+    if picked.0 {
+        .Some(picked.1)
+    } else {
+        .None
+    }
+}
+
+/// Returns deterministic metadata-only JSON for the general pasteboard and `pb`.
+/// Never reads or emits clipboard payload contents.
+pub fn snapshot_json(pb: PasteboardHandle) -> str needs { ClipboardLiveSys } fails { ClipboardError } {
+    let gen_cc = general_change_count()
+    let gen_tc = general_type_count()
+    let cc = PasteboardHandle.change_count(pb)?
+    let tc = PasteboardHandle.type_count(pb)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(B_LBRACE)
+    out.push_str("\"general_change_count\":")
+    push_i64(mut out, gen_cc)
+    out.push_byte(B_COMMA)
+    out.push_str("\"general_type_count\":")
+    push_i64(mut out, gen_tc.to_i64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"change_count\":")
+    push_i64(mut out, cc)
+    out.push_byte(B_COMMA)
+    out.push_str("\"type_count\":")
+    push_i64(mut out, tc.to_i64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"max_bytes\":")
+    out.push_u64(MAX_BYTES)
+    out.push_byte(B_RBRACE)
+    bytes_to_str(out)
+}

@@ -1,0 +1,554 @@
+/// `bs_sysinfo_live`: typed Blood bindings over real macOS/POSIX host telemetry
+/// (CPU count, load averages, physical memory, disk capacity, network interfaces,
+/// CPU ticks) with direct ingestion into `bm_timeseries_db`.
+namespace bs_sysinfo_live
+
+/// Native POSIX/Darwin host telemetry extern service backed by `shim/sysinfo_live_shim.c`.
+pub shareable extern service SysInfoLiveSys {
+    priv fn bs_sysinfo_live_last_error(mut buf: [u8]) -> u64 = "bs_sysinfo_live_last_error";
+    priv fn bs_sysinfo_live_cpu_count() -> i32 = "bs_sysinfo_live_cpu_count";
+    priv fn bs_sysinfo_live_loadavg(
+        mut out_1m: f64,
+        mut out_5m: f64,
+        mut out_15m: f64,
+    ) -> i32 = "bs_sysinfo_live_loadavg";
+    priv fn bs_sysinfo_live_memory(
+        mut out_total_bytes: u64,
+        mut out_used_bytes: u64,
+        mut out_free_bytes: u64,
+    ) -> i32 = "bs_sysinfo_live_memory";
+    priv fn bs_sysinfo_live_disk(
+        path: [u8],
+        mut out_total_bytes: u64,
+        mut out_avail_bytes: u64,
+    ) -> i32 = "bs_sysinfo_live_disk";
+    priv fn bs_sysinfo_live_netif_count() -> i32 = "bs_sysinfo_live_netif_count";
+    priv fn bs_sysinfo_live_netif_info(
+        index: u32,
+        mut out_name: [u8],
+        mut out_rx_bytes: u64,
+        mut out_tx_bytes: u64,
+        mut out_is_up: u32,
+    ) -> i32 = "bs_sysinfo_live_netif_info";
+    priv fn bs_sysinfo_live_cpu_ticks(
+        mut out_user: u64,
+        mut out_sys: u64,
+        mut out_idle: u64,
+        mut out_nice: u64,
+    ) -> i32 = "bs_sysinfo_live_cpu_ticks";
+}
+
+/// Invalid argument or embedded-NUL path error code.
+pub const ERR_INVALID: i32 = 1
+/// Index, path, or buffer capacity out of range error code.
+pub const ERR_RANGE: i32 = 2
+/// Underlying POSIX/Mach OS call failure error code.
+pub const ERR_OS: i32 = 3
+/// Checked integer arithmetic overflow error code.
+pub const ERR_OVERFLOW: i32 = 4
+/// Operation unsupported on the current platform error code.
+pub const ERR_UNSUPPORTED: i32 = 5
+
+/// Maximum allowed disk query path length in bytes.
+pub const MAX_DISK_PATH_LEN: u64 = 1024u64
+
+priv const ERROR_BUF_BYTES: u64 = 512u64
+priv const NETIF_NAME_CAP: u64 = 128u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+
+/// Error returned by native host telemetry queries or input validation.
+@derive(Eq, Show)
+pub struct SysInfoError {
+    pub code: i32
+    pub message: str
+}
+
+/// System load averages over 1, 5, and 15 minute windows.
+@derive(Copy)
+pub struct LoadAvg {
+    pub load_1m: f64
+    pub load_5m: f64
+    pub load_15m: f64
+}
+
+/// Physical host memory usage summary in bytes.
+@derive(Copy)
+pub struct MemoryStats {
+    pub total_bytes: u64
+    pub used_bytes: u64
+    pub free_bytes: u64
+}
+
+/// Filesystem capacity summary for a mounted path in bytes.
+pub struct DiskStats {
+    pub path: str
+    pub total_bytes: u64
+    pub avail_bytes: u64
+}
+
+/// Link-level counters and operational flag for a network interface.
+pub struct NetIfStats {
+    pub name: str
+    pub rx_bytes: u64
+    pub tx_bytes: u64
+    pub is_up: bool
+}
+
+/// Cumulative kernel CPU tick counters across scheduling states.
+@derive(Copy)
+pub struct CpuTicks {
+    pub user: u64
+    pub system: u64
+    pub idle: u64
+    pub nice: u64
+}
+
+/// Point-in-time snapshot of live host telemetry.
+pub struct HostSnapshot {
+    pub timestamp_ms: u64
+    pub cpu_count: u32
+    pub load_avg: LoadAvg
+    pub memory: MemoryStats
+    pub disk: DiskStats
+    pub cpu_ticks: CpuTicks
+    pub netifs: Vec<NetIfStats>
+}
+
+/// Result of compressing and bit-exact round-tripping a telemetry series through `bm_timeseries_db`.
+pub struct SeriesRoundTrip {
+    pub series_name: str
+    pub point_count: u64
+    pub raw_bytes: u64
+    pub compressed_bytes: u64
+    pub compression_ratio: f64
+    pub bit_exact: bool
+}
+
+priv fn take_error(code: i32) -> SysInfoError needs { SysInfoLiveSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0u64, ERROR_BUF_BYTES)
+    let n: u64 = SysInfoLiveSys.bs_sysinfo_live_last_error(mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg: str = if m == 0u64 {
+        "host telemetry call failed"
+    } else {
+        std.text.from_utf8_slice(dst[0u64..m]) ?? "host telemetry call failed"
+    }
+    SysInfoError { code: code, message: msg }
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    move b
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let x = if std.f64.is_finite(v) {
+        if v < -1.0e9f64 { -1.0e9f64 } else if v > 1.0e9f64 { 1.0e9f64 } else { v }
+    } else {
+        0.0f64
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    if ax < 0.00005f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if x < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = (ax * 10000.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    out.push_byte(B_DOT)
+    let d1 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d3 = (frac / 10u64) % 10u64
+    let d4 = frac % 10u64
+    out.push_byte(B_ZERO + d1.to_u8())
+    if d2 != 0u64 || d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d2.to_u8())
+    }
+    if d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d3.to_u8())
+    }
+    if d4 != 0u64 {
+        out.push_byte(B_ZERO + d4.to_u8())
+    }
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, key: str, val: f64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    push_f64_fixed4(mut out, val)
+}
+
+/// Computes used memory percentage in `[0.0, 100.0]`.
+pub fn memory_used_pct(mem: MemoryStats) -> f64 {
+    if mem.total_bytes == 0u64 {
+        return 0.0f64
+    }
+    (mem.used_bytes.to_f64() * 100.0f64) / mem.total_bytes.to_f64()
+}
+
+/// Computes used disk percentage in `[0.0, 100.0]`.
+pub fn disk_used_pct(disk: DiskStats) -> f64 {
+    if disk.total_bytes == 0u64 {
+        return 0.0f64
+    }
+    let used = if disk.avail_bytes >= disk.total_bytes {
+        0u64
+    } else {
+        disk.total_bytes - disk.avail_bytes
+    }
+    (used.to_f64() * 100.0f64) / disk.total_bytes.to_f64()
+}
+
+/// Queries the number of logical online CPUs on the host.
+pub fn cpu_count() -> u32 needs { SysInfoLiveSys } fails { SysInfoError } {
+    let rc = SysInfoLiveSys.bs_sysinfo_live_cpu_count()
+    if rc <= 0 {
+        fail take_error(if rc < 0 { -rc } else { ERR_OS })
+    }
+    rc.to_u32()
+}
+
+/// Queries the 1-, 5-, and 15-minute host load averages.
+pub fn load_avg() -> LoadAvg needs { SysInfoLiveSys } fails { SysInfoError } {
+    let l1: f64 = 0.0f64
+    let l5: f64 = 0.0f64
+    let l15: f64 = 0.0f64
+    let rc = SysInfoLiveSys.bs_sysinfo_live_loadavg(mut l1, mut l5, mut l15)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+    LoadAvg { load_1m: l1, load_5m: l5, load_15m: l15 }
+}
+
+/// Queries live host physical memory statistics in bytes.
+pub fn memory_stats() -> MemoryStats needs { SysInfoLiveSys } fails { SysInfoError } {
+    let total: u64 = 0u64
+    let used: u64 = 0u64
+    let free_b: u64 = 0u64
+    let rc = SysInfoLiveSys.bs_sysinfo_live_memory(mut total, mut used, mut free_b)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+    MemoryStats { total_bytes: total, used_bytes: used, free_bytes: free_b }
+}
+
+/// Queries live filesystem capacity statistics for `path`.
+pub fn disk_stats(path: str) -> DiskStats needs { SysInfoLiveSys } fails { SysInfoError } {
+    if path.len() == 0u64 {
+        fail SysInfoError { code: ERR_INVALID, message: "disk path must not be empty" }
+    }
+    if path.len() > MAX_DISK_PATH_LEN {
+        fail SysInfoError { code: ERR_RANGE, message: "disk path exceeds maximum length" }
+    }
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 {
+            fail SysInfoError { code: ERR_INVALID, message: "disk path must not contain NUL bytes" }
+        }
+    }
+    let path_bytes = str_to_bytes(path)
+    let path_view: [u8] = path_bytes.slice_mut(0u64, path.len())
+    let total: u64 = 0u64
+    let avail: u64 = 0u64
+    let rc = SysInfoLiveSys.bs_sysinfo_live_disk(path_view, mut total, mut avail)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+    DiskStats { path: path.clone(), total_bytes: total, avail_bytes: avail }
+}
+
+/// Queries the number of link-level network interfaces present on the host.
+pub fn netif_count() -> u32 needs { SysInfoLiveSys } fails { SysInfoError } {
+    let rc = SysInfoLiveSys.bs_sysinfo_live_netif_count()
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    rc.to_u32()
+}
+
+/// Queries metadata and byte counters for network interface `index`.
+pub fn netif_info(index: u32) -> NetIfStats needs { SysInfoLiveSys } fails { SysInfoError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(NETIF_NAME_CAP)
+    let name_buf: [u8] = raw.slice_mut(0u64, NETIF_NAME_CAP)
+    let rx: u64 = 0u64
+    let tx: u64 = 0u64
+    let up_flag: u32 = 0u32
+    let rc = SysInfoLiveSys.bs_sysinfo_live_netif_info(
+        index,
+        mut name_buf,
+        mut rx,
+        mut tx,
+        mut up_flag,
+    )
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    let n: u64 = if rc.to_u64() > NETIF_NAME_CAP { NETIF_NAME_CAP } else { rc.to_u64() }
+    let name: str = if n == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_slice(name_buf[0u64..n]) ?? "<invalid_utf8>"
+    }
+    NetIfStats {
+        name: name
+        rx_bytes: rx
+        tx_bytes: tx
+        is_up: up_flag != 0u32
+    }
+}
+
+/// Enumerates all link-level network interfaces on the host.
+pub fn enumerate_netifs() -> Vec<NetIfStats> needs { SysInfoLiveSys } fails { SysInfoError } {
+    let count = netif_count()?
+    let out = Vec.with_capacity<NetIfStats>(count.to_u64())
+    for i in 0u32..count {
+        out.push(netif_info(i)?)
+    }
+    move out
+}
+
+/// Queries cumulative host CPU tick counters.
+pub fn cpu_ticks() -> CpuTicks needs { SysInfoLiveSys } fails { SysInfoError } {
+    let user: u64 = 0u64
+    let sys: u64 = 0u64
+    let idle: u64 = 0u64
+    let nice: u64 = 0u64
+    let rc = SysInfoLiveSys.bs_sysinfo_live_cpu_ticks(mut user, mut sys, mut idle, mut nice)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+    CpuTicks { user: user, system: sys, idle: idle, nice: nice }
+}
+
+/// Samples a full point-in-time host telemetry snapshot for `disk_path`.
+pub fn sample_host_snapshot(disk_path: str) -> HostSnapshot needs { SysInfoLiveSys, std.sys.Clock } fails { SysInfoError } {
+    let ts_ms = std.sys.Clock.now() / 1_000_000u64
+    let cpus = cpu_count()?
+    let load = load_avg()?
+    let mem = memory_stats()?
+    let disk = disk_stats(disk_path)?
+    let ticks = cpu_ticks()?
+    let netifs = enumerate_netifs()?
+    HostSnapshot {
+        timestamp_ms: ts_ms
+        cpu_count: cpus
+        load_avg: load
+        memory: mem
+        disk: disk
+        cpu_ticks: ticks
+        netifs: move netifs
+    }
+}
+
+/// Feeds every metric in a `HostSnapshot` directly into `bm_timeseries_db.TimeSeriesStore`.
+pub fn record_snapshot(mut store: bm_timeseries_db.TimeSeriesStore, snap: HostSnapshot) {
+    let ts = snap.timestamp_ms
+    store.append("host.load_1m", ts, snap.load_avg.load_1m)
+    store.append("host.load_5m", ts, snap.load_avg.load_5m)
+    store.append("host.load_15m", ts, snap.load_avg.load_15m)
+    store.append("host.mem_used_bytes", ts, snap.memory.used_bytes.to_f64())
+    store.append("host.mem_free_bytes", ts, snap.memory.free_bytes.to_f64())
+    store.append("host.mem_used_pct", ts, memory_used_pct(snap.memory))
+    store.append("host.disk_avail_bytes", ts, snap.disk.avail_bytes.to_f64())
+    store.append("host.disk_used_pct", ts, disk_used_pct(snap.disk))
+    store.append("host.cpu_user_ticks", ts, snap.cpu_ticks.user.to_f64())
+    store.append("host.cpu_sys_ticks", ts, snap.cpu_ticks.system.to_f64())
+    store.append("host.cpu_idle_ticks", ts, snap.cpu_ticks.idle.to_f64())
+    store.append("host.cpu_nice_ticks", ts, snap.cpu_ticks.nice.to_f64())
+    for i in 0u64..snap.netifs.len() {
+        let iface = snap.netifs[i]
+        let rx_name = std.bytes.Bytes.with_capacity(iface.name.len() + 20u64)
+        rx_name.push_str("host.net.")
+        rx_name.push_str(iface.name)
+        rx_name.push_str(".rx_bytes")
+        let rx_key = bytes_to_str(rx_name)
+        store.append(rx_key, ts, iface.rx_bytes.to_f64())
+
+        let tx_name = std.bytes.Bytes.with_capacity(iface.name.len() + 20u64)
+        tx_name.push_str("host.net.")
+        tx_name.push_str(iface.name)
+        tx_name.push_str(".tx_bytes")
+        let tx_key = bytes_to_str(tx_name)
+        store.append(tx_key, ts, iface.tx_bytes.to_f64())
+    }
+}
+
+/// Compresses `series_name` with Gorilla DoD+XOR encoding and checks bit-exact round-trip equality.
+pub fn verify_gorilla_round_trip(
+    store: bm_timeseries_db.TimeSeriesStore,
+    series_name: str,
+) -> SeriesRoundTrip {
+    let orig = store.query_range(series_name, 0u64, 18446744073709551615u64)
+    let packed = store.compact_series(series_name)
+    let decoded_opt = bm_timeseries_db.decode_gorilla(packed.bytes.slice(0u64, packed.bytes.len()))
+    let exact = match decoded_opt {
+        Option.None => false
+        Option.Some(decoded) => {
+            if decoded.len() != orig.len() {
+                false
+            } else {
+                for i in 0u64..orig.len() {
+                    if decoded[i].ts_ms != orig[i].ts_ms || decoded[i].val.to_bits() != orig[i].val.to_bits() {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+        }
+    }
+    SeriesRoundTrip {
+        series_name: series_name.clone()
+        point_count: packed.point_count()
+        raw_bytes: packed.raw_bytes
+        compressed_bytes: packed.byte_len()
+        compression_ratio: packed.compression_ratio()
+        bit_exact: exact
+    }
+}
+
+/// Runs Welford rolling z-score anomaly detection over a stored telemetry series.
+pub fn detect_series_anomalies(
+    store: bm_timeseries_db.TimeSeriesStore,
+    series_name: str,
+    window: u64,
+    z_thresh: f64,
+) -> Vec<bm_timeseries_db.AnomalyHit> {
+    let pts = store.query_range(series_name, 0u64, 18446744073709551615u64)
+    bm_timeseries_db.detect_zscore_anomalies(pts, window, z_thresh)
+}
+
+/// Formats a `HostSnapshot` as deterministic JSON.
+pub fn HostSnapshot.snapshot_json(snap: HostSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(B_LBRACE)
+    push_json_u64(mut out, "timestamp_ms", snap.timestamp_ms)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "cpu_count", snap.cpu_count.to_u64())
+    out.push_byte(B_COMMA)
+    out.push_str("\"load_avg\":{")
+    push_json_f64(mut out, "m1", snap.load_avg.load_1m)
+    out.push_byte(B_COMMA)
+    push_json_f64(mut out, "m5", snap.load_avg.load_5m)
+    out.push_byte(B_COMMA)
+    push_json_f64(mut out, "m15", snap.load_avg.load_15m)
+    out.push_byte(B_RBRACE)
+    out.push_byte(B_COMMA)
+    out.push_str("\"memory\":{")
+    push_json_u64(mut out, "total_bytes", snap.memory.total_bytes)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "used_bytes", snap.memory.used_bytes)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "free_bytes", snap.memory.free_bytes)
+    out.push_byte(B_COMMA)
+    push_json_f64(mut out, "used_pct", memory_used_pct(snap.memory))
+    out.push_byte(B_RBRACE)
+    out.push_byte(B_COMMA)
+    out.push_str("\"disk\":{")
+    push_json_str(mut out, "path", snap.disk.path)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "total_bytes", snap.disk.total_bytes)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "avail_bytes", snap.disk.avail_bytes)
+    out.push_byte(B_COMMA)
+    push_json_f64(mut out, "used_pct", disk_used_pct(snap.disk))
+    out.push_byte(B_RBRACE)
+    out.push_byte(B_COMMA)
+    out.push_str("\"cpu_ticks\":{")
+    push_json_u64(mut out, "user", snap.cpu_ticks.user)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "system", snap.cpu_ticks.system)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "idle", snap.cpu_ticks.idle)
+    out.push_byte(B_COMMA)
+    push_json_u64(mut out, "nice", snap.cpu_ticks.nice)
+    out.push_byte(B_RBRACE)
+    out.push_byte(B_COMMA)
+    out.push_str("\"netifs\":")
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..snap.netifs.len() {
+        if i > 0u64 { out.push_byte(B_COMMA) }
+        let nif = snap.netifs[i]
+        out.push_byte(B_LBRACE)
+        push_json_str(mut out, "name", nif.name)
+        out.push_byte(B_COMMA)
+        push_json_u64(mut out, "rx_bytes", nif.rx_bytes)
+        out.push_byte(B_COMMA)
+        push_json_u64(mut out, "tx_bytes", nif.tx_bytes)
+        out.push_byte(B_COMMA)
+        push_json_bool(mut out, "is_up", nif.is_up)
+        out.push_byte(B_RBRACE)
+    }
+    out.push_byte(B_RBRACKET)
+    out.push_byte(B_RBRACE)
+    bytes_to_str(out)
+}

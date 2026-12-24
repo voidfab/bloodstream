@@ -1,0 +1,625 @@
+/// `bs_serial_live`: typed Blood wrappers over real POSIX `termios` serial/UART port
+/// enumeration, non-blocking I/O, kernel PTY loopback pairs, and direct line-framed
+/// ingestion into `bm_sensor_bus`.
+namespace bs_serial_live
+
+/// Native POSIX `termios` and `openpty` extern service backed by `shim/serial_live_shim.c`.
+pub shareable extern service SerialLiveSys {
+    priv fn bs_serial_live_last_error(mut buf: [u8]) -> u64 = "bs_serial_live_last_error";
+    priv fn bs_serial_live_port_count() -> i32 = "bs_serial_live_port_count";
+    priv fn bs_serial_live_port_name(index: u32, mut out_name: [u8]) -> i32 = "bs_serial_live_port_name";
+    priv fn bs_serial_live_open(path: [u8], baud: u32, mut out_handle: u64) -> i32 = "bs_serial_live_open";
+    priv fn bs_serial_live_write(handle: u64, bytes: [u8]) -> i32 = "bs_serial_live_write";
+    priv fn bs_serial_live_read(handle: u64, mut out: [u8], timeout_ms: i32) -> i32 = "bs_serial_live_read";
+    priv fn bs_serial_live_close(handle: u64) -> i32 = "bs_serial_live_close";
+    priv fn bs_serial_live_pty_open(
+        mut out_master_handle: u64,
+        mut out_slave_handle: u64,
+        mut out_slave_name: [u8],
+    ) -> i32 = "bs_serial_live_pty_open";
+}
+
+/// Invalid argument, path, baud rate, or control byte error code.
+pub const ERR_INVALID: i32 = 1
+/// Buffer, index, or line length out of range error code.
+pub const ERR_RANGE: i32 = 2
+/// Underlying POSIX OS call failure error code.
+pub const ERR_OS: i32 = 3
+/// Permission denied opening device path error code.
+pub const ERR_PERMISSION: i32 = 4
+/// Invalid, closed, or stale handle state error code.
+pub const ERR_STATE: i32 = 5
+/// Poll/read/write deadline expired error code.
+pub const ERR_TIMEOUT: i32 = 6
+/// Native handle table exhausted error code.
+pub const ERR_NO_SLOTS: i32 = 7
+/// Unsupported baud rate or platform feature error code.
+pub const ERR_UNSUPPORTED: i32 = 8
+/// Sensor decode or `bm_sensor_bus` publish failure error code.
+pub const ERR_SENSOR: i32 = 9
+
+/// Maximum allowed serial device path length in bytes.
+pub const MAX_PATH_LEN: u64 = 255u64
+/// Default maximum framed line length in bytes.
+pub const DEFAULT_MAX_LINE_LEN: u64 = 2048u64
+
+priv const ERROR_BUF_BYTES: u64 = 512u64
+priv const NAME_BUF_BYTES: u64 = 256u64
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DOT: u8 = 46u8
+priv const B_UNDER: u8 = 95u8
+priv const B_DASH: u8 = 45u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_TAB: u8 = 9u8
+priv const B_DOLLAR: u8 = 36u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_COMMA: u8 = 44u8
+
+/// Error returned by serial port validation, native POSIX I/O, or sensor line decoding.
+@derive(Eq, Show)
+pub struct SerialError {
+    pub code: i32
+    pub message: str
+}
+
+/// Handle to an open POSIX `termios` serial device or PTY endpoint.
+pub struct SerialPort {
+    handle: u64
+    pub path: str
+    pub baud: u32
+    pub is_open: bool
+}
+
+/// Real kernel PTY loopback pair created via POSIX `openpty`.
+pub struct PtyPair {
+    pub master: SerialPort
+    pub slave: SerialPort
+    pub slave_path: str
+}
+
+/// Outcome of decoding one framed serial line and publishing it into `bm_sensor_bus.SensorBus`.
+pub struct SerialSensorOutcome {
+    pub line: str
+    pub kind: str
+    pub readings_published: u64
+    pub alerts: Vec<bm_sensor_bus.AlertEvent>
+}
+
+priv fn take_error(code: i32) -> SerialError needs { SerialLiveSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0u64, ERROR_BUF_BYTES)
+    let n: u64 = SerialLiveSys.bs_serial_live_last_error(mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg: str = if m == 0u64 {
+        "serial operation failed"
+    } else {
+        std.text.from_utf8_slice(dst[0u64..m]) ?? "serial operation failed"
+    }
+    SerialError { code: code, message: msg }
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    move b
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= B_ZERO && c <= B_NINE
+}
+
+priv fn is_safe_name_byte(c: u8) -> bool {
+    (c >= B_LOWER_A && c <= B_LOWER_Z) ||
+        (c >= B_UPPER_A && c <= B_UPPER_Z) ||
+        is_digit(c) ||
+        c == B_DOT ||
+        c == B_UNDER ||
+        c == B_DASH
+}
+
+priv fn has_prefix(s: str, prefix: str) -> bool {
+    let sn = s.len()
+    let pn = prefix.len()
+    if sn < pn {
+        return false
+    }
+    for i in 0u64..pn {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let b = s.byte(lo)
+        if b == B_SPACE || b == B_TAB || b == B_CR || b == B_LF {
+            lo = lo + 1u64
+        } else {
+            break
+        }
+    }
+    while hi > lo {
+        let b = s.byte(hi - 1u64)
+        if b == B_SPACE || b == B_TAB || b == B_CR || b == B_LF {
+            hi = hi - 1u64
+        } else {
+            break
+        }
+    }
+    if lo == 0u64 && hi == n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str_field(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn sensor_error_msg(err: bm_sensor_bus.SensorError) -> str {
+    match err {
+        .InvalidTopic => "invalid sensor topic"
+        .InvalidFilter => "invalid sensor filter"
+        .InvalidSentence => "invalid NMEA sentence"
+        .BadChecksum => "NMEA checksum mismatch"
+        .InvalidField => "invalid sensor field"
+        .InvalidJson => "invalid sensor JSON"
+        .PayloadTooLarge => "sensor payload too large"
+        .TooManyFields => "too many sensor fields"
+        .TooManyEntries => "too many sensor entries"
+        .DuplicateId => "duplicate sensor rule id"
+        .NotFound => "sensor entry not found"
+    }
+}
+
+/// Returns `true` when `baud` is in the strict supported UART baud-rate allowlist.
+pub fn is_valid_baud(baud: u32) -> bool {
+    baud == 9600u32 ||
+        baud == 19200u32 ||
+        baud == 38400u32 ||
+        baud == 57600u32 ||
+        baud == 115200u32 ||
+        baud == 230400u32 ||
+        baud == 460800u32 ||
+        baud == 921600u32
+}
+
+/// Validates a serial device path against the strict allowlist (`/dev/cu.*`, `/dev/tty.*`,
+/// `/dev/ttyUSB*`, `/dev/ttyACM*`, `/dev/pts/*`) while rejecting `..`, NUL, CR, and LF.
+pub fn validate_serial_path(path: str) -> Result<(), SerialError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(SerialError { code: ERR_INVALID, message: "serial path must not be empty" })
+    }
+    if n > MAX_PATH_LEN {
+        return .Err(SerialError { code: ERR_INVALID, message: "serial path exceeds max length" })
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 0u8 || b == B_CR || b == B_LF {
+            return .Err(SerialError { code: ERR_INVALID, message: "serial path contains forbidden control byte" })
+        }
+        if i + 1u64 < n && b == B_DOT && path.byte(i + 1u64) == B_DOT {
+            return .Err(SerialError { code: ERR_INVALID, message: "serial path contains forbidden traversal sequence" })
+        }
+    }
+    let plen: u64 = 0u64
+    let is_pts = false
+    if has_prefix(path, "/dev/cu.") {
+        plen = 8u64
+    } else if has_prefix(path, "/dev/tty.") {
+        plen = 9u64
+    } else if has_prefix(path, "/dev/ttyUSB") {
+        plen = 11u64
+    } else if has_prefix(path, "/dev/ttyACM") {
+        plen = 11u64
+    } else if has_prefix(path, "/dev/pts/") {
+        plen = 9u64
+        is_pts = true
+    } else {
+        return .Err(SerialError { code: ERR_INVALID, message: "serial path prefix not allowed" })
+    }
+    if n == plen {
+        return .Err(SerialError { code: ERR_INVALID, message: "serial path suffix must not be empty" })
+    }
+    for i in plen..n {
+        let c = path.byte(i)
+        if is_pts {
+            if !is_digit(c) {
+                return .Err(SerialError { code: ERR_INVALID, message: "pts path suffix must be numeric" })
+            }
+        } else {
+            if !is_safe_name_byte(c) {
+                return .Err(SerialError { code: ERR_INVALID, message: "serial path contains disallowed character" })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Enumerates live serial device paths visible under `/dev` in deterministic sorted order.
+pub fn list_serial_ports() -> Vec<str> needs { SerialLiveSys } {
+    let out: Vec<str> = Vec.new<str>()
+    let count = SerialLiveSys.bs_serial_live_port_count()
+    if count <= 0 {
+        return move out
+    }
+    for i in 0u64..count.to_u64() {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(NAME_BUF_BYTES)
+        let buf: [u8] = raw.slice_mut(0u64, NAME_BUF_BYTES)
+        let n = SerialLiveSys.bs_serial_live_port_name(i.to_u32(), mut buf)
+        if n > 0 {
+            let m: u64 = if n.to_u64() > NAME_BUF_BYTES { NAME_BUF_BYTES } else { n.to_u64() }
+            let name = std.text.from_utf8_slice(buf[0u64..m]) ?? ""
+            if name.len() > 0u64 {
+                out.push(name)
+            }
+        }
+    }
+    move out
+}
+
+/// Opens a POSIX serial device in raw 8N1 non-blocking mode using `termios`.
+pub fn SerialPort.open(path: str, baud: u32) -> SerialPort needs { SerialLiveSys } fails { SerialError } {
+    match validate_serial_path(path) {
+        .Ok(()) => {}
+        .Err(err) => fail err
+    }
+    if !is_valid_baud(baud) {
+        fail SerialError { code: ERR_INVALID, message: "disallowed baud rate" }
+    }
+    let raw = str_to_bytes(path)
+    let path_bytes: [u8] = raw.slice_mut(0u64, raw.len())
+    SerialPort.open_raw_bytes(path_bytes, path, baud)?
+}
+
+/// Opens a serial device from raw path bytes, exposing embedded NUL bytes directly to the C guard.
+pub fn SerialPort.open_raw_bytes(
+    path_bytes: [u8],
+    label: str,
+    baud: u32,
+) -> SerialPort needs { SerialLiveSys } fails { SerialError } {
+    let handle: u64 = 0u64
+    let rc = SerialLiveSys.bs_serial_live_open(path_bytes, baud, mut handle)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    SerialPort {
+        handle: handle
+        path: label.clone()
+        baud: baud
+        is_open: true
+    }
+}
+
+/// Writes raw bytes to an open serial port or PTY endpoint and returns the byte count written.
+pub fn SerialPort.write_bytes(port: SerialPort, data: [u8]) -> u64 needs { SerialLiveSys } fails { SerialError } {
+    let rc = SerialLiveSys.bs_serial_live_write(port.handle, data)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    rc.to_u64()
+}
+
+/// Writes UTF-8 text bytes to an open serial port or PTY endpoint.
+pub fn SerialPort.write_str(port: SerialPort, text: str) -> u64 needs { SerialLiveSys } fails { SerialError } {
+    let raw = str_to_bytes(text)
+    let slice: [u8] = raw.slice_mut(0u64, raw.len())
+    SerialPort.write_bytes(port, slice)?
+}
+
+/// Reads up to `cap` bytes from an open serial port or PTY endpoint within `timeout_ms`.
+pub fn SerialPort.read_bytes_timeout(
+    port: SerialPort,
+    cap: u64,
+    timeout_ms: i32,
+) -> Vec<u8> needs { SerialLiveSys } fails { SerialError } {
+    if cap == 0u64 {
+        return Vec.new<u8>()
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let dst: [u8] = raw.slice_mut(0u64, cap)
+    let rc = SerialLiveSys.bs_serial_live_read(port.handle, mut dst, timeout_ms)
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+    let n = rc.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(dst[i])
+    }
+    move out
+}
+
+/// Reads one `\n`-terminated line (stripping optional `\r`) within `timeout_ms` and `max_len`.
+pub fn SerialPort.read_line_timeout(
+    port: SerialPort,
+    max_len: u64,
+    timeout_ms: i32,
+) -> str needs { SerialLiveSys, std.sys.Clock } fails { SerialError } {
+    if timeout_ms < 0 {
+        fail SerialError { code: ERR_INVALID, message: "timeout_ms must be non-negative" }
+    }
+    if max_len == 0u64 {
+        fail SerialError { code: ERR_RANGE, message: "max_len must be greater than zero" }
+    }
+    let deadline_ns: u64 = std.sys.Clock.now() + (timeout_ms.to_u64() * 1_000_000u64)
+    let line_bytes = std.bytes.Bytes.with_capacity(if max_len < 128u64 { max_len } else { 128u64 })
+    let one_raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(1u64)
+    let one_buf: [u8] = one_raw.slice_mut(0u64, 1u64)
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail SerialError { code: ERR_TIMEOUT, message: "serial line read timed out" }
+        }
+        let rem_ns = deadline_ns - now_ns
+        let rem_ms_u64 = (rem_ns + 999_999u64) / 1_000_000u64
+        let rem_ms: i32 = if rem_ms_u64 > 60_000u64 { 60_000 } else { rem_ms_u64.to_i32() }
+        let rc = SerialLiveSys.bs_serial_live_read(port.handle, mut one_buf, rem_ms)
+        if rc < 0 {
+            fail take_error(-rc)
+        }
+        if rc == 0 {
+            if line_bytes.len() == 0u64 {
+                fail SerialError { code: ERR_TIMEOUT, message: "serial port reached EOF before line terminator" }
+            }
+            break
+        }
+        let b = one_buf[0u64]
+        if b == B_LF {
+            break
+        }
+        if line_bytes.len() >= max_len {
+            fail SerialError { code: ERR_RANGE, message: "serial line exceeded max_len" }
+        }
+        line_bytes.push_byte(b)
+    }
+    let len = line_bytes.len()
+    if len > 0u64 && line_bytes.byte(len - 1u64) == B_CR {
+        let trimmed = std.bytes.Bytes.with_capacity(len - 1u64)
+        for i in 0u64..(len - 1u64) {
+            trimmed.push_byte(line_bytes.byte(i))
+        }
+        return bytes_to_str_lossy(trimmed)
+    }
+    bytes_to_str_lossy(line_bytes)
+}
+
+/// Closes an open serial port handle; double-close returns `ERR_STATE` safely without closing any other fd.
+pub fn SerialPort.close(mut port: SerialPort) -> () needs { SerialLiveSys } fails { SerialError } {
+    let rc = SerialLiveSys.bs_serial_live_close(port.handle)
+    port.is_open = false
+    if rc < 0 {
+        fail take_error(-rc)
+    }
+}
+
+/// Opens a real kernel PTY loopback pair with both endpoints configured raw 8N1 non-blocking.
+pub fn PtyPair.open() -> PtyPair needs { SerialLiveSys } fails { SerialError } {
+    let master_h: u64 = 0u64
+    let slave_h: u64 = 0u64
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(NAME_BUF_BYTES)
+    let name_buf: [u8] = raw.slice_mut(0u64, NAME_BUF_BYTES)
+    let n = SerialLiveSys.bs_serial_live_pty_open(mut master_h, mut slave_h, mut name_buf)
+    if n < 0 {
+        fail take_error(-n)
+    }
+    let m: u64 = if n.to_u64() > NAME_BUF_BYTES { NAME_BUF_BYTES } else { n.to_u64() }
+    let slave_path = std.text.from_utf8_slice(name_buf[0u64..m]) ?? ""
+    PtyPair {
+        master: SerialPort {
+            handle: master_h
+            path: "pty:master"
+            baud: 115200u32
+            is_open: true
+        }
+        slave: SerialPort {
+            handle: slave_h
+            path: slave_path.clone()
+            baud: 115200u32
+            is_open: true
+        }
+        slave_path: slave_path
+    }
+}
+
+/// Closes both master and slave endpoints of a kernel PTY pair.
+pub fn PtyPair.close(mut pair: PtyPair) -> () needs { SerialLiveSys } fails { SerialError } {
+    let first_err: Option<SerialError> = .None
+    let rc_s = SerialLiveSys.bs_serial_live_close(pair.slave.handle)
+    pair.slave.is_open = false
+    if rc_s < 0 {
+        first_err = .Some(take_error(-rc_s))
+    }
+    let rc_m = SerialLiveSys.bs_serial_live_close(pair.master.handle)
+    pair.master.is_open = false
+    if rc_m < 0 {
+        match first_err {
+            .None => { first_err = .Some(take_error(-rc_m)) }
+            .Some(_) => {}
+        }
+    }
+    match first_err {
+        .Some(err) => fail err
+        .None => {}
+    }
+}
+
+priv fn append_alerts(mut dst: Vec<bm_sensor_bus.AlertEvent>, src: Vec<bm_sensor_bus.AlertEvent>) {
+    for i in 0u64..src.len() {
+        let a = src[i]
+        dst.push(bm_sensor_bus.AlertEvent {
+            rule_id: a.rule_id
+            topic: a.topic.clone()
+            ts_ms: a.ts_ms
+            value: a.value
+            reason: a.reason.clone()
+        })
+    }
+}
+
+/// Decodes one NMEA GGA (`$`), JSON (`{`), or KV telemetry line and publishes readings into `bus`.
+pub fn ingest_sensor_line(
+    mut bus: bm_sensor_bus.SensorBus,
+    line: str,
+    ts_ms: u64,
+) -> SerialSensorOutcome fails { SerialError } {
+    let trimmed = trim_ascii(line)
+    if trimmed.len() == 0u64 {
+        fail SerialError { code: ERR_INVALID, message: "empty sensor line" }
+    }
+    let first = trimmed.byte(0u64)
+    let all_alerts: Vec<bm_sensor_bus.AlertEvent> = Vec.new<bm_sensor_bus.AlertEvent>()
+    let published: u64 = 0u64
+    let kind: str = "kv"
+
+    if first == B_DOLLAR {
+        kind = "nmea_gga"
+        let reading = match bm_sensor_bus.parse_nmea_gga(trimmed) {
+            .Ok(r) => r
+            .Err(err) => fail SerialError { code: ERR_SENSOR, message: sensor_error_msg(err) }
+        }
+        let alerts = match bm_sensor_bus.SensorBus.publish(mut bus, reading) {
+            .Ok(a) => a
+            .Err(err) => fail SerialError { code: ERR_SENSOR, message: sensor_error_msg(err) }
+        }
+        append_alerts(mut all_alerts, alerts)
+        published = 1u64
+    } else if first == B_LBRACE {
+        kind = "json"
+        let reading = match bm_sensor_bus.parse_json_reading(trimmed) {
+            .Ok(r) => r
+            .Err(err) => fail SerialError { code: ERR_SENSOR, message: sensor_error_msg(err) }
+        }
+        let alerts = match bm_sensor_bus.SensorBus.publish(mut bus, reading) {
+            .Ok(a) => a
+            .Err(err) => fail SerialError { code: ERR_SENSOR, message: sensor_error_msg(err) }
+        }
+        append_alerts(mut all_alerts, alerts)
+        published = 1u64
+    } else {
+        kind = "kv"
+        let readings = match bm_sensor_bus.parse_kv_telemetry(trimmed, ts_ms) {
+            .Ok(rs) => rs
+            .Err(err) => fail SerialError { code: ERR_SENSOR, message: sensor_error_msg(err) }
+        }
+        for i in 0u64..readings.len() {
+            let alerts = match bm_sensor_bus.SensorBus.publish(mut bus, readings[i]) {
+                .Ok(a) => a
+                .Err(err) => fail SerialError { code: ERR_SENSOR, message: sensor_error_msg(err) }
+            }
+            append_alerts(mut all_alerts, alerts)
+            published = published + 1u64
+        }
+    }
+
+    SerialSensorOutcome {
+        line: trimmed
+        kind: kind
+        readings_published: published
+        alerts: all_alerts
+    }
+}
+
+/// Reads one framed line from `port` with timeout and ingests it directly into `bus`.
+pub fn read_sensor_line_into_bus(
+    port: SerialPort,
+    mut bus: bm_sensor_bus.SensorBus,
+    max_len: u64,
+    timeout_ms: i32,
+    ts_ms: u64,
+) -> SerialSensorOutcome needs { SerialLiveSys, std.sys.Clock } fails { SerialError } {
+    let line = SerialPort.read_line_timeout(port, max_len, timeout_ms)?
+    ingest_sensor_line(mut bus, line, ts_ms)?
+}
+
+/// Renders a deterministic JSON snapshot of discovered ports, active port config, and `bus`.
+pub fn snapshot_json(
+    ports: Vec<str>,
+    active_port: SerialPort,
+    bus: bm_sensor_bus.SensorBus,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(B_LBRACE)
+    out.push_str("\"port_count\":")
+    out.push_u64(ports.len())
+    out.push_str(",\"ports\":")
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..ports.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_byte(B_QUOTE)
+        push_escaped_json(mut out, ports[i])
+        out.push_byte(B_QUOTE)
+    }
+    out.push_byte(B_RBRACKET)
+    out.push_str(",\"active\":{")
+    push_json_str_field(mut out, "path", active_port.path)
+    out.push_str(",\"baud\":")
+    out.push_u64(active_port.baud.to_u64())
+    out.push_str(",\"is_open\":")
+    if active_port.is_open { out.push_str("true") } else { out.push_str("false") }
+    out.push_byte(B_RBRACE)
+    out.push_str(",\"sensor_bus\":")
+    out.push_str(bm_sensor_bus.SensorBus.snapshot_json(bus))
+    out.push_byte(B_RBRACE)
+    bytes_to_str_lossy(out)
+}

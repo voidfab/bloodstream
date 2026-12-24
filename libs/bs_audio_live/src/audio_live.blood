@@ -1,0 +1,664 @@
+/// `bs_audio_live`: typed Blood wrappers over real macOS CoreAudio hardware enumeration
+/// and AudioToolbox live capture, bridged directly into `bm_audio_input`, `bm_audio_meter`,
+/// and `bm_audio_io`.
+namespace bs_audio_live
+
+/// Native CoreAudio/AudioToolbox extern service backed by `shim/audio_live_shim.c`.
+pub shareable extern service AudioLiveSys {
+    priv fn bs_audio_live_last_error(mut buf: [u8]) -> u64 = "bs_audio_live_last_error";
+    priv fn bs_audio_live_device_count() -> i32 = "bs_audio_live_device_count";
+    priv fn bs_audio_live_device_info(
+        index: u32,
+        mut out_id: u32,
+        mut out_in_ch: u32,
+        mut out_out_ch: u32,
+        mut out_sample_rate: f64,
+        mut out_name_buf: [u8],
+    ) -> i32 = "bs_audio_live_device_info";
+    priv fn bs_audio_live_default_input_id() -> u32 = "bs_audio_live_default_input_id";
+    priv fn bs_audio_live_default_output_id() -> u32 = "bs_audio_live_default_output_id";
+    priv fn bs_audio_live_capture_open(
+        device_id: u32,
+        sample_rate: f64,
+        channels: u32,
+        ring_capacity_frames: u64,
+        mut out_handle: u64,
+    ) -> i32 = "bs_audio_live_capture_open";
+    priv fn bs_audio_live_capture_start(handle: u64) -> i32 = "bs_audio_live_capture_start";
+    priv fn bs_audio_live_capture_read_f32(handle: u64, mut out_samples: [f32]) -> u64 = "bs_audio_live_capture_read_f32";
+    priv fn bs_audio_live_capture_dropped_frames(handle: u64) -> u64 = "bs_audio_live_capture_dropped_frames";
+    priv fn bs_audio_live_capture_stop(handle: u64) -> i32 = "bs_audio_live_capture_stop";
+    priv fn bs_audio_live_capture_close(handle: u64) -> i32 = "bs_audio_live_capture_close";
+}
+
+/// Minimum supported live capture sample rate in Hz.
+pub const MIN_SAMPLE_RATE: f64 = 8000.0f64
+/// Maximum supported live capture sample rate in Hz.
+pub const MAX_SAMPLE_RATE: f64 = 384000.0f64
+/// Maximum supported live capture channel count.
+pub const MAX_CHANNELS: u32 = 64u32
+/// Minimum power-of-two ring capacity in frames.
+pub const MIN_RING_FRAMES: u64 = 2u64
+/// Maximum power-of-two ring capacity in frames.
+pub const MAX_RING_FRAMES: u64 = 1_048_576u64
+
+priv const ERROR_BUF_BYTES: u64 = 512u64
+priv const NAME_BUF_BYTES: u64 = 256u64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Error returned by native CoreAudio or AudioToolbox operations.
+@derive(Eq, Show)
+pub struct LiveError {
+    pub code: i32
+    pub message: str
+}
+
+/// Live hardware audio device description queried from CoreAudio.
+pub struct AudioDeviceInfo {
+    pub id: u32
+    pub name: str
+    pub input_channels: u32
+    pub output_channels: u32
+    pub sample_rate: f64
+    pub is_default_input: bool
+    pub is_default_output: bool
+}
+
+/// Handle to an AudioToolbox `AudioQueueNewInput` capture stream backed by an SPSC ring buffer.
+@derive(Copy)
+pub struct LiveCapture {
+    handle: u64
+    pub device_id: u32
+    pub sample_rate: f64
+    pub channels: u32
+    pub ring_capacity_frames: u64
+    pub is_open: bool
+    pub is_running: bool
+}
+
+/// Combined live input health, VAD, peak-cache, and BS.1770-4 loudness meter snapshot.
+pub struct LiveMeterSnapshot {
+    pub device_id: u32
+    pub sample_rate: f64
+    pub channels: u16
+    pub frames_processed: u64
+    pub timestamp_ns: u64
+    pub dropped_frames: u64
+    pub gate_gain_db: f32
+    pub last_peak_dbfs: f32
+    pub vad_is_speech: bool
+    pub vad_confidence: f32
+    pub vad_energy_db: f32
+    pub dc_offset: f32
+    pub clipped_samples: u64
+    pub is_clipping: bool
+    pub is_silent: bool
+    pub peak_levels: u64
+    pub momentary_lufs: f64
+    pub short_term_lufs: f64
+    pub integrated_lufs: f64
+    pub loudness_range_lu: f64
+    pub true_peak_dbtp: f64
+    pub delta_lu: f64
+    pub loudness_ok: bool
+    pub peak_ok: bool
+    pub compliant: bool
+    pub target_name: str
+}
+
+/// Stateful live analysis bridge feeding PCM blocks into `bm_audio_input` and `bm_audio_meter`.
+pub struct LiveAudioAnalyzer {
+    pub device_id: u32
+    pub sample_rate: f64
+    pub channels: u16
+    pub frames_processed: u64
+    pub dropped_frames: u64
+    strip: bm_audio_input.InputStrip
+    vad: bm_audio_input.VadEngine
+    health: bm_audio_input.SignalHealthMonitor
+    meter: bm_audio_meter.LoudnessMeter
+    last_vad: bm_audio_input.VadDecision
+    last_health: bm_audio_input.SignalHealth
+    last_peak_levels: u64
+}
+
+priv fn is_pow2(v: u64) -> bool {
+    v != 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn take_error(code: i32) -> LiveError needs { AudioLiveSys } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(ERROR_BUF_BYTES)
+    let dst: [u8] = raw.slice_mut(0u64, ERROR_BUF_BYTES)
+    let n: u64 = AudioLiveSys.bs_audio_live_last_error(mut dst)
+    let m: u64 = if n > ERROR_BUF_BYTES { ERROR_BUF_BYTES } else { n }
+    let msg: str = if m == 0u64 {
+        "CoreAudio/AudioToolbox call failed"
+    } else {
+        std.text.from_utf8_slice(dst[0u64..m]) ?? "CoreAudio/AudioToolbox call failed"
+    }
+    LiveError { code: code, message: msg }
+}
+
+priv fn target_label(t: bm_audio_meter.LoudnessTarget) -> str {
+    match t {
+        .EbuR128 => "ebu_r128"
+        .AtscA85 => "atsc_a85"
+        .Streaming => "streaming"
+        .PodcastStereo => "podcast_stereo"
+        .PodcastMono => "podcast_mono"
+    }
+}
+
+priv fn layout_for_channels(ch: u16) -> bm_audio_input.ChannelLayout {
+    if ch <= 1u16 {
+        bm_audio_input.ChannelLayout.Mono
+    } else if ch == 2u16 {
+        bm_audio_input.ChannelLayout.Stereo
+    } else if ch <= 6u16 {
+        bm_audio_input.ChannelLayout.Surround51
+    } else {
+        bm_audio_input.ChannelLayout.Surround71
+    }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let x = if std.f64.is_finite(v) {
+        if v < -1.0e9f64 { -1.0e9f64 } else if v > 1.0e9f64 { 1.0e9f64 } else { v }
+    } else {
+        0.0f64
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    if ax < 0.00005f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if x < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = (ax * 10000.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    out.push_byte(B_DOT)
+    let d1 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d3 = (frac / 10u64) % 10u64
+    let d4 = frac % 10u64
+    out.push_byte(B_ZERO + d1.to_u8())
+    if d2 != 0u64 || d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d2.to_u8())
+    }
+    if d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d3.to_u8())
+    }
+    if d4 != 0u64 {
+        out.push_byte(B_ZERO + d4.to_u8())
+    }
+}
+
+/// Queries the real CoreAudio default input device ID, or `0` if none is available.
+pub fn default_input_device_id() -> u32 needs { AudioLiveSys } {
+    AudioLiveSys.bs_audio_live_default_input_id()
+}
+
+/// Queries the real CoreAudio default output device ID, or `0` if none is available.
+pub fn default_output_device_id() -> u32 needs { AudioLiveSys } {
+    AudioLiveSys.bs_audio_live_default_output_id()
+}
+
+/// Queries live CoreAudio device count (`>= 0`), or negative error code on failure.
+pub fn device_count() -> i32 needs { AudioLiveSys } {
+    AudioLiveSys.bs_audio_live_device_count()
+}
+
+/// Queries metadata for a single CoreAudio device by index (`0..device_count()`).
+pub fn query_device_info(index: u32) -> AudioDeviceInfo needs { AudioLiveSys } fails { LiveError } {
+    let def_in = AudioLiveSys.bs_audio_live_default_input_id()
+    let def_out = AudioLiveSys.bs_audio_live_default_output_id()
+    let dev_id: u32 = 0u32
+    let in_ch: u32 = 0u32
+    let out_ch: u32 = 0u32
+    let sr: f64 = 0.0f64
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(NAME_BUF_BYTES)
+    let name_buf: [u8] = raw.slice_mut(0u64, NAME_BUF_BYTES)
+    let name_len = AudioLiveSys.bs_audio_live_device_info(
+        index,
+        mut dev_id,
+        mut in_ch,
+        mut out_ch,
+        mut sr,
+        mut name_buf,
+    )
+    if name_len < 0 {
+        fail take_error(-name_len)
+    }
+    let m: u64 = if name_len.to_u64() > NAME_BUF_BYTES { NAME_BUF_BYTES } else { name_len.to_u64() }
+    let name: str = if m == 0u64 {
+        ""
+    } else {
+        std.text.from_utf8_slice(name_buf[0u64..m]) ?? "<invalid_utf8>"
+    }
+    AudioDeviceInfo {
+        id: dev_id
+        name: name
+        input_channels: in_ch
+        output_channels: out_ch
+        sample_rate: sr
+        is_default_input: def_in != 0u32 && dev_id == def_in
+        is_default_output: def_out != 0u32 && dev_id == def_out
+    }
+}
+
+/// Enumerates all live CoreAudio hardware devices reported by macOS.
+pub fn enumerate_audio_devices() -> Vec<AudioDeviceInfo> needs { AudioLiveSys } {
+    let out: Vec<AudioDeviceInfo> = Vec.new<AudioDeviceInfo>()
+    let count = AudioLiveSys.bs_audio_live_device_count()
+    if count <= 0 {
+        return move out
+    }
+    for i in 0u64..count.to_u64() {
+        let maybe_info: Option<AudioDeviceInfo> = try {
+            .Some(query_device_info(i.to_u32())?)
+        } catch {
+            LiveError { .. } => .None
+        }
+        match maybe_info {
+            .Some(info) => out.push(info)
+            .None => ()
+        }
+    }
+    move out
+}
+
+/// Registers enumerated CoreAudio input devices into a `bm_audio_input.AudioInputRegistry`.
+pub fn populate_input_registry(devices: [AudioDeviceInfo]) -> bm_audio_input.AudioInputRegistry {
+    let reg = bm_audio_input.AudioInputRegistry.new()
+    for i in 0u64..devices.len() {
+        let d = devices[i]
+        if d.input_channels == 0u32 { continue }
+        let ch: u16 = if d.input_channels > 64u32 { 64u16 } else { d.input_channels.to_u16() }
+        let sr: u32 = if std.f64.is_finite(d.sample_rate) && d.sample_rate >= 8000.0f64 {
+            d.sample_rate.to_u32()
+        } else {
+            48000u32
+        }
+        let id_buf = std.bytes.Bytes.new()
+        id_buf.push_str("ca:")
+        id_buf.push_u64(d.id.to_u64())
+        let entry = bm_audio_input.AudioDeviceInfo {
+            id: bytes_to_str(id_buf)
+            name: d.name.clone()
+            backend: bm_audio_input.AudioBackend.CoreAudio
+            sample_rate: sr
+            max_channels: ch
+            latency_frames: 128u32
+            is_default: d.is_default_input
+            layout: layout_for_channels(ch)
+        }
+        let _ok = reg.register(entry)
+    }
+    reg
+}
+
+/// Opens a real `AudioQueueNewInput` live capture handle without starting recording yet.
+/// Call `LiveCapture.start` only when microphone capture permission is explicitly desired.
+pub fn LiveCapture.open(
+    device_id: u32,
+    sample_rate: f64,
+    channels: u32,
+    ring_capacity_frames: u64,
+) -> LiveCapture needs { AudioLiveSys } fails { LiveError } {
+    if !std.f64.is_finite(sample_rate) || sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE {
+        fail LiveError { code: 2, message: "sample_rate out of range [8000, 384000]" }
+    }
+    if channels == 0u32 || channels > MAX_CHANNELS {
+        fail LiveError { code: 2, message: "channels out of range [1, 64]" }
+    }
+    if ring_capacity_frames < MIN_RING_FRAMES || ring_capacity_frames > MAX_RING_FRAMES || !is_pow2(ring_capacity_frames) {
+        fail LiveError { code: 2, message: "ring_capacity_frames must be power of two in [2, 1048576]" }
+    }
+    let handle: u64 = 0u64
+    let rc = AudioLiveSys.bs_audio_live_capture_open(device_id, sample_rate, channels, ring_capacity_frames, mut handle)
+    if rc != 0 || handle == 0u64 {
+        fail take_error(if rc == 0 { 3 } else { rc })
+    }
+    LiveCapture {
+        handle: handle
+        device_id: device_id
+        sample_rate: sample_rate
+        channels: channels
+        ring_capacity_frames: ring_capacity_frames
+        is_open: true
+        is_running: false
+    }
+}
+
+/// Starts AudioQueue input recording. On macOS this may trigger a microphone TCC prompt.
+pub fn LiveCapture.start(mut cap: LiveCapture) needs { AudioLiveSys } fails { LiveError } {
+    if !cap.is_open || cap.handle == 0u64 {
+        fail LiveError { code: 5, message: "capture handle is closed" }
+    }
+    let rc = AudioLiveSys.bs_audio_live_capture_start(cap.handle)
+    if rc != 0 {
+        fail take_error(rc)
+    }
+    cap.is_running = true
+}
+
+/// Reads interleaved `f32` PCM frames from the SPSC ring buffer and returns frames read.
+pub fn LiveCapture.read_f32(cap: LiveCapture, mut out: [f32]) -> u64 needs { AudioLiveSys } {
+    if !cap.is_open || cap.handle == 0u64 || out.len() == 0u64 {
+        return 0u64
+    }
+    AudioLiveSys.bs_audio_live_capture_read_f32(cap.handle, mut out)
+}
+
+/// Returns total frames dropped due to ring buffer overflow since open.
+pub fn LiveCapture.dropped_frames(cap: LiveCapture) -> u64 needs { AudioLiveSys } {
+    if !cap.is_open || cap.handle == 0u64 {
+        return 0u64
+    }
+    AudioLiveSys.bs_audio_live_capture_dropped_frames(cap.handle)
+}
+
+/// Stops AudioQueue input recording cleanly.
+pub fn LiveCapture.stop(mut cap: LiveCapture) needs { AudioLiveSys } fails { LiveError } {
+    if !cap.is_open || cap.handle == 0u64 {
+        fail LiveError { code: 5, message: "capture handle is closed" }
+    }
+    let rc = AudioLiveSys.bs_audio_live_capture_stop(cap.handle)
+    cap.is_running = false
+    if rc != 0 {
+        fail take_error(rc)
+    }
+}
+
+/// Disposes the underlying AudioQueue handle and frees its ring buffer. Safe to call twice.
+pub fn LiveCapture.close(mut cap: LiveCapture) needs { AudioLiveSys } {
+    if cap.is_open && cap.handle != 0u64 {
+        let _rc = AudioLiveSys.bs_audio_live_capture_close(cap.handle)
+    }
+    cap.handle = 0u64
+    cap.is_open = false
+    cap.is_running = false
+}
+
+/// Creates a live analyzer wired to `bm_audio_input` (DC/gate/VAD/health/PeakCache) and
+/// `bm_audio_meter` (BS.1770-4 LUFS and 4x True Peak).
+pub fn LiveAudioAnalyzer.new(device_id: u32, sample_rate: f64, channels: u16) -> LiveAudioAnalyzer {
+    let ch: u16 = if channels == 0u16 { 1u16 } else if channels > 64u16 { 64u16 } else { channels }
+    let sr: f64 = if !std.f64.is_finite(sample_rate) || sample_rate < MIN_SAMPLE_RATE {
+        48000.0f64
+    } else if sample_rate > MAX_SAMPLE_RATE {
+        MAX_SAMPLE_RATE
+    } else {
+        sample_rate
+    }
+    let strip_sr: f32 = if sr > 192000.0f64 { 192000.0f32 } else { sr.to_f32() }
+    LiveAudioAnalyzer {
+        device_id: device_id
+        sample_rate: sr
+        channels: ch
+        frames_processed: 0u64
+        dropped_frames: 0u64
+        strip: bm_audio_input.InputStrip.new(bm_audio_input.InputStripConfig.default(), strip_sr, ch)
+        vad: bm_audio_input.VadEngine.new(bm_audio_input.VadConfig.default())
+        health: bm_audio_input.SignalHealthMonitor.new(ch)
+        meter: bm_audio_meter.LoudnessMeter.new(sr, ch.to_u64())
+        last_vad: bm_audio_input.VadDecision {
+            is_speech: false
+            confidence: 0.0f32
+            energy_db: -120.0f32
+            zcr: 0.0f32
+            spectral_flatness: 1.0f32
+        }
+        last_health: bm_audio_input.SignalHealth {
+            clipped_samples: 0u64
+            consecutive_clip: 0u32
+            silence_frames: 0u64
+            is_clipping: false
+            is_silent: true
+            dc_offset: 0.0f32
+        }
+        last_peak_levels: 0u64
+    }
+}
+
+/// Processes an interleaved `f32` PCM block through `bm_audio_input` and `bm_audio_meter`.
+pub fn LiveAudioAnalyzer.process_pcm_block(mut analyzer: LiveAudioAnalyzer, samples: [f32]) {
+    let ch = analyzer.channels.to_u64()
+    if ch == 0u64 || samples.len() < ch {
+        return
+    }
+    let frames = samples.len() / ch
+    let used = frames * ch
+
+    let strip_buf: Vec<f32> = Vec.with_capacity<f32>(used)
+    let raw_buf: Vec<f32> = Vec.with_capacity<f32>(used)
+    let mono_buf: Vec<f32> = Vec.with_capacity<f32>(frames)
+    for f in 0u64..frames {
+        let base = f * ch
+        let sum: f32 = 0.0f32
+        for c in 0u64..ch {
+            let s = samples[base + c]
+            strip_buf.push(s)
+            raw_buf.push(s)
+            sum = sum + s
+        }
+        mono_buf.push(sum / ch.to_f32())
+    }
+
+    analyzer.last_health = analyzer.health.observe_block(raw_buf)
+    analyzer.strip.process_block(mut strip_buf)
+    analyzer.last_vad = analyzer.vad.process_frame(mono_buf)
+    let cache = bm_audio_input.PeakCache.build(raw_buf, analyzer.channels, 64u64)
+    analyzer.last_peak_levels = cache.levels()
+    analyzer.meter.process_interleaved(samples[0u64..used])
+    analyzer.frames_processed = analyzer.frames_processed + frames
+}
+
+/// Reads available live PCM frames from `cap` and feeds them straight into the analyzer.
+pub fn LiveAudioAnalyzer.poll_capture(
+    mut analyzer: LiveAudioAnalyzer,
+    cap: LiveCapture,
+    max_frames: u64,
+) -> u64 needs { AudioLiveSys } {
+    if max_frames == 0u64 || analyzer.channels == 0u16 {
+        return 0u64
+    }
+    let ch = analyzer.channels.to_u64()
+    let cap_samples = max_frames * ch
+    let buf: Vec<f32> = Vec.with_capacity<f32>(cap_samples)
+    for _i in 0u64..cap_samples {
+        buf.push(0.0f32)
+    }
+    let frames_read = cap.read_f32(mut buf)
+    analyzer.dropped_frames = cap.dropped_frames()
+    if frames_read == 0u64 {
+        return 0u64
+    }
+    let n = frames_read * ch
+    analyzer.process_pcm_block(buf[0u64..n])
+    frames_read
+}
+
+/// Builds a timestamped `LiveMeterSnapshot` audited against `target`.
+pub fn LiveAudioAnalyzer.snapshot(
+    analyzer: LiveAudioAnalyzer,
+    target: bm_audio_meter.LoudnessTarget,
+) -> LiveMeterSnapshot needs { std.sys.Clock } {
+    let report = analyzer.meter.audit_compliance(target)
+    LiveMeterSnapshot {
+        device_id: analyzer.device_id
+        sample_rate: analyzer.sample_rate
+        channels: analyzer.channels
+        frames_processed: analyzer.frames_processed
+        timestamp_ns: std.sys.Clock.now()
+        dropped_frames: analyzer.dropped_frames
+        gate_gain_db: analyzer.strip.current_gate_gain_db()
+        last_peak_dbfs: analyzer.strip.last_peak_dbfs()
+        vad_is_speech: analyzer.last_vad.is_speech
+        vad_confidence: analyzer.last_vad.confidence
+        vad_energy_db: analyzer.last_vad.energy_db
+        dc_offset: analyzer.last_health.dc_offset
+        clipped_samples: analyzer.last_health.clipped_samples
+        is_clipping: analyzer.last_health.is_clipping
+        is_silent: analyzer.last_health.is_silent
+        peak_levels: analyzer.last_peak_levels
+        momentary_lufs: analyzer.meter.momentary_lufs()
+        short_term_lufs: analyzer.meter.short_term_lufs()
+        integrated_lufs: report.integrated_lufs
+        loudness_range_lu: report.lra_lu
+        true_peak_dbtp: report.true_peak_dbtp
+        delta_lu: report.delta_lu
+        loudness_ok: report.loudness_ok
+        peak_ok: report.peak_ok
+        compliant: report.compliant
+        target_name: target_label(target)
+    }
+}
+
+/// Decodes WAV bytes via `bm_audio_io.decode_wav` and feeds the PCM stream straight through
+/// `bm_audio_input` and `bm_audio_meter`, returning a `LiveMeterSnapshot`.
+pub fn analyze_wav_bytes(
+    wav_bytes: [u8],
+    target: bm_audio_meter.LoudnessTarget,
+) -> Result<LiveMeterSnapshot, str> needs { std.sys.Clock } {
+    let decoded = match bm_audio_io.decode_wav(wav_bytes) {
+        .Ok(tuple) => tuple
+        .Err(_err) => return .Err("WAV decode failed")
+    }
+    let buf = decoded.0
+    if buf.channels == 0u16 || buf.sample_rate == 0u32 {
+        return .Err("WAV has invalid format")
+    }
+    let analyzer = LiveAudioAnalyzer.new(0u32, buf.sample_rate.to_f64(), buf.channels)
+    let block_frames: u64 = 1024u64
+    let ch = buf.channels.to_u64()
+    let total_frames = buf.samples.len() / ch
+    let pos: u64 = 0u64
+    while pos < total_frames {
+        let rem = total_frames - pos
+        let take = if rem < block_frames { rem } else { block_frames }
+        let start = pos * ch
+        let end = (pos + take) * ch
+        analyzer.process_pcm_block(buf.samples[start..end])
+        pos = pos + take
+    }
+    .Ok(analyzer.snapshot(target))
+}
+
+/// Serializes a `LiveMeterSnapshot` into deterministic JSON (`audio_live_meter.v1`).
+pub fn LiveMeterSnapshot.snapshot_json(snap: LiveMeterSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(B_LBRACE)
+    push_json_str(mut out, "schema", "audio_live_meter.v1")
+    out.push_str(",\"device_id\":")
+    out.push_u64(snap.device_id.to_u64())
+    out.push_str(",\"sample_rate\":")
+    push_f64_fixed4(mut out, snap.sample_rate)
+    out.push_str(",\"channels\":")
+    out.push_u64(snap.channels.to_u64())
+    out.push_str(",\"frames_processed\":")
+    out.push_u64(snap.frames_processed)
+    out.push_str(",\"timestamp_ns\":")
+    out.push_u64(snap.timestamp_ns)
+    out.push_str(",\"dropped_frames\":")
+    out.push_u64(snap.dropped_frames)
+    out.push_str(",\"gate_gain_db\":")
+    push_f64_fixed4(mut out, snap.gate_gain_db.to_f64())
+    out.push_str(",\"last_peak_dbfs\":")
+    push_f64_fixed4(mut out, snap.last_peak_dbfs.to_f64())
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "vad_is_speech", snap.vad_is_speech)
+    out.push_str(",\"vad_confidence\":")
+    push_f64_fixed4(mut out, snap.vad_confidence.to_f64())
+    out.push_str(",\"vad_energy_db\":")
+    push_f64_fixed4(mut out, snap.vad_energy_db.to_f64())
+    out.push_str(",\"dc_offset\":")
+    push_f64_fixed4(mut out, snap.dc_offset.to_f64())
+    out.push_str(",\"clipped_samples\":")
+    out.push_u64(snap.clipped_samples)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "is_clipping", snap.is_clipping)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "is_silent", snap.is_silent)
+    out.push_str(",\"peak_levels\":")
+    out.push_u64(snap.peak_levels)
+    out.push_str(",\"momentary_lufs\":")
+    push_f64_fixed4(mut out, snap.momentary_lufs)
+    out.push_str(",\"short_term_lufs\":")
+    push_f64_fixed4(mut out, snap.short_term_lufs)
+    out.push_str(",\"integrated_lufs\":")
+    push_f64_fixed4(mut out, snap.integrated_lufs)
+    out.push_str(",\"loudness_range_lu\":")
+    push_f64_fixed4(mut out, snap.loudness_range_lu)
+    out.push_str(",\"true_peak_dbtp\":")
+    push_f64_fixed4(mut out, snap.true_peak_dbtp)
+    out.push_str(",\"delta_lu\":")
+    push_f64_fixed4(mut out, snap.delta_lu)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "loudness_ok", snap.loudness_ok)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "peak_ok", snap.peak_ok)
+    out.push_byte(B_COMMA)
+    push_json_bool(mut out, "compliant", snap.compliant)
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "target", snap.target_name)
+    out.push_byte(B_RBRACE)
+    bytes_to_str(out)
+}
