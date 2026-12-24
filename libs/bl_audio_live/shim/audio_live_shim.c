@@ -55,7 +55,7 @@ static bool bm_al_is_pow2_u64(uint64_t v) {
     return v != 0u && (v & (v - 1u)) == 0u;
 }
 
-uint64_t bm_audio_live_last_error(uint8_t *buf, size_t len) {
+uint64_t bl_audio_live_last_error(uint8_t *buf, size_t len) {
     if (buf != NULL && len > 0u && g_last_error_len > 0u) {
         size_t n = g_last_error_len < len ? g_last_error_len : len;
         memcpy(buf, g_last_error, n);
@@ -170,7 +170,7 @@ static double bm_al_sample_rate(AudioDeviceID dev_id) {
 static int32_t bm_al_copy_name(AudioDeviceID dev_id, uint8_t *out_buf, size_t cap) {
     if (out_buf == NULL && cap > 0u) {
         bm_al_set_error("NULL name buffer with non-zero capacity");
-        return -BM_AUDIO_LIVE_ERR_INVALID;
+        return -BL_AUDIO_LIVE_ERR_INVALID;
     }
     if (cap == 0u) {
         return 0;
@@ -208,22 +208,22 @@ static int32_t bm_al_copy_name(AudioDeviceID dev_id, uint8_t *out_buf, size_t ca
     return (int32_t)used;
 }
 
-int32_t bm_audio_live_device_count(void) {
+int32_t bl_audio_live_device_count(void) {
     bm_al_clear_error();
     AudioDeviceID *ids = NULL;
     uint32_t count = 0u;
     OSStatus st = bm_al_fetch_devices(&ids, &count);
     free(ids);
     if (st != noErr) {
-        return -BM_AUDIO_LIVE_ERR_OS;
+        return -BL_AUDIO_LIVE_ERR_OS;
     }
     if (count > (uint32_t)INT32_MAX) {
-        return -BM_AUDIO_LIVE_ERR_RANGE;
+        return -BL_AUDIO_LIVE_ERR_RANGE;
     }
     return (int32_t)count;
 }
 
-int32_t bm_audio_live_device_info(
+int32_t bl_audio_live_device_info(
     uint32_t index,
     uint32_t *out_id,
     uint32_t *out_in_ch,
@@ -233,12 +233,12 @@ int32_t bm_audio_live_device_info(
     size_t name_cap) {
     bm_al_clear_error();
     if (out_id == NULL || out_in_ch == NULL || out_out_ch == NULL || out_sample_rate == NULL) {
-        bm_al_set_error("NULL output pointer in bm_audio_live_device_info");
-        return -BM_AUDIO_LIVE_ERR_INVALID;
+        bm_al_set_error("NULL output pointer in bl_audio_live_device_info");
+        return -BL_AUDIO_LIVE_ERR_INVALID;
     }
     if (out_name_buf == NULL && name_cap > 0u) {
         bm_al_set_error("NULL name buffer with non-zero capacity");
-        return -BM_AUDIO_LIVE_ERR_INVALID;
+        return -BL_AUDIO_LIVE_ERR_INVALID;
     }
 
     AudioDeviceID *ids = NULL;
@@ -246,12 +246,12 @@ int32_t bm_audio_live_device_info(
     OSStatus st = bm_al_fetch_devices(&ids, &count);
     if (st != noErr) {
         free(ids);
-        return -BM_AUDIO_LIVE_ERR_OS;
+        return -BL_AUDIO_LIVE_ERR_OS;
     }
     if (index >= count) {
         free(ids);
         bm_al_set_error("Device index %u out of range (count=%u)", (unsigned)index, (unsigned)count);
-        return -BM_AUDIO_LIVE_ERR_RANGE;
+        return -BL_AUDIO_LIVE_ERR_RANGE;
     }
     AudioDeviceID dev_id = ids[index];
     free(ids);
@@ -279,11 +279,11 @@ static uint32_t bm_al_default_device(AudioObjectPropertySelector selector) {
     return (uint32_t)dev_id;
 }
 
-uint32_t bm_audio_live_default_input_id(void) {
+uint32_t bl_audio_live_default_input_id(void) {
     return bm_al_default_device(kAudioHardwarePropertyDefaultInputDevice);
 }
 
-uint32_t bm_audio_live_default_output_id(void) {
+uint32_t bl_audio_live_default_output_id(void) {
     return bm_al_default_device(kAudioHardwarePropertyDefaultOutputDevice);
 }
 
@@ -422,7 +422,7 @@ static void bm_al_destroy_capture(BmAudioLiveCapture *ctx) {
     free(ctx);
 }
 
-int32_t bm_audio_live_capture_open(
+int32_t bl_audio_live_capture_open(
     uint32_t device_id,
     double sample_rate,
     uint32_t channels,
@@ -430,45 +430,45 @@ int32_t bm_audio_live_capture_open(
     uint64_t *out_handle) {
     bm_al_clear_error();
     if (out_handle == NULL) {
-        bm_al_set_error("NULL out_handle in bm_audio_live_capture_open");
-        return BM_AUDIO_LIVE_ERR_INVALID;
+        bm_al_set_error("NULL out_handle in bl_audio_live_capture_open");
+        return BL_AUDIO_LIVE_ERR_INVALID;
     }
     *out_handle = 0u;
 
     if (!isfinite(sample_rate) || sample_rate < BM_AL_MIN_SAMPLE_RATE || sample_rate > BM_AL_MAX_SAMPLE_RATE) {
         bm_al_set_error("Invalid sample rate: %.2f", sample_rate);
-        return BM_AUDIO_LIVE_ERR_RANGE;
+        return BL_AUDIO_LIVE_ERR_RANGE;
     }
     if (channels == 0u || channels > BM_AL_MAX_CHANNELS) {
         bm_al_set_error("Invalid channel count: %u", (unsigned)channels);
-        return BM_AUDIO_LIVE_ERR_RANGE;
+        return BL_AUDIO_LIVE_ERR_RANGE;
     }
     if (ring_capacity_frames < BM_AL_MIN_RING_FRAMES
         || ring_capacity_frames > BM_AL_MAX_RING_FRAMES
         || !bm_al_is_pow2_u64(ring_capacity_frames)) {
         bm_al_set_error("Ring capacity must be power of two in [%u, %u]", BM_AL_MIN_RING_FRAMES, BM_AL_MAX_RING_FRAMES);
-        return BM_AUDIO_LIVE_ERR_RANGE;
+        return BL_AUDIO_LIVE_ERR_RANGE;
     }
     if (ring_capacity_frames > SIZE_MAX / ((size_t)channels * sizeof(float))) {
         bm_al_set_error("Ring buffer size overflow");
-        return BM_AUDIO_LIVE_ERR_RANGE;
+        return BL_AUDIO_LIVE_ERR_RANGE;
     }
     size_t ring_bytes = (size_t)ring_capacity_frames * (size_t)channels * sizeof(float);
     if (ring_bytes > BM_AL_MAX_RING_BYTES) {
         bm_al_set_error("Ring buffer exceeds %u bytes", (unsigned)BM_AL_MAX_RING_BYTES);
-        return BM_AUDIO_LIVE_ERR_RANGE;
+        return BL_AUDIO_LIVE_ERR_RANGE;
     }
 
     BmAudioLiveCapture *ctx = (BmAudioLiveCapture *)calloc(1u, sizeof(BmAudioLiveCapture));
     if (ctx == NULL) {
         bm_al_set_error("Out of memory allocating capture context");
-        return BM_AUDIO_LIVE_ERR_NO_MEM;
+        return BL_AUDIO_LIVE_ERR_NO_MEM;
     }
     ctx->ring = (float *)calloc((size_t)ring_capacity_frames * (size_t)channels, sizeof(float));
     if (ctx->ring == NULL) {
         free(ctx);
         bm_al_set_error("Out of memory allocating ring buffer");
-        return BM_AUDIO_LIVE_ERR_NO_MEM;
+        return BL_AUDIO_LIVE_ERR_NO_MEM;
     }
     ctx->cap_frames = ring_capacity_frames;
     ctx->mask = ring_capacity_frames - 1u;
@@ -494,7 +494,7 @@ int32_t bm_audio_live_capture_open(
     if (st != noErr || ctx->queue == NULL) {
         bm_al_set_error("AudioQueueNewInput failed: %d", (int)st);
         bm_al_destroy_capture(ctx);
-        return BM_AUDIO_LIVE_ERR_OS;
+        return BL_AUDIO_LIVE_ERR_OS;
     }
 
     if (device_id != 0u) {
@@ -512,14 +512,14 @@ int32_t bm_audio_live_capture_open(
             }
             bm_al_set_error("Failed to query device UID for %u: %d", (unsigned)device_id, (int)st);
             bm_al_destroy_capture(ctx);
-            return BM_AUDIO_LIVE_ERR_OS;
+            return BL_AUDIO_LIVE_ERR_OS;
         }
         st = AudioQueueSetProperty(ctx->queue, kAudioQueueProperty_CurrentDevice, &uid, (UInt32)sizeof(uid));
         CFRelease(uid);
         if (st != noErr) {
             bm_al_set_error("AudioQueueSetProperty(CurrentDevice) failed: %d", (int)st);
             bm_al_destroy_capture(ctx);
-            return BM_AUDIO_LIVE_ERR_OS;
+            return BL_AUDIO_LIVE_ERR_OS;
         }
     }
 
@@ -531,7 +531,7 @@ int32_t bm_audio_live_capture_open(
     if (buf_bytes64 == 0u || buf_bytes64 > UINT32_MAX) {
         bm_al_set_error("Invalid AudioQueue buffer size");
         bm_al_destroy_capture(ctx);
-        return BM_AUDIO_LIVE_ERR_RANGE;
+        return BL_AUDIO_LIVE_ERR_RANGE;
     }
     UInt32 buf_bytes = (UInt32)buf_bytes64;
     for (size_t i = 0u; i < BM_AL_AQ_BUFFERS; i++) {
@@ -539,7 +539,7 @@ int32_t bm_audio_live_capture_open(
         if (st != noErr || ctx->buffers[i] == NULL) {
             bm_al_set_error("AudioQueueAllocateBuffer failed: %d", (int)st);
             bm_al_destroy_capture(ctx);
-            return BM_AUDIO_LIVE_ERR_OS;
+            return BL_AUDIO_LIVE_ERR_OS;
         }
     }
 
@@ -547,24 +547,24 @@ int32_t bm_audio_live_capture_open(
     if (handle == 0u) {
         bm_al_set_error("Maximum open live capture handles reached");
         bm_al_destroy_capture(ctx);
-        return BM_AUDIO_LIVE_ERR_STATE;
+        return BL_AUDIO_LIVE_ERR_STATE;
     }
     *out_handle = handle;
-    return BM_AUDIO_LIVE_OK;
+    return BL_AUDIO_LIVE_OK;
 }
 
-int32_t bm_audio_live_capture_start(uint64_t handle) {
+int32_t bl_audio_live_capture_start(uint64_t handle) {
     bm_al_clear_error();
     pthread_mutex_lock(&g_cap_lock);
     BmAudioLiveCapture *ctx = bm_al_lookup_locked(handle);
     if (ctx == NULL) {
         pthread_mutex_unlock(&g_cap_lock);
         bm_al_set_error("Invalid capture handle");
-        return BM_AUDIO_LIVE_ERR_INVALID;
+        return BL_AUDIO_LIVE_ERR_INVALID;
     }
     if (atomic_load_explicit(&ctx->running, memory_order_acquire) != 0) {
         pthread_mutex_unlock(&g_cap_lock);
-        return BM_AUDIO_LIVE_OK;
+        return BL_AUDIO_LIVE_OK;
     }
     atomic_store_explicit(&ctx->running, 1, memory_order_release);
     if (!ctx->buffers_enqueued) {
@@ -574,7 +574,7 @@ int32_t bm_audio_live_capture_start(uint64_t handle) {
                 atomic_store_explicit(&ctx->running, 0, memory_order_release);
                 pthread_mutex_unlock(&g_cap_lock);
                 bm_al_set_error("AudioQueueEnqueueBuffer failed: %d", (int)st);
-                return BM_AUDIO_LIVE_ERR_OS;
+                return BL_AUDIO_LIVE_ERR_OS;
             }
         }
         ctx->buffers_enqueued = true;
@@ -585,13 +585,13 @@ int32_t bm_audio_live_capture_start(uint64_t handle) {
         ctx->buffers_enqueued = false;
         pthread_mutex_unlock(&g_cap_lock);
         bm_al_set_error("AudioQueueStart failed: %d", (int)st);
-        return BM_AUDIO_LIVE_ERR_OS;
+        return BL_AUDIO_LIVE_ERR_OS;
     }
     pthread_mutex_unlock(&g_cap_lock);
-    return BM_AUDIO_LIVE_OK;
+    return BL_AUDIO_LIVE_OK;
 }
 
-uint64_t bm_audio_live_capture_read_f32(uint64_t handle, float *out_samples, size_t out_count) {
+uint64_t bl_audio_live_capture_read_f32(uint64_t handle, float *out_samples, size_t out_count) {
     if (out_samples == NULL || out_count == 0u) {
         return 0u;
     }
@@ -628,7 +628,7 @@ uint64_t bm_audio_live_capture_read_f32(uint64_t handle, float *out_samples, siz
     return to_read;
 }
 
-uint64_t bm_audio_live_capture_dropped_frames(uint64_t handle) {
+uint64_t bl_audio_live_capture_dropped_frames(uint64_t handle) {
     pthread_mutex_lock(&g_cap_lock);
     BmAudioLiveCapture *ctx = bm_al_lookup_locked(handle);
     uint64_t dropped = ctx != NULL ? atomic_load_explicit(&ctx->dropped_frames, memory_order_relaxed) : 0u;
@@ -636,14 +636,14 @@ uint64_t bm_audio_live_capture_dropped_frames(uint64_t handle) {
     return dropped;
 }
 
-int32_t bm_audio_live_capture_stop(uint64_t handle) {
+int32_t bl_audio_live_capture_stop(uint64_t handle) {
     bm_al_clear_error();
     pthread_mutex_lock(&g_cap_lock);
     BmAudioLiveCapture *ctx = bm_al_lookup_locked(handle);
     if (ctx == NULL) {
         pthread_mutex_unlock(&g_cap_lock);
         bm_al_set_error("Invalid capture handle");
-        return BM_AUDIO_LIVE_ERR_INVALID;
+        return BL_AUDIO_LIVE_ERR_INVALID;
     }
     atomic_store_explicit(&ctx->running, 0, memory_order_release);
     OSStatus st = AudioQueueStop(ctx->queue, true);
@@ -651,29 +651,29 @@ int32_t bm_audio_live_capture_stop(uint64_t handle) {
     pthread_mutex_unlock(&g_cap_lock);
     if (st != noErr) {
         bm_al_set_error("AudioQueueStop failed: %d", (int)st);
-        return BM_AUDIO_LIVE_ERR_OS;
+        return BL_AUDIO_LIVE_ERR_OS;
     }
-    return BM_AUDIO_LIVE_OK;
+    return BL_AUDIO_LIVE_OK;
 }
 
-int32_t bm_audio_live_capture_close(uint64_t handle) {
+int32_t bl_audio_live_capture_close(uint64_t handle) {
     bm_al_clear_error();
     BmAudioLiveCapture *ctx = bm_al_remove_handle(handle);
     if (ctx == NULL) {
-        return BM_AUDIO_LIVE_ERR_INVALID;
+        return BL_AUDIO_LIVE_ERR_INVALID;
     }
     bm_al_destroy_capture(ctx);
-    return BM_AUDIO_LIVE_OK;
+    return BL_AUDIO_LIVE_OK;
 }
 
 #else
 
-int32_t bm_audio_live_device_count(void) {
+int32_t bl_audio_live_device_count(void) {
     bm_al_set_error("CoreAudio unavailable on this platform");
-    return -BM_AUDIO_LIVE_ERR_UNSUPPORTED;
+    return -BL_AUDIO_LIVE_ERR_UNSUPPORTED;
 }
 
-int32_t bm_audio_live_device_info(
+int32_t bl_audio_live_device_info(
     uint32_t index,
     uint32_t *out_id,
     uint32_t *out_in_ch,
@@ -689,18 +689,18 @@ int32_t bm_audio_live_device_info(
     (void)out_name_buf;
     (void)name_cap;
     bm_al_set_error("CoreAudio unavailable on this platform");
-    return -BM_AUDIO_LIVE_ERR_UNSUPPORTED;
+    return -BL_AUDIO_LIVE_ERR_UNSUPPORTED;
 }
 
-uint32_t bm_audio_live_default_input_id(void) {
+uint32_t bl_audio_live_default_input_id(void) {
     return 0u;
 }
 
-uint32_t bm_audio_live_default_output_id(void) {
+uint32_t bl_audio_live_default_output_id(void) {
     return 0u;
 }
 
-int32_t bm_audio_live_capture_open(
+int32_t bl_audio_live_capture_open(
     uint32_t device_id,
     double sample_rate,
     uint32_t channels,
@@ -714,34 +714,34 @@ int32_t bm_audio_live_capture_open(
         *out_handle = 0u;
     }
     bm_al_set_error("AudioToolbox capture unavailable on this platform");
-    return BM_AUDIO_LIVE_ERR_UNSUPPORTED;
+    return BL_AUDIO_LIVE_ERR_UNSUPPORTED;
 }
 
-int32_t bm_audio_live_capture_start(uint64_t handle) {
+int32_t bl_audio_live_capture_start(uint64_t handle) {
     (void)handle;
-    return BM_AUDIO_LIVE_ERR_UNSUPPORTED;
+    return BL_AUDIO_LIVE_ERR_UNSUPPORTED;
 }
 
-uint64_t bm_audio_live_capture_read_f32(uint64_t handle, float *out_samples, size_t out_count) {
+uint64_t bl_audio_live_capture_read_f32(uint64_t handle, float *out_samples, size_t out_count) {
     (void)handle;
     (void)out_samples;
     (void)out_count;
     return 0u;
 }
 
-uint64_t bm_audio_live_capture_dropped_frames(uint64_t handle) {
+uint64_t bl_audio_live_capture_dropped_frames(uint64_t handle) {
     (void)handle;
     return 0u;
 }
 
-int32_t bm_audio_live_capture_stop(uint64_t handle) {
+int32_t bl_audio_live_capture_stop(uint64_t handle) {
     (void)handle;
-    return BM_AUDIO_LIVE_ERR_UNSUPPORTED;
+    return BL_AUDIO_LIVE_ERR_UNSUPPORTED;
 }
 
-int32_t bm_audio_live_capture_close(uint64_t handle) {
+int32_t bl_audio_live_capture_close(uint64_t handle) {
     (void)handle;
-    return BM_AUDIO_LIVE_ERR_UNSUPPORTED;
+    return BL_AUDIO_LIVE_ERR_UNSUPPORTED;
 }
 
 #endif
