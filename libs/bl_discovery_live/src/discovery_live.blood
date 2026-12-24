@@ -1,0 +1,863 @@
+namespace bl_discovery_live
+
+/// Maximum byte length allowed for a DNS/mDNS UDP datagram buffer.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 4096u64
+/// Maximum byte length allowed for an SSDP/UPnP UDP datagram buffer.
+pub const MAX_SSDP_DATAGRAM_BYTES: u64 = 16384u64
+/// Maximum permitted timeout for any live discovery operation in milliseconds.
+pub const MAX_PROBE_TIMEOUT_MS: u64 = 60000u64
+/// Default timeout for live discovery exchanges in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Standard unicast DNS UDP port.
+pub const DNS_STD_PORT: u16 = 53u16
+/// Standard mDNS multicast UDP port (RFC 6762).
+pub const MDNS_PORT: u16 = 5353u16
+/// Standard SSDP/UPnP UDP port.
+pub const SSDP_PORT: u16 = 1900u16
+/// Maximum responses collected by a single SSDP M-SEARCH scan.
+pub const MAX_SSDP_RESPONSES: u64 = 64u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+
+/// Errors produced by live UDP DNS/SSDP exchanges and TCP probes.
+@derive(Copy)
+pub enum LiveDiscoveryError {
+    TimedOut,
+    DatagramTooLarge,
+    InvalidTimeout,
+    InvalidInput,
+    ConnectionRefused,
+    NetworkError,
+    DnsError(bm_dns_wire.DnsError),
+    SsdpError(bm_device_discovery.DiscoveryError),
+    TransactionIdMismatch,
+    InvalidUtf8,
+    UnexpectedEof,
+}
+
+/// Decoded DNS message received from a live UDP peer.
+pub struct DnsDatagram {
+    /// Remote socket address that sent the DNS datagram.
+    pub peer: std.sys.SocketAddr,
+    /// Decoded DNS message validated by `bm_dns_wire`.
+    pub message: bm_dns_wire.DnsMessage,
+    /// Raw datagram length in bytes.
+    pub raw_len: u64,
+    /// Elapsed wall/monotonic time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Raw UDP datagram bytes and sender address.
+pub struct RawDatagram {
+    /// Remote socket address that sent the datagram.
+    pub peer: std.sys.SocketAddr,
+    /// Received datagram payload bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Parsed SSDP response with credentials redacted from the endpoint URI.
+pub struct SsdpLiveResponse {
+    /// Remote socket address that sent the SSDP response.
+    pub peer: std.sys.SocketAddr,
+    /// Parsed SSDP headers with `location` redacted.
+    pub header: bm_device_discovery.SsdpHeader,
+    /// Redacted endpoint URI safe for logs and UIs.
+    pub location_redacted: str,
+    /// Elapsed time in milliseconds when this response was received.
+    pub elapsed_ms: u64,
+}
+
+/// Aggregated result of a live SSDP `M-SEARCH` scan.
+pub struct SsdpSearchResult {
+    /// Valid SSDP responses with redacted endpoint strings.
+    pub responses: Vec<SsdpLiveResponse>,
+    /// Count of malformed or oversized datagrams rejected during the scan.
+    pub rejected_count: u64,
+    /// Total elapsed scan time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Outcome of a live TCP connect reachability and latency probe.
+pub struct TcpProbeResult {
+    /// Probed remote socket address.
+    pub target: std.sys.SocketAddr,
+    /// True if the TCP handshake completed within the timeout.
+    pub reachable: bool,
+    /// True if the probe exceeded its timeout before completing.
+    pub timed_out: bool,
+    /// True if the peer actively refused the TCP connection.
+    pub refused: bool,
+    /// Elapsed probe duration in whole milliseconds.
+    pub elapsed_ms: u64,
+    /// Elapsed probe duration in nanoseconds.
+    pub elapsed_ns: u64,
+    /// Short diagnostic label describing the outcome.
+    pub error_label: str,
+}
+
+/// Returns a short stable label for a `LiveDiscoveryError`.
+pub fn LiveDiscoveryError.label(err: LiveDiscoveryError) -> str {
+    match err {
+        .TimedOut => "timed_out",
+        .DatagramTooLarge => "datagram_too_large",
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidInput => "invalid_input",
+        .ConnectionRefused => "connection_refused",
+        .NetworkError => "network_error",
+        .DnsError(e) => e.label(),
+        .SsdpError(_) => "ssdp_error",
+        .TransactionIdMismatch => "tx_id_mismatch",
+        .InvalidUtf8 => "invalid_utf8",
+        .UnexpectedEof => "unexpected_eof",
+    }
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, LiveDiscoveryError> {
+    if timeout_ms > MAX_PROBE_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_ms_since(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns <= start_ns { 0u64 } else { now_ns.wrapping_sub(start_ns) / NS_PER_MS }
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied => false,
+        .Other(code) => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn is_timed_out(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .TimedOut => true,
+        .Other(code) => code == std.os.ETIMEDOUT,
+        _ => false,
+    }
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((48u64.wrapping_add(v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i.wrapping_sub(1u64)
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn bytes_to_str_strict(buf: std.bytes.Bytes) -> Result<str, LiveDiscoveryError> {
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn vec_to_str_strict(data: [u8]) -> Result<str, LiveDiscoveryError> {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        buf.push_byte(data[i])
+    }
+    bytes_to_str_strict(buf)
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn ephemeral_bind_addr(peer: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if peer.is_v6() {
+        std.sys.SocketAddr.unspecified_v6(0u16)
+    } else {
+        std.sys.SocketAddr.unspecified(0u16)
+    }
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+/// Closes a raw socket descriptor through `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Binds a non-blocking UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(addr: std.sys.SocketAddr) -> Result<(i32, u16), LiveDiscoveryError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, LiveDiscoveryError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(e) },
+    }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, LiveDiscoveryError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+/// Waits until raw socket `raw` satisfies `interest` or `timeout_ms` elapses.
+pub fn wait_fd_ready(
+    raw: i32,
+    interest: std.sys.Interest,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, LiveDiscoveryError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => { return .Err(.NetworkError) },
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, LiveDiscoveryError> = loop {
+        events.clear()
+        let now_ns = std.sys.Clock.now()
+        let rem_ns = remaining_ns(deadline_ns, now_ns)
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Sends a bounded UDP payload to `target` from raw socket `raw`.
+pub fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, LiveDiscoveryError> needs { std.sys.Net } {
+    if payload.len() > MAX_SSDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, LiveDiscoveryError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        err => {
+            if is_refused(err) {
+                .Err(.ConnectionRefused)
+            } else {
+                .Err(.NetworkError)
+            }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one bounded UDP datagram on `raw`, waiting up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<RawDatagram, LiveDiscoveryError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_bytes == 0u64 || max_bytes > MAX_SSDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    // Read one extra byte beyond max_bytes when allowed so oversized datagrams are detected cleanly.
+    let probe_cap = if max_bytes < MAX_SSDP_DATAGRAM_BYTES { max_bytes.wrapping_add(1u64) } else { max_bytes }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.DatagramTooLarge)
+                }
+                return .Ok(RawDatagram {
+                    peer: info.addr,
+                    bytes: copy_bytes_to_vec(buf, info.len),
+                })
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError })
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_ready(raw, std.sys.Interest.of(.Readable), bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Builds a standard DNS query message for `name` and record type `qtype`.
+pub fn build_dns_query(
+    id: u16,
+    name: str,
+    qtype: u16,
+    rd: bool,
+) -> Result<bm_dns_wire.DnsMessage, LiveDiscoveryError> {
+    if name.is_empty() {
+        return .Err(.InvalidInput)
+    }
+    let hdr = bm_dns_wire.DnsHeader.new_query(id, rd)
+    let questions: Vec<bm_dns_wire.DnsQuestion> = [
+        bm_dns_wire.DnsQuestion {
+            name: name.clone(),
+            qtype: qtype,
+            qclass: bm_dns_wire.DNS_CLASS_IN,
+        }
+    ]
+    .Ok(bm_dns_wire.DnsMessage {
+        header: hdr,
+        questions: questions,
+        answers: [],
+        authorities: [],
+        additionals: [],
+    })
+}
+
+/// Encodes and sends a `bm_dns_wire.DnsMessage` over UDP socket `raw`.
+pub fn send_dns_message(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    msg: bm_dns_wire.DnsMessage,
+) -> Result<u64, LiveDiscoveryError> needs { std.sys.Net } {
+    let wire = match bm_dns_wire.encode_message(msg) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.DnsError(e)) },
+    }
+    if wire.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    send_udp_bytes(raw, target, wire)
+}
+
+/// Receives and decodes one DNS message from UDP socket `raw`, enforcing
+/// `bm_dns_wire` compression and pointer-loop DoS guards.
+pub fn recv_dns_message(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<DnsDatagram, LiveDiscoveryError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let dgram = recv_udp_bytes(raw, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let msg = match bm_dns_wire.decode_message(dgram.bytes) {
+        .Ok(m) => m,
+        .Err(e) => { return .Err(.DnsError(e)) },
+    }
+    .Ok(DnsDatagram {
+        peer: dgram.peer,
+        message: msg,
+        raw_len: dgram.bytes.len(),
+        elapsed_ms: elapsed_ms_since(start_ns, std.sys.Clock.now()),
+    })
+}
+
+/// Sends a DNS query over an existing UDP socket `raw` and validates the response ID.
+pub fn send_dns_query_on_fd(
+    raw: i32,
+    server: std.sys.SocketAddr,
+    query: bm_dns_wire.DnsMessage,
+    timeout_ms: u64,
+) -> Result<DnsDatagram, LiveDiscoveryError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let _ = send_dns_message(raw, server, query)?
+    let resp = recv_dns_message(raw, timeout_ms)?
+    if resp.message.header.id != query.header.id {
+        return .Err(.TransactionIdMismatch)
+    }
+    .Ok(DnsDatagram {
+        peer: resp.peer,
+        message: resp.message,
+        raw_len: resp.raw_len,
+        elapsed_ms: elapsed_ms_since(start_ns, std.sys.Clock.now()),
+    })
+}
+
+/// Opens a temporary ephemeral UDP socket, performs one live DNS query/response
+/// exchange with `server`, and closes the socket on every exit path.
+pub fn send_dns_query(
+    server: std.sys.SocketAddr,
+    query: bm_dns_wire.DnsMessage,
+    timeout_ms: u64,
+) -> Result<DnsDatagram, LiveDiscoveryError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (raw, _port) = bind_udp_nonblocking(ephemeral_bind_addr(server))?
+    let res = send_dns_query_on_fd(raw, server, query, timeout_ms)
+    close_raw_fd(raw)
+    res
+}
+
+/// Receives one DNS query on `raw`, decodes it with `bm_dns_wire` DoS guards,
+/// replies with `answers`, and returns the decoded request datagram.
+pub fn serve_dns_once(
+    raw: i32,
+    timeout_ms: u64,
+    move answers: Vec<bm_dns_wire.DnsRecord>,
+) -> Result<DnsDatagram, LiveDiscoveryError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = recv_dns_message(raw, timeout_ms)?
+    let hdr = bm_dns_wire.DnsHeader {
+        id: req.message.header.id,
+        qr: true,
+        opcode: req.message.header.opcode,
+        aa: true,
+        tc: false,
+        rd: req.message.header.rd,
+        ra: req.message.header.rd,
+        ad: false,
+        cd: false,
+        rcode: 0u8,
+        qdcount: req.message.questions.len().to_u16(),
+        ancount: answers.len().to_u16(),
+        nscount: 0u16,
+        arcount: 0u16,
+    }
+    let copied_questions: Vec<bm_dns_wire.DnsQuestion> = []
+    for i in 0u64..req.message.questions.len() {
+        let q = req.message.questions[i]
+        copied_questions.push(bm_dns_wire.DnsQuestion {
+            name: q.name.clone(),
+            qtype: q.qtype,
+            qclass: q.qclass,
+        })
+    }
+    let resp = bm_dns_wire.DnsMessage {
+        header: hdr,
+        questions: copied_questions,
+        answers: move answers,
+        authorities: [],
+        additionals: [],
+    }
+    let _ = send_dns_message(raw, req.peer, resp)?
+    .Ok(req)
+}
+
+/// Formats a canonical CRLF-safe SSDP `M-SEARCH` request string.
+pub fn format_ssdp_msearch(
+    host_header: str,
+    st: str,
+    mx_s: u32,
+) -> Result<str, LiveDiscoveryError> {
+    if host_header.is_empty() || st.is_empty() || mx_s == 0u32 || mx_s > 120u32 {
+        return .Err(.InvalidInput)
+    }
+    if has_crlf_or_nul(host_header) || has_crlf_or_nul(st) {
+        return .Err(.InvalidInput)
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("M-SEARCH * HTTP/1.1\r\nHOST: ")
+    out.push_str(host_header)
+    out.push_str("\r\nMAN: \"ssdp:discover\"\r\nMX: ")
+    push_u64_dec(mut out, mx_s.to_u64())
+    out.push_str("\r\nST: ")
+    out.push_str(st)
+    out.push_str("\r\n\r\n")
+    bytes_to_str_strict(out)
+}
+
+/// Parses an SSDP UDP datagram via `bm_device_discovery.parse_ssdp_response`
+/// and redacts credentials from the returned endpoint URI.
+pub fn parse_ssdp_datagram(
+    peer: std.sys.SocketAddr,
+    raw: [u8],
+    elapsed_ms: u64,
+) -> Result<SsdpLiveResponse, LiveDiscoveryError> {
+    if raw.len() > MAX_SSDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let text = vec_to_str_strict(raw)?
+    let parsed = match bm_device_discovery.parse_ssdp_response(text) {
+        .Ok(h) => h,
+        .Err(e) => { return .Err(.SsdpError(e)) },
+    }
+    let redacted = bm_device_discovery.redact_connection_uri(parsed.location)
+    let clean = bm_device_discovery.SsdpHeader {
+        location: redacted.clone(),
+        st: parsed.st,
+        usn: parsed.usn,
+        server: parsed.server,
+        max_age_s: parsed.max_age_s,
+    }
+    .Ok(SsdpLiveResponse {
+        peer: peer,
+        header: clean,
+        location_redacted: redacted,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Formats a CRLF-safe SSDP `HTTP/1.1 200 OK` unicast response payload from an `SsdpHeader`.
+pub fn format_ssdp_ok_response(
+    header: bm_device_discovery.SsdpHeader,
+) -> Result<str, LiveDiscoveryError> {
+    if header.st.is_empty() || header.usn.is_empty() {
+        return .Err(.InvalidInput)
+    }
+    if has_crlf_or_nul(header.location)
+        || has_crlf_or_nul(header.st)
+        || has_crlf_or_nul(header.usn)
+        || has_crlf_or_nul(header.server)
+    {
+        return .Err(.InvalidInput)
+    }
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=")
+    push_u64_dec(mut out, header.max_age_s.to_u64())
+    out.push_str("\r\nLOCATION: ")
+    out.push_str(header.location)
+    out.push_str("\r\nST: ")
+    out.push_str(header.st)
+    out.push_str("\r\nUSN: ")
+    out.push_str(header.usn)
+    out.push_str("\r\nSERVER: ")
+    out.push_str(header.server)
+    out.push_str("\r\n\r\n")
+    bytes_to_str_strict(out)
+}
+
+/// Receives one SSDP `M-SEARCH` datagram on `raw` and replies to the sender
+/// with an `HTTP/1.1 200 OK` SSDP response built from `header`.
+pub fn serve_ssdp_once(
+    raw: i32,
+    timeout_ms: u64,
+    header: bm_device_discovery.SsdpHeader,
+) -> Result<RawDatagram, LiveDiscoveryError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reply = format_ssdp_ok_response(header)?
+    let req = recv_udp_bytes(raw, MAX_SSDP_DATAGRAM_BYTES, timeout_ms)?
+    let _ = send_udp_bytes(raw, req.peer, str_to_vec(reply))?
+    .Ok(req)
+}
+
+/// Sends an SSDP `M-SEARCH` datagram to `target` over a temporary ephemeral UDP
+/// socket, collects up to `max_responses` validated responses with redacted
+/// endpoints before `timeout_ms` expires, and always closes the socket.
+pub fn send_ssdp_msearch(
+    target: std.sys.SocketAddr,
+    host_header: str,
+    st: str,
+    mx_s: u32,
+    timeout_ms: u64,
+    max_responses: u64,
+) -> Result<SsdpSearchResult, LiveDiscoveryError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let cap = if max_responses == 0u64 {
+        1u64
+    } else if max_responses > MAX_SSDP_RESPONSES {
+        MAX_SSDP_RESPONSES
+    } else {
+        max_responses
+    }
+    let req = format_ssdp_msearch(host_header, st, mx_s)?
+    let (raw, _port) = bind_udp_nonblocking(ephemeral_bind_addr(target))?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let send_res = send_udp_bytes(raw, target, str_to_vec(req))
+    match send_res {
+        .Err(e) => {
+            close_raw_fd(raw)
+            return .Err(e)
+        },
+        .Ok(_) => {},
+    }
+    let responses: Vec<SsdpLiveResponse> = []
+    let rejected: u64 = 0u64
+    loop {
+        if responses.len() >= cap {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let rem_ns = remaining_ns(deadline_ns, now_ns)
+        if rem_ns == 0u64 {
+            break
+        }
+        let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+        let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+        let got = recv_udp_bytes(raw, MAX_SSDP_DATAGRAM_BYTES, bounded_ms)
+        match got {
+            .Ok(dgram) => {
+                let elapsed = elapsed_ms_since(start_ns, std.sys.Clock.now())
+                match parse_ssdp_datagram(dgram.peer, dgram.bytes, elapsed) {
+                    .Ok(resp) => responses.push(resp),
+                    .Err(_) => { rejected = rejected.wrapping_add(1u64) },
+                }
+                continue
+            },
+            .Err(.TimedOut) => break,
+            .Err(.DatagramTooLarge) => {
+                rejected = rejected.wrapping_add(1u64)
+                continue
+            },
+            .Err(_) => break,
+        }
+    }
+    close_raw_fd(raw)
+    .Ok(SsdpSearchResult {
+        responses: responses,
+        rejected_count: rejected,
+        elapsed_ms: elapsed_ms_since(start_ns, std.sys.Clock.now()),
+    })
+}
+
+/// Validates UPnP device XML strictly (XXE/DTD forbidden) via
+/// `bm_device_discovery.parse_upnp_device_xml` and constructs a `DeviceRecord`
+/// with a redacted endpoint URI.
+pub fn build_ssdp_device_record(
+    resp: SsdpLiveResponse,
+    xml_body: str,
+    now_ms: u64,
+    latency_ms: u32,
+) -> Result<bm_device_discovery.DeviceRecord, LiveDiscoveryError> {
+    let info = match bm_device_discovery.parse_upnp_device_xml(xml_body) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(.SsdpError(e)) },
+    }
+    let id = if !info.udn.is_empty() { info.udn.clone() } else { resp.header.usn.clone() }
+    let name = if !info.friendly_name.is_empty() { info.friendly_name.clone() } else { resp.header.st.clone() }
+    let endpoint = bm_device_discovery.redact_connection_uri(resp.location_redacted)
+    let ttl_ms = resp.header.max_age_s.to_u64().wrapping_mul(1000u64)
+    .Ok(bm_device_discovery.DeviceRecord {
+        id: id,
+        kind: bm_device_discovery.DeviceKind.UpnpIgd,
+        name: name,
+        endpoint_redacted: endpoint,
+        manufacturer: info.manufacturer,
+        health: bm_device_discovery.HealthState.Online,
+        last_seen_ms: now_ms,
+        ttl_ms: ttl_ms,
+        latency_ms: latency_ms,
+        requires_auth: false,
+        meta_json: "{}",
+    })
+}
+
+priv fn tcp_probe_failure(
+    addr: std.sys.SocketAddr,
+    start_ns: u64,
+    now_ns: u64,
+    timed_out: bool,
+    refused: bool,
+    label: str,
+) -> TcpProbeResult {
+    let elapsed_ns = if now_ns <= start_ns { 0u64 } else { now_ns.wrapping_sub(start_ns) }
+    TcpProbeResult {
+        target: addr,
+        reachable: false,
+        timed_out: timed_out,
+        refused: refused,
+        elapsed_ms: elapsed_ns / NS_PER_MS,
+        elapsed_ns: elapsed_ns,
+        error_label: label.clone(),
+    }
+}
+
+/// Performs a live non-blocking TCP connect reachability and latency probe to
+/// `addr`, bounded by `timeout_ms` over `std.sys.Poll` and `std.sys.Clock`.
+pub fn probe_tcp_endpoint(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> TcpProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let _ = match validate_timeout_ms(timeout_ms) {
+        .Ok(ns) => ns,
+        .Err(_) => {
+            return tcp_probe_failure(addr, start_ns, std.sys.Clock.now(), false, false, "invalid_timeout")
+        },
+    }
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        err => .Err(err),
+    }
+    match started {
+        .Ok(.Connected { fd }) => {
+            std.sys.Net.close_quiet(move fd)
+            let now_ns = std.sys.Clock.now()
+            let elapsed_ns = if now_ns <= start_ns { 0u64 } else { now_ns.wrapping_sub(start_ns) }
+            TcpProbeResult {
+                target: addr,
+                reachable: true,
+                timed_out: false,
+                refused: false,
+                elapsed_ms: elapsed_ns / NS_PER_MS,
+                elapsed_ns: elapsed_ns,
+                error_label: "",
+            }
+        },
+        .Ok(.InProgress { fd }) => {
+            let raw = std.os.into_raw(move fd)
+            let ev_res = wait_fd_ready(raw, std.sys.Interest.of(.Writable), timeout_ms)
+            match ev_res {
+                .Err(.TimedOut) => {
+                    close_raw_fd(raw)
+                    tcp_probe_failure(addr, start_ns, std.sys.Clock.now(), true, false, "timed_out")
+                },
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    tcp_probe_failure(addr, start_ns, std.sys.Clock.now(), false, false, e.label())
+                },
+                .Ok(_) => {
+                    let f = std.os.from_raw(raw)
+                    let finish_res: Result<(), std.sys.IoError> = try {
+                        std.sys.Net.connect_finish(f)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err),
+                    }
+                    let _ = std.os.into_raw(move f)
+                    close_raw_fd(raw)
+                    let now_ns = std.sys.Clock.now()
+                    match finish_res {
+                        .Ok(()) => {
+                            let elapsed_ns = if now_ns <= start_ns { 0u64 } else { now_ns.wrapping_sub(start_ns) }
+                            TcpProbeResult {
+                                target: addr,
+                                reachable: true,
+                                timed_out: false,
+                                refused: false,
+                                elapsed_ms: elapsed_ns / NS_PER_MS,
+                                elapsed_ns: elapsed_ns,
+                                error_label: "",
+                            }
+                        },
+                        .Err(err) => {
+                            if is_refused(err) {
+                                tcp_probe_failure(addr, start_ns, now_ns, false, true, "connection_refused")
+                            } else if is_timed_out(err) {
+                                tcp_probe_failure(addr, start_ns, now_ns, true, false, "timed_out")
+                            } else {
+                                tcp_probe_failure(addr, start_ns, now_ns, false, false, err.kind.message())
+                            }
+                        },
+                    }
+                },
+            }
+        },
+        .Err(err) => {
+            let now_ns = std.sys.Clock.now()
+            if is_refused(err) {
+                tcp_probe_failure(addr, start_ns, now_ns, false, true, "connection_refused")
+            } else if is_timed_out(err) {
+                tcp_probe_failure(addr, start_ns, now_ns, true, false, "timed_out")
+            } else {
+                tcp_probe_failure(addr, start_ns, now_ns, false, false, err.kind.message())
+            }
+        },
+    }
+}
