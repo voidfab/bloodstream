@@ -42,6 +42,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_quic_udp` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_quic_frame` | Real OS UDP plaintext RFC 9000 QUIC v1 packet/frame exchange (wire framing/transport loopback only, NOT encrypted QUIC TLS; stream reassembly & ACK ranges) |
 | `libs/bs_tls_probe` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_tls_record` | Real OS TCP TLS 1.3 record/handshake wire probe & responder (wire framing/inspection & downgrade-sentinel checks only, NOT cryptographic TLS security) |
 | `libs/bs_rtp_rtcp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_sdp_rtp` | Real OS UDP paired RFC 3550 RTP v2 + RTCP (`SR`/`RR`/`BYE`) session with RFC 4566 SDP offer/answer negotiation, jitter, loss & SSRC collision detection |
+| `libs/bs_syslog_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_fulltext_index` | Real OS UDP RFC 5424 syslog collector/sender with structured-data escaping, severity/facility filtering & live BM25F full-text log search |
 
 ## Runnable CLI Examples
 
@@ -53,6 +54,9 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_ws_bridge_cli` | `[.Net, .Process, .Clock, .Env, .Stdio]` | `bs_ws_server`, `bs_process_live` | `blood run bs_ws_bridge_cli.main -- --self-test` |
 | `examples/bs_pcap_inspect_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_pcap_live`, `bs_dns_server` | `blood run bs_pcap_inspect_cli.main -- --self-test` (`--file <path> --filter <expr>`) |
 | `examples/bs_search_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_fts_kv_live`, `bm_fulltext_index` | `blood run bs_search_cli.main -- --self-test` (`--db <path> --put/--get/--index/--search`) |
+| `examples/bs_raft_cluster_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_raft_udp`, `bm_raft_core` | `blood run bs_raft_cluster_cli.main -- --self-test` (`--human`) |
+| `examples/bs_tls_inspect_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_tls_probe`, `bm_tls_record` | `blood run bs_tls_inspect_cli.main -- --self-test` (`--human`; framing/inspection only, not crypto) |
+| `examples/bs_rtp_stream_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_rtp_rtcp_live`, `bm_sdp_rtp` | `blood run bs_rtp_stream_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -83,6 +87,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_ws_server` and `bs_srt_live` bind real OS loopback sockets (`127.0.0.1:0`) with RFC 6455 masking/upgrade guards and deliberate UDP drop + `NAK` retransmit recovery; `bs_pcap_live` and `bs_fts_kv_live` verify on-disk `/tmp/` roundtrips and cold-start SQLite hydration cleaned up via `defer`.
 - Automated tests in `bs_tcp_proxy_live`, `bs_ws_bridge_cli`, `bs_pcap_inspect_cli`, and `bs_search_cli` exercise real loopback L4 fault-injecting TCP relays, live WS<->MCP stdio child roundtrips, live DNS->`.pcap`/`.pcapng` BPF-lite flow inspection, and SQLite+FTS+KV persistence/hydration.
 - Automated tests in `bs_raft_udp`, `bs_quic_udp`, `bs_tls_probe`, and `bs_rtp_rtcp_live` bind real OS loopback sockets (`127.0.0.1:0`) for 3/5-node Raft consensus, plaintext QUIC v1 framing/reassembly (non-encrypted loopback), TLS 1.3 wire-framing/downgrade-sentinel probes (non-cryptographic), and RTP/RTCP jitter/loss/SSRC checks.
+- Automated tests in `bs_syslog_live`, `bs_raft_cluster_cli`, `bs_tls_inspect_cli`, and `bs_rtp_stream_cli` verify live UDP RFC 5424 syslog->BM25 search, 5-node UDP Raft partition/heal receipts, TLS 1.3 framing/HRR/downgrade/Alert inspection receipts (`framing_only:true`), and paired UDP RTP/RTCP rollover/jitter/SSRC receipts.
 
 ## License
 

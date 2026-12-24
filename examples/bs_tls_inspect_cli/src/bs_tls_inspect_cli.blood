@@ -1,0 +1,565 @@
+//! `bs_tls_inspect_cli`: live TCP `127.0.0.1:0` loopback TLS 1.3 wire-framing,
+//! `ClientHello`/`ServerHello` negotiation inspection, and RFC 8446 §4.1.3
+//! downgrade-sentinel CLI composing `bs_tls_probe`.
+//!
+//! IMPORTANT: This tool performs TLS 1.3 wire framing, ClientHello/ServerHello
+//! negotiation inspection, and downgrade-sentinel checks ONLY. It does NOT
+//! provide cryptographic TLS security, key agreement, AEAD encryption,
+//! transcript authentication, or X.509 certificate validation.
+
+namespace bs_tls_inspect_cli
+
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+
+priv const FRAMING_NOTICE: str = "TLS 1.3 wire framing, ClientHello/ServerHello negotiation inspection, and downgrade-sentinel checks ONLY (NOT cryptographic TLS security or certificate validation)."
+priv const DEFAULT_TEST_TIMEOUT_MS: u64 = 1500u64
+
+/// Exit code returned on success.
+pub const EXIT_OK: u8 = 0u8
+/// Exit code returned when self-test probes or I/O fail.
+pub const EXIT_FAIL: u8 = 1u8
+/// Exit code returned for invalid CLI arguments or unknown flags.
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Requested CLI execution mode.
+@derive(Copy, Eq, Show)
+pub enum CliMode {
+    /// Run loopback TLS wire-probe self-tests across all four responder modes plus SNI guard checks.
+    SelfTest,
+    /// Print CLI usage and framing-only notice.
+    Help,
+}
+
+/// Output rendering format selected on the command line.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    /// Structured JSON receipt (default).
+    Json,
+    /// Human-readable summary lines.
+    Human,
+}
+
+/// Parsed command-line options for `bs_tls_inspect_cli`.
+@derive(Copy, Eq, Show)
+pub struct CliConfig {
+    /// Selected execution mode.
+    pub mode: CliMode,
+    /// Selected output format.
+    pub format: OutputFormat,
+}
+
+/// Error returned when parsing command-line arguments fails.
+@derive(Eq, Show)
+pub struct CliError {
+    /// Process exit code (`2` for usage errors).
+    pub code: u8,
+    /// Concise diagnostic message.
+    pub message: str,
+}
+
+/// Receipt recorded for one loopback responder probe mode.
+pub struct ModeReceipt {
+    /// Short identifier for the responder mode (`normal_tls13`, `hello_retry_request`, `downgrade_tls12`, `alert_handshake_failure`).
+    pub mode: str,
+    /// Ephemeral loopback port bound by the responder server.
+    pub port: u16,
+    /// Outcome kind (`server_hello`, `alert`, or `error`).
+    pub outcome: str,
+    /// True when `ServerHello` selected TLS 1.3 (`0x0304`).
+    pub is_tls13: bool,
+    /// True when `ServerHello` carried the `HelloRetryRequest` sentinel random.
+    pub is_hrr: bool,
+    /// RFC 8446 §4.1.3 downgrade sentinel label (`none`, `tls12`, `tls11_or_below`).
+    pub downgrade_sentinel: str,
+    /// Negotiated TLS 1.3 cipher suite label, or `none`.
+    pub cipher_suite: str,
+    /// Negotiated ALPN protocol label, or `none`.
+    pub alpn: str,
+    /// Key-share group code reported by `ServerHello`/`HelloRetryRequest`, or `0` if absent.
+    pub key_share_group: u16,
+    /// Alert level label (`fatal`/`warning`), or `none`.
+    pub alert_level: str,
+    /// Alert description label (for example `handshake_failure`), or `none`.
+    pub alert_description: str,
+    /// True when the observed wire response matched expectations for this mode.
+    pub ok: bool,
+    /// Short diagnostic label on failure, or empty string on success.
+    pub error: str,
+}
+
+/// Receipt recorded for the SNI CRLF/NUL guard rejection checks.
+@derive(Copy, Eq, Show)
+pub struct SniGuardReceipt {
+    /// True when CRLF injection was rejected with `InvalidServerName` before dialing.
+    pub crlf_rejected: bool,
+    /// True when NUL injection was rejected with `InvalidServerName` before dialing.
+    pub nul_rejected: bool,
+    /// True when both guard checks rejected as expected.
+    pub ok: bool,
+}
+
+/// Full structured receipt produced by `--self-test`.
+pub struct SelfTestReceipt {
+    /// True when every loopback probe mode and SNI guard check passed.
+    pub ok: bool,
+    /// Always `true`: marks this receipt as framing/negotiation inspection only.
+    pub framing_only: bool,
+    /// Timestamp in nanoseconds from `std.sys.Clock.now()`.
+    pub timestamp_ns: u64,
+    /// Results for each of the four loopback responder modes.
+    pub modes: Vec<ModeReceipt>,
+    /// Result of SNI CRLF/NUL guard checks.
+    pub sni_guard: SniGuardReceipt,
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_str(mut out, val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+/// Returns concise CLI usage text including the framing-only notice.
+pub fn usage_text() -> str {
+    "Usage: bs_tls_inspect_cli [--self-test] [--json|--human] [-h|--help]\n\nNote: ${FRAMING_NOTICE}\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let mode = CliMode.SelfTest
+    let format = OutputFormat.Json
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "--self-test" {
+            mode = CliMode.SelfTest
+            i = i + 1u64
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i = i + 1u64
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+            i = i + 1u64
+        } else if arg == "--help" || arg == "-h" {
+            mode = CliMode.Help
+            i = i + 1u64
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    .Ok(CliConfig {
+        mode: mode,
+        format: format,
+    })
+}
+
+priv fn probe_limits() -> bs_tls_probe.ProbeLimits {
+    let lim = bs_tls_probe.ProbeLimits.default_limits()
+    lim.poll_timeout_ms = DEFAULT_TEST_TIMEOUT_MS
+    lim
+}
+
+priv fn error_mode_receipt(mode_name: str, port: u16, err: bs_tls_probe.ProbeError) -> ModeReceipt {
+    ModeReceipt {
+        mode: mode_name.clone(),
+        port: port,
+        outcome: "error",
+        is_tls13: false,
+        is_hrr: false,
+        downgrade_sentinel: "none",
+        cipher_suite: "none",
+        alpn: "none",
+        key_share_group: 0u16,
+        alert_level: "none",
+        alert_description: "none",
+        ok: false,
+        error: bs_tls_probe.ProbeError.label(err),
+    }
+}
+
+priv fn exchange_once(client_cfg: bs_tls_probe.ClientProbeConfig, server_cfg: bs_tls_probe.ServerResponderConfig, limits: bs_tls_probe.ProbeLimits) -> Result<(u16, bs_tls_probe.ProbeReport), (u16, bs_tls_probe.ProbeError)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let server = match bs_tls_probe.TlsProbeServer.bind_loopback(0u16, server_cfg, limits) {
+        .Ok(s) => s,
+        .Err(e) => return .Err((0u16, e)),
+    }
+    let port = bs_tls_probe.TlsProbeServer.local_port(server)
+    let conn = match bs_tls_probe.tcp_connect_loopback(port, limits.poll_timeout_ms) {
+        .Ok(c) => c,
+        .Err(e) => {
+            bs_tls_probe.TlsProbeServer.close(move server)
+            return .Err((port, e))
+        },
+    }
+    let send_res = bs_tls_probe.probe_send_client_hello(conn, client_cfg, limits)
+    if send_res is .Err(e) {
+        bs_tls_probe.TcpConn.close(move conn)
+        bs_tls_probe.TlsProbeServer.close(move server)
+        return .Err((port, e))
+    }
+    let srv_res = bs_tls_probe.TlsProbeServer.serve_once(server)
+    let rep_res = bs_tls_probe.probe_recv_report(conn, client_cfg, limits)
+    bs_tls_probe.TcpConn.close(move conn)
+    bs_tls_probe.TlsProbeServer.close(move server)
+    match (srv_res, rep_res) {
+        (.Ok(_ch), .Ok(rep)) => .Ok((port, rep)),
+        (.Err(e), _) => .Err((port, e)),
+        (_, .Err(e)) => .Err((port, e)),
+    }
+}
+
+priv fn receipt_from_report(mode_name: str, port: u16, rep: bs_tls_probe.ProbeReport, ok: bool) -> ModeReceipt {
+    match rep.outcome {
+        .ServerHelloResult {
+            is_tls13,
+            is_hrr,
+            downgrade_sentinel,
+            selected_version: _,
+            cipher_suite: _,
+            cipher_suite_label,
+            alpn,
+            key_share_group,
+            server_hello: _,
+        } => ModeReceipt {
+            mode: mode_name.clone(),
+            port: port,
+            outcome: "server_hello",
+            is_tls13: is_tls13,
+            is_hrr: is_hrr,
+            downgrade_sentinel: bm_tls_record.DowngradeSentinel.label(downgrade_sentinel),
+            cipher_suite: cipher_suite_label.clone(),
+            alpn: match alpn {
+                .Some(p) => p.clone(),
+                .None => "none",
+            },
+            key_share_group: key_share_group ?? 0u16,
+            alert_level: "none",
+            alert_description: "none",
+            ok: ok,
+            error: "",
+        },
+        .AlertResult { alert } => ModeReceipt {
+            mode: mode_name.clone(),
+            port: port,
+            outcome: "alert",
+            is_tls13: false,
+            is_hrr: false,
+            downgrade_sentinel: "none",
+            cipher_suite: "none",
+            alpn: "none",
+            key_share_group: 0u16,
+            alert_level: bm_tls_record.AlertLevel.label(alert.level),
+            alert_description: bm_tls_record.AlertDescription.label(alert.description),
+            ok: ok,
+            error: "",
+        },
+    }
+}
+
+/// Runs the normal TLS 1.3 loopback negotiation probe (ALPN + cipher suite check).
+pub fn probe_normal_tls13() -> ModeReceipt needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let client_cfg = bs_tls_probe.ClientProbeConfig.default_tls13("probe.example.test", ["h2", "http/1.1"])
+    let server_cfg = bs_tls_probe.ServerResponderConfig.default_tls13()
+    match exchange_once(client_cfg, server_cfg, probe_limits()) {
+        .Err((port, err)) => error_mode_receipt("normal_tls13", port, err),
+        .Ok((port, rep)) => {
+            let ok = bs_tls_probe.ProbeReport.is_tls13_selected(rep)
+                && !bs_tls_probe.ProbeReport.is_hrr(rep)
+                && bm_tls_record.DowngradeSentinel.label(bs_tls_probe.ProbeReport.downgrade_sentinel(rep)) == "none"
+                && bs_tls_probe.ProbeReport.cipher_suite_label(rep) == "TLS_AES_256_GCM_SHA384"
+                && (bs_tls_probe.ProbeReport.negotiated_alpn(rep) ?? "") == "h2"
+            receipt_from_report("normal_tls13", port, rep, ok)
+        },
+    }
+}
+
+/// Runs the `HelloRetryRequest` sentinel loopback probe requesting `secp384r1`.
+pub fn probe_hello_retry_request() -> ModeReceipt needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let client_cfg = bs_tls_probe.ClientProbeConfig.default_tls13("hrr.example.test", ["h2"])
+    let server_cfg = bs_tls_probe.ServerResponderConfig.hello_retry_request(bm_tls_record.GROUP_SECP384R1)
+    match exchange_once(client_cfg, server_cfg, probe_limits()) {
+        .Err((port, err)) => error_mode_receipt("hello_retry_request", port, err),
+        .Ok((port, rep)) => {
+            let got_group = match rep.outcome {
+                .ServerHelloResult { key_share_group, .. } => key_share_group ?? 0u16,
+                .AlertResult { .. } => 0u16,
+            }
+            let ok = bs_tls_probe.ProbeReport.is_tls13_selected(rep)
+                && bs_tls_probe.ProbeReport.is_hrr(rep)
+                && got_group == bm_tls_record.GROUP_SECP384R1
+            receipt_from_report("hello_retry_request", port, rep, ok)
+        },
+    }
+}
+
+/// Runs the RFC 8446 §4.1.3 TLS 1.2 downgrade-sentinel loopback probe.
+pub fn probe_downgrade_tls12() -> ModeReceipt needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let client_cfg = bs_tls_probe.ClientProbeConfig.default_tls13("down12.example.test", ["h2"])
+    let server_cfg = bs_tls_probe.ServerResponderConfig.downgrade_tls12()
+    match exchange_once(client_cfg, server_cfg, probe_limits()) {
+        .Err((port, err)) => error_mode_receipt("downgrade_tls12", port, err),
+        .Ok((port, rep)) => {
+            let ok = !bs_tls_probe.ProbeReport.is_tls13_selected(rep)
+                && bm_tls_record.DowngradeSentinel.label(bs_tls_probe.ProbeReport.downgrade_sentinel(rep)) == "tls12"
+            receipt_from_report("downgrade_tls12", port, rep, ok)
+        },
+    }
+}
+
+/// Runs the fatal `handshake_failure` TLS Alert loopback probe.
+pub fn probe_alert_handshake_failure() -> ModeReceipt needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let client_cfg = bs_tls_probe.ClientProbeConfig.default_tls13("alert.example.test", ["h2"])
+    let server_cfg = bs_tls_probe.ServerResponderConfig.handshake_failure_alert()
+    match exchange_once(client_cfg, server_cfg, probe_limits()) {
+        .Err((port, err)) => error_mode_receipt("alert_handshake_failure", port, err),
+        .Ok((port, rep)) => {
+            let ok = match bs_tls_probe.ProbeReport.alert(rep) {
+                .Some(a) => bm_tls_record.AlertLevel.label(a.level) == "fatal"
+                    && bm_tls_record.AlertDescription.label(a.description) == "handshake_failure",
+                .None => false,
+            }
+            receipt_from_report("alert_handshake_failure", port, rep, ok)
+        },
+    }
+}
+
+/// Verifies that SNI CRLF and NUL injections are rejected before dialing.
+pub fn check_sni_guards() -> SniGuardReceipt needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = probe_limits()
+    let crlf_cfg = bs_tls_probe.ClientProbeConfig.default_tls13("bad.example.test\r\nInject: 1", ["h2"])
+    let nul_cfg = bs_tls_probe.ClientProbeConfig.default_tls13("bad.example.test\0evil", ["h2"])
+    let crlf_rejected = bs_tls_probe.probe_loopback(1u16, crlf_cfg, lim) is .Err(.InvalidServerName)
+    let nul_rejected = bs_tls_probe.probe_loopback(1u16, nul_cfg, lim) is .Err(.InvalidServerName)
+    SniGuardReceipt {
+        crlf_rejected: crlf_rejected,
+        nul_rejected: nul_rejected,
+        ok: crlf_rejected && nul_rejected,
+    }
+}
+
+/// Executes all four loopback responder probes and SNI guard checks, returning a `SelfTestReceipt`.
+pub fn run_self_test() -> SelfTestReceipt needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ts_ns = std.sys.Clock.now()
+    let m1 = probe_normal_tls13()
+    let m2 = probe_hello_retry_request()
+    let m3 = probe_downgrade_tls12()
+    let m4 = probe_alert_handshake_failure()
+    let guard = check_sni_guards()
+    let all_ok = m1.ok && m2.ok && m3.ok && m4.ok && guard.ok
+    let modes: Vec<ModeReceipt> = Vec.with_capacity(4u64)
+    modes.push(m1)
+    modes.push(m2)
+    modes.push(m3)
+    modes.push(m4)
+    SelfTestReceipt {
+        ok: all_ok,
+        framing_only: true,
+        timestamp_ns: ts_ns,
+        modes: move modes,
+        sni_guard: guard,
+    }
+}
+
+priv fn push_mode_json(mut out: std.bytes.Bytes, m: ModeReceipt) {
+    out.push_byte(B_LBRACE)
+    push_json_kv_str(mut out, "mode", m.mode)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "ok", m.ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "port", m.port.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "outcome", m.outcome)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "is_tls13", m.is_tls13)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "is_hrr", m.is_hrr)
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "downgrade_sentinel", m.downgrade_sentinel)
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "cipher_suite", m.cipher_suite)
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "alpn", m.alpn)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "key_share_group", m.key_share_group.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "alert_level", m.alert_level)
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "alert_description", m.alert_description)
+    if m.error.len() > 0u64 {
+        out.push_byte(B_COMMA)
+        push_json_kv_str(mut out, "error", m.error)
+    }
+    out.push_byte(B_RBRACE)
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic JSON line (`bs_tls_inspect_cli.v1`).
+pub fn render_json(rec: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(B_LBRACE)
+    push_json_kv_str(mut out, "schema", "bs_tls_inspect_cli.v1")
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "ok", rec.ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "framing_only", rec.framing_only)
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "notice", FRAMING_NOTICE)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "timestamp_ns", rec.timestamp_ns)
+    out.push_str(",\"modes\":")
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..rec.modes.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_mode_json(mut out, rec.modes[i])
+    }
+    out.push_byte(B_RBRACKET)
+    out.push_str(",\"sni_guard\":")
+    out.push_byte(B_LBRACE)
+    push_json_kv_bool(mut out, "ok", rec.sni_guard.ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "crlf_rejected", rec.sni_guard.crlf_rejected)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "nul_rejected", rec.sni_guard.nul_rejected)
+    out.push_byte(B_RBRACE)
+    out.push_byte(B_RBRACE)
+    out.push_byte(10u8)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as concise human-readable summary lines.
+pub fn render_human(rec: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_tls_inspect_cli self-test ok=")
+    out.push_str(if rec.ok { "true" } else { "false" })
+    out.push_str(" framing_only=")
+    out.push_str(if rec.framing_only { "true" } else { "false" })
+    out.push_str("\nnote: ")
+    out.push_str(FRAMING_NOTICE)
+    out.push_str("\n")
+    for i in 0u64..rec.modes.len() {
+        let m = rec.modes[i]
+        out.push_str("  - ")
+        out.push_str(m.mode)
+        out.push_str(": ok=")
+        out.push_str(if m.ok { "true" } else { "false" })
+        out.push_str(" port=")
+        out.push_u64(m.port.to_u64())
+        out.push_str(" outcome=")
+        out.push_str(m.outcome)
+        out.push_str(" tls13=")
+        out.push_str(if m.is_tls13 { "true" } else { "false" })
+        out.push_str(" hrr=")
+        out.push_str(if m.is_hrr { "true" } else { "false" })
+        out.push_str(" downgrade=")
+        out.push_str(m.downgrade_sentinel)
+        out.push_str(" cipher=")
+        out.push_str(m.cipher_suite)
+        out.push_str(" alpn=")
+        out.push_str(m.alpn)
+        if m.key_share_group != 0u16 {
+            out.push_str(" group=")
+            out.push_u64(m.key_share_group.to_u64())
+        }
+        if m.outcome == "alert" {
+            out.push_str(" alert=")
+            out.push_str(m.alert_level)
+            out.push_str(":")
+            out.push_str(m.alert_description)
+        }
+        out.push_str("\n")
+    }
+    out.push_str("  - sni_guard: ok=")
+    out.push_str(if rec.sni_guard.ok { "true" } else { "false" })
+    out.push_str(" crlf_rejected=")
+    out.push_str(if rec.sni_guard.crlf_rejected { "true" } else { "false" })
+    out.push_str(" nul_rejected=")
+    out.push_str(if rec.sni_guard.nul_rejected { "true" } else { "false" })
+    out.push_str("\n")
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` according to `format`.
+pub fn render_receipt(rec: SelfTestReceipt, format: OutputFormat) -> str {
+    match format {
+        .Json => render_json(rec),
+        .Human => render_human(rec),
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bs_tls_inspect_cli: failed to write stdout")
+            false
+        },
+    }
+}
+
+/// Executes the CLI against `args` and returns the process exit status.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bs_tls_inspect_cli: ${err.message}")
+            return err.code
+        },
+    }
+    match cfg.mode {
+        .Help => if write_stdout(usage_text()) { EXIT_OK } else { EXIT_FAIL },
+        .SelfTest => {
+            let rec = run_self_test()
+            let rendered = render_receipt(rec, cfg.format)
+            if !write_stdout(rendered) {
+                EXIT_FAIL
+            } else if rec.ok {
+                EXIT_OK
+            } else {
+                EXIT_FAIL
+            }
+        },
+    }
+}
+
+/// Program entry point wired to host networking, clock, env, and stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

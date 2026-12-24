@@ -1,0 +1,637 @@
+/// `bs_rtp_stream_cli`: runnable live loopback RFC 4566 SDP offer/answer +
+/// RFC 3550 RTP/RTCP (`SR`/`RR`/`BYE`) streaming self-test CLI composing
+/// `bs_rtp_rtcp_live`.
+namespace bs_rtp_stream_cli
+
+priv const B_MINUS: u8 = 45u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_BSLASH: u8 = 92u8
+priv const DEFAULT_TIMEOUT_MS: u64 = 500u64
+priv const STREAM_SSRC_TX: u32 = 0x55aa55aau32
+priv const STREAM_SSRC_RX: u32 = 0xaa55aa55u32
+priv const COLLISION_SSRC_LOCAL: u32 = 0xdeadbeefu32
+priv const COLLISION_SSRC_REMOTE: u32 = 0xcafebabeu32
+priv const STREAM_PAYLOAD_TYPE: u8 = 96u8
+priv const STREAM_CLOCK_RATE: u32 = 90000u32
+
+/// Exit code returned on unexpected runtime or I/O failure.
+pub const EXIT_IO: u8 = 1u8
+/// Exit code returned for invalid CLI arguments or unknown flags.
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Output rendering format selected on the command line.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    /// Single structured JSON receipt object (default for `--self-test`).
+    Json,
+    /// Concise human-readable summary lines.
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_rtp_stream_cli`.
+@derive(Copy, Eq, Show)
+pub struct CliConfig {
+    /// Selected output format.
+    pub format: OutputFormat
+    /// Whether `--self-test` was explicitly requested.
+    pub self_test: bool
+    /// Whether `--help` or `-h` was requested.
+    pub show_help: bool
+}
+
+/// Error returned when parsing command-line arguments fails.
+@derive(Eq, Show)
+pub struct CliError {
+    /// Process exit code (`2` for usage errors).
+    pub code: u8
+    /// Concise diagnostic message.
+    pub message: str
+}
+
+/// Structured end-to-end receipt emitted by `--self-test`.
+@derive(Eq, Show)
+pub struct SelfTestReceipt {
+    /// Overall pass/fail indicator across all live checks.
+    pub ok: bool
+    /// Whether RFC 4566 SDP offer/answer negotiation succeeded.
+    pub sdp_negotiated: bool
+    /// Selected negotiated codec encoding name.
+    pub selected_codec: str
+    /// Number of RTP packets transmitted across 16-bit sequence rollover.
+    pub rtp_sent: u64
+    /// Number of RTP packets received over real loopback UDP sockets.
+    pub rtp_received: u64
+    /// Extended highest sequence number after 16-bit rollover.
+    pub extended_max_seq: u32
+    /// Cumulative packets lost reported by RFC 3550 loss tracking.
+    pub lost: i32
+    /// Interarrival jitter estimate in RTP timestamp units.
+    pub jitter: u32
+    /// Whether live RTCP Sender Report (`SR`) round-trip succeeded.
+    pub rtcp_sr_ok: bool
+    /// Whether live RTCP Receiver Report (`RR`) round-trip succeeded.
+    pub rtcp_rr_ok: bool
+    /// Whether live RTCP `BYE` compound packet delivery succeeded.
+    pub rtcp_bye_ok: bool
+    /// Number of live SSRC collisions detected across remote and local conflict probes.
+    pub ssrc_collisions: u64
+    /// Whether the CRLF-in-SDP injection guard rejected malicious input.
+    pub crlf_guard_rejected: bool
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_i32(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v.to_i64()).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_json_i32(mut out: std.bytes.Bytes, key: str, val: i32) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    push_i32(mut out, val)
+}
+
+priv fn make_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn build_rtp_packet(
+    payload_type: u8,
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    marker: bool,
+    payload: [u8],
+) -> bm_sdp_rtp.RtpPacket {
+    let body: Vec<u8> = Vec.with_capacity(payload.len())
+    for i in 0u64..payload.len() {
+        body.push(payload[i])
+    }
+    bm_sdp_rtp.RtpPacket {
+        header: bm_sdp_rtp.RtpHeader {
+            version: bs_rtp_rtcp_live.RTP_VERSION,
+            padding: false,
+            extension: false,
+            marker: marker,
+            payload_type: payload_type,
+            sequence_number: seq,
+            timestamp: timestamp,
+            ssrc: ssrc,
+            csrc: [],
+            ext: .None,
+        },
+        payload: body,
+        padding_len: 0u8,
+    }
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_rtp_stream_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn check_sdp_negotiation(
+    offer_rtp_port: u16,
+    offer_rtcp_port: u16,
+    answer_rtp_port: u16,
+    answer_rtcp_port: u16,
+) -> (bool, str) {
+    let maps: Vec<bm_sdp_rtp.SdpRtpMap> = [
+        bm_sdp_rtp.SdpRtpMap {
+            payload_type: STREAM_PAYLOAD_TYPE,
+            encoding_name: "H264",
+            clock_rate: STREAM_CLOCK_RATE,
+            encoding_params: "",
+        },
+        bm_sdp_rtp.SdpRtpMap {
+            payload_type: 97u8,
+            encoding_name: "opus",
+            clock_rate: 48000u32,
+            encoding_params: "2",
+        },
+    ]
+    let offer = match bs_rtp_rtcp_live.build_sdp_offer(
+        "bs-rtp-stream-offer",
+        "127.0.0.1",
+        offer_rtp_port,
+        offer_rtcp_port,
+        STREAM_SSRC_TX,
+        "video",
+        maps,
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return (false, ""),
+    }
+    let cfg = bs_rtp_rtcp_live.MediaOfferConfig {
+        local_host: "127.0.0.1",
+        local_rtp_port: answer_rtp_port,
+        local_rtcp_port: answer_rtcp_port,
+        local_ssrc: STREAM_SSRC_RX,
+        session_name: "bs-rtp-stream-answer",
+        preferred_encodings: ["H264"],
+        direction: .SendRecv,
+    }
+    match bs_rtp_rtcp_live.negotiate_sdp_offer(offer, cfg) {
+        .Ok(res) => {
+            let valid_ports = res.remote_rtp_port == offer_rtp_port
+                && res.remote_rtcp_port == offer_rtcp_port
+                && res.local_rtp_port == answer_rtp_port
+                && res.local_rtcp_port == answer_rtcp_port
+            (valid_ports && res.selected_codec.payload_type == STREAM_PAYLOAD_TYPE, res.selected_codec.encoding_name)
+        },
+        .Err(_) => (false, ""),
+    }
+}
+
+priv fn check_crlf_sdp_guard() -> bool {
+    let cfg = bs_rtp_rtcp_live.MediaOfferConfig {
+        local_host: "127.0.0.1",
+        local_rtp_port: 6004u16,
+        local_rtcp_port: 6005u16,
+        local_ssrc: 1u32,
+        session_name: "guard-check",
+        preferred_encodings: [],
+        direction: .SendRecv,
+    }
+    let bad_offer = "v=0\r\n\r\na=injected:1\r\n"
+    let rejected_blank = bs_rtp_rtcp_live.negotiate_sdp_offer(bad_offer, cfg) is .Err(.CrlfInjection)
+    let bare_cr = "v=0\ro=a 1 1 IN IP4 127.0.0.1\r\n"
+    let rejected_cr = bs_rtp_rtcp_live.negotiate_sdp_offer(bare_cr, cfg) is .Err(.CrlfInjection)
+    rejected_blank && rejected_cr
+}
+
+priv fn run_ssrc_collision_probe() -> Result<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = match bs_rtp_rtcp_live.RtpRtcpSession.bind_loopback(
+        COLLISION_SSRC_LOCAL,
+        STREAM_PAYLOAD_TYPE,
+        STREAM_CLOCK_RATE,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    defer bs_rtp_rtcp_live.RtpRtcpSession.close(mut rx)
+    let peer_a = match bs_rtp_rtcp_live.RtpRtcpSession.bind_loopback(
+        COLLISION_SSRC_REMOTE,
+        STREAM_PAYLOAD_TYPE,
+        STREAM_CLOCK_RATE,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    defer bs_rtp_rtcp_live.RtpRtcpSession.close(mut peer_a)
+    let peer_b = match bs_rtp_rtcp_live.RtpRtcpSession.bind_loopback(
+        COLLISION_SSRC_REMOTE,
+        STREAM_PAYLOAD_TYPE,
+        STREAM_CLOCK_RATE,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    defer bs_rtp_rtcp_live.RtpRtcpSession.close(mut peer_b)
+
+    let ep = bs_rtp_rtcp_live.RtpRtcpSession.local_endpoint(rx)
+    bs_rtp_rtcp_live.RtpRtcpSession.set_remote(mut peer_a, ep)
+    bs_rtp_rtcp_live.RtpRtcpSession.set_remote(mut peer_b, ep)
+
+    let p0 = make_str_bytes("c0")
+    match bs_rtp_rtcp_live.RtpRtcpSession.send_rtp_payload(mut peer_a, p0, 100u32, false) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    match bs_rtp_rtcp_live.RtpRtcpSession.recv_rtp(mut rx, DEFAULT_TIMEOUT_MS) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+
+    // Duplicate remote SSRC from distinct UDP source port.
+    let p1 = make_str_bytes("c1")
+    match bs_rtp_rtcp_live.RtpRtcpSession.send_rtp_payload(mut peer_b, p1, 200u32, false) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    match bs_rtp_rtcp_live.RtpRtcpSession.recv_rtp(mut rx, DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => {
+            match o.collision {
+                .Some(ev) => {
+                    if ev.ssrc != COLLISION_SSRC_REMOTE || ev.is_local_conflict {
+                        return .Err("unexpected remote collision event")
+                    }
+                },
+                .None => return .Err("remote SSRC collision not detected"),
+            }
+        },
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+
+    // Packet claiming rx's own local SSRC triggers a local conflict.
+    let spoof = build_rtp_packet(
+        STREAM_PAYLOAD_TYPE,
+        10u16,
+        300u32,
+        COLLISION_SSRC_LOCAL,
+        false,
+        make_str_bytes("c2"),
+    )
+    match bs_rtp_rtcp_live.RtpRtcpSession.send_rtp_packet(mut peer_b, spoof) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    match bs_rtp_rtcp_live.RtpRtcpSession.recv_rtp(mut rx, DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => {
+            match o.collision {
+                .Some(ev) => {
+                    if ev.ssrc != COLLISION_SSRC_LOCAL || !ev.is_local_conflict {
+                        return .Err("unexpected local conflict event")
+                    }
+                },
+                .None => return .Err("local SSRC collision not detected"),
+            }
+        },
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+
+    .Ok(bm_sdp_rtp.SsrcCollisionDetector.collision_count(rx.collision_detector))
+}
+
+/// Runs the full live loopback SDP + RTP rollover + RTCP SR/RR/BYE + SSRC
+/// collision + CRLF guard self-test and returns a structured receipt.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = match bs_rtp_rtcp_live.RtpRtcpSession.bind_loopback(
+        STREAM_SSRC_TX,
+        STREAM_PAYLOAD_TYPE,
+        STREAM_CLOCK_RATE,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    defer bs_rtp_rtcp_live.RtpRtcpSession.close(mut tx)
+
+    let rx = match bs_rtp_rtcp_live.RtpRtcpSession.bind_loopback(
+        STREAM_SSRC_RX,
+        STREAM_PAYLOAD_TYPE,
+        STREAM_CLOCK_RATE,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    defer bs_rtp_rtcp_live.RtpRtcpSession.close(mut rx)
+
+    let (sdp_ok, selected_codec) = check_sdp_negotiation(
+        tx.rtp_port,
+        tx.rtcp_port,
+        rx.rtp_port,
+        rx.rtcp_port,
+    )
+    bs_rtp_rtcp_live.RtpRtcpSession.set_remote(mut tx, bs_rtp_rtcp_live.RtpRtcpSession.local_endpoint(rx))
+    bs_rtp_rtcp_live.RtpRtcpSession.set_remote(mut rx, bs_rtp_rtcp_live.RtpRtcpSession.local_endpoint(tx))
+
+    // Stream across 16-bit sequence rollover with 1 deliberate drop (skip seq 0)
+    // and variable arrival spacing to exercise the RFC 3550 jitter estimator.
+    let seqs: Vec<u16> = [65534u16, 65535u16, 1u16, 2u16]
+    let rtp_ts: Vec<u32> = [0u32, 3000u32, 9000u32, 12000u32]
+    let arrivals: Vec<u32> = [1000u32, 4000u32, 10480u32, 13000u32]
+    let rtp_sent: u64 = 0u64
+    let rtp_received: u64 = 0u64
+    let payload = make_str_bytes("bs-rtp-frame")
+
+    for i in 0u64..seqs.len() {
+        let pkt = build_rtp_packet(
+            STREAM_PAYLOAD_TYPE,
+            seqs[i],
+            rtp_ts[i],
+            STREAM_SSRC_TX,
+            i == 0u64,
+            payload,
+        )
+        match bs_rtp_rtcp_live.RtpRtcpSession.send_rtp_packet(mut tx, pkt) {
+            .Ok(_) => { rtp_sent = rtp_sent + 1u64 },
+            .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+        }
+        match bs_rtp_rtcp_live.RtpRtcpSession.recv_rtp_with_arrival(mut rx, DEFAULT_TIMEOUT_MS, arrivals[i]) {
+            .Ok(out) => {
+                if out.seq_accepted {
+                    rtp_received = rtp_received + 1u64
+                }
+            },
+            .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+        }
+    }
+
+    let loss = bs_rtp_rtcp_live.RtpRtcpSession.compute_loss_report(mut rx)
+    let jitter = bm_sdp_rtp.RtpSourceStats.jitter(rx.remote_stats)
+
+    // Exchange live RTCP SR -> RR -> BYE compound packets.
+    match bs_rtp_rtcp_live.RtpRtcpSession.send_sender_report(mut tx, false) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    let sr_ok = match bs_rtp_rtcp_live.RtpRtcpSession.recv_rtcp(mut rx, DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => o.sr_count == 1u64 && rx.has_last_sr && rx.last_remote_sr_pkt_count == 4u32,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+
+    match bs_rtp_rtcp_live.RtpRtcpSession.send_receiver_report(mut rx) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    let rr_ok = match bs_rtp_rtcp_live.RtpRtcpSession.recv_rtcp(mut tx, DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => o.rr_count == 1u64,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+
+    match bs_rtp_rtcp_live.RtpRtcpSession.send_bye(mut tx, "stream-complete") {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+    let bye_ok = match bs_rtp_rtcp_live.RtpRtcpSession.recv_rtcp(mut rx, DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => o.sr_count == 1u64 && o.bye_count == 1u64 && o.bye_received && rx.bye_received,
+        .Err(e) => return .Err(bs_rtp_rtcp_live.RtpRtcpError.label(e)),
+    }
+
+    let ssrc_collisions = run_ssrc_collision_probe()?
+    let crlf_guard_rejected = check_crlf_sdp_guard()
+    let ok = sdp_ok
+        && rtp_sent == 4u64
+        && rtp_received == 4u64
+        && loss.extended_max_seq == 65538u32
+        && loss.cumulative_lost == 1i32
+        && jitter == 58u32
+        && sr_ok
+        && rr_ok
+        && bye_ok
+        && ssrc_collisions == 2u64
+        && crlf_guard_rejected
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        sdp_negotiated: sdp_ok,
+        selected_codec: selected_codec,
+        rtp_sent: rtp_sent,
+        rtp_received: rtp_received,
+        extended_max_seq: loss.extended_max_seq,
+        lost: loss.cumulative_lost,
+        jitter: jitter,
+        rtcp_sr_ok: sr_ok,
+        rtcp_rr_ok: rr_ok,
+        rtcp_bye_ok: bye_ok,
+        ssrc_collisions: ssrc_collisions,
+        crlf_guard_rejected: crlf_guard_rejected,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a single-line JSON object.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{")
+    push_json_str(mut out, "schema", "bs_rtp_stream_cli.v1")
+    out.push_str(",")
+    push_json_bool(mut out, "ok", r.ok)
+    out.push_str(",")
+    push_json_bool(mut out, "sdp_negotiated", r.sdp_negotiated)
+    out.push_str(",")
+    push_json_str(mut out, "selected_codec", r.selected_codec)
+    out.push_str(",")
+    push_json_u64(mut out, "rtp_sent", r.rtp_sent)
+    out.push_str(",")
+    push_json_u64(mut out, "rtp_received", r.rtp_received)
+    out.push_str(",")
+    push_json_u64(mut out, "extended_max_seq", r.extended_max_seq.to_u64())
+    out.push_str(",")
+    push_json_i32(mut out, "lost", r.lost)
+    out.push_str(",")
+    push_json_u64(mut out, "jitter", r.jitter.to_u64())
+    out.push_str(",")
+    push_json_bool(mut out, "rtcp_sr_ok", r.rtcp_sr_ok)
+    out.push_str(",")
+    push_json_bool(mut out, "rtcp_rr_ok", r.rtcp_rr_ok)
+    out.push_str(",")
+    push_json_bool(mut out, "rtcp_bye_ok", r.rtcp_bye_ok)
+    out.push_str(",")
+    push_json_u64(mut out, "ssrc_collisions", r.ssrc_collisions)
+    out.push_str(",")
+    push_json_bool(mut out, "crlf_guard_rejected", r.crlf_guard_rejected)
+    out.push_str("}\n")
+    bytes_to_str(out)
+}
+
+/// Renders a `SelfTestReceipt` as concise human-readable lines.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("bs_rtp_stream_cli ok=")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str(" sdp_negotiated=")
+    out.push_str(if r.sdp_negotiated { "true" } else { "false" })
+    out.push_str(" codec=")
+    out.push_str(r.selected_codec)
+    out.push_str("\nrtp: sent=")
+    out.push_u64(r.rtp_sent)
+    out.push_str(" received=")
+    out.push_u64(r.rtp_received)
+    out.push_str(" ext_max_seq=")
+    out.push_u64(r.extended_max_seq.to_u64())
+    out.push_str(" lost=")
+    push_i32(mut out, r.lost)
+    out.push_str(" jitter=")
+    out.push_u64(r.jitter.to_u64())
+    out.push_str("\nrtcp: sr=")
+    out.push_str(if r.rtcp_sr_ok { "ok" } else { "fail" })
+    out.push_str(" rr=")
+    out.push_str(if r.rtcp_rr_ok { "ok" } else { "fail" })
+    out.push_str(" bye=")
+    out.push_str(if r.rtcp_bye_ok { "ok" } else { "fail" })
+    out.push_str("\nguards: ssrc_collisions=")
+    out.push_u64(r.ssrc_collisions)
+    out.push_str(" crlf_guard_rejected=")
+    out.push_str(if r.crlf_guard_rejected { "true" } else { "false" })
+    out.push_str("\n")
+    bytes_to_str(out)
+}
+
+/// Renders a `SelfTestReceipt` according to `format`.
+pub fn render_receipt(r: SelfTestReceipt, format: OutputFormat) -> str {
+    match format {
+        .Json => render_json(r),
+        .Human => render_human(r),
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    let ok: bool = try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bs_rtp_stream_cli: failed to write stdout")
+            false
+        }
+    }
+    ok
+}
+
+/// Executes the CLI against `args` and returns the process exit status.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bs_rtp_stream_cli: ${err.message}")
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout(usage_text()) { 0u8 } else { EXIT_IO }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bs_rtp_stream_cli: self-test failed: ${msg}")
+            return EXIT_IO
+        },
+    }
+    let rendered = render_receipt(receipt, cfg.format)
+    if !write_stdout(rendered) {
+        return EXIT_IO
+    }
+    if receipt.ok { 0u8 } else { EXIT_IO }
+}
+
+/// Program entry point wired to host networking, clock, env, and stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
