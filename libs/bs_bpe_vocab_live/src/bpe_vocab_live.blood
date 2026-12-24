@@ -1,0 +1,723 @@
+namespace bs_bpe_vocab_live
+
+/// Base byte token count (`0..=255`).
+pub const BASE_VOCAB_SIZE: u32 = bm_bpe_token.BASE_VOCAB_SIZE
+/// Default maximum corpus file length in bytes (1 MiB).
+pub const DEFAULT_MAX_CORPUS_BYTES: u64 = bm_bpe_token.MAX_INPUT_BYTES
+/// Default maximum binary vocabulary cache file length in bytes (2 MiB).
+pub const DEFAULT_MAX_VOCAB_BYTES: u64 = bm_bpe_token.MAX_SNAPSHOT_BYTES
+/// Default maximum input file length accepted by `encode_file_stats` (1 MiB).
+pub const DEFAULT_MAX_ENCODE_BYTES: u64 = bm_bpe_token.MAX_INPUT_BYTES
+/// Default maximum vocabulary size (base bytes + specials + merges).
+pub const DEFAULT_MAX_VOCAB_SIZE: u32 = bm_bpe_token.MAX_VOCAB_SIZE
+
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const NS_PER_MS: u64 = 1000000u64
+priv const SNAPSHOT_TRAILER_BYTES: u64 = 4u64
+
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+
+/// Resource bounds enforced across live corpus training, vocab caching, and file encoding.
+@derive(Copy)
+pub struct VocabLimits {
+    pub max_corpus_bytes: u64,
+    pub max_vocab_bytes: u64,
+    pub max_encode_bytes: u64,
+    pub max_vocab_size: u32,
+}
+
+/// Returns conservative default `VocabLimits` aligned with `bm_bpe_token`.
+pub fn VocabLimits.defaults() -> VocabLimits {
+    VocabLimits {
+        max_corpus_bytes: DEFAULT_MAX_CORPUS_BYTES,
+        max_vocab_bytes: DEFAULT_MAX_VOCAB_BYTES,
+        max_encode_bytes: DEFAULT_MAX_ENCODE_BYTES,
+        max_vocab_size: DEFAULT_MAX_VOCAB_SIZE,
+    }
+}
+
+/// Errors returned by path validation, filesystem I/O, BPE training, and CRC32C snapshot verification.
+@derive(Copy, Eq)
+pub enum VocabLiveError {
+    EmptyPath,
+    InvalidPathByte,
+    WindowsDrivePath,
+    PathTraversal,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    CorpusTooLarge,
+    VocabFileTooLarge,
+    FileTooLarge,
+    InvalidVocabSize,
+    VocabFull,
+    TooManySpecialTokens,
+    InvalidSpecialToken,
+    DuplicateSpecialToken,
+    InvalidUtf8,
+    SnapshotTruncated,
+    SnapshotTrailingBytes,
+    BadSnapshotMagic,
+    UnsupportedSnapshotVersion,
+    BadSnapshotChecksum,
+    BadSnapshotData,
+    BpeOther,
+    IoFailed { code: i32 },
+}
+
+/// Returns a stable snake_case label describing `err`.
+pub fn VocabLiveError.label(err: VocabLiveError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .WindowsDrivePath => "windows_drive_path",
+        .PathTraversal => "path_traversal",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .CorpusTooLarge => "corpus_too_large",
+        .VocabFileTooLarge => "vocab_file_too_large",
+        .FileTooLarge => "file_too_large",
+        .InvalidVocabSize => "invalid_vocab_size",
+        .VocabFull => "vocab_full",
+        .TooManySpecialTokens => "too_many_special_tokens",
+        .InvalidSpecialToken => "invalid_special_token",
+        .DuplicateSpecialToken => "duplicate_special_token",
+        .InvalidUtf8 => "invalid_utf8",
+        .SnapshotTruncated => "snapshot_truncated",
+        .SnapshotTrailingBytes => "snapshot_trailing_bytes",
+        .BadSnapshotMagic => "bad_snapshot_magic",
+        .UnsupportedSnapshotVersion => "unsupported_snapshot_version",
+        .BadSnapshotChecksum => "bad_snapshot_checksum",
+        .BadSnapshotData => "bad_snapshot_data",
+        .BpeOther => "bpe_other",
+        .IoFailed { code: _ } => "io_failed",
+    }
+}
+
+/// Summary returned by `save_vocab` after atomically persisting a CRC32C-verified snapshot.
+pub struct SavedVocabReport {
+    pub path: str,
+    pub bytes_written: u64,
+    pub vocab_size: u32,
+    pub merge_count: u64,
+    pub special_count: u64,
+    pub crc32c: u32,
+    pub saved_ms: u64,
+}
+
+/// Result returned by `load_or_train`, reporting whether the vocab came from cache or fresh training.
+pub struct LoadOrTrainResult {
+    pub tokenizer: bm_bpe_token.BpeTokenizer,
+    pub cache_hit: bool,
+    pub vocab_path: str,
+    pub corpus_path: str,
+    pub vocab_bytes: u64,
+    pub crc32c: u32,
+    pub elapsed_ms: u64,
+}
+
+/// Tokenization metrics returned by `encode_file_stats` for an on-disk file.
+pub struct EncodeFileStats {
+    pub path: str,
+    pub byte_count: u64,
+    pub token_count: u64,
+    pub compression_ratio: f64,
+    pub elapsed_ms: u64,
+}
+
+priv fn load_vocab_inner(path: str, limits: VocabLimits) -> Result<bm_bpe_token.BpeTokenizer, VocabLiveError> needs { std.sys.Fs } {
+    validate_limits(limits)?
+    let bytes = read_regular_file_bounded(path, limits.max_vocab_bytes, VocabLiveError.VocabFileTooLarge)?
+    decode_vocab_bytes(bytes, limits)
+}
+
+priv fn decode_vocab_bytes(bytes: [u8], limits: VocabLimits) -> Result<bm_bpe_token.BpeTokenizer, VocabLiveError> {
+    let tok = match bm_bpe_token.vocab_snapshot_decode(bytes) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(map_bpe_err(e)),
+    }
+    if tok.vocab_size() > limits.max_vocab_size {
+        return .Err(VocabLiveError.InvalidVocabSize)
+    }
+    .Ok(tok)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+/// Validates a host filesystem path before vocab/corpus I/O.
+/// Rejects empty paths, NUL/CR/LF bytes, Windows drive prefixes, and `..` segments on any path.
+pub fn validate_vocab_path(path: str) -> Result<str, VocabLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(VocabLiveError.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(VocabLiveError.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(VocabLiveError.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(VocabLiveError.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> VocabLiveError {
+    match err.kind {
+        .NotFound => VocabLiveError.NotFound,
+        .Denied => VocabLiveError.Denied,
+        .NotDir => VocabLiveError.NotDir,
+        .IsDir => VocabLiveError.IsDir,
+        .Other { code } => VocabLiveError.IoFailed { code: code },
+        _ => VocabLiveError.IoFailed { code: -1i32 },
+    }
+}
+
+priv fn map_bpe_err(err: bm_bpe_token.BpeError) -> VocabLiveError {
+    match err {
+        .InputTooLarge => VocabLiveError.CorpusTooLarge,
+        .InvalidVocabSize => VocabLiveError.InvalidVocabSize,
+        .VocabFull => VocabLiveError.VocabFull,
+        .TooManySpecialTokens => VocabLiveError.TooManySpecialTokens,
+        .InvalidSpecialToken => VocabLiveError.InvalidSpecialToken,
+        .DuplicateSpecialToken => VocabLiveError.DuplicateSpecialToken,
+        .InvalidUtf8 => VocabLiveError.InvalidUtf8,
+        .SnapshotTooLarge => VocabLiveError.VocabFileTooLarge,
+        .SnapshotTruncated => VocabLiveError.SnapshotTruncated,
+        .SnapshotTrailingBytes => VocabLiveError.SnapshotTrailingBytes,
+        .BadSnapshotMagic => VocabLiveError.BadSnapshotMagic,
+        .UnsupportedSnapshotVersion => VocabLiveError.UnsupportedSnapshotVersion,
+        .BadSnapshotChecksum => VocabLiveError.BadSnapshotChecksum,
+        .BadSnapshotData => VocabLiveError.BadSnapshotData,
+        _ => VocabLiveError.BpeOther,
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 {
+        ts.ns.to_u64() / NS_PER_MS
+    } else {
+        0u64
+    }
+}
+
+priv fn elapsed_ms_since(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let end_ns = std.sys.Clock.now()
+    if end_ns > start_ns {
+        (end_ns - start_ns) / NS_PER_MS
+    } else {
+        0u64
+    }
+}
+
+priv fn validate_limits(limits: VocabLimits) -> Result<(), VocabLiveError> {
+    if limits.max_vocab_size < BASE_VOCAB_SIZE || limits.max_vocab_size > DEFAULT_MAX_VOCAB_SIZE {
+        return .Err(VocabLiveError.InvalidVocabSize)
+    }
+    if limits.max_corpus_bytes == 0u64 || limits.max_corpus_bytes > DEFAULT_MAX_CORPUS_BYTES {
+        return .Err(VocabLiveError.CorpusTooLarge)
+    }
+    if limits.max_vocab_bytes == 0u64 || limits.max_vocab_bytes > DEFAULT_MAX_VOCAB_BYTES {
+        return .Err(VocabLiveError.VocabFileTooLarge)
+    }
+    if limits.max_encode_bytes == 0u64 || limits.max_encode_bytes > DEFAULT_MAX_ENCODE_BYTES {
+        return .Err(VocabLiveError.FileTooLarge)
+    }
+    .Ok(())
+}
+
+priv fn read_range_fd(fd: std.os.Fd, start: u64, want: u64) -> Result<Vec<u8>, VocabLiveError> needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.with_capacity(want)
+    if want == 0u64 {
+        return .Ok(out)
+    }
+    let pos = start
+    let rem = want
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+priv fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+    over_err: VocabLiveError,
+) -> Result<Vec<u8>, VocabLiveError> needs { std.sys.Fs } {
+    let valid = validate_vocab_path(path)?
+    let fd = try {
+        std.sys.Fs.open(valid, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(VocabLiveError.IsDir),
+        _ => return .Err(VocabLiveError.IoFailed { code: -1i32 }),
+    }
+    if st.len > max_bytes {
+        return .Err(over_err)
+    }
+    read_range_fd(fd, 0u64, st.len)
+}
+
+priv fn write_file_atomic(out_path: str, bytes: Vec<u8>) -> Result<(), VocabLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let tmp = std.bytes.Bytes.with_capacity(out_path.len() + 32u64)
+    tmp.push_str(out_path)
+    tmp.push_str(".bpe_tmp.")
+    tmp.push_u64(std.sys.Clock.now())
+    let tmp_path = tmp.into_str_lossy()
+    try {
+        std.sys.Fs.write(tmp_path, bytes)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, out_path)?
+    } catch {
+        e => {
+            let _rm = try {
+                std.sys.Fs.remove(tmp_path)?
+                ""
+            } catch {
+                std.sys.IoError { kind, path: _ } => match kind {
+                    std.sys.IoKind.NotFound => "",
+                    _ => kind.message(),
+                },
+            }
+            return .Err(map_io_err(e))
+        },
+    }
+    .Ok(())
+}
+
+priv fn snapshot_body_crc32c(bytes: [u8]) -> u32 {
+    if bytes.len() <= SNAPSHOT_TRAILER_BYTES {
+        return 0u32
+    }
+    bm_bpe_token.crc32c_slice(bytes, 0u64, bytes.len() - SNAPSHOT_TRAILER_BYTES)
+}
+
+/// Atomically persists `tok` as a CRC32C-verified `BPE1` binary snapshot with explicit `limits`.
+pub fn save_vocab_with_limits(
+    path: str,
+    tok: bm_bpe_token.BpeTokenizer,
+    limits: VocabLimits,
+) -> Result<SavedVocabReport, VocabLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_limits(limits)?
+    let valid = validate_vocab_path(path)?
+    if tok.vocab_size() > limits.max_vocab_size {
+        return .Err(VocabLiveError.InvalidVocabSize)
+    }
+    let encoded = match bm_bpe_token.vocab_snapshot_encode(tok) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(map_bpe_err(e)),
+    }
+    if encoded.len() > limits.max_vocab_bytes {
+        return .Err(VocabLiveError.VocabFileTooLarge)
+    }
+    let crc = snapshot_body_crc32c(encoded)
+    let bytes_written = encoded.len()
+    write_file_atomic(valid, encoded)?
+    .Ok(SavedVocabReport {
+        path: valid,
+        bytes_written: bytes_written,
+        vocab_size: tok.vocab_size(),
+        merge_count: tok.merge_count(),
+        special_count: tok.special_count(),
+        crc32c: crc,
+        saved_ms: now_ms(),
+    })
+}
+
+/// Atomically persists `tok` as a CRC32C-verified `BPE1` binary snapshot using default limits.
+pub fn save_vocab(
+    path: str,
+    tok: bm_bpe_token.BpeTokenizer,
+) -> Result<SavedVocabReport, VocabLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    save_vocab_with_limits(path, tok, VocabLimits.defaults())
+}
+
+/// Loads and CRC32C-verifies a `BPE1` binary vocabulary snapshot from disk with explicit `limits`.
+pub fn load_vocab_with_limits(
+    path: str,
+    limits: VocabLimits,
+) -> Result<bm_bpe_token.BpeTokenizer, VocabLiveError> needs { std.sys.Fs } {
+    load_vocab_inner(path, limits)
+}
+
+/// Loads and CRC32C-verifies a `BPE1` binary vocabulary snapshot from disk using default limits.
+pub fn load_vocab(path: str) -> Result<bm_bpe_token.BpeTokenizer, VocabLiveError> needs { std.sys.Fs } {
+    load_vocab_with_limits(path, VocabLimits.defaults())
+}
+
+priv fn register_special_text(mut tok: bm_bpe_token.BpeTokenizer, text: str) -> Result<(), VocabLiveError> {
+    if text == bm_bpe_token.SPECIAL_BOS_TEXT {
+        return match tok.register_special(text, .Bos) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(map_bpe_err(e)),
+        }
+    }
+    if text == bm_bpe_token.SPECIAL_EOS_TEXT {
+        return match tok.register_special(text, .Eos) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(map_bpe_err(e)),
+        }
+    }
+    if text == bm_bpe_token.SPECIAL_PAD_TEXT {
+        return match tok.register_special(text, .Pad) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(map_bpe_err(e)),
+        }
+    }
+    if text == bm_bpe_token.SPECIAL_UNK_TEXT {
+        return match tok.register_special(text, .Unk) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(map_bpe_err(e)),
+        }
+    }
+    match tok.add_custom_special(text) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(map_bpe_err(e)),
+    }
+}
+
+/// Trains a byte-level BPE tokenizer from an on-disk corpus file with explicit `limits` and `specials`.
+pub fn train_from_corpus_file_with_limits(
+    corpus_path: str,
+    target_vocab_size: u32,
+    specials: [str],
+    limits: VocabLimits,
+) -> Result<bm_bpe_token.BpeTokenizer, VocabLiveError> needs { std.sys.Fs } {
+    validate_limits(limits)?
+    let special_count = specials.len()
+    if special_count > bm_bpe_token.MAX_SPECIAL_TOKENS {
+        return .Err(VocabLiveError.TooManySpecialTokens)
+    }
+    if target_vocab_size < BASE_VOCAB_SIZE || target_vocab_size > limits.max_vocab_size {
+        return .Err(VocabLiveError.InvalidVocabSize)
+    }
+    let min_vocab = BASE_VOCAB_SIZE.to_u64() + special_count
+    if target_vocab_size.to_u64() < min_vocab {
+        return .Err(VocabLiveError.InvalidVocabSize)
+    }
+    let corpus = read_regular_file_bounded(corpus_path, limits.max_corpus_bytes, VocabLiveError.CorpusTooLarge)?
+    let merge_target = (target_vocab_size.to_u64() - special_count).to_u32()
+    let bpe_limits = bm_bpe_token.BpeLimits {
+        max_input_bytes: limits.max_corpus_bytes,
+        max_vocab_size: limits.max_vocab_size,
+        max_special_tokens: bm_bpe_token.MAX_SPECIAL_TOKENS,
+        max_special_len: bm_bpe_token.MAX_SPECIAL_LEN,
+        max_snapshot_bytes: limits.max_vocab_bytes,
+    }
+    let tok = match bm_bpe_token.train_bpe_bytes_with_limits(corpus, merge_target, bpe_limits) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(map_bpe_err(e)),
+    }
+    for i in 0u64..special_count {
+        register_special_text(mut tok, specials[i])?
+    }
+    .Ok(tok)
+}
+
+/// Trains a byte-level BPE tokenizer from an on-disk corpus file using default limits.
+pub fn train_from_corpus_file(
+    corpus_path: str,
+    target_vocab_size: u32,
+    specials: [str],
+) -> Result<bm_bpe_token.BpeTokenizer, VocabLiveError> needs { std.sys.Fs } {
+    train_from_corpus_file_with_limits(corpus_path, target_vocab_size, specials, VocabLimits.defaults())
+}
+
+/// Loads a cached CRC32C-verified vocab from `vocab_path`, or trains from `corpus_path` on cache miss.
+/// Fails closed on corrupted, tampered, oversized, or invalid cache files without overwriting them.
+pub fn load_or_train_with_limits(
+    vocab_path: str,
+    corpus_path: str,
+    target_vocab_size: u32,
+    specials: [str],
+    limits: VocabLimits,
+) -> Result<LoadOrTrainResult, VocabLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_limits(limits)?
+    let valid_vocab = validate_vocab_path(vocab_path)?
+    let valid_corpus = validate_vocab_path(corpus_path)?
+    let start_ns = std.sys.Clock.now()
+
+    match read_regular_file_bounded(valid_vocab, limits.max_vocab_bytes, VocabLiveError.VocabFileTooLarge) {
+        .Ok(bytes) => {
+            let tok = decode_vocab_bytes(bytes, limits)?
+            let file_bytes = bytes.len()
+            let crc = snapshot_body_crc32c(bytes)
+            return .Ok(LoadOrTrainResult {
+                tokenizer: tok,
+                cache_hit: true,
+                vocab_path: valid_vocab,
+                corpus_path: valid_corpus,
+                vocab_bytes: file_bytes,
+                crc32c: crc,
+                elapsed_ms: elapsed_ms_since(start_ns),
+            })
+        },
+        .Err(VocabLiveError.NotFound) => {},
+        .Err(e) => return .Err(e),
+    }
+
+    let tok = train_from_corpus_file_with_limits(valid_corpus, target_vocab_size, specials, limits)?
+    let saved = save_vocab_with_limits(valid_vocab, tok, limits)?
+    .Ok(LoadOrTrainResult {
+        tokenizer: tok,
+        cache_hit: false,
+        vocab_path: valid_vocab,
+        corpus_path: valid_corpus,
+        vocab_bytes: saved.bytes_written,
+        crc32c: saved.crc32c,
+        elapsed_ms: elapsed_ms_since(start_ns),
+    })
+}
+
+/// Loads a cached CRC32C-verified vocab from `vocab_path`, or trains from `corpus_path` on cache miss.
+pub fn load_or_train(
+    vocab_path: str,
+    corpus_path: str,
+    target_vocab_size: u32,
+) -> Result<LoadOrTrainResult, VocabLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let empty: Vec<str> = []
+    load_or_train_with_limits(vocab_path, corpus_path, target_vocab_size, empty, VocabLimits.defaults())
+}
+
+/// Tokenizes an on-disk file in read-only mode with explicit `limits` and returns size/ratio stats.
+pub fn encode_file_stats_with_limits(
+    path: str,
+    tok: bm_bpe_token.BpeTokenizer,
+    limits: VocabLimits,
+) -> Result<EncodeFileStats, VocabLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_limits(limits)?
+    let valid = validate_vocab_path(path)?
+    let data = read_regular_file_bounded(valid, limits.max_encode_bytes, VocabLiveError.FileTooLarge)?
+    let start_ns = std.sys.Clock.now()
+    let ids = match tok.encode_bytes_readonly(data, true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(map_bpe_err(e)),
+    }
+    let byte_count = data.len()
+    let token_count = ids.len()
+    let ratio = if token_count == 0u64 {
+        0.0f64
+    } else {
+        byte_count.to_f64() / token_count.to_f64()
+    }
+    .Ok(EncodeFileStats {
+        path: valid,
+        byte_count: byte_count,
+        token_count: token_count,
+        compression_ratio: ratio,
+        elapsed_ms: elapsed_ms_since(start_ns),
+    })
+}
+
+/// Tokenizes an on-disk file in read-only mode and returns byte/token counts and compression ratio.
+pub fn encode_file_stats(
+    path: str,
+    tok: bm_bpe_token.BpeTokenizer,
+) -> Result<EncodeFileStats, VocabLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    encode_file_stats_with_limits(path, tok, VocabLimits.defaults())
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi = (b >> 4u8) & 0x0fu8
+    let lo = b & 0x0fu8
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    let neg = v < 0.0f64
+    let abs_v = if neg { 0.0f64 - v } else { v }
+    let scale = 1u64
+    for _i in 0u64..decimals {
+        scale = scale * 10u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5f64).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(whole)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div = scale / 10u64
+        while div > 0u64 {
+            let d = ((frac / div) % 10u64).to_u8()
+            out.push_byte(48u8 + d)
+            div = div / 10u64
+        }
+    }
+}
+
+/// Serializes `report` to deterministic JSON.
+pub fn SavedVocabReport.snapshot_json(report: SavedVocabReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_str(mut out, "path", report.path)
+    out.push_str(",")
+    push_json_u64(mut out, "bytes_written", report.bytes_written)
+    out.push_str(",")
+    push_json_u64(mut out, "vocab_size", report.vocab_size.to_u64())
+    out.push_str(",")
+    push_json_u64(mut out, "merge_count", report.merge_count)
+    out.push_str(",")
+    push_json_u64(mut out, "special_count", report.special_count)
+    out.push_str(",")
+    push_json_u64(mut out, "crc32c", report.crc32c.to_u64())
+    out.push_str(",")
+    push_json_u64(mut out, "saved_ms", report.saved_ms)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serializes `res` to deterministic JSON, embedding `res.tokenizer.snapshot_json()`.
+pub fn LoadOrTrainResult.snapshot_json(res: LoadOrTrainResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_bool(mut out, "cache_hit", res.cache_hit)
+    out.push_str(",")
+    push_json_str(mut out, "vocab_path", res.vocab_path)
+    out.push_str(",")
+    push_json_str(mut out, "corpus_path", res.corpus_path)
+    out.push_str(",")
+    push_json_u64(mut out, "vocab_bytes", res.vocab_bytes)
+    out.push_str(",")
+    push_json_u64(mut out, "crc32c", res.crc32c.to_u64())
+    out.push_str(",")
+    push_json_u64(mut out, "elapsed_ms", res.elapsed_ms)
+    out.push_str(",\"tokenizer\":")
+    out.push_str(res.tokenizer.snapshot_json())
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serializes `stats` to deterministic JSON.
+pub fn EncodeFileStats.snapshot_json(stats: EncodeFileStats) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_str(mut out, "path", stats.path)
+    out.push_str(",")
+    push_json_u64(mut out, "byte_count", stats.byte_count)
+    out.push_str(",")
+    push_json_u64(mut out, "token_count", stats.token_count)
+    out.push_str(",\"compression_ratio\":")
+    push_f64_fixed(mut out, stats.compression_ratio, 4u64)
+    out.push_str(",")
+    push_json_u64(mut out, "elapsed_ms", stats.elapsed_ms)
+    out.push_str("}")
+    out.into_str_lossy()
+}

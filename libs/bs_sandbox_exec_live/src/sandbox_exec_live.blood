@@ -1,0 +1,959 @@
+/// `bs_sandbox_exec_live`: safe on-disk `BXVM` v1 bytecode bundle store and deterministic
+/// fuel-bounded expression sandbox runner backed by `bm_expr_vm`.
+namespace bs_sandbox_exec_live
+
+/// Binary bytecode magic (`"BXVM"`).
+pub const BXVM_MAGIC: u32 = 0x4258564du32
+/// Supported binary bytecode format version.
+pub const BXVM_VERSION: u16 = 1u16
+/// Fixed `BXVM` v1 header size in bytes (magic + version + flags + payload_len).
+pub const BXVM_HEADER_SIZE: u64 = 12u64
+/// Fixed `BXVM` v1 trailer size in bytes (CRC32C).
+pub const BXVM_TRAILER_SIZE: u64 = 4u64
+/// Minimum legal `BXVM` v1 frame size in bytes.
+pub const BXVM_MIN_FRAME_SIZE: u64 = 16u64
+
+/// Default maximum source file size accepted for compilation or execution (256 KiB).
+pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 262144u64
+/// Hard upper bound on source file size (1 MiB).
+pub const HARD_MAX_SOURCE_BYTES: u64 = 1048576u64
+/// Default maximum serialized `BXVM` bytecode file size (256 KiB).
+pub const DEFAULT_MAX_BYTECODE_BYTES: u64 = 262144u64
+/// Hard upper bound on serialized `BXVM` bytecode file size (1 MiB).
+pub const HARD_MAX_BYTECODE_BYTES: u64 = 1048576u64
+/// Maximum serialized JSON receipt size written to disk (1 MiB).
+pub const MAX_RECEIPT_BYTES: u64 = 1048576u64
+/// Maximum accepted filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const NS_PER_MS: u64 = 1000000u64
+
+priv const MAGIC_B0: u8 = 0x42u8
+priv const MAGIC_B1: u8 = 0x58u8
+priv const MAGIC_B2: u8 = 0x56u8
+priv const MAGIC_B3: u8 = 0x4du8
+
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+
+/// Error categories returned by `bs_sandbox_exec_live`.
+@derive(Copy, Eq)
+pub enum SandboxErrorKind {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    TrailingSlash,
+    SourceTooLarge,
+    BytecodeTooLarge,
+    ReceiptTooLarge,
+    InvalidUtf8,
+    Truncated,
+    BadMagic,
+    UnsupportedVersion,
+    ChecksumMismatch,
+    MalformedBytecode,
+    CompileError,
+    VmRuntimeError,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    NotRegularFile,
+    AlreadyExists,
+    IoFailed,
+}
+
+/// Stable lowercase identifier for `kind`.
+pub fn SandboxErrorKind.label(kind: SandboxErrorKind) -> str {
+    match kind {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .TrailingSlash => "trailing_slash",
+        .SourceTooLarge => "source_too_large",
+        .BytecodeTooLarge => "bytecode_too_large",
+        .ReceiptTooLarge => "receipt_too_large",
+        .InvalidUtf8 => "invalid_utf8",
+        .Truncated => "truncated",
+        .BadMagic => "bad_magic",
+        .UnsupportedVersion => "unsupported_version",
+        .ChecksumMismatch => "checksum_mismatch",
+        .MalformedBytecode => "malformed_bytecode",
+        .CompileError => "compile_error",
+        .VmRuntimeError => "vm_runtime_error",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .NotRegularFile => "not_regular_file",
+        .AlreadyExists => "already_exists",
+        .IoFailed => "io_failed",
+    }
+}
+
+/// Structured error returned by filesystem, framing, validation, and compile calls.
+pub struct SandboxError {
+    pub kind: SandboxErrorKind,
+    pub code: i32,
+    pub message: str,
+    pub vm_kind: Option<bm_expr_vm.VmErrorKind>,
+    pub line: u32,
+    pub col: u32,
+}
+
+priv fn make_err(kind: SandboxErrorKind, message: str) -> SandboxError {
+    SandboxError {
+        kind: kind,
+        code: 0i32,
+        message: message.clone(),
+        vm_kind: .None,
+        line: 0u32,
+        col: 0u32,
+    }
+}
+
+priv fn make_io_err(kind: SandboxErrorKind, code: i32, message: str) -> SandboxError {
+    SandboxError {
+        kind: kind,
+        code: code,
+        message: message.clone(),
+        vm_kind: .None,
+        line: 0u32,
+        col: 0u32,
+    }
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> SandboxError {
+    match err.kind {
+        .NotFound => make_err(.NotFound, "file not found"),
+        .Denied => make_err(.Denied, "permission denied"),
+        .NotDir => make_err(.NotDir, "path component is not a directory"),
+        .IsDir => make_err(.IsDir, "path is a directory"),
+        .Exists => make_err(.AlreadyExists, "file already exists"),
+        .Other { code } => make_io_err(.IoFailed, code, "io error"),
+        _ => make_io_err(.IoFailed, -1i32, "io error"),
+    }
+}
+
+priv fn map_vm_err(err: bm_expr_vm.VmError, fallback: SandboxErrorKind) -> SandboxError {
+    let kind = match err.kind {
+        .InvalidMagic => SandboxErrorKind.BadMagic,
+        .UnsupportedVersion => SandboxErrorKind.UnsupportedVersion,
+        .ChecksumMismatch => SandboxErrorKind.ChecksumMismatch,
+        .MalformedBytecode => SandboxErrorKind.MalformedBytecode,
+        _ => fallback,
+    }
+    SandboxError {
+        kind: kind,
+        code: 0i32,
+        message: err.message.clone(),
+        vm_kind: .Some(err.kind),
+        line: err.span.line,
+        col: err.span.col,
+    }
+}
+
+/// Resource limits combining on-disk file caps with `bm_expr_vm.VmLimits`.
+pub struct SandboxLimits {
+    pub max_source_bytes: u64,
+    pub max_bytecode_bytes: u64,
+    pub vm: bm_expr_vm.VmLimits,
+}
+
+/// Default conservative sandbox limits for on-disk `BXVM` v1 execution.
+pub fn SandboxLimits.defaults() -> SandboxLimits {
+    SandboxLimits {
+        max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+        max_bytecode_bytes: DEFAULT_MAX_BYTECODE_BYTES,
+        vm: bm_expr_vm.VmLimits.default(),
+    }
+}
+
+priv fn effective_source_cap(limits: SandboxLimits) -> u64 {
+    if limits.max_source_bytes > HARD_MAX_SOURCE_BYTES {
+        HARD_MAX_SOURCE_BYTES
+    } else {
+        limits.max_source_bytes
+    }
+}
+
+priv fn effective_bytecode_cap(limits: SandboxLimits) -> u64 {
+    if limits.max_bytecode_bytes > HARD_MAX_BYTECODE_BYTES {
+        HARD_MAX_BYTECODE_BYTES
+    } else {
+        limits.max_bytecode_bytes
+    }
+}
+
+/// Default host dispatcher that rejects every host call with `UnknownHostFn`.
+pub fn reject_all_host(
+    _fn_id: u32,
+    _args: Vec<bm_expr_vm.Value>,
+) -> Result<bm_expr_vm.Value, bm_expr_vm.VmError> {
+    .Err(bm_expr_vm.VmError.new(
+        .UnknownHostFn,
+        "host calls are disabled in sandbox",
+        bm_expr_vm.Span.zero(),
+    ))
+}
+
+/// Built-in allowlistable host function ID: `double(x: Int) -> Int`.
+pub const HOST_FN_DOUBLE: u32 = 1u32
+/// Built-in allowlistable host function ID: `clamp(x: Int, lo: Int, hi: Int) -> Int`.
+pub const HOST_FN_CLAMP: u32 = 2u32
+/// Built-in allowlistable host function ID: `add(a: Int, b: Int) -> Int`.
+pub const HOST_FN_ADD: u32 = 3u32
+/// Built-in allowlistable host function ID: `abs(x: Int) -> Int`.
+pub const HOST_FN_ABS: u32 = 4u32
+/// Built-in allowlistable host function ID: `str_len(s: Str) -> Int`.
+pub const HOST_FN_STR_LEN: u32 = 5u32
+/// Built-in allowlistable host function ID: `tag(s: Str) -> Str` (prefixes `"ok:"`).
+pub const HOST_FN_TAG_OK: u32 = 6u32
+/// Built-in allowlistable host function ID: `echo(v: Any) -> Any`.
+pub const HOST_FN_ECHO: u32 = 7u32
+
+/// Allowlisted host-call execution table used for compilation and deterministic sandbox dispatch.
+pub struct HostExecTable {
+    pub entries: Vec<bm_expr_vm.HostFnEntry>,
+}
+
+/// Construct an empty allowlist that rejects all host calls.
+pub fn HostExecTable.empty() -> HostExecTable {
+    HostExecTable { entries: [] }
+}
+
+/// Construct an allowlist populated with all safe built-in deterministic host functions.
+pub fn HostExecTable.standard() -> HostExecTable {
+    let t = HostExecTable.empty()
+    let _ = t.register(HOST_FN_DOUBLE, "double", 1u32)
+    let _ = t.register(HOST_FN_CLAMP, "clamp", 3u32)
+    let _ = t.register(HOST_FN_ADD, "add", 2u32)
+    let _ = t.register(HOST_FN_ABS, "abs", 1u32)
+    let _ = t.register(HOST_FN_STR_LEN, "str_len", 1u32)
+    let _ = t.register(HOST_FN_TAG_OK, "tag", 1u32)
+    let _ = t.register(HOST_FN_ECHO, "echo", 1u32)
+    move t
+}
+
+/// Build a `HostExecTable` from an existing `bm_expr_vm.HostTable`.
+pub fn HostExecTable.from_vm_table(table: bm_expr_vm.HostTable) -> HostExecTable {
+    let copied: Vec<bm_expr_vm.HostFnEntry> = []
+    for i in 0u64..table.entries.len() {
+        copied.push(bm_expr_vm.HostFnEntry {
+            fn_id: table.entries[i].fn_id,
+            name: table.entries[i].name.clone(),
+            arity: table.entries[i].arity,
+        })
+    }
+    HostExecTable { entries: move copied }
+}
+
+/// Register an allowlisted host function, rejecting empty names or duplicate IDs/names.
+pub fn HostExecTable.register(
+    mut t: HostExecTable,
+    fn_id: u32,
+    name: str,
+    arity: u32,
+) -> Result<(), SandboxError> {
+    if name.len() == 0u64 {
+        return .Err(make_err(.CompileError, "host function name must not be empty"))
+    }
+    for i in 0u64..t.entries.len() {
+        let e = t.entries[i]
+        if e.fn_id == fn_id || str_eq(e.name, name) {
+            return .Err(make_err(.CompileError, "duplicate host function registration"))
+        }
+    }
+    t.entries.push(bm_expr_vm.HostFnEntry {
+        fn_id: fn_id,
+        name: name.clone(),
+        arity: arity,
+    })
+    .Ok(())
+}
+
+/// Clone allowlist metadata into a `bm_expr_vm.HostTable`.
+pub fn HostExecTable.to_vm_table(t: HostExecTable) -> bm_expr_vm.HostTable {
+    let copied: Vec<bm_expr_vm.HostFnEntry> = []
+    for i in 0u64..t.entries.len() {
+        copied.push(bm_expr_vm.HostFnEntry {
+            fn_id: t.entries[i].fn_id,
+            name: t.entries[i].name.clone(),
+            arity: t.entries[i].arity,
+        })
+    }
+    bm_expr_vm.HostTable { entries: move copied }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Result<i64, bm_expr_vm.VmError> {
+    let max_i64 = 9223372036854775807i64
+    let min_i64 = -9223372036854775807i64 - 1i64
+    if (b > 0i64 && a > max_i64 - b) || (b < 0i64 && a < min_i64 - b) {
+        .Err(bm_expr_vm.VmError.new(.IntOverflow, "host integer overflow", bm_expr_vm.Span.zero()))
+    } else {
+        .Ok(a + b)
+    }
+}
+
+/// Pure non-capturing dispatcher for the built-in `HOST_FN_*` sandbox host functions.
+/// `bm_expr_vm.execute_trace` enforces the caller's `HostTable` allowlist before calling this.
+pub fn builtin_host_dispatch(
+    fn_id: u32,
+    args: Vec<bm_expr_vm.Value>,
+) -> Result<bm_expr_vm.Value, bm_expr_vm.VmError> {
+    if fn_id == HOST_FN_DOUBLE {
+        if args.len() != 1u64 {
+            return .Err(bm_expr_vm.VmError.new(.HostArgCountMismatch, "double expects 1 arg", bm_expr_vm.Span.zero()))
+        }
+        match args[0u64] {
+            .Int(n) => .Ok(.Int(checked_add_i64(n, n)?)),
+            _ => .Err(bm_expr_vm.VmError.new(.TypeError, "double expects Int", bm_expr_vm.Span.zero())),
+        }
+    } else if fn_id == HOST_FN_CLAMP {
+        if args.len() != 3u64 {
+            return .Err(bm_expr_vm.VmError.new(.HostArgCountMismatch, "clamp expects 3 args", bm_expr_vm.Span.zero()))
+        }
+        let x = match args[0u64] { .Int(v) => v, _ => { return .Err(bm_expr_vm.VmError.new(.TypeError, "clamp expects Int", bm_expr_vm.Span.zero())) } }
+        let lo = match args[1u64] { .Int(v) => v, _ => { return .Err(bm_expr_vm.VmError.new(.TypeError, "clamp expects Int", bm_expr_vm.Span.zero())) } }
+        let hi = match args[2u64] { .Int(v) => v, _ => { return .Err(bm_expr_vm.VmError.new(.TypeError, "clamp expects Int", bm_expr_vm.Span.zero())) } }
+        if x < lo { .Ok(.Int(lo)) } else if x > hi { .Ok(.Int(hi)) } else { .Ok(.Int(x)) }
+    } else if fn_id == HOST_FN_ADD {
+        if args.len() != 2u64 {
+            return .Err(bm_expr_vm.VmError.new(.HostArgCountMismatch, "add expects 2 args", bm_expr_vm.Span.zero()))
+        }
+        let a = match args[0u64] { .Int(v) => v, _ => { return .Err(bm_expr_vm.VmError.new(.TypeError, "add expects Int", bm_expr_vm.Span.zero())) } }
+        let b = match args[1u64] { .Int(v) => v, _ => { return .Err(bm_expr_vm.VmError.new(.TypeError, "add expects Int", bm_expr_vm.Span.zero())) } }
+        .Ok(.Int(checked_add_i64(a, b)?))
+    } else if fn_id == HOST_FN_ABS {
+        if args.len() != 1u64 {
+            return .Err(bm_expr_vm.VmError.new(.HostArgCountMismatch, "abs expects 1 arg", bm_expr_vm.Span.zero()))
+        }
+        match args[0u64] {
+            .Int(n) => {
+                let min_i64 = -9223372036854775807i64 - 1i64
+                if n == min_i64 {
+                    .Err(bm_expr_vm.VmError.new(.IntOverflow, "abs overflow", bm_expr_vm.Span.zero()))
+                } else if n < 0i64 {
+                    .Ok(.Int(-n))
+                } else {
+                    .Ok(.Int(n))
+                }
+            },
+            _ => .Err(bm_expr_vm.VmError.new(.TypeError, "abs expects Int", bm_expr_vm.Span.zero())),
+        }
+    } else if fn_id == HOST_FN_STR_LEN {
+        if args.len() != 1u64 {
+            return .Err(bm_expr_vm.VmError.new(.HostArgCountMismatch, "str_len expects 1 arg", bm_expr_vm.Span.zero()))
+        }
+        match args[0u64] {
+            .Str(s) => .Ok(.Int(s.len().to_i64())),
+            _ => .Err(bm_expr_vm.VmError.new(.TypeError, "str_len expects Str", bm_expr_vm.Span.zero())),
+        }
+    } else if fn_id == HOST_FN_TAG_OK {
+        if args.len() != 1u64 {
+            return .Err(bm_expr_vm.VmError.new(.HostArgCountMismatch, "tag expects 1 arg", bm_expr_vm.Span.zero()))
+        }
+        match args[0u64] {
+            .Str(s) => {
+                let out = std.bytes.Bytes.with_capacity(3u64 + s.len())
+                out.push_str("ok:")
+                out.push_str(s)
+                .Ok(.Str(out.into_str_lossy()))
+            },
+            _ => .Err(bm_expr_vm.VmError.new(.TypeError, "tag expects Str", bm_expr_vm.Span.zero())),
+        }
+    } else if fn_id == HOST_FN_ECHO {
+        if args.len() != 1u64 {
+            return .Err(bm_expr_vm.VmError.new(.HostArgCountMismatch, "echo expects 1 arg", bm_expr_vm.Span.zero()))
+        }
+        .Ok(bm_expr_vm.Value.clone_val(args[0u64]))
+    } else {
+        .Err(bm_expr_vm.VmError.new(
+            .UnknownHostFn,
+            "host function is not allowlisted",
+            bm_expr_vm.Span.zero(),
+        ))
+    }
+}
+
+/// Metadata summary returned after compiling and atomically saving a `BXVM` v1 bundle.
+pub struct BundleMeta {
+    pub path: str,
+    pub version: u16,
+    pub byte_len: u64,
+    pub crc32c: u32,
+    pub local_count: u32,
+    pub const_count: u64,
+    pub instr_count: u64,
+    pub created_ms: u64,
+}
+
+/// Verified `BXVM` v1 bundle loaded from disk.
+pub struct LoadedBundle {
+    pub meta: BundleMeta,
+    pub program: bm_expr_vm.Program,
+}
+
+/// Deterministic execution receipt binding a verified bundle or source file to its `ExecTrace`.
+pub struct ExecReceipt {
+    pub target_path: str,
+    pub bytecode_bytes: u64,
+    pub crc32c: u32,
+    pub recorded_ms: u64,
+    pub trace: bm_expr_vm.ExecTrace,
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 {
+        ts.ns.to_u64() / NS_PER_MS
+    } else {
+        0u64
+    }
+}
+
+priv fn read_u16_le(bytes: std.bytes.Bytes, off: u64) -> u16 {
+    (bytes.byte(off).to_u64() | (bytes.byte(off + 1u64).to_u64() << 8u64)).to_u16()
+}
+
+priv fn read_u32_le(bytes: std.bytes.Bytes, off: u64) -> u32 {
+    (bytes.byte(off).to_u64()
+        | (bytes.byte(off + 1u64).to_u64() << 8u64)
+        | (bytes.byte(off + 2u64).to_u64() << 16u64)
+        | (bytes.byte(off + 3u64).to_u64() << 24u64)).to_u32()
+}
+
+priv fn bytes_to_vec(bytes: std.bytes.Bytes) -> Vec<u8> {
+    let n = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(bytes.byte(i))
+    }
+    out
+}
+
+priv fn clone_bytes(bytes: std.bytes.Bytes) -> std.bytes.Bytes {
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(bytes.byte(i))
+    }
+    move out
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+/// Strictly validates a host filesystem path against empty, oversized, control-byte,
+/// backslash, Windows drive prefix, trailing slash, and `..` traversal inputs.
+pub fn validate_path(path: str) -> Result<str, SandboxError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(make_err(.EmptyPath, "path is empty"))
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(make_err(.PathTooLong, "path exceeds maximum length"))
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_CR || b == B_LF || b == B_BSLASH {
+            return .Err(make_err(.InvalidPathByte, "path contains forbidden byte"))
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(make_err(.WindowsDrivePath, "windows drive path is rejected"))
+    }
+    if path.byte(n - 1u64) == B_SLASH {
+        return .Err(make_err(.TrailingSlash, "path must not end with slash"))
+    }
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && path.byte(i) != B_SLASH {
+            i += 1u64
+        }
+        if i - start == 2u64 && path.byte(start) == B_DOT && path.byte(start + 1u64) == B_DOT {
+            return .Err(make_err(.PathTraversal, "path contains traversal segment"))
+        }
+        if i < n && path.byte(i) == B_SLASH {
+            i += 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+    over_kind: SandboxErrorKind,
+) -> Result<std.bytes.Bytes, SandboxError> needs { std.sys.Fs } {
+    let clean = validate_path(path)?
+    let fd_res: Result<std.os.Fd, SandboxError> = try {
+        .Ok(std.sys.Fs.open(clean, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let fd = fd_res?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(make_err(.IsDir, "expected regular file, got directory")),
+        _ => return .Err(make_err(.NotRegularFile, "expected regular file")),
+    }
+    if st.len > max_bytes {
+        return .Err(make_err(over_kind, "file exceeds maximum allowed byte size"))
+    }
+    let out = std.bytes.Bytes.with_capacity(st.len)
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    let pos = 0u64
+    while true {
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, IO_CHUNK_BYTES, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if got > max_bytes || out.len() > max_bytes - got {
+            return .Err(make_err(over_kind, "file grew beyond maximum allowed byte size"))
+        }
+        for i in 0u64..got {
+            out.push_byte(scratch.byte(i))
+        }
+        pos += got
+    }
+    .Ok(move out)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _res = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn write_file_atomic_safe(
+    path: str,
+    data: [u8],
+    max_bytes: u64,
+    over_kind: SandboxErrorKind,
+) -> Result<u64, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = validate_path(path)?
+    let total = data.len()
+    if total > max_bytes {
+        return .Err(make_err(over_kind, "output exceeds maximum allowed byte size"))
+    }
+    let tmp_buf = std.bytes.Bytes.with_capacity(clean.len() + 32u64)
+    tmp_buf.push_str(clean)
+    tmp_buf.push_str(".bxvm_tmp.")
+    tmp_buf.push_u64(std.sys.Clock.now())
+    let tmp_path = tmp_buf.into_str_lossy()
+    if tmp_path.len() > MAX_PATH_BYTES {
+        return .Err(make_err(.PathTooLong, "temporary path exceeds maximum length"))
+    }
+    // `ReadWriteCreateNew` uses O_CREAT | O_EXCL to refuse symlinks and collisions.
+    let write_res: Result<(), SandboxError> = try {
+        let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        match st.kind {
+            .File => {},
+            _ => return .Err(make_err(.NotRegularFile, "temp target is not a regular file")),
+        }
+        std.sys.Fs.write_all(fd, data)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, clean)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok(total)
+}
+
+priv fn verify_bxvm_frame(bytes: std.bytes.Bytes) -> Result<u32, SandboxError> {
+    let total = bytes.len()
+    if total < BXVM_MIN_FRAME_SIZE {
+        return .Err(make_err(.Truncated, "bytecode frame truncated"))
+    }
+    if bytes.byte(0u64) != MAGIC_B0
+        || bytes.byte(1u64) != MAGIC_B1
+        || bytes.byte(2u64) != MAGIC_B2
+        || bytes.byte(3u64) != MAGIC_B3
+    {
+        return .Err(make_err(.BadMagic, "invalid BXVM magic bytes"))
+    }
+    let version = read_u16_le(bytes, 4u64)
+    if version != BXVM_VERSION {
+        return .Err(make_err(.UnsupportedVersion, "unsupported BXVM bytecode version"))
+    }
+    let flags = read_u16_le(bytes, 6u64)
+    if flags != 0u16 {
+        return .Err(make_err(.MalformedBytecode, "unsupported BXVM flags"))
+    }
+    let payload_len = read_u32_le(bytes, 8u64).to_u64()
+    if payload_len > total - BXVM_MIN_FRAME_SIZE {
+        return .Err(make_err(.Truncated, "bytecode payload truncated"))
+    }
+    let body_end = BXVM_HEADER_SIZE + payload_len
+    if body_end + BXVM_TRAILER_SIZE != total {
+        return .Err(make_err(.MalformedBytecode, "bytecode trailing bytes detected"))
+    }
+    let expected_crc = read_u32_le(bytes, body_end)
+    let actual_crc = bm_expr_vm.crc32c_slice(bytes, 0u64, body_end)
+    if actual_crc != expected_crc {
+        return .Err(make_err(.ChecksumMismatch, "BXVM CRC32C checksum mismatch"))
+    }
+    .Ok(expected_crc)
+}
+
+/// Compile `src` against `host_table` and default limits, then atomically save a `BXVM` v1 bundle.
+pub fn compile_and_save(
+    src: str,
+    path: str,
+    host_table: bm_expr_vm.HostTable,
+) -> Result<BundleMeta, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    compile_and_save_with_limits(src, path, host_table, SandboxLimits.defaults())
+}
+
+/// Compile `src` against `host_table` and `limits`, then atomically save a `BXVM` v1 bundle.
+pub fn compile_and_save_with_limits(
+    src: str,
+    path: str,
+    host_table: bm_expr_vm.HostTable,
+    limits: SandboxLimits,
+) -> Result<BundleMeta, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = validate_path(path)?
+    let src_cap = effective_source_cap(limits)
+    if src.len() > src_cap {
+        return .Err(make_err(.SourceTooLarge, "source exceeds max_source_bytes"))
+    }
+    let prog = match bm_expr_vm.compile_with_host(src, limits.vm, host_table) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(map_vm_err(e, .CompileError)),
+    }
+    let local_count = prog.local_count
+    let const_count = prog.constants.len()
+    let instr_count = prog.code.len()
+    let encoded = match bm_expr_vm.encode_bytecode(prog) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(map_vm_err(e, .CompileError)),
+    }
+    let bc_cap = effective_bytecode_cap(limits)
+    let crc = verify_bxvm_frame(encoded)?
+    let byte_vec = bytes_to_vec(encoded)
+    let written = write_file_atomic_safe(clean, byte_vec, bc_cap, .BytecodeTooLarge)?
+    .Ok(BundleMeta {
+        path: clean,
+        version: BXVM_VERSION,
+        byte_len: written,
+        crc32c: crc,
+        local_count: local_count,
+        const_count: const_count,
+        instr_count: instr_count,
+        created_ms: now_ms(),
+    })
+}
+
+/// Load a `BXVM` v1 bundle using `O_NOFOLLOW`, enforce file cap, verify framing and CRC32C,
+/// and decode under default sandbox limits.
+pub fn load_and_verify(path: str) -> Result<LoadedBundle, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    load_and_verify_with_limits(path, SandboxLimits.defaults())
+}
+
+/// Load a `BXVM` v1 bundle using `O_NOFOLLOW`, enforce file cap, verify framing and CRC32C,
+/// and decode under `limits`.
+pub fn load_and_verify_with_limits(
+    path: str,
+    limits: SandboxLimits,
+) -> Result<LoadedBundle, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = validate_path(path)?
+    let bc_cap = effective_bytecode_cap(limits)
+    let raw = read_regular_file_bounded(clean, bc_cap, .BytecodeTooLarge)?
+    let byte_len = raw.len()
+    let crc = verify_bxvm_frame(raw)?
+    let prog = match bm_expr_vm.decode_bytecode(clone_bytes(raw), limits.vm) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(map_vm_err(e, .MalformedBytecode)),
+    }
+    let meta = BundleMeta {
+        path: clean,
+        version: BXVM_VERSION,
+        byte_len: byte_len,
+        crc32c: crc,
+        local_count: prog.local_count,
+        const_count: prog.constants.len(),
+        instr_count: prog.code.len(),
+        created_ms: now_ms(),
+    }
+    .Ok(LoadedBundle { meta: meta, program: prog })
+}
+
+/// Verify and execute a `BXVM` v1 bundle on disk under `host_table` and `limits`,
+/// dispatching allowlisted `HOST_FN_*` entries via `builtin_host_dispatch`.
+/// Filesystem, path, size, framing, and CRC errors return `.Err`; VM runtime traps
+/// are recorded inside `ExecReceipt.trace`.
+pub fn run_file(
+    path: str,
+    host_table: HostExecTable,
+    limits: SandboxLimits,
+) -> Result<ExecReceipt, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    run_file_with_dispatch(path, host_table, limits, builtin_host_dispatch)
+}
+
+/// Verify and execute a `BXVM` v1 bundle on disk with a caller-supplied non-capturing dispatcher.
+pub fn run_file_with_dispatch(
+    path: str,
+    host_table: HostExecTable,
+    limits: SandboxLimits,
+    dispatch: fn(u32, Vec<bm_expr_vm.Value>) -> Result<bm_expr_vm.Value, bm_expr_vm.VmError>,
+) -> Result<ExecReceipt, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    let loaded = load_and_verify_with_limits(path, limits)?
+    let vm_hosts = host_table.to_vm_table()
+    let trace = bm_expr_vm.execute_trace(loaded.program, limits.vm, vm_hosts, dispatch)
+    .Ok(ExecReceipt {
+        target_path: loaded.meta.path,
+        bytecode_bytes: loaded.meta.byte_len,
+        crc32c: loaded.meta.crc32c,
+        recorded_ms: now_ms(),
+        trace: trace,
+    })
+}
+
+/// Read a bounded source file with `O_NOFOLLOW`, compile against `host_table`, encode to compute
+/// `BXVM` v1 CRC32C and byte size, and execute under `limits` via `builtin_host_dispatch`.
+pub fn run_source_file(
+    src_path: str,
+    host_table: HostExecTable,
+    limits: SandboxLimits,
+) -> Result<ExecReceipt, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    run_source_file_with_dispatch(src_path, host_table, limits, builtin_host_dispatch)
+}
+
+/// Read, compile, verify, and execute a bounded source file with a caller-supplied dispatcher.
+pub fn run_source_file_with_dispatch(
+    src_path: str,
+    host_table: HostExecTable,
+    limits: SandboxLimits,
+    dispatch: fn(u32, Vec<bm_expr_vm.Value>) -> Result<bm_expr_vm.Value, bm_expr_vm.VmError>,
+) -> Result<ExecReceipt, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = validate_path(src_path)?
+    let src_cap = effective_source_cap(limits)
+    let raw = read_regular_file_bounded(clean, src_cap, .SourceTooLarge)?
+    let src = try {
+        raw.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(make_err(.InvalidUtf8, "source file is not valid UTF-8")),
+    }
+    let compile_hosts = host_table.to_vm_table()
+    let prog = match bm_expr_vm.compile_with_host(src, limits.vm, compile_hosts) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(map_vm_err(e, .CompileError)),
+    }
+    let encoded = match bm_expr_vm.encode_bytecode(prog) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(map_vm_err(e, .CompileError)),
+    }
+    let bc_cap = effective_bytecode_cap(limits)
+    let byte_len = encoded.len()
+    if byte_len > bc_cap {
+        return .Err(make_err(.BytecodeTooLarge, "compiled bytecode exceeds max_bytecode_bytes"))
+    }
+    let crc = verify_bxvm_frame(encoded)?
+    let decoded = match bm_expr_vm.decode_bytecode(clone_bytes(encoded), limits.vm) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(map_vm_err(e, .MalformedBytecode)),
+    }
+    let exec_hosts = host_table.to_vm_table()
+    let trace = bm_expr_vm.execute_trace(decoded, limits.vm, exec_hosts, dispatch)
+    .Ok(ExecReceipt {
+        target_path: clean,
+        bytecode_bytes: byte_len,
+        crc32c: crc,
+        recorded_ms: now_ms(),
+        trace: trace,
+    })
+}
+
+/// Atomically persist `bm_expr_vm.snapshot_json(trace)` to `path`.
+pub fn save_exec_receipt(
+    path: str,
+    trace: bm_expr_vm.ExecTrace,
+) -> Result<u64, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    let json = bm_expr_vm.snapshot_json(trace)
+    let bytes = str_to_vec(json)
+    write_file_atomic_safe(path, bytes, MAX_RECEIPT_BYTES, .ReceiptTooLarge)
+}
+
+/// Atomically persist an `ExecReceipt.snapshot_json` document to `path`.
+pub fn save_receipt_snapshot(
+    path: str,
+    receipt: ExecReceipt,
+) -> Result<u64, SandboxError> needs { std.sys.Fs, std.sys.Clock } {
+    let json = receipt.snapshot_json()
+    let bytes = str_to_vec(json)
+    write_file_atomic_safe(path, bytes, MAX_RECEIPT_BYTES, .ReceiptTooLarge)
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+/// Serialize `BundleMeta` to deterministic JSON.
+pub fn BundleMeta.snapshot_json(meta: BundleMeta) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_str(mut out, "path", meta.path)
+    out.push_str(",")
+    push_json_u64(mut out, "version", meta.version.to_u64())
+    out.push_str(",")
+    push_json_u64(mut out, "byte_len", meta.byte_len)
+    out.push_str(",")
+    push_json_u64(mut out, "crc32c", meta.crc32c.to_u64())
+    out.push_str(",")
+    push_json_u64(mut out, "local_count", meta.local_count.to_u64())
+    out.push_str(",")
+    push_json_u64(mut out, "const_count", meta.const_count)
+    out.push_str(",")
+    push_json_u64(mut out, "instr_count", meta.instr_count)
+    out.push_str(",")
+    push_json_u64(mut out, "created_ms", meta.created_ms)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serialize `ExecReceipt` to deterministic JSON embedding the `bm_expr_vm` trace snapshot.
+pub fn ExecReceipt.snapshot_json(receipt: ExecReceipt) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_str(mut out, "target_path", receipt.target_path)
+    out.push_str(",")
+    push_json_u64(mut out, "bytecode_bytes", receipt.bytecode_bytes)
+    out.push_str(",")
+    push_json_u64(mut out, "crc32c", receipt.crc32c.to_u64())
+    out.push_str(",")
+    push_json_u64(mut out, "recorded_ms", receipt.recorded_ms)
+    out.push_str(",\"trace\":")
+    out.push_str(bm_expr_vm.snapshot_json(receipt.trace))
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serialize `SandboxError` to deterministic JSON.
+pub fn SandboxError.snapshot_json(err: SandboxError) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    push_json_str(mut out, "kind", SandboxErrorKind.label(err.kind))
+    out.push_str(",")
+    push_json_str(mut out, "message", err.message)
+    match err.vm_kind {
+        .Some(vk) => {
+            out.push_str(",")
+            push_json_str(mut out, "vm_error", bm_expr_vm.VmErrorKind.name(vk))
+            out.push_str(",")
+            push_json_u64(mut out, "line", err.line.to_u64())
+            out.push_str(",")
+            push_json_u64(mut out, "col", err.col.to_u64())
+        }
+        .None => {}
+    }
+    out.push_str("}")
+    out.into_str_lossy()
+}

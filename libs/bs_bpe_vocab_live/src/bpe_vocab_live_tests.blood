@@ -1,0 +1,624 @@
+namespace bs_bpe_vocab_live
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != 47u8 {
+        out.push_byte(47u8)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_bpe_vocab_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let path = out.into_str_lossy()
+    let pre_err = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+    assert pre_err == ""
+    try { std.sys.Fs.create_dir(path)? } catch { _ => { assert false } }
+    path
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, data)? } catch { _ => { assert false } }
+}
+
+priv fn read_raw_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    match read_regular_file_bounded(path, DEFAULT_MAX_VOCAB_BYTES, VocabLiveError.VocabFileTooLarge) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; [] },
+    }
+}
+
+priv fn ids_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+test "validate_vocab_path rejects empty, control bytes, windows drive, and traversal" {
+    assert match validate_vocab_path("") { .Err(VocabLiveError.EmptyPath) => true, _ => false }
+    assert match validate_vocab_path("..") { .Err(VocabLiveError.PathTraversal) => true, _ => false }
+    assert match validate_vocab_path("../secret.bpe") { .Err(VocabLiveError.PathTraversal) => true, _ => false }
+    assert match validate_vocab_path("cache/../secret.bpe") { .Err(VocabLiveError.PathTraversal) => true, _ => false }
+    assert match validate_vocab_path("/tmp/a/../b.bpe") { .Err(VocabLiveError.PathTraversal) => true, _ => false }
+    assert match validate_vocab_path("C:\\temp\\v.bpe") { .Err(VocabLiveError.WindowsDrivePath) => true, _ => false }
+    assert match validate_vocab_path("a\nb.bpe") { .Err(VocabLiveError.InvalidPathByte) => true, _ => false }
+    assert match validate_vocab_path("a\rb.bpe") { .Err(VocabLiveError.InvalidPathByte) => true, _ => false }
+    let nul = std.bytes.Bytes.new()
+    nul.push_str("a")
+    nul.push_byte(0u8)
+    nul.push_str("b")
+    assert match validate_vocab_path(nul.into_str_lossy()) { .Err(VocabLiveError.InvalidPathByte) => true, _ => false }
+    assert match validate_vocab_path("cache/model..v1.bpe") { .Ok(_) => true, _ => false }
+    assert match validate_vocab_path("/tmp/bs_bpe_vocab_live_ok/vocab.bpe") { .Ok(_) => true, _ => false }
+}
+
+test "save_vocab and load_vocab roundtrip preserves rules, specials, and encodings" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("roundtrip")
+        defer remove_dir_quiet(dir)
+        let vpath = join_path(dir, "vocab.bpe")
+
+        let tok = match bm_bpe_token.train_bpe("banana bandana banana bandana", 270u32) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let _s1 = match tok.register_special(bm_bpe_token.SPECIAL_BOS_TEXT, .Bos) {
+            .Ok(id) => id,
+            .Err(_) => { assert false; return },
+        }
+        let _s2 = match tok.add_custom_special("<|sep|>") {
+            .Ok(id) => id,
+            .Err(_) => { assert false; return },
+        }
+        let report = match save_vocab(vpath, tok) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert report.bytes_written > 34u64
+        assert report.vocab_size == tok.vocab_size()
+        assert report.merge_count == tok.merge_count()
+        assert report.special_count == 2u64
+        assert report.crc32c != 0u32
+
+        let loaded = match load_vocab(vpath) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        assert loaded.vocab_size() == tok.vocab_size()
+        assert loaded.merge_count() == tok.merge_count()
+        assert loaded.special_count() == tok.special_count()
+        let sample = "<|bos|>banana<|sep|>bandana"
+        let ids_a = match tok.encode_readonly(sample, true) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let ids_b = match loaded.encode_readonly(sample, true) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert ids_eq(ids_a, ids_b)
+        let decoded = match loaded.decode_strict(ids_b) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert decoded == sample
+    }
+}
+
+test "cold-start train_from_corpus_file save reload lossless ASCII UTF-8" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("cold_ascii")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "corpus.txt")
+        let vpath = join_path(dir, "cache.bpe")
+        let corpus = "the quick brown fox jumps over the lazy dog. the quick brown fox jumps again!"
+        write_bytes(cpath, str_to_vec(corpus))
+
+        let specials: Vec<str> = []
+        let tok = match train_from_corpus_file(cpath, 280u32, specials) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        assert tok.merge_count() > 0u64
+        let _saved = match save_vocab(vpath, tok) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let reloaded = match load_vocab(vpath) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let ids = match reloaded.encode_readonly(corpus, false) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert ids.len() < corpus.len()
+        let decoded = match reloaded.decode_strict(ids) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert decoded == corpus
+    }
+}
+
+test "train save reload encodes and decodes lossless CJK and emoji UTF-8" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("utf8_cjk_emoji")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "utf8.txt")
+        let vpath = join_path(dir, "utf8.bpe")
+        let corpus = "日本語テスト🚀 日本語テスト🚀 中文测试🔥 한국어🎉 こんにちは世界🦊!"
+        write_bytes(cpath, str_to_vec(corpus))
+
+        let specials: Vec<str> = [bm_bpe_token.SPECIAL_EOS_TEXT]
+        let tok = match train_from_corpus_file(cpath, 290u32, specials) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        assert tok.special_count() == 1u64
+        let _s = match save_vocab(vpath, tok) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let reloaded = match load_vocab(vpath) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let sample = "日本語🚀中文🔥한국어🎉🦊<|eos|>"
+        let ids = match reloaded.encode_readonly(sample, true) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let decoded = match reloaded.decode_strict(ids) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert decoded == sample
+    }
+}
+
+test "train_from_corpus_file registers default and custom specials properly" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("specials")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "c.txt")
+        write_bytes(cpath, str_to_vec("alpha beta alpha beta gamma alpha beta"))
+        let specials: Vec<str> = [
+            bm_bpe_token.SPECIAL_BOS_TEXT,
+            bm_bpe_token.SPECIAL_EOS_TEXT,
+            bm_bpe_token.SPECIAL_PAD_TEXT,
+            bm_bpe_token.SPECIAL_UNK_TEXT,
+            "<|tool|>",
+        ]
+        let tok = match train_from_corpus_file(cpath, 275u32, specials) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        assert tok.special_count() == 5u64
+        assert tok.vocab_size() <= 275u32
+        assert match tok.bos_id() { .Some(_) => true, .None => false }
+        assert match tok.eos_id() { .Some(_) => true, .None => false }
+        assert match tok.pad_id() { .Some(_) => true, .None => false }
+        assert match tok.unk_id() { .Some(_) => true, .None => false }
+        assert match tok.find_special("<|tool|>") { .Some(_) => true, .None => false }
+    }
+}
+
+test "train_from_corpus_file rejects malformed and duplicate specials" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("bad_specials")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "c.txt")
+        write_bytes(cpath, str_to_vec("hello hello hello"))
+
+        let bad: Vec<str> = ["not_delimited"]
+        assert match train_from_corpus_file(cpath, 270u32, bad) {
+            .Err(VocabLiveError.InvalidSpecialToken) => true,
+            _ => false,
+        }
+        let dup: Vec<str> = ["<|x|>", "<|x|>"]
+        assert match train_from_corpus_file(cpath, 270u32, dup) {
+            .Err(VocabLiveError.DuplicateSpecialToken) => true,
+            _ => false,
+        }
+    }
+}
+
+test "train_from_corpus_file rejects invalid target_vocab_size" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("bad_vocab_size")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "c.txt")
+        write_bytes(cpath, str_to_vec("abababab"))
+        let none: Vec<str> = []
+        assert match train_from_corpus_file(cpath, 200u32, none) {
+            .Err(VocabLiveError.InvalidVocabSize) => true,
+            _ => false,
+        }
+        assert match train_from_corpus_file(cpath, 70000u32, none) {
+            .Err(VocabLiveError.InvalidVocabSize) => true,
+            _ => false,
+        }
+        let specials: Vec<str> = ["<|a|>", "<|b|>"]
+        assert match train_from_corpus_file(cpath, 257u32, specials) {
+            .Err(VocabLiveError.InvalidVocabSize) => true,
+            _ => false,
+        }
+    }
+}
+
+test "load_or_train handles cache miss then cache hit with matching CRC32C" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("load_or_train")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "corpus.txt")
+        let vpath = join_path(dir, "vocab.bpe")
+        write_bytes(cpath, str_to_vec("stream token stream token stream token"))
+
+        let first = match load_or_train(vpath, cpath, 272u32) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert !first.cache_hit
+        assert first.vocab_bytes > 34u64
+        assert first.crc32c != 0u32
+
+        let second = match load_or_train(vpath, cpath, 272u32) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert second.cache_hit
+        assert second.vocab_bytes == first.vocab_bytes
+        assert second.crc32c == first.crc32c
+        assert second.tokenizer.vocab_size() == first.tokenizer.vocab_size()
+        assert second.tokenizer.merge_count() == first.tokenizer.merge_count()
+    }
+}
+
+test "load_or_train fails closed on tampered cache without overwriting" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("fail_closed")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "corpus.txt")
+        let vpath = join_path(dir, "vocab.bpe")
+        write_bytes(cpath, str_to_vec("abc abc abc abc"))
+        write_bytes(vpath, str_to_vec("CORRUPT_CACHE_PAYLOAD_01234567890123456789"))
+
+        assert match load_or_train(vpath, cpath, 270u32) {
+            .Err(VocabLiveError.BadSnapshotMagic) => true,
+            _ => false,
+        }
+        let still = read_raw_bytes(vpath)
+        assert still.len() == 42u64
+    }
+}
+
+test "load_vocab rejects CRC32C bit-flip in payload body" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("crc_body")
+        defer remove_dir_quiet(dir)
+        let vpath = join_path(dir, "vocab.bpe")
+        let tok = match bm_bpe_token.train_bpe("ababababab", 262u32) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let _s = match save_vocab(vpath, tok) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let raw = read_raw_bytes(vpath)
+        assert raw.len() > 35u64
+        let mid = raw.len() - 6u64
+        raw[mid] = raw[mid] ^ 0x01u8
+        write_bytes(vpath, raw)
+
+        assert match load_vocab(vpath) {
+            .Err(VocabLiveError.BadSnapshotChecksum) => true,
+            _ => false,
+        }
+    }
+}
+
+test "load_vocab rejects CRC32C bit-flip in trailer checksum" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("crc_trailer")
+        defer remove_dir_quiet(dir)
+        let vpath = join_path(dir, "vocab.bpe")
+        let tok = match bm_bpe_token.train_bpe("xyzxyzxyz", 260u32) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let _s = match save_vocab(vpath, tok) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let raw = read_raw_bytes(vpath)
+        let last = raw.len() - 1u64
+        raw[last] = raw[last] ^ 0x80u8
+        write_bytes(vpath, raw)
+
+        assert match load_vocab(vpath) {
+            .Err(VocabLiveError.BadSnapshotChecksum) => true,
+            _ => false,
+        }
+    }
+}
+
+test "load_vocab rejects truncated, empty, bad-magic, and trailing-byte files" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("malformed")
+        defer remove_dir_quiet(dir)
+
+        let empty_p = join_path(dir, "empty.bpe")
+        write_bytes(empty_p, [])
+        assert match load_vocab(empty_p) {
+            .Err(VocabLiveError.SnapshotTruncated) => true,
+            _ => false,
+        }
+
+        let short_p = join_path(dir, "short.bpe")
+        write_bytes(short_p, str_to_vec("BPE1short"))
+        assert match load_vocab(short_p) {
+            .Err(VocabLiveError.SnapshotTruncated) => true,
+            _ => false,
+        }
+
+        let magic_p = join_path(dir, "magic.bpe")
+        write_bytes(magic_p, str_to_vec("NOPE_0123456789012345678901234567890123456"))
+        assert match load_vocab(magic_p) {
+            .Err(VocabLiveError.BadSnapshotMagic) => true,
+            _ => false,
+        }
+
+        let trail_p = join_path(dir, "trail.bpe")
+        let tok = bm_bpe_token.BpeTokenizer.new()
+        let _s = match save_vocab(trail_p, tok) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let raw = read_raw_bytes(trail_p)
+        raw.push(0x2au8)
+        write_bytes(trail_p, raw)
+        assert match load_vocab(trail_p) {
+            .Err(VocabLiveError.BadSnapshotChecksum) => true,
+            _ => false,
+        }
+    }
+}
+
+test "all live entrypoints reject path traversal" {
+    provide { std.sys.Host } {
+        let tok = bm_bpe_token.BpeTokenizer.new()
+        let specials: Vec<str> = []
+        assert match save_vocab("../escape.bpe", tok) {
+            .Err(VocabLiveError.PathTraversal) => true,
+            _ => false,
+        }
+        assert match load_vocab("../escape.bpe") {
+            .Err(VocabLiveError.PathTraversal) => true,
+            _ => false,
+        }
+        assert match train_from_corpus_file("dir/../corpus.txt", 260u32, specials) {
+            .Err(VocabLiveError.PathTraversal) => true,
+            _ => false,
+        }
+        assert match load_or_train("../v.bpe", "corpus.txt", 260u32) {
+            .Err(VocabLiveError.PathTraversal) => true,
+            _ => false,
+        }
+        assert match load_or_train("v.bpe", "../corpus.txt", 260u32) {
+            .Err(VocabLiveError.PathTraversal) => true,
+            _ => false,
+        }
+        assert match encode_file_stats("/tmp/../etc/hosts", tok) {
+            .Err(VocabLiveError.PathTraversal) => true,
+            _ => false,
+        }
+    }
+}
+
+test "oversized corpus file is rejected by train_from_corpus_file_with_limits" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("oversized_corpus")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "big.txt")
+        write_bytes(cpath, str_to_vec("0123456789abcdef0123456789abcdef"))
+
+        let limits = VocabLimits {
+            max_corpus_bytes: 16u64,
+            max_vocab_bytes: DEFAULT_MAX_VOCAB_BYTES,
+            max_encode_bytes: DEFAULT_MAX_ENCODE_BYTES,
+            max_vocab_size: DEFAULT_MAX_VOCAB_SIZE,
+        }
+        let specials: Vec<str> = []
+        assert match train_from_corpus_file_with_limits(cpath, 260u32, specials, limits) {
+            .Err(VocabLiveError.CorpusTooLarge) => true,
+            _ => false,
+        }
+    }
+}
+
+test "oversized vocab and encode files are rejected by limit guards" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("oversized_io")
+        defer remove_dir_quiet(dir)
+        let vpath = join_path(dir, "vocab.bpe")
+        let fpath = join_path(dir, "input.txt")
+
+        let tok = match bm_bpe_token.train_bpe("abababababab", 264u32) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let _s = match save_vocab(vpath, tok) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        write_bytes(fpath, str_to_vec("0123456789abcdef0123456789abcdef"))
+
+        let v_limits = VocabLimits {
+            max_corpus_bytes: DEFAULT_MAX_CORPUS_BYTES,
+            max_vocab_bytes: 32u64,
+            max_encode_bytes: DEFAULT_MAX_ENCODE_BYTES,
+            max_vocab_size: DEFAULT_MAX_VOCAB_SIZE,
+        }
+        assert match load_vocab_with_limits(vpath, v_limits) {
+            .Err(VocabLiveError.VocabFileTooLarge) => true,
+            _ => false,
+        }
+
+        let e_limits = VocabLimits {
+            max_corpus_bytes: DEFAULT_MAX_CORPUS_BYTES,
+            max_vocab_bytes: DEFAULT_MAX_VOCAB_BYTES,
+            max_encode_bytes: 8u64,
+            max_vocab_size: DEFAULT_MAX_VOCAB_SIZE,
+        }
+        assert match encode_file_stats_with_limits(fpath, tok, e_limits) {
+            .Err(VocabLiveError.FileTooLarge) => true,
+            _ => false,
+        }
+    }
+}
+
+test "load_vocab rejects directory and missing file targets" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("dir_missing")
+        defer remove_dir_quiet(dir)
+        assert match load_vocab(dir) {
+            .Err(VocabLiveError.IsDir) => true,
+            _ => false,
+        }
+        assert match load_vocab(join_path(dir, "absent.bpe")) {
+            .Err(VocabLiveError.NotFound) => true,
+            _ => false,
+        }
+    }
+}
+
+test "encode_file_stats measures compression ratio accurately without mutating tokenizer" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("encode_stats")
+        defer remove_dir_quiet(dir)
+        let fpath = join_path(dir, "sample.txt")
+        let text = "banana bandana banana bandana banana bandana"
+        write_bytes(fpath, str_to_vec(text))
+
+        let tok = match bm_bpe_token.train_bpe(text, 275u32) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let stats = match encode_file_stats(fpath, tok) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert stats.byte_count == text.len()
+        assert stats.token_count > 0u64
+        assert stats.token_count < stats.byte_count
+        assert stats.compression_ratio > 1.0f64
+        assert str_contains(tok.snapshot_json(), "\"last_token_count\":0")
+    }
+}
+
+test "snapshot_json produces deterministic JSON for reports and results" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("snapshot_json")
+        defer remove_dir_quiet(dir)
+        let cpath = join_path(dir, "corpus.txt")
+        let vpath = join_path(dir, "vocab.bpe")
+        let text = "hello world hello world hello world"
+        write_bytes(cpath, str_to_vec(text))
+
+        let res = match load_or_train(vpath, cpath, 268u32) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let rjson = res.snapshot_json()
+        assert str_contains(rjson, "\"cache_hit\":false")
+        assert str_contains(rjson, "\"vocab_path\":")
+        assert str_contains(rjson, "\"corpus_path\":")
+        assert str_contains(rjson, "\"crc32c\":")
+        assert str_contains(rjson, "\"tokenizer\":{\"vocab_size\":")
+
+        let saved = match save_vocab(vpath, res.tokenizer) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let sjson = saved.snapshot_json()
+        assert str_contains(sjson, "\"bytes_written\":")
+        assert str_contains(sjson, "\"merge_count\":")
+        assert str_contains(sjson, "\"crc32c\":")
+
+        let estats = match encode_file_stats(cpath, res.tokenizer) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let ejson = estats.snapshot_json()
+        assert str_contains(ejson, "\"byte_count\":35")
+        assert str_contains(ejson, "\"token_count\":")
+        assert str_contains(ejson, "\"compression_ratio\":")
+        assert VocabLiveError.label(.BadSnapshotChecksum) == "bad_snapshot_checksum"
+        assert VocabLiveError.label(.PathTraversal) == "path_traversal"
+    }
+}

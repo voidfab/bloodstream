@@ -1,0 +1,859 @@
+namespace bs_vector_store_live
+
+/// Wire magic bytes for BANN v1 snapshots ("BANN" in little-endian u32).
+pub const BANN_MAGIC: u32 = bm_vector_ann.BANN_MAGIC
+/// Current BANN wire format version.
+pub const BANN_VERSION: u16 = bm_vector_ann.BANN_VERSION
+/// Fixed byte length of the BANN v1 snapshot header.
+pub const BANN_HEADER_SIZE: u64 = bm_vector_ann.BANN_HEADER_SIZE
+/// Byte length of the Castagnoli CRC32C trailer.
+pub const BANN_TRAILER_SIZE: u64 = bm_vector_ann.BANN_TRAILER_SIZE
+/// Maximum byte length accepted for a store file path.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Hard upper bound on serialized BANN v1 store file size read or written (64 MiB).
+pub const MAX_STORE_BYTES: u64 = bm_vector_ann.MAX_SNAPSHOT_BYTES
+/// Maximum supported vector dimensionality.
+pub const MAX_DIM: u64 = bm_vector_ann.MAX_DIM
+/// Maximum supported vector entries (including tombstones) in a store.
+pub const MAX_VECTORS: u64 = bm_vector_ann.MAX_VECTORS
+/// Maximum supported metadata tag length in bytes.
+pub const MAX_TAG_BYTES: u64 = bm_vector_ann.MAX_TAG_BYTES
+/// Default deterministic PRNG seed for k-means++ centroid seeding.
+pub const DEFAULT_SEED: u64 = bm_vector_ann.DEFAULT_SEED
+/// Default maximum k-means iterations used by `rebuild_default_and_save`.
+pub const DEFAULT_KMEANS_ITERS: u64 = bm_vector_ann.DEFAULT_KMEANS_ITERS
+
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_TMP_RETRIES: u64 = 8u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const IEEE_EXP_MASK: u64 = 0x7ffu64
+priv const IEEE_EXP_SHIFT: u64 = 52u64
+priv const EEXIST_CODE: i32 = 17i32
+priv const ELOOP_MAC_CODE: i32 = 62i32
+priv const ELOOP_LINUX_CODE: i32 = 40i32
+
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+
+/// Error variants returned by `bs_vector_store_live` path validation, IO, and ANN operations.
+@derive(Copy, Eq)
+pub enum StoreError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    WindowsDrivePath,
+    PathTraversal,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    AlreadyExists,
+    SymlinkOrSpecial,
+    StoreTooLarge,
+    MetricMismatch,
+    InvalidDim,
+    DimMismatch,
+    ZeroVector,
+    InvalidFloat,
+    CapacityExceeded,
+    DuplicateId,
+    TagTooLong,
+    BadMagic,
+    BadVersion,
+    Truncated,
+    Oversized,
+    CrcMismatch,
+    CorruptData,
+    IoFailed { code: i32 },
+}
+
+/// Returns a stable lowercase label describing `err`.
+pub fn StoreError.label(err: StoreError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .WindowsDrivePath => "windows_drive_path",
+        .PathTraversal => "path_traversal",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .AlreadyExists => "already_exists",
+        .SymlinkOrSpecial => "symlink_or_special",
+        .StoreTooLarge => "store_too_large",
+        .MetricMismatch => "metric_mismatch",
+        .InvalidDim => "invalid_dim",
+        .DimMismatch => "dim_mismatch",
+        .ZeroVector => "zero_vector",
+        .InvalidFloat => "invalid_float",
+        .CapacityExceeded => "capacity_exceeded",
+        .DuplicateId => "duplicate_id",
+        .TagTooLong => "tag_too_long",
+        .BadMagic => "bad_magic",
+        .BadVersion => "bad_version",
+        .Truncated => "truncated",
+        .Oversized => "oversized",
+        .CrcMismatch => "crc_mismatch",
+        .CorruptData => "corrupt_data",
+        .IoFailed { code: _ } => "io_failed",
+    }
+}
+
+/// Maps a `bm_vector_ann.AnnError` into `StoreError`.
+pub fn StoreError.from_ann(err: bm_vector_ann.AnnError) -> StoreError {
+    match err {
+        .InvalidDim => .InvalidDim,
+        .DimMismatch => .DimMismatch,
+        .ZeroVector => .ZeroVector,
+        .InvalidFloat => .InvalidFloat,
+        .CapacityExceeded => .CapacityExceeded,
+        .DuplicateId => .DuplicateId,
+        .TagTooLong => .TagTooLong,
+        .BadMagic => .BadMagic,
+        .BadVersion => .BadVersion,
+        .Truncated => .Truncated,
+        .Oversized => .Oversized,
+        .CrcMismatch => .CrcMismatch,
+        .CorruptData => .CorruptData,
+    }
+}
+
+/// Summary produced by `VectorStore.recall_report`.
+@derive(Copy)
+pub struct RecallReport {
+    /// Number of neighbors requested per query.
+    pub k: u64,
+    /// Number of IVF centroids probed per query.
+    pub nprobe: u64,
+    /// Number of queries evaluated.
+    pub query_count: u64,
+    /// Number of live vectors in the store at evaluation time.
+    pub live_count: u64,
+    /// Number of built IVF centroids at evaluation time.
+    pub centroid_count: u64,
+    /// Mean Recall@k against exact brute-force search.
+    pub recall: f64,
+}
+
+/// Persistent on-disk `BANN` v1 vector ANN store backed by `bm_vector_ann.IvfFlatIndex`.
+pub struct VectorStore {
+    priv path: str,
+    priv index: bm_vector_ann.IvfFlatIndex,
+    priv last_saved_ms: u64,
+    priv last_file_bytes: u64,
+    priv last_crc32c: u32,
+    priv dirty: bool,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    let bits = v.to_bits()
+    ((bits >> IEEE_EXP_SHIFT) & IEEE_EXP_MASK) != IEEE_EXP_MASK
+}
+
+priv fn metric_eq(a: bm_vector_ann.Metric, b: bm_vector_ann.Metric) -> bool {
+    match a {
+        .Cosine => match b { .Cosine => true, _ => false },
+        .L2 => match b { .L2 => true, _ => false },
+        .Dot => match b { .Dot => true, _ => false },
+    }
+}
+
+priv fn metric_name(m: bm_vector_ann.Metric) -> str {
+    match m {
+        .Cosine => "cosine",
+        .L2 => "l2",
+        .Dot => "dot",
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u64()
+    let b1 = bytes[off + 1u64].to_u64()
+    let b2 = bytes[off + 2u64].to_u64()
+    let b3 = bytes[off + 3u64].to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> StoreError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => if code == EEXIST_CODE {
+            .AlreadyExists
+        } else if code == ELOOP_MAC_CODE || code == ELOOP_LINUX_CODE {
+            .SymlinkOrSpecial
+        } else {
+            .IoFailed { code: code }
+        },
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 {
+        ts.ns.to_u64() / NS_PER_MS
+    } else {
+        0u64
+    }
+}
+
+/// Validates a store file path against traversal and malformed bytes.
+/// Rejects empty paths, paths over `MAX_PATH_BYTES`, NUL/CR/LF/backslash bytes,
+/// Windows drive prefixes, empty segments (`//`), trailing slashes, and `.` / `..` segments
+/// anywhere in the path (relative or absolute).
+pub fn validate_store_path(path: str) -> Result<str, StoreError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR || b == B_BSLASH {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    if path.byte(n - 1u64) == B_SLASH {
+        return .Err(.IsDir)
+    }
+    let start = if path.byte(0u64) == B_SLASH { 1u64 } else { 0u64 }
+    let seg_start = start
+    for i in start..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { path.byte(i) == B_SLASH }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return .Err(.InvalidPathByte)
+            }
+            if seg_len == 1u64 && path.byte(seg_start) == B_DOT {
+                return .Err(.PathTraversal)
+            }
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn read_range_fd(fd: std.os.Fd, start: u64, want: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.with_capacity(want)
+    if want == 0u64 {
+        return .Ok(move out)
+    }
+    let pos = start
+    let rem = want
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            return .Err(.Truncated)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(move out)
+}
+
+priv fn read_store_file_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.SymlinkOrSpecial),
+    }
+    if st.len > max_bytes {
+        return .Err(.StoreTooLarge)
+    }
+    read_range_fd(fd, 0u64, st.len)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn build_tmp_path(out_path: str, nonce: u64, attempt: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(out_path.len() + 36u64)
+    out.push_str(out_path)
+    out.push_str(".bann_tmp_")
+    out.push_u64(nonce)
+    out.push_str("_")
+    out.push_u64(attempt)
+    out.into_str_lossy()
+}
+
+priv fn write_file_new_exclusive(path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        _ => return .Err(.SymlinkOrSpecial),
+    }
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    .Ok(())
+}
+
+priv fn write_store_atomic(out_path: str, bytes: [u8]) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let nonce = std.sys.Clock.now()
+    let tmp_path = ""
+    let created = false
+    let attempt = 0u64
+    while attempt < MAX_TMP_RETRIES {
+        let candidate = build_tmp_path(out_path, nonce, attempt)
+        match write_file_new_exclusive(candidate, bytes) {
+            .Ok(()) => {
+                tmp_path = candidate
+                created = true
+                break
+            },
+            .Err(.AlreadyExists) => {
+                attempt += 1u64
+            },
+            .Err(e) => {
+                remove_quiet(candidate)
+                return .Err(e)
+            },
+        }
+    }
+    if !created {
+        return .Err(.AlreadyExists)
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, out_path)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        },
+    }
+    .Ok(())
+}
+
+/// Creates a new in-memory `VectorStore` bound to `path` with the default deterministic seed.
+pub fn VectorStore.create(path: str, dim: u64, metric: bm_vector_ann.Metric) -> Result<VectorStore, StoreError> {
+    VectorStore.create_with_seed(path, dim, metric, DEFAULT_SEED)
+}
+
+/// Creates a new in-memory `VectorStore` bound to `path` with an explicit deterministic seed.
+pub fn VectorStore.create_with_seed(
+    path: str,
+    dim: u64,
+    metric: bm_vector_ann.Metric,
+    seed: u64,
+) -> Result<VectorStore, StoreError> {
+    let valid_path = validate_store_path(path)?
+    let index = match bm_vector_ann.IvfFlatIndex.with_seed(dim, metric, seed) {
+        .Ok(idx) => move idx,
+        .Err(e) => return .Err(StoreError.from_ann(e)),
+    }
+    .Ok(VectorStore {
+        path: valid_path,
+        index: move index,
+        last_saved_ms: 0u64,
+        last_file_bytes: 0u64,
+        last_crc32c: 0u32,
+        dirty: true,
+    })
+}
+
+/// Opens an existing `BANN` v1 store from `path` with `O_NOFOLLOW`, size cap, and CRC32C verification.
+pub fn VectorStore.open(path: str) -> Result<VectorStore, StoreError> needs { std.sys.Fs } {
+    VectorStore.open_with_max_bytes(path, MAX_STORE_BYTES)
+}
+
+/// Opens an existing `BANN` v1 store from `path`, enforcing `max_bytes` (capped at `MAX_STORE_BYTES`).
+pub fn VectorStore.open_with_max_bytes(path: str, max_bytes: u64) -> Result<VectorStore, StoreError> needs { std.sys.Fs } {
+    let valid_path = validate_store_path(path)?
+    if max_bytes == 0u64 {
+        return .Err(.StoreTooLarge)
+    }
+    let eff_max = if max_bytes > MAX_STORE_BYTES { MAX_STORE_BYTES } else { max_bytes }
+    let raw = read_store_file_bounded(valid_path, eff_max)?
+    let view = raw.view_of()
+    let index = match bm_vector_ann.IvfFlatIndex.decode_snapshot(view) {
+        .Ok(idx) => move idx,
+        .Err(e) => return .Err(StoreError.from_ann(e)),
+    }
+    let crc = read_u32_le(view, view.len() - BANN_TRAILER_SIZE)
+    .Ok(VectorStore {
+        path: valid_path,
+        index: move index,
+        last_saved_ms: 0u64,
+        last_file_bytes: view.len(),
+        last_crc32c: crc,
+        dirty: false,
+    })
+}
+
+/// Opens an existing `BANN` v1 store at `path` (verifying `dim` and `metric`), or creates and
+/// atomically persists a new empty store when `path` does not exist.
+/// Never overwrites a corrupt, tampered, or mismatched file.
+pub fn VectorStore.open_or_create(
+    path: str,
+    dim: u64,
+    metric: bm_vector_ann.Metric,
+) -> Result<VectorStore, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_store_path(path)?
+    if dim == 0u64 || dim > MAX_DIM {
+        return .Err(.InvalidDim)
+    }
+    let opened = VectorStore.open(valid_path)
+    let check_res: Result<(), StoreError> = match opened {
+        .Ok(s) => {
+            if s.dim() != dim {
+                .Err(.DimMismatch)
+            } else if !metric_eq(s.metric(), metric) {
+                .Err(.MetricMismatch)
+            } else {
+                .Ok(())
+            }
+        },
+        .Err(.NotFound) => {
+            let created = VectorStore.create(valid_path, dim, metric)?
+            let _written = created.save(created.path.clone())?
+            return .Ok(move created)
+        },
+        .Err(e) => return .Err(e),
+    }
+    check_res?
+    move opened
+}
+
+/// Atomically encodes and writes the store snapshot to `path`, updating stored path and metadata.
+pub fn VectorStore.save(mut store: VectorStore, path: str) -> Result<u64, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_store_path(path)?
+    let encoded = match store.index.encode_snapshot() {
+        .Ok(b) => move b,
+        .Err(e) => return .Err(StoreError.from_ann(e)),
+    }
+    let view = encoded.view_of()
+    if view.len() > MAX_STORE_BYTES {
+        return .Err(.StoreTooLarge)
+    }
+    write_store_atomic(valid_path, view)?
+    let crc = read_u32_le(view, view.len() - BANN_TRAILER_SIZE)
+    let saved_ms = now_ms()
+    store.path = valid_path
+    store.last_saved_ms = saved_ms
+    store.last_file_bytes = view.len()
+    store.last_crc32c = crc
+    store.dirty = false
+    .Ok(view.len())
+}
+
+/// Atomically saves the store to its currently bound path.
+pub fn VectorStore.save_current(mut store: VectorStore) -> Result<u64, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let p = store.path.clone()
+    store.save(p)
+}
+
+/// Inserts an untagged vector into the in-memory index and marks the store dirty.
+pub fn VectorStore.insert(mut store: VectorStore, id: u64, vec: [f64]) -> Result<(), StoreError> {
+    store.insert_tagged(id, vec, "")
+}
+
+/// Inserts a vector with an optional metadata tag and marks the store dirty.
+pub fn VectorStore.insert_tagged(mut store: VectorStore, id: u64, vec: [f64], tag: str) -> Result<(), StoreError> {
+    match store.index.insert_tagged(id, vec, tag) {
+        .Ok(()) => {
+            store.dirty = true
+            .Ok(())
+        },
+        .Err(e) => .Err(StoreError.from_ann(e)),
+    }
+}
+
+/// Tombstones the live vector with `id`. Returns `true` if a live entry was deleted.
+pub fn VectorStore.delete(mut store: VectorStore, id: u64) -> bool {
+    let removed = store.index.delete(id)
+    if removed {
+        store.dirty = true
+    }
+    removed
+}
+
+/// Trains IVF centroids in memory using deterministic k-means++ seeding.
+pub fn VectorStore.build(mut store: VectorStore, num_clusters: u64, max_iters: u64) -> Result<(), StoreError> {
+    match store.index.build(num_clusters, max_iters) {
+        .Ok(()) => {
+            store.dirty = true
+            .Ok(())
+        },
+        .Err(e) => .Err(StoreError.from_ann(e)),
+    }
+}
+
+/// Trains IVF centroids in memory using `sqrt(live_count)` buckets (clamped to `[1, 64]`).
+pub fn VectorStore.build_default(mut store: VectorStore) -> Result<(), StoreError> {
+    match store.index.build_default() {
+        .Ok(()) => {
+            store.dirty = true
+            .Ok(())
+        },
+        .Err(e) => .Err(StoreError.from_ann(e)),
+    }
+}
+
+/// Reclaims tombstoned entries in memory and returns the reclaimed count.
+pub fn VectorStore.vacuum(mut store: VectorStore) -> u64 {
+    let reclaimed = store.index.vacuum()
+    if reclaimed > 0u64 {
+        store.dirty = true
+    }
+    reclaimed
+}
+
+/// Reclaims tombstoned entries, atomically saves to the bound path, and returns the reclaimed count.
+pub fn VectorStore.vacuum_and_save(mut store: VectorStore) -> Result<u64, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let reclaimed = store.index.vacuum()
+    let _written = store.save_current()?
+    .Ok(reclaimed)
+}
+
+/// Rebuilds IVF centroids and atomically saves to the bound path, returning bytes written.
+pub fn VectorStore.rebuild_and_save(
+    mut store: VectorStore,
+    num_clusters: u64,
+    max_iters: u64,
+) -> Result<u64, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    store.build(num_clusters, max_iters)?
+    store.save_current()
+}
+
+/// Rebuilds IVF centroids using default sizing and atomically saves to the bound path.
+pub fn VectorStore.rebuild_default_and_save(mut store: VectorStore) -> Result<u64, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    store.build_default()?
+    store.save_current()
+}
+
+/// Approximate IVF-Flat search probing the `nprobe` closest centroids.
+pub fn VectorStore.search(
+    store: VectorStore,
+    query: [f64],
+    k: u64,
+    nprobe: u64,
+) -> Result<Vec<bm_vector_ann.SearchHit>, StoreError> {
+    match store.index.search(query, k, nprobe) {
+        .Ok(h) => .Ok(move h),
+        .Err(e) => .Err(StoreError.from_ann(e)),
+    }
+}
+
+/// Exact brute-force nearest-neighbor search over all live vectors.
+pub fn VectorStore.search_exact(
+    store: VectorStore,
+    query: [f64],
+    k: u64,
+) -> Result<Vec<bm_vector_ann.SearchHit>, StoreError> {
+    match store.index.search_exact(query, k) {
+        .Ok(h) => .Ok(move h),
+        .Err(e) => .Err(StoreError.from_ann(e)),
+    }
+}
+
+/// Exact tag-filtered nearest-neighbor search over live vectors matching `tag`.
+pub fn VectorStore.search_filtered(
+    store: VectorStore,
+    query: [f64],
+    k: u64,
+    tag: str,
+) -> Result<Vec<bm_vector_ann.SearchHit>, StoreError> {
+    match store.index.search_filtered(query, k, tag) {
+        .Ok(h) => .Ok(move h),
+        .Err(e) => .Err(StoreError.from_ann(e)),
+    }
+}
+
+/// Approximate IVF-Flat tag-filtered search probing the `nprobe` closest centroids.
+pub fn VectorStore.search_filtered_ivf(
+    store: VectorStore,
+    query: [f64],
+    k: u64,
+    nprobe: u64,
+    tag: str,
+) -> Result<Vec<bm_vector_ann.SearchHit>, StoreError> {
+    match store.index.search_filtered_ivf(query, k, nprobe, tag) {
+        .Ok(h) => .Ok(move h),
+        .Err(e) => .Err(StoreError.from_ann(e)),
+    }
+}
+
+/// Evaluates mean Recall@k of `search(q, k, nprobe)` against `search_exact(q, k)`.
+pub fn VectorStore.recall_report(
+    store: VectorStore,
+    queries: [Vec<f64>],
+    k: u64,
+    nprobe: u64,
+) -> Result<RecallReport, StoreError> {
+    let recall = match store.index.compute_recall_at_k(queries, k, nprobe) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(StoreError.from_ann(e)),
+    }
+    .Ok(RecallReport {
+        k: k,
+        nprobe: nprobe,
+        query_count: queries.len(),
+        live_count: store.index.live_count(),
+        centroid_count: store.index.centroid_count(),
+        recall: recall,
+    })
+}
+
+/// Returns the bound on-disk file path.
+pub fn VectorStore.path(store: VectorStore) -> str {
+    store.path.clone()
+}
+
+/// Returns the vector dimensionality.
+pub fn VectorStore.dim(store: VectorStore) -> u64 {
+    store.index.dim()
+}
+
+/// Returns the configured distance metric.
+pub fn VectorStore.metric(store: VectorStore) -> bm_vector_ann.Metric {
+    store.index.metric()
+}
+
+/// Returns the deterministic k-means++ seed.
+pub fn VectorStore.seed(store: VectorStore) -> u64 {
+    store.index.seed()
+}
+
+/// Returns total entries including tombstones.
+pub fn VectorStore.count(store: VectorStore) -> u64 {
+    store.index.count()
+}
+
+/// Returns the number of live (non-deleted) vectors.
+pub fn VectorStore.live_count(store: VectorStore) -> u64 {
+    store.index.live_count()
+}
+
+/// Returns the number of tombstoned entries awaiting vacuum.
+pub fn VectorStore.tombstone_count(store: VectorStore) -> u64 {
+    store.index.tombstone_count()
+}
+
+/// Returns the number of built IVF centroids.
+pub fn VectorStore.centroid_count(store: VectorStore) -> u64 {
+    store.index.centroid_count()
+}
+
+/// Returns the average live vector count per IVF bucket.
+pub fn VectorStore.avg_bucket_len(store: VectorStore) -> f64 {
+    store.index.avg_bucket_len()
+}
+
+/// Returns true if a live vector with `id` exists in the store.
+pub fn VectorStore.contains(store: VectorStore, id: u64) -> bool {
+    store.index.contains(id)
+}
+
+/// Returns the timestamp in milliseconds of the last successful `save` on this handle (0 if only opened).
+pub fn VectorStore.last_saved_ms(store: VectorStore) -> u64 {
+    store.last_saved_ms
+}
+
+/// Returns the byte length of the last opened or saved `BANN` v1 snapshot file.
+pub fn VectorStore.last_file_bytes(store: VectorStore) -> u64 {
+    store.last_file_bytes
+}
+
+/// Returns the verified Castagnoli CRC32C trailer of the last opened or saved snapshot.
+pub fn VectorStore.last_crc32c(store: VectorStore) -> u32 {
+    store.last_crc32c
+}
+
+/// Returns true if in-memory mutations have not yet been saved to disk.
+pub fn VectorStore.is_dirty(store: VectorStore) -> bool {
+    store.dirty
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let masked = v & U32_MASK
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((masked >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, v: f64, decimals: u64) {
+    if !is_finite_f64(v) {
+        out.push_str("0.00")
+        return
+    }
+    let neg = v < 0.0f64
+    let abs_v = if neg { 0.0f64 - v } else { v }
+    let scale = 1u64
+    for _i in 0u64..decimals {
+        scale = scale * 10u64
+    }
+    let scaled = (abs_v * scale.to_f64() + 0.5f64).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(whole)
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let div = scale / 10u64
+        while div > 0u64 {
+            let d = ((frac / div) % 10u64).to_u8()
+            out.push_byte(48u8 + d)
+            div = div / 10u64
+        }
+    }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Serializes a `RecallReport` to deterministic JSON.
+pub fn RecallReport.snapshot_json(report: RecallReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"k\":")
+    out.push_u64(report.k)
+    out.push_str(",\"nprobe\":")
+    out.push_u64(report.nprobe)
+    out.push_str(",\"query_count\":")
+    out.push_u64(report.query_count)
+    out.push_str(",\"live_count\":")
+    out.push_u64(report.live_count)
+    out.push_str(",\"centroid_count\":")
+    out.push_u64(report.centroid_count)
+    out.push_str(",\"recall\":")
+    push_f64_fixed(mut out, report.recall, 4u64)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Returns a deterministic JSON summary of store persistence state and embedded index snapshot.
+pub fn VectorStore.snapshot_json(store: VectorStore) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"path\":\"")
+    push_escaped_json(mut out, store.path)
+    out.push_str("\",\"dim\":")
+    out.push_u64(store.dim())
+    out.push_str(",\"metric\":\"")
+    out.push_str(metric_name(store.metric()))
+    out.push_str("\",\"count\":")
+    out.push_u64(store.count())
+    out.push_str(",\"live_count\":")
+    out.push_u64(store.live_count())
+    out.push_str(",\"tombstone_count\":")
+    out.push_u64(store.tombstone_count())
+    out.push_str(",\"centroids\":")
+    out.push_u64(store.centroid_count())
+    out.push_str(",\"avg_bucket_len\":")
+    push_f64_fixed(mut out, store.avg_bucket_len(), 2u64)
+    out.push_str(",\"dirty\":")
+    if store.dirty { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"file_bytes\":")
+    out.push_u64(store.last_file_bytes)
+    out.push_str(",\"last_saved_ms\":")
+    out.push_u64(store.last_saved_ms)
+    out.push_str(",\"crc32c\":\"")
+    push_u32_hex(mut out, store.last_crc32c.to_u64())
+    out.push_str("\",\"index\":")
+    out.push_str(store.index.snapshot_json())
+    out.push_str("}")
+    out.into_str_lossy()
+}

@@ -43,6 +43,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_tls_probe` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_tls_record` | Real OS TCP TLS 1.3 record/handshake wire probe & responder (wire framing/inspection & downgrade-sentinel checks only, NOT cryptographic TLS security) |
 | `libs/bs_rtp_rtcp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_sdp_rtp` | Real OS UDP paired RFC 3550 RTP v2 + RTCP (`SR`/`RR`/`BYE`) session with RFC 4566 SDP offer/answer negotiation, jitter, loss & SSRC collision detection |
 | `libs/bs_syslog_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_fulltext_index` | Real OS UDP RFC 5424 syslog collector/sender with structured-data escaping, severity/facility filtering & live BM25F full-text log search |
+| `libs/bs_tensor_file_live` | `[.Fs, .Clock]` | `bm_tensor_ops` | Real on-disk atomic `BTNS` v1 tensor/checkpoint store (f32 + symmetric int8) with per-entry & file CRC32C, `O_NOFOLLOW` & path-traversal guards |
+| `libs/bs_bpe_vocab_live` | `[.Fs, .Clock]` | `bm_bpe_token` | Real on-disk BPE corpus trainer & atomic CRC32C-verified binary vocab cache (`load_or_train`, lossless UTF-8 stats, fail-closed on tamper) |
+| `libs/bs_vector_store_live` | `[.Fs, .Clock]` | `bm_vector_ann` | Real on-disk atomic `BANN` v1 persistent IVF-Flat vector ANN store (Cosine/L2/Dot, tombstone vacuum, tag filters, recall reports & CRC32C) |
+| `libs/bs_sandbox_exec_live` | `[.Fs, .Clock]` | `bm_expr_vm` | Real on-disk atomic `BXVM` v1 bytecode store & fuel-bounded sandbox runner with allowlisted host calls, receipts & CRC32C tamper guards |
 
 ## Runnable CLI Examples
 
@@ -88,6 +92,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_tcp_proxy_live`, `bs_ws_bridge_cli`, `bs_pcap_inspect_cli`, and `bs_search_cli` exercise real loopback L4 fault-injecting TCP relays, live WS<->MCP stdio child roundtrips, live DNS->`.pcap`/`.pcapng` BPF-lite flow inspection, and SQLite+FTS+KV persistence/hydration.
 - Automated tests in `bs_raft_udp`, `bs_quic_udp`, `bs_tls_probe`, and `bs_rtp_rtcp_live` bind real OS loopback sockets (`127.0.0.1:0`) for 3/5-node Raft consensus, plaintext QUIC v1 framing/reassembly (non-encrypted loopback), TLS 1.3 wire-framing/downgrade-sentinel probes (non-cryptographic), and RTP/RTCP jitter/loss/SSRC checks.
 - Automated tests in `bs_syslog_live`, `bs_raft_cluster_cli`, `bs_tls_inspect_cli`, and `bs_rtp_stream_cli` verify live UDP RFC 5424 syslog->BM25 search, 5-node UDP Raft partition/heal receipts, TLS 1.3 framing/HRR/downgrade/Alert inspection receipts (`framing_only:true`), and paired UDP RTP/RTCP rollover/jitter/SSRC receipts.
+- Automated tests in `bs_tensor_file_live`, `bs_bpe_vocab_live`, `bs_vector_store_live`, and `bs_sandbox_exec_live` verify atomic on-disk `/tmp/` roundtrips, cold-start reloads, CRC32C tamper rejection, `O_NOFOLLOW` & path-traversal guards, cleaned up via `defer`.
 
 ## License
 
