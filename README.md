@@ -32,6 +32,15 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_hls_live` | `[.Net, .Process, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_media_ingest` | Real live HTTP/1.1 HLS (`.m3u8` + MPEG-TS `.ts`) client & loopback origin server with `0x47` 188B sync verification, `ffprobe` codec check, credential redaction & `403` traversal guards |
 | `libs/bs_upnp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_http_codec`, `bm_device_discovery` | Real two-stage UDP SSDP `M-SEARCH` -> SSRF-guarded HTTP/1.1 XML device-description fetcher with XXE rejection, credential redaction & `<serviceType>` extraction |
 | `libs/bs_stun_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_crypto_hash` | Real RFC 5389/8489 STUN wire codec (`XOR-MAPPED-ADDRESS` IPv4/IPv6, `MESSAGE-INTEGRITY-SHA256`, `FINGERPRINT` CRC32) + live OS UDP binding client & loopback server |
+| `libs/bs_rtsp_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_media_ingest` | Real RFC 2326 RTSP 1.0 TCP client/loopback server, SDP parser & RFC 3550 RTP v2 UDP packet/jitter adapter wired to `bm_media_ingest` |
+
+## Runnable CLI Examples
+
+| Example | Blood Capabilities | Composed Adapters | Run Command |
+| --- | --- | --- | --- |
+| `examples/bs_probe_cli` | `[.Clock, .Env, .Stdio]` | `bs_audio_live`, `bs_camera_live`, `bs_midi_live`, `bs_serial_live`, `bs_sysinfo_live` | `blood run bs_probe_cli.main -- --human` (`--json`, `--section <name>`) |
+| `examples/bs_live_hub` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_sysinfo_live`, `bs_db_live`, `bs_metrics_live`, `bs_http_server`, `bs_archive_live` | `blood run bs_live_hub.main -- --self-test` |
+| `examples/bs_audio_bench` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_audio_live`, `bs_audio_play`, `bs_audio_vqe_live` | `blood run bs_audio_bench.main -- --self-test` (`--devices`) |
 
 ## Requirements
 
@@ -58,6 +67,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_midi_live` perform read-only CoreMIDI enumeration + client create/dispose; `bs_sysinfo_live` samples live macOS host metrics; `bs_archive_live` packs/verifies/extracts/diffs real `/tmp/` directory trees; `bs_http_server` serves live `127.0.0.1:0` HTTP/SSE/static traffic with traversal tests.
 - Automated tests in `bs_clipboard_live` use private `[NSPasteboard pasteboardWithUniqueName]` instances (never modifying the system clipboard); `bs_keychain_live` verifies `0600` file mode and tamper rejection under `/tmp/`; `bs_dns_server` records and re-decodes live loopback DNS `.pcap` captures; `bs_metrics_live` exercises real UDP StatsD + TCP `/metrics` sockets.
 - Automated tests in `bs_audio_vqe_live` process real `/tmp/` WAV/AIFF files and verify ERLE/F0/receipts; `bs_hls_live` generates real `ffmpeg` HLS playlists & `.ts` segments served over loopback TCP; `bs_upnp_live` exercises 2-stage UDP SSDP + TCP HTTP XML with XXE/SSRF blocks; `bs_stun_live` verifies live UDP STUN bindings and HMAC-SHA256 integrity.
+- Automated tests in `bs_rtsp_live` exercise real TCP RTSP 1.0 + SDP + UDP RTP v2 loopback; `bs_probe_cli`, `bs_live_hub`, and `bs_audio_bench` run real read-only hardware probes, SQLite/StatsD/Prometheus/`BLAR` self-tests, and audio VQE/loudness benchmarks with zero TCC prompts or audible playback.
 
 ## License
 

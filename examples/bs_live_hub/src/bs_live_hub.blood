@@ -1,0 +1,690 @@
+/// `bs_live_hub`: end-to-end host telemetry hub CLI composing live sysinfo,
+/// SQLite3 persistence, UDP StatsD ingestion, TCP Prometheus `/metrics`
+/// exposition, HTTP/1.1 summary serving, and Merkle-verified `BLAR` v1 archives.
+namespace bs_live_hub
+
+/// Requested CLI execution mode.
+@derive(Copy, Eq)
+pub enum CliMode {
+    SelfTest,
+    Help,
+}
+
+/// Parsed command-line options for `bs_live_hub`.
+@derive(Copy, Eq)
+pub struct CliArgs {
+    /// Selected command mode (`SelfTest` by default).
+    pub mode: CliMode,
+    /// Explicit `--json` flag requested by the caller.
+    pub json_output: bool,
+}
+
+/// Error returned when CLI argument parsing fails.
+@derive(Eq)
+pub struct CliParseError {
+    /// Concise diagnostic message suitable for stderr.
+    pub message: str,
+}
+
+/// Structured error returned by the live telemetry hub pipeline.
+@derive(Eq)
+pub struct HubError {
+    /// Pipeline stage where the failure occurred.
+    pub stage: str,
+    /// Concise diagnostic message without sensitive data.
+    pub message: str,
+}
+
+/// Summary receipt from the SQLite3 persistence stage.
+@derive(Copy)
+pub struct DbStageReceipt {
+    /// Table row count queried back after parameterized insert.
+    pub row_count: u64,
+    /// Number of user tables reported in the database snapshot.
+    pub table_count: u64,
+    /// Size of the SQLite database file in bytes after close.
+    pub db_bytes: u64,
+}
+
+/// Summary receipt from the UDP StatsD and TCP Prometheus stage.
+@derive(Copy)
+pub struct MetricsStageReceipt {
+    /// UDP datagrams received on the loopback listener.
+    pub datagrams_received: u64,
+    /// StatsD metric lines accepted into the registry.
+    pub metrics_ingested: u64,
+    /// StatsD metric lines rejected.
+    pub lines_rejected: u64,
+    /// HTTP status code returned by `GET /metrics`.
+    pub http_status: u16,
+    /// Byte length of the Prometheus exposition response body.
+    pub prometheus_bytes: u64,
+    /// True when every expected telemetry metric appeared in `/metrics`.
+    pub metrics_verified: bool,
+}
+
+/// Summary receipt from the `bs_http_server` loopback summary check.
+@derive(Copy)
+pub struct HttpStageReceipt {
+    /// HTTP status code returned by `GET /summary`.
+    pub summary_status: u16,
+    /// Byte length of the served JSON summary response body.
+    pub summary_bytes: u64,
+}
+
+/// Summary receipt from the `BLAR` v1 archive pack and verify stage.
+pub struct ArchiveStageReceipt {
+    /// Number of files packed into the archive manifest.
+    pub manifest_entries: u64,
+    /// Number of files verified in the archive report.
+    pub verified_entries: u64,
+    /// Total uncompressed payload bytes recorded in the archive.
+    pub total_raw_bytes: u64,
+    /// Serialized `BLAR` v1 bundle size in bytes.
+    pub bundle_bytes: u64,
+    /// Lowercase hex Merkle root reported by `verify_bundle`.
+    pub merkle_root: str,
+    /// True when `verify_bundle` succeeded and entry counts matched.
+    pub verified: bool,
+}
+
+/// End-to-end receipt emitted by `--self-test`.
+pub struct HubReceipt {
+    /// True when every pipeline stage succeeded and passed verification.
+    pub ok: bool,
+    /// Sampled logical CPU count.
+    pub cpu_count: u32,
+    /// Sampled 1-minute load average.
+    pub load_1m: f64,
+    /// Sampled total physical memory in bytes.
+    pub mem_total_bytes: u64,
+    /// Sampled used physical memory in bytes.
+    pub mem_used_bytes: u64,
+    /// Sampled root filesystem total capacity in bytes.
+    pub disk_total_bytes: u64,
+    /// Sampled root filesystem available bytes.
+    pub disk_avail_bytes: u64,
+    /// Number of discovered host network interfaces.
+    pub netif_count: u64,
+    /// SQLite3 persistence stage receipt.
+    pub db: DbStageReceipt,
+    /// UDP StatsD + TCP Prometheus stage receipt.
+    pub metrics: MetricsStageReceipt,
+    /// HTTP/1.1 summary endpoint stage receipt.
+    pub http: HttpStageReceipt,
+    /// `BLAR` v1 archive pack and verification receipt.
+    pub archive: ArchiveStageReceipt,
+}
+
+priv const EXIT_OK: u8 = 0u8
+priv const EXIT_FAIL: u8 = 1u8
+priv const EXIT_USAGE: u8 = 2u8
+priv const LOOPBACK_TIMEOUT_MS: u64 = 2000u64
+
+priv fn make_hub_err(stage: str, message: str) -> HubError {
+    HubError {
+        stage: stage.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let x = if std.f64.is_finite(v) {
+        if v < -1.0e9f64 {
+            -1.0e9f64
+        } else if v > 1.0e9f64 {
+            1.0e9f64
+        } else {
+            v
+        }
+    } else {
+        0.0f64
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    if ax < 0.00005f64 {
+        out.push_byte(48u8)
+        return
+    }
+    if x < 0.0f64 {
+        out.push_byte(45u8)
+    }
+    let whole = ax.to_u64()
+    let rem = ax - whole.to_f64()
+    let frac = (rem * 10000.0f64 + 0.5f64).to_u64()
+    if frac >= 10000u64 {
+        whole = whole + 1u64
+        frac = frac - 10000u64
+    }
+    out.push_u64(whole)
+    if frac == 0u64 {
+        return
+    }
+    out.push_byte(46u8)
+    let d1 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d3 = (frac / 10u64) % 10u64
+    let d4 = frac % 10u64
+    out.push_byte(48u8 + d1.to_u8())
+    if d2 != 0u64 || d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(48u8 + d2.to_u8())
+    }
+    if d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(48u8 + d3.to_u8())
+    }
+    if d4 != 0u64 {
+        out.push_byte(48u8 + d4.to_u8())
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte(10u8)
+    let _res = try {
+        let _w = std.sys.Stdio.write_out_or_broken_pipe(buf.view_of())?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => kind.message(),
+    }
+}
+
+/// Parses command-line flags for `bs_live_hub`.
+///
+/// Defaults to `CliMode.SelfTest` when no mode flag is supplied. Rejects unknown
+/// flags and positional arguments with `CliParseError`.
+pub fn parse_args(args: [str]) -> Result<CliArgs, CliParseError> {
+    let mode = CliMode.SelfTest
+    let json_output = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            mode = .SelfTest
+        } else if arg == "--json" {
+            json_output = true
+        } else if arg == "--help" || arg == "-h" {
+            mode = .Help
+        } else {
+            return .Err(CliParseError { message: "unknown flag: ${arg}" })
+        }
+    }
+    .Ok(CliArgs { mode: mode, json_output: json_output })
+}
+
+/// Returns concise usage text for `--help`.
+pub fn usage_text() -> str {
+    "usage: bs_live_hub [--self-test] [--json] [--help|-h]"
+}
+
+/// Formats a `DbStageReceipt` and `MetricsStageReceipt` summary JSON written to disk before archiving.
+priv fn format_stage_summary_json(
+    snap: bs_sysinfo_live.HostSnapshot,
+    db: DbStageReceipt,
+    metrics: MetricsStageReceipt,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", db.row_count == 1u64 && metrics.metrics_verified)
+    w.field_u64("timestamp_ms", snap.timestamp_ms)
+    w.field_u64("cpu_count", snap.cpu_count.to_u64())
+    w.field_u64("mem_total_bytes", snap.memory.total_bytes)
+    w.field_u64("mem_used_bytes", snap.memory.used_bytes)
+    w.field_u64("disk_total_bytes", snap.disk.total_bytes)
+    w.field_u64("disk_avail_bytes", snap.disk.avail_bytes)
+    w.field_u64("netif_count", snap.netifs.len())
+    w.field_u64("db_row_count", db.row_count)
+    w.field_u64("db_bytes", db.db_bytes)
+    w.field_u64("metrics_ingested", metrics.metrics_ingested)
+    w.field_u64("prometheus_bytes", metrics.prometheus_bytes)
+    w.end_object()
+    w.finish()
+}
+
+/// Serializes a `HubReceipt` as deterministic JSON.
+pub fn HubReceipt.to_json(receipt: HubReceipt) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", receipt.ok)
+    w.field_u64("cpu_count", receipt.cpu_count.to_u64())
+    w.field_f64("load_1m", receipt.load_1m)
+    w.field_u64("mem_total_bytes", receipt.mem_total_bytes)
+    w.field_u64("mem_used_bytes", receipt.mem_used_bytes)
+    w.field_u64("disk_total_bytes", receipt.disk_total_bytes)
+    w.field_u64("disk_avail_bytes", receipt.disk_avail_bytes)
+    w.field_u64("netif_count", receipt.netif_count)
+    w.key("db")
+    w.begin_object()
+    w.field_u64("row_count", receipt.db.row_count)
+    w.field_u64("table_count", receipt.db.table_count)
+    w.field_u64("db_bytes", receipt.db.db_bytes)
+    w.end_object()
+    w.key("metrics")
+    w.begin_object()
+    w.field_u64("datagrams_received", receipt.metrics.datagrams_received)
+    w.field_u64("metrics_ingested", receipt.metrics.metrics_ingested)
+    w.field_u64("lines_rejected", receipt.metrics.lines_rejected)
+    w.field_u64("http_status", receipt.metrics.http_status.to_u64())
+    w.field_u64("prometheus_bytes", receipt.metrics.prometheus_bytes)
+    w.field_bool("metrics_verified", receipt.metrics.metrics_verified)
+    w.end_object()
+    w.key("http")
+    w.begin_object()
+    w.field_u64("summary_status", receipt.http.summary_status.to_u64())
+    w.field_u64("summary_bytes", receipt.http.summary_bytes)
+    w.end_object()
+    w.key("archive")
+    w.begin_object()
+    w.field_u64("manifest_entries", receipt.archive.manifest_entries)
+    w.field_u64("verified_entries", receipt.archive.verified_entries)
+    w.field_u64("total_raw_bytes", receipt.archive.total_raw_bytes)
+    w.field_u64("bundle_bytes", receipt.archive.bundle_bytes)
+    w.field_str("merkle_root", receipt.archive.merkle_root)
+    w.field_bool("verified", receipt.archive.verified)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn run_db_stage(db_path: str, snap: bs_sysinfo_live.HostSnapshot) -> Result<DbStageReceipt, HubError> needs { std.sys.Fs } {
+    let conn = match bs_db_live.DbConn.open(db_path) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(make_hub_err("db_open", e.message)),
+    }
+    defer bs_db_live.DbConn.close(move conn)
+
+    let ddl = "CREATE TABLE host_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, cpu_count INTEGER NOT NULL, load_1m REAL NOT NULL, mem_total_bytes INTEGER NOT NULL, mem_used_bytes INTEGER NOT NULL, disk_total_bytes INTEGER NOT NULL, disk_avail_bytes INTEGER NOT NULL, netif_count INTEGER NOT NULL)"
+    match bs_db_live.DbConn.exec(mut conn, ddl) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(make_hub_err("db_ddl", e.message)),
+    }
+
+    let params: Vec<bs_db_live.DbValue> = [
+        .Int(snap.timestamp_ms.to_i64()),
+        .Int(snap.cpu_count.to_i64()),
+        .Float(snap.load_avg.load_1m),
+        .Int(snap.memory.total_bytes.to_i64()),
+        .Int(snap.memory.used_bytes.to_i64()),
+        .Int(snap.disk.total_bytes.to_i64()),
+        .Int(snap.disk.avail_bytes.to_i64()),
+        .Int(snap.netifs.len().to_i64()),
+    ]
+    let ins_sql = "INSERT INTO host_samples (ts_ms, cpu_count, load_1m, mem_total_bytes, mem_used_bytes, disk_total_bytes, disk_avail_bytes, netif_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    match bs_db_live.DbConn.exec_params(mut conn, ins_sql, params) {
+        .Ok(changed) => {
+            if changed != 1i64 {
+                return .Err(make_hub_err("db_insert", "expected 1 inserted row"))
+            }
+        },
+        .Err(e) => return .Err(make_hub_err("db_insert", e.message)),
+    }
+
+    let rs = match bs_db_live.DbConn.query_rows(mut conn, "SELECT COUNT(*) AS cnt FROM host_samples") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(make_hub_err("db_query", e.message)),
+    }
+    let row_count: u64 = 0u64
+    if !rs.rows.is_empty() && !rs.rows[0].values.is_empty() {
+        match rs.rows[0].values[0] {
+            .Int(n) => {
+                if n > 0i64 {
+                    row_count = n.to_u64()
+                }
+            },
+            _ => {},
+        }
+    }
+    let tables = match bs_db_live.DbConn.list_tables(mut conn) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(make_hub_err("db_tables", e.message)),
+    }
+    let table_count = tables.len()
+
+    let db_bytes = try {
+        let st = std.sys.Fs.stat(db_path)?
+        st.len
+    } catch {
+        std.sys.IoError { kind, path: _ } => return .Err(make_hub_err("db_stat", kind.message())),
+    }
+    if row_count != 1u64 {
+        return .Err(make_hub_err("db_verify", "expected row_count == 1"))
+    }
+    .Ok(DbStageReceipt {
+        row_count: row_count,
+        table_count: table_count,
+        db_bytes: db_bytes,
+    })
+}
+
+priv fn build_statsd_payload(snap: bs_sysinfo_live.HostSnapshot, db_row_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("hub.cpu_count:")
+    out.push_u64(snap.cpu_count.to_u64())
+    out.push_str("|g\nhub.load_1m:")
+    push_f64_fixed4(mut out, snap.load_avg.load_1m)
+    out.push_str("|g\nhub.mem_used_bytes:")
+    out.push_u64(snap.memory.used_bytes)
+    out.push_str("|g\nhub.disk_avail_bytes:")
+    out.push_u64(snap.disk.avail_bytes)
+    out.push_str("|g\nhub.netif_count:")
+    out.push_u64(snap.netifs.len())
+    out.push_str("|g\nhub.db_rows:")
+    out.push_u64(db_row_count)
+    out.push_str("|c\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn run_metrics_stage(
+    snap: bs_sysinfo_live.HostSnapshot,
+    db_row_count: u64,
+) -> Result<MetricsStageReceipt, HubError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lim = bs_metrics_live.MetricsLimits.default_limits()
+    lim.poll_timeout_ms = LOOPBACK_TIMEOUT_MS
+    let rx = match bs_metrics_live.StatsdReceiver.bind_loopback(0u16, lim) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(make_hub_err("metrics_udp_bind", "failed to bind UDP receiver")),
+    }
+    defer bs_metrics_live.StatsdReceiver.close(move rx)
+
+    let reg = bs_metrics_live.MetricsRegistry.new(64u64, 64u64)
+    let payload = build_statsd_payload(snap, db_row_count)
+    let rx_port = bs_metrics_live.StatsdReceiver.local_port(rx)
+    match bs_metrics_live.udp_send_loopback(rx_port, payload) {
+        .Ok(_) => {},
+        .Err(_) => return .Err(make_hub_err("metrics_udp_send", "failed to send StatsD datagram")),
+    }
+    let ingest = match bs_metrics_live.StatsdReceiver.recv_and_ingest_once(rx, mut reg, LOOPBACK_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(make_hub_err("metrics_udp_recv", "failed to ingest StatsD datagram")),
+    }
+    if ingest.accepted != 6u64 || ingest.rejected != 0u64 {
+        return .Err(make_hub_err("metrics_ingest", "unexpected StatsD accepted/rejected counts"))
+    }
+
+    let srv = match bs_metrics_live.MetricsHttpServer.bind_loopback(0u16, lim) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(make_hub_err("metrics_http_bind", "failed to bind metrics HTTP server")),
+    }
+    defer bs_metrics_live.MetricsHttpServer.close(move srv)
+
+    let client = match bs_metrics_live.tcp_connect_loopback(bs_metrics_live.MetricsHttpServer.local_port(srv), LOOPBACK_TIMEOUT_MS) {
+        .Ok(c) => c,
+        .Err(_) => return .Err(make_hub_err("metrics_http_connect", "failed to connect to metrics HTTP server")),
+    }
+    defer bs_metrics_live.TcpConn.close(move client)
+
+    let raw_req = str_to_vec("GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    match bs_metrics_live.tcp_write_all(client, raw_req, lim) {
+        .Ok(()) => {},
+        .Err(_) => return .Err(make_hub_err("metrics_http_write", "failed to write GET /metrics")),
+    }
+    let served_code = match bs_metrics_live.MetricsHttpServer.serve_once(srv, reg) {
+        .Ok(code) => code,
+        .Err(_) => return .Err(make_hub_err("metrics_http_serve", "failed to serve GET /metrics")),
+    }
+    let resp = match bs_metrics_live.http_recv_response(client, lim) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(make_hub_err("metrics_http_recv", "failed to read /metrics response")),
+    }
+    let body = bs_metrics_live.body_to_str(resp.body)
+    let verified = served_code == 200u16
+        && resp.status_code == 200u16
+        && str_contains(body, "hub_cpu_count ")
+        && str_contains(body, "hub_load_1m ")
+        && str_contains(body, "hub_mem_used_bytes ")
+        && str_contains(body, "hub_disk_avail_bytes ")
+        && str_contains(body, "hub_netif_count ")
+        && str_contains(body, "hub_db_rows ")
+    if !verified {
+        return .Err(make_hub_err("metrics_verify", "expected Prometheus metrics missing from /metrics"))
+    }
+    .Ok(MetricsStageReceipt {
+        datagrams_received: reg.datagrams_received,
+        metrics_ingested: reg.metrics_ingested,
+        lines_rejected: reg.lines_rejected,
+        http_status: resp.status_code,
+        prometheus_bytes: resp.body.len(),
+        metrics_verified: verified,
+    })
+}
+
+priv fn run_http_stage(summary_json: str) -> Result<HttpStageReceipt, HubError> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let lim = bs_http_server.ServerLimits.default_limits()
+    lim.poll_timeout_ms = LOOPBACK_TIMEOUT_MS
+    let routes = bs_http_server.RouteTable.empty()
+    bs_http_server.RouteTable.add_exact(
+        mut routes,
+        .Get,
+        "/summary",
+        .JsonBody { status_code: 200u16, body: summary_json.clone() },
+    )
+    bs_http_server.RouteTable.add_exact(
+        mut routes,
+        .Get,
+        "/healthz",
+        .JsonBody { status_code: 200u16, body: "{\"status\":\"ok\"}" },
+    )
+    let srv = match bs_http_server.HttpServer.bind_loopback(0u16, routes, lim) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(make_hub_err("http_bind", "failed to bind summary HTTP server")),
+    }
+    defer bs_http_server.HttpServer.close(move srv)
+
+    let client = match bs_http_server.tcp_connect_loopback(bs_http_server.HttpServer.local_port(srv), LOOPBACK_TIMEOUT_MS) {
+        .Ok(c) => c,
+        .Err(_) => return .Err(make_hub_err("http_connect", "failed to connect to summary HTTP server")),
+    }
+    defer bs_http_server.TcpConn.close(move client)
+
+    let raw_req = str_to_vec("GET /summary HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    match bs_http_server.tcp_write_all(client, raw_req, lim) {
+        .Ok(()) => {},
+        .Err(_) => return .Err(make_hub_err("http_write", "failed to write GET /summary")),
+    }
+    match bs_http_server.HttpServer.serve_once(srv) {
+        .Ok(()) => {},
+        .Err(_) => return .Err(make_hub_err("http_serve", "failed to serve GET /summary")),
+    }
+    let resp = match bs_http_server.http_recv_response(client, lim) {
+        .Ok(r) => r,
+        .Err(_) => return .Err(make_hub_err("http_recv", "failed to read /summary response")),
+    }
+    let body = bs_http_server.body_to_str(resp.body)
+    if resp.status_code != 200u16 || !str_contains(body, "\"ok\":true") {
+        return .Err(make_hub_err("http_verify", "unexpected /summary response"))
+    }
+    .Ok(HttpStageReceipt {
+        summary_status: resp.status_code,
+        summary_bytes: resp.body.len(),
+    })
+}
+
+priv fn run_archive_stage(data_dir: str, bundle_path: str) -> Result<ArchiveStageReceipt, HubError> needs { std.sys.Fs, std.sys.Clock } {
+    let lim = bs_archive_live.ArchiveLimits.defaults()
+    let manifest = match bs_archive_live.pack_directory(data_dir, bundle_path, lim) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(make_hub_err("archive_pack", bs_archive_live.ArchiveError.label(e))),
+    }
+    let report = match bs_archive_live.verify_bundle(bundle_path, lim) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(make_hub_err("archive_verify", bs_archive_live.ArchiveError.label(e))),
+    }
+    let ok = report.valid
+        && report.entry_count == manifest.entry_count
+        && report.entry_count >= 2u64
+        && report.merkle_root == manifest.merkle_root
+    if !ok {
+        return .Err(make_hub_err("archive_verify", "archive verification mismatch"))
+    }
+    .Ok(ArchiveStageReceipt {
+        manifest_entries: manifest.entry_count,
+        verified_entries: report.entry_count,
+        total_raw_bytes: report.total_raw_bytes,
+        bundle_bytes: report.bundle_bytes,
+        merkle_root: report.merkle_root,
+        verified: ok,
+    })
+}
+
+/// Runs the full live end-to-end telemetry hub pipeline inside a temporary
+/// `/tmp/bs_live_hub_*` directory and cleans it up before returning.
+pub fn run_self_test() -> Result<HubReceipt, HubError> needs {
+    bs_sysinfo_live.SysInfoLiveSys,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let snap = try {
+        bs_sysinfo_live.sample_host_snapshot("/")?
+    } catch {
+        bs_sysinfo_live.SysInfoError { code: _, message } => {
+            return .Err(make_hub_err("sysinfo", message))
+        },
+    }
+
+    let stamp = std.sys.Clock.now()
+    let run_dir = "/tmp/bs_live_hub_${stamp}"
+    remove_tree_quiet(run_dir)
+    defer remove_tree_quiet(run_dir)
+
+    try {
+        std.sys.Fs.create_dir(run_dir)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => return .Err(make_hub_err("mkdir_run", kind.message())),
+    }
+    let data_dir = "${run_dir}/data"
+    try {
+        std.sys.Fs.create_dir(data_dir)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => return .Err(make_hub_err("mkdir_data", kind.message())),
+    }
+
+    let db_path = "${data_dir}/hub.sqlite3"
+    let db_receipt = run_db_stage(db_path, snap)?
+    let metrics_receipt = run_metrics_stage(snap, db_receipt.row_count)?
+
+    let summary_json = format_stage_summary_json(snap, db_receipt, metrics_receipt)
+    let summary_path = "${data_dir}/summary.json"
+    try {
+        std.sys.Fs.write(summary_path, str_to_vec(summary_json))?
+    } catch {
+        std.sys.IoError { kind, path: _ } => return .Err(make_hub_err("summary_write", kind.message())),
+    }
+
+    let http_receipt = run_http_stage(summary_json)?
+    let bundle_path = "${run_dir}/telemetry.blar"
+    let archive_receipt = run_archive_stage(data_dir, bundle_path)?
+
+    let all_ok = db_receipt.row_count == 1u64
+        && metrics_receipt.metrics_verified
+        && http_receipt.summary_status == 200u16
+        && archive_receipt.verified
+
+    .Ok(HubReceipt {
+        ok: all_ok,
+        cpu_count: snap.cpu_count,
+        load_1m: snap.load_avg.load_1m,
+        mem_total_bytes: snap.memory.total_bytes,
+        mem_used_bytes: snap.memory.used_bytes,
+        disk_total_bytes: snap.disk.total_bytes,
+        disk_avail_bytes: snap.disk.avail_bytes,
+        netif_count: snap.netifs.len(),
+        db: db_receipt,
+        metrics: metrics_receipt,
+        http: http_receipt,
+        archive: archive_receipt,
+    })
+}
+
+/// CLI entrypoint for `bs_live_hub`.
+pub fn main() {
+    provide { std.sys.Host, bs_sysinfo_live.SysInfoLiveSys, std.os.Libc } {
+        let args = std.os.args()
+        let parsed = match parse_args(args) {
+            .Ok(a) => a,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bs_live_hub: ${err.message}")
+                std.sys.Stdio.eprintln(usage_text())
+                std.os.exit(EXIT_USAGE)
+                return
+            },
+        }
+        match parsed.mode {
+            .Help => {
+                if parsed.json_output {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_bool("ok", true)
+                    w.field_str("usage", usage_text())
+                    w.end_object()
+                    write_stdout_line(w.finish())
+                } else {
+                    write_stdout_line(usage_text())
+                }
+                std.os.exit(EXIT_OK)
+            },
+            .SelfTest => {
+                match run_self_test() {
+                    .Ok(receipt) => {
+                        write_stdout_line(HubReceipt.to_json(receipt))
+                        std.os.exit(EXIT_OK)
+                    },
+                    .Err(err) => {
+                        let w = std.json.Writer.new()
+                        w.begin_object()
+                        w.field_bool("ok", false)
+                        w.field_str("stage", err.stage)
+                        w.field_str("error", err.message)
+                        w.end_object()
+                        std.sys.Stdio.eprintln(w.finish())
+                        std.os.exit(EXIT_FAIL)
+                    },
+                }
+            },
+        }
+    }
+}

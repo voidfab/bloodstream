@@ -1,0 +1,651 @@
+/// `bs_probe_cli`: read-only hardware-probing CLI composing `bs_audio_live`,
+/// `bs_camera_live`, `bs_midi_live`, `bs_serial_live`, and `bs_sysinfo_live`.
+namespace bs_probe_cli
+
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+
+/// Exit code returned for invalid CLI arguments or unknown flags.
+pub const EXIT_USAGE: u8 = 2u8
+/// Exit code returned on unexpected I/O failure.
+pub const EXIT_IO: u8 = 1u8
+
+/// Output rendering format selected on the command line.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    /// Human-readable summary lines (default).
+    Human,
+    /// Single structured JSON object.
+    Json,
+}
+
+/// Hardware probe section filter.
+@derive(Copy, Eq, Show)
+pub enum Section {
+    /// Probe all five hardware sections.
+    All,
+    /// Probe CoreAudio devices (read-only).
+    Audio,
+    /// Probe AVFoundation cameras (read-only).
+    Camera,
+    /// Probe CoreMIDI endpoints (read-only).
+    Midi,
+    /// Probe POSIX serial/UART device paths (read-only).
+    Serial,
+    /// Probe host CPU, memory, disk, and network interfaces (read-only).
+    SysInfo,
+}
+
+/// Parsed command-line configuration for `bs_probe_cli`.
+@derive(Copy, Eq, Show)
+pub struct CliConfig {
+    /// Selected output format.
+    pub format: OutputFormat
+    /// Selected section filter.
+    pub section: Section
+    /// Whether `--help` or `-h` was requested.
+    pub show_help: bool
+}
+
+/// Error returned when parsing command-line arguments fails.
+@derive(Eq, Show)
+pub struct CliError {
+    /// Process exit code (`2` for usage errors).
+    pub code: u8
+    /// Concise diagnostic message.
+    pub message: str
+}
+
+/// Combined read-only probe report covering selected hardware sections.
+pub struct ProbeReport {
+    /// Timestamp in nanoseconds from `std.sys.Clock.now()`.
+    pub timestamp_ns: u64
+    /// Section filter used to build this report.
+    pub section: Section
+    /// Audio device list when `audio` is selected.
+    pub audio_devices: Vec<bs_audio_live.AudioDeviceInfo>
+    /// Raw CoreAudio device count (`>= 0`, or negative on failure).
+    pub audio_raw_count: i32
+    /// Default CoreAudio input device ID (`0` if none).
+    pub audio_default_input_id: u32
+    /// Default CoreAudio output device ID (`0` if none).
+    pub audio_default_output_id: u32
+    /// Camera device list when `camera` is selected.
+    pub cameras: Vec<bs_camera_live.CameraDeviceInfo>
+    /// Raw AVFoundation device count (`>= 0`, or negative on failure).
+    pub camera_raw_count: i32
+    /// Optional CoreMIDI snapshot when `midi` is selected.
+    pub midi_snapshot: Option<bs_midi_live.MidiLiveSnapshot>
+    /// Serial port paths when `serial` is selected.
+    pub serial_ports: Vec<str>
+    /// Optional host telemetry snapshot when `sysinfo` is selected.
+    pub sysinfo_snapshot: Option<bs_sysinfo_live.HostSnapshot>
+    /// Optional host telemetry error message if `sample_host_snapshot` failed.
+    pub sysinfo_error: str
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_QUOTE)
+        } else if b == B_BSLASH {
+            out.push_byte(B_BSLASH)
+            out.push_byte(B_BSLASH)
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":\"")
+    push_escaped_json(mut out, val)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_f64_fixed2(mut out: std.bytes.Bytes, v: f64) {
+    let x = if std.f64.is_finite(v) {
+        if v < -1.0e9f64 { -1.0e9f64 } else if v > 1.0e9f64 { 1.0e9f64 } else { v }
+    } else {
+        0.0f64
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    if ax < 0.005f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if x < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = (ax * 100.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    out.push_byte(B_DOT)
+    let d1 = frac / 10u64
+    let d2 = frac % 10u64
+    out.push_byte(B_ZERO + d1.to_u8())
+    if d2 != 0u64 {
+        out.push_byte(B_ZERO + d2.to_u8())
+    }
+}
+
+priv fn push_i32(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0 {
+        out.push_byte(B_MINUS)
+        let mag = (0i64 - v.to_i64()).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn section_label(s: Section) -> str {
+    match s {
+        .All => "all"
+        .Audio => "audio"
+        .Camera => "camera"
+        .Midi => "midi"
+        .Serial => "serial"
+        .SysInfo => "sysinfo"
+    }
+}
+
+priv fn includes_audio(s: Section) -> bool {
+    s == Section.All || s == Section.Audio
+}
+
+priv fn includes_camera(s: Section) -> bool {
+    s == Section.All || s == Section.Camera
+}
+
+priv fn includes_midi(s: Section) -> bool {
+    s == Section.All || s == Section.Midi
+}
+
+priv fn includes_serial(s: Section) -> bool {
+    s == Section.All || s == Section.Serial
+}
+
+priv fn includes_sysinfo(s: Section) -> bool {
+    s == Section.All || s == Section.SysInfo
+}
+
+/// Parses a section name string (`audio`, `camera`, `midi`, `serial`, `sysinfo`, `all`).
+pub fn parse_section(value: str) -> Result<Section, CliError> {
+    if value == "all" {
+        .Ok(Section.All)
+    } else if value == "audio" {
+        .Ok(Section.Audio)
+    } else if value == "camera" {
+        .Ok(Section.Camera)
+    } else if value == "midi" {
+        .Ok(Section.Midi)
+    } else if value == "serial" {
+        .Ok(Section.Serial)
+    } else if value == "sysinfo" {
+        .Ok(Section.SysInfo)
+    } else {
+        .Err(CliError {
+            code: EXIT_USAGE
+            message: "unknown section: ${value} (expected audio|camera|midi|serial|sysinfo|all)"
+        })
+    }
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_probe_cli [--human|--json] [--section audio|camera|midi|serial|sysinfo|all] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Human
+    let section = Section.All
+    let show_help = false
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "--json" {
+            format = OutputFormat.Json
+            i = i + 1u64
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+            i = i + 1u64
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+            i = i + 1u64
+        } else if arg == "--section" {
+            if i + 1u64 >= n {
+                return .Err(CliError {
+                    code: EXIT_USAGE
+                    message: "missing value for --section (expected audio|camera|midi|serial|sysinfo|all)"
+                })
+            }
+            let parsed = match parse_section(args[i + 1u64]) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            section = parsed
+            i = i + 2u64
+        } else if arg.starts_with("--section=") {
+            let val: view str = arg[10u64..arg.len()]
+            let parsed = match parse_section(val.clone()) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            section = parsed
+            i = i + 1u64
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE
+                message: "unknown flag: ${arg}"
+            })
+        }
+    }
+    .Ok(CliConfig {
+        format: format
+        section: section
+        show_help: show_help
+    })
+}
+
+/// Collects real read-only hardware probe data for the selected `section`.
+pub fn collect_report(section: Section) -> ProbeReport needs {
+    std.sys.Clock,
+    bs_audio_live.AudioLiveSys,
+    bs_camera_live.CameraLiveSys,
+    bs_midi_live.MidiLiveSys,
+    bs_serial_live.SerialLiveSys,
+    bs_sysinfo_live.SysInfoLiveSys,
+} {
+    let ts_ns = std.sys.Clock.now()
+
+    let audio_raw_count: i32 = 0
+    let audio_def_in: u32 = 0u32
+    let audio_def_out: u32 = 0u32
+    let audio_devices: Vec<bs_audio_live.AudioDeviceInfo> = Vec.new<bs_audio_live.AudioDeviceInfo>()
+    if includes_audio(section) {
+        audio_raw_count = bs_audio_live.device_count()
+        audio_def_in = bs_audio_live.default_input_device_id()
+        audio_def_out = bs_audio_live.default_output_device_id()
+        audio_devices = bs_audio_live.enumerate_audio_devices()
+    }
+
+    let camera_raw_count: i32 = 0
+    let cameras: Vec<bs_camera_live.CameraDeviceInfo> = Vec.new<bs_camera_live.CameraDeviceInfo>()
+    if includes_camera(section) {
+        camera_raw_count = bs_camera_live.device_count()
+        cameras = bs_camera_live.enumerate_cameras()
+    }
+
+    let midi_snapshot: Option<bs_midi_live.MidiLiveSnapshot> = if includes_midi(section) {
+        .Some(bs_midi_live.capture_snapshot(false))
+    } else {
+        .None
+    }
+
+    let serial_ports: Vec<str> = if includes_serial(section) {
+        bs_serial_live.list_serial_ports()
+    } else {
+        Vec.new<str>()
+    }
+
+    let sysinfo_snapshot: Option<bs_sysinfo_live.HostSnapshot> = .None
+    let sysinfo_error: str = ""
+    if includes_sysinfo(section) {
+        let maybe_sys: Result<bs_sysinfo_live.HostSnapshot, str> = try {
+            .Ok(bs_sysinfo_live.sample_host_snapshot("/")?)
+        } catch {
+            bs_sysinfo_live.SysInfoError { message: msg, .. } => .Err(msg)
+        }
+        match maybe_sys {
+            .Ok(snap) => {
+                sysinfo_snapshot = .Some(snap)
+            }
+            .Err(msg) => {
+                sysinfo_error = msg
+            }
+        }
+    }
+
+    ProbeReport {
+        timestamp_ns: ts_ns
+        section: section
+        audio_devices: move audio_devices
+        audio_raw_count: audio_raw_count
+        audio_default_input_id: audio_def_in
+        audio_default_output_id: audio_def_out
+        cameras: move cameras
+        camera_raw_count: camera_raw_count
+        midi_snapshot: move midi_snapshot
+        serial_ports: move serial_ports
+        sysinfo_snapshot: move sysinfo_snapshot
+        sysinfo_error: sysinfo_error
+    }
+}
+
+priv fn push_audio_json(mut out: std.bytes.Bytes, report: ProbeReport) {
+    out.push_byte(B_LBRACE)
+    push_json_str(mut out, "schema", "audio_live.v1")
+    out.push_str(",\"raw_count\":")
+    push_i32(mut out, report.audio_raw_count)
+    out.push_str(",\"count\":")
+    out.push_u64(report.audio_devices.len())
+    out.push_str(",\"default_input_id\":")
+    out.push_u64(report.audio_default_input_id.to_u64())
+    out.push_str(",\"default_output_id\":")
+    out.push_u64(report.audio_default_output_id.to_u64())
+    out.push_str(",\"devices\":")
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..report.audio_devices.len() {
+        if i > 0u64 { out.push_byte(B_COMMA) }
+        let d = report.audio_devices[i]
+        out.push_byte(B_LBRACE)
+        out.push_str("\"id\":")
+        out.push_u64(d.id.to_u64())
+        out.push_byte(B_COMMA)
+        push_json_str(mut out, "name", d.name)
+        out.push_str(",\"input_channels\":")
+        out.push_u64(d.input_channels.to_u64())
+        out.push_str(",\"output_channels\":")
+        out.push_u64(d.output_channels.to_u64())
+        out.push_str(",\"sample_rate\":")
+        push_f64_fixed2(mut out, d.sample_rate)
+        out.push_byte(B_COMMA)
+        push_json_bool(mut out, "is_default_input", d.is_default_input)
+        out.push_byte(B_COMMA)
+        push_json_bool(mut out, "is_default_output", d.is_default_output)
+        out.push_byte(B_RBRACE)
+    }
+    out.push_byte(B_RBRACKET)
+    out.push_byte(B_RBRACE)
+}
+
+priv fn push_serial_json(mut out: std.bytes.Bytes, ports: [str]) {
+    out.push_byte(B_LBRACE)
+    push_json_str(mut out, "schema", "serial_live.v1")
+    out.push_str(",\"port_count\":")
+    out.push_u64(ports.len())
+    out.push_str(",\"ports\":")
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..ports.len() {
+        if i > 0u64 { out.push_byte(B_COMMA) }
+        out.push_byte(B_QUOTE)
+        push_escaped_json(mut out, ports[i])
+        out.push_byte(B_QUOTE)
+    }
+    out.push_byte(B_RBRACKET)
+    out.push_byte(B_RBRACE)
+}
+
+/// Renders a `ProbeReport` as a deterministic JSON string (`bs_probe_cli.v1`).
+pub fn render_json(report: ProbeReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(B_LBRACE)
+    push_json_str(mut out, "schema", "bs_probe_cli.v1")
+    out.push_str(",\"timestamp_ns\":")
+    out.push_u64(report.timestamp_ns)
+    out.push_byte(B_COMMA)
+    push_json_str(mut out, "section", section_label(report.section))
+
+    if includes_audio(report.section) {
+        out.push_str(",\"audio\":")
+        push_audio_json(mut out, report)
+    }
+    if includes_camera(report.section) {
+        out.push_str(",\"camera\":")
+        out.push_str(bs_camera_live.devices_snapshot_json(report.cameras))
+    }
+    if includes_midi(report.section) {
+        out.push_str(",\"midi\":")
+        match report.midi_snapshot {
+            .Some(snap) => out.push_str(bs_midi_live.MidiLiveSnapshot.snapshot_json(snap))
+            .None => out.push_str("null")
+        }
+    }
+    if includes_serial(report.section) {
+        out.push_str(",\"serial\":")
+        push_serial_json(mut out, report.serial_ports)
+    }
+    if includes_sysinfo(report.section) {
+        out.push_str(",\"sysinfo\":")
+        match report.sysinfo_snapshot {
+            .Some(snap) => out.push_str(bs_sysinfo_live.HostSnapshot.snapshot_json(snap))
+            .None => {
+                out.push_byte(B_LBRACE)
+                push_json_str(mut out, "error", report.sysinfo_error)
+                out.push_byte(B_RBRACE)
+            }
+        }
+    }
+    out.push_byte(B_RBRACE)
+    out.push_byte(10u8)
+    bytes_to_str(out)
+}
+
+/// Renders a `ProbeReport` as concise human-readable summary lines.
+pub fn render_human(report: ProbeReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_probe_cli section=")
+    out.push_str(section_label(report.section))
+    out.push_str("\n")
+
+    if includes_audio(report.section) {
+        out.push_str("audio: devices=")
+        out.push_u64(report.audio_devices.len())
+        out.push_str(" default_in=")
+        out.push_u64(report.audio_default_input_id.to_u64())
+        out.push_str(" default_out=")
+        out.push_u64(report.audio_default_output_id.to_u64())
+        out.push_str("\n")
+        for i in 0u64..report.audio_devices.len() {
+            let d = report.audio_devices[i]
+            out.push_str("  - [")
+            out.push_u64(d.id.to_u64())
+            out.push_str("] ")
+            out.push_str(d.name)
+            out.push_str(" (in=")
+            out.push_u64(d.input_channels.to_u64())
+            out.push_str(" out=")
+            out.push_u64(d.output_channels.to_u64())
+            out.push_str(" sr=")
+            push_f64_fixed2(mut out, d.sample_rate)
+            out.push_str(")\n")
+        }
+    }
+
+    if includes_camera(report.section) {
+        out.push_str("camera: devices=")
+        out.push_u64(report.cameras.len())
+        out.push_str("\n")
+        for i in 0u64..report.cameras.len() {
+            let c = report.cameras[i]
+            out.push_str("  - [")
+            out.push_u64(c.index.to_u64())
+            out.push_str("] ")
+            out.push_str(c.name)
+            out.push_str(" (")
+            out.push_str(bs_camera_live.CameraPosition.label(c.position))
+            out.push_str(" fmts=")
+            out.push_u64(c.format_count.to_u64())
+            out.push_str(" max=")
+            out.push_u64(c.max_width.to_u64())
+            out.push_str("x")
+            out.push_u64(c.max_height.to_u64())
+            out.push_str(")\n")
+        }
+    }
+
+    if includes_midi(report.section) {
+        match report.midi_snapshot {
+            .Some(snap) => {
+                out.push_str("midi: sources=")
+                out.push_u64(snap.sources.len())
+                out.push_str(" destinations=")
+                out.push_u64(snap.destinations.len())
+                out.push_str("\n")
+                for i in 0u64..snap.sources.len() {
+                    out.push_str("  - src: ")
+                    out.push_str(snap.sources[i].name)
+                    out.push_str("\n")
+                }
+                for i in 0u64..snap.destinations.len() {
+                    out.push_str("  - dst: ")
+                    out.push_str(snap.destinations[i].name)
+                    out.push_str("\n")
+                }
+            }
+            .None => {
+                out.push_str("midi: unavailable\n")
+            }
+        }
+    }
+
+    if includes_serial(report.section) {
+        out.push_str("serial: ports=")
+        out.push_u64(report.serial_ports.len())
+        out.push_str("\n")
+        for i in 0u64..report.serial_ports.len() {
+            out.push_str("  - ")
+            out.push_str(report.serial_ports[i])
+            out.push_str("\n")
+        }
+    }
+
+    if includes_sysinfo(report.section) {
+        match report.sysinfo_snapshot {
+            .Some(snap) => {
+                let mem_pct = bs_sysinfo_live.memory_used_pct(snap.memory)
+                let disk_pct = bs_sysinfo_live.disk_used_pct(snap.disk)
+                let mib: u64 = 1_048_576u64
+                out.push_str("sysinfo: cpus=")
+                out.push_u64(snap.cpu_count.to_u64())
+                out.push_str(" load=")
+                push_f64_fixed2(mut out, snap.load_avg.load_1m)
+                out.push_str("/")
+                push_f64_fixed2(mut out, snap.load_avg.load_5m)
+                out.push_str("/")
+                push_f64_fixed2(mut out, snap.load_avg.load_15m)
+                out.push_str(" mem_mib=")
+                out.push_u64(snap.memory.used_bytes / mib)
+                out.push_str("/")
+                out.push_u64(snap.memory.total_bytes / mib)
+                out.push_str(" (")
+                push_f64_fixed2(mut out, mem_pct)
+                out.push_str("%) disk_used=")
+                push_f64_fixed2(mut out, disk_pct)
+                out.push_str("% netifs=")
+                out.push_u64(snap.netifs.len())
+                out.push_str("\n")
+            }
+            .None => {
+                out.push_str("sysinfo: error=")
+                out.push_str(report.sysinfo_error)
+                out.push_str("\n")
+            }
+        }
+    }
+
+    bytes_to_str(out)
+}
+
+/// Renders a `ProbeReport` according to `format`.
+pub fn render_report(report: ProbeReport, format: OutputFormat) -> str {
+    match format {
+        .Human => render_human(report)
+        .Json => render_json(report)
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    let ok: bool = try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bs_probe_cli: failed to write stdout")
+            false
+        }
+    }
+    ok
+}
+
+/// Executes the CLI against `args` and returns the process exit status.
+pub fn run_cli(args: [str]) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Stdio,
+    bs_audio_live.AudioLiveSys,
+    bs_camera_live.CameraLiveSys,
+    bs_midi_live.MidiLiveSys,
+    bs_serial_live.SerialLiveSys,
+    bs_sysinfo_live.SysInfoLiveSys,
+} {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bs_probe_cli: ${err.message}")
+            return err.code
+        }
+    }
+    if cfg.show_help {
+        return if write_stdout(usage_text()) { 0u8 } else { EXIT_IO }
+    }
+    let report = collect_report(cfg.section)
+    let rendered = render_report(report, cfg.format)
+    if write_stdout(rendered) { 0u8 } else { EXIT_IO }
+}
+
+/// Program entry point wired to host clock, env, stdio, and hardware extern services.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        bs_audio_live.AudioLiveSys,
+        bs_camera_live.CameraLiveSys,
+        bs_midi_live.MidiLiveSys,
+        bs_serial_live.SerialLiveSys,
+        bs_sysinfo_live.SysInfoLiveSys,
+    } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

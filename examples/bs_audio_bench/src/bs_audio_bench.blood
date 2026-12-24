@@ -1,0 +1,415 @@
+/// `bs_audio_bench`: runnable read-only CoreAudio hardware enumeration, on-disk
+/// BS.1770-4 audio analysis, and end-to-end NLMS AEC / GCC-PHAT DOA / YIN F0 /
+/// LPC formant / A/B audit benchmark CLI.
+namespace bs_audio_bench
+
+priv const SAMPLE_RATE: u32 = 16000u32
+priv const SELF_TEST_FRAMES: u64 = 16000u64
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const PI_F32: f32 = 3.141592653589793f32
+priv const SPEED_OF_SOUND_MPS: f32 = 343.0f32
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_LF: u8 = 10u8
+
+/// Parsed command-line mode for `bs_audio_bench`.
+@derive(Eq, Show)
+pub enum CliMode {
+    SelfTest,
+    Devices,
+    Analyze { path: str },
+    Help,
+}
+
+/// Error returned when parsing invalid or incomplete CLI arguments.
+@derive(Eq, Show)
+pub enum CliError {
+    UnknownFlag { flag: str },
+    MissingValue { flag: str },
+    UnexpectedArg { arg: str },
+}
+
+/// Returns a short diagnostic string for a CLI parse error.
+pub fn CliError.message(err: CliError) -> str {
+    match err {
+        .UnknownFlag { flag } => "unknown flag: ${flag}",
+        .MissingValue { flag } => "missing value for ${flag}",
+        .UnexpectedArg { arg } => "unexpected argument: ${arg}",
+    }
+}
+
+/// Returns concise CLI usage text.
+pub fn usage_text() -> str {
+    "usage: bs_audio_bench [--self-test | --devices | --analyze <wav_path> | --help|-h]"
+}
+
+/// Parses command-line arguments after argv[0]; defaults to `.SelfTest` when empty.
+pub fn parse_args(args: [str]) -> Result<CliMode, CliError> {
+    if args.len() == 0u64 {
+        return .Ok(.SelfTest)
+    }
+    let first = args[0u64]
+    if first == "--help" || first == "-h" {
+        if args.len() > 1u64 {
+            return .Err(.UnexpectedArg { arg: args[1u64].clone() })
+        }
+        return .Ok(.Help)
+    }
+    if first == "--self-test" {
+        if args.len() > 1u64 {
+            return .Err(.UnexpectedArg { arg: args[1u64].clone() })
+        }
+        return .Ok(.SelfTest)
+    }
+    if first == "--devices" {
+        if args.len() > 1u64 {
+            return .Err(.UnexpectedArg { arg: args[1u64].clone() })
+        }
+        return .Ok(.Devices)
+    }
+    if first == "--analyze" {
+        if args.len() < 2u64 {
+            return .Err(.MissingValue { flag: "--analyze" })
+        }
+        if args.len() > 2u64 {
+            return .Err(.UnexpectedArg { arg: args[2u64].clone() })
+        }
+        return .Ok(.Analyze { path: args[1u64].clone() })
+    }
+    if first.len() > 0u64 && first.byte(0u64) == B_MINUS {
+        return .Err(.UnknownFlag { flag: first.clone() })
+    }
+    .Err(.UnexpectedArg { arg: first.clone() })
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let x = if std.f64.is_finite(v) {
+        if v < -1.0e9f64 { -1.0e9f64 } else if v > 1.0e9f64 { 1.0e9f64 } else { v }
+    } else {
+        0.0f64
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    if ax < 0.00005f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if x < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = (ax * 10000.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    out.push_byte(B_DOT)
+    let d1 = frac / 1000u64
+    let d2 = (frac / 100u64) % 10u64
+    let d3 = (frac / 10u64) % 10u64
+    let d4 = frac % 10u64
+    out.push_byte(B_ZERO + d1.to_u8())
+    if d2 != 0u64 || d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d2.to_u8())
+    }
+    if d3 != 0u64 || d4 != 0u64 {
+        out.push_byte(B_ZERO + d3.to_u8())
+    }
+    if d4 != 0u64 {
+        out.push_byte(B_ZERO + d4.to_u8())
+    }
+}
+
+/// Serializes enumerated CoreAudio hardware device metadata as deterministic JSON.
+pub fn format_devices_json(
+    devices: [bs_audio_live.AudioDeviceInfo],
+    default_input_id: u32,
+    default_output_id: u32,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":\"audio_bench_devices.v1\",\"device_count\":")
+    out.push_u64(devices.len())
+    out.push_str(",\"default_input_id\":")
+    out.push_u64(default_input_id.to_u64())
+    out.push_str(",\"default_output_id\":")
+    out.push_u64(default_output_id.to_u64())
+    out.push_str(",\"devices\":[")
+    for i in 0u64..devices.len() {
+        if i > 0u64 { out.push_str(",") }
+        let d = devices[i]
+        out.push_str("{\"id\":")
+        out.push_u64(d.id.to_u64())
+        out.push_str(",\"name\":")
+        push_json_str(mut out, d.name)
+        out.push_str(",\"input_channels\":")
+        out.push_u64(d.input_channels.to_u64())
+        out.push_str(",\"output_channels\":")
+        out.push_u64(d.output_channels.to_u64())
+        out.push_str(",\"sample_rate\":")
+        push_f64_fixed4(mut out, d.sample_rate)
+        out.push_str(",\"is_default_input\":")
+        push_json_bool(mut out, d.is_default_input)
+        out.push_str(",\"is_default_output\":")
+        push_json_bool(mut out, d.is_default_output)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Enumerates live CoreAudio hardware devices (read-only) and returns JSON.
+pub fn run_devices_json() -> str needs { bs_audio_live.AudioLiveSys } {
+    let devices = bs_audio_live.enumerate_audio_devices()
+    let def_in = bs_audio_live.default_input_device_id()
+    let def_out = bs_audio_live.default_output_device_id()
+    format_devices_json(devices, def_in, def_out)
+}
+
+/// Probes and analyzes a WAV, AIFF, or FLAC file on disk using BS.1770-4 EBU R128 audit.
+pub fn run_analyze_json(wav_path: str) -> Result<str, bs_audio_play.PlayError> needs { std.sys.Fs, std.sys.Clock } {
+    let report = try {
+        bs_audio_play.analyze_audio_file(wav_path, .EbuR128)?
+    } catch {
+        e => return .Err(e),
+    }
+    .Ok(report.snapshot_json())
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_audio_bench_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    buf.push_u64(std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to create temp dir: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+@overflow(wrap)
+priv fn lcg_noise(len: u64, seed: u64, amp: f32) -> Vec<f32> {
+    let state = seed
+    let out: Vec<f32> = Vec.with_capacity<f32>(len)
+    for _i in 0u64..len {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let v = ((state >> 33u64).to_f64() / 2147483647.5f64) - 1.0f64
+        out.push((v * amp.to_f64()).to_f32())
+    }
+    out
+}
+
+priv fn synth_harmonic_vowel(len: u64, sr: u32, f0_hz: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(len)
+    let sr_f = sr.to_f64()
+    for i in 0u64..len {
+        let t = i.to_f64() / sr_f
+        let env = if i < 640u64 {
+            i.to_f64() / 640.0f64
+        } else {
+            1.0f64
+        }
+        let s = env * (
+            0.30f64 * std.f64.sin(TAU_F64 * f0_hz * t)
+            + 0.22f64 * std.f64.sin(TAU_F64 * 500.0f64 * t)
+            + 0.14f64 * std.f64.sin(TAU_F64 * 1500.0f64 * t)
+            + 0.08f64 * std.f64.sin(TAU_F64 * 2500.0f64 * t)
+        )
+        out.push(s.to_f32())
+    }
+    out
+}
+
+priv fn synth_stereo_echo_mic(
+    ref_sig: [f32],
+    near_sig: [f32],
+    sr: u32,
+    spacing_m: f32,
+    azimuth_deg: f32,
+) -> Vec<f32> {
+    let n = ref_sig.len()
+    let tau = spacing_m * std.f32.sin(azimuth_deg * PI_F32 / 180.0f32) / SPEED_OF_SOUND_MPS
+    let delay_samp = tau * sr.to_f32()
+    let mono_mix: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let echo = 0.0f32
+        if i >= 8u64 { echo = echo + 0.50f32 * ref_sig[i - 8u64] }
+        if i >= 16u64 { echo = echo + 0.25f32 * ref_sig[i - 16u64] }
+        if i >= 28u64 { echo = echo + 0.12f32 * ref_sig[i - 28u64] }
+        let near = if i < near_sig.len() { near_sig[i] } else { 0.0f32 }
+        let mixed = echo + near
+        let clamped = if mixed > 0.99f32 { 0.99f32 } else if mixed < -0.99f32 { -0.99f32 } else { mixed }
+        mono_mix.push(clamped)
+    }
+    let stereo: Vec<f32> = Vec.with_capacity<f32>(n * 2u64)
+    for i in 0u64..n {
+        let s0 = mono_mix[i]
+        let p1 = i.to_f32() - delay_samp
+        let s1 = if p1 >= 0.0f32 {
+            let base = std.f32.floor(p1).to_u64()
+            let frac = p1 - std.f32.floor(p1)
+            if base + 1u64 < n {
+                mono_mix[base] + (mono_mix[base + 1u64] - mono_mix[base]) * frac
+            } else if base < n {
+                mono_mix[base]
+            } else {
+                0.0f32
+            }
+        } else {
+            0.0f32
+        }
+        stereo.push(s0)
+        stereo.push(s1)
+    }
+    stereo
+}
+
+priv fn write_wav_or_err(path: str, samples: [f32], sr: u32, ch: u16) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        .Ok(bs_audio_play.write_wav_f32_file(path, samples, sr, ch)?)
+    } catch {
+        bs_audio_play.PlayError { message, .. } => .Err("failed to write WAV: ${message}"),
+    }
+}
+
+/// Runs the full read-only hardware enumeration, synthetic echo-cancellation WAV
+/// round-trip, VQE pipeline, BS.1770-4 loudness audit on the cleaned WAV, and
+/// receipt output with automatic temp-directory cleanup.
+pub fn run_self_test_json() -> Result<str, str> needs { bs_audio_live.AudioLiveSys, std.sys.Fs, std.sys.Clock } {
+    let devices_json = run_devices_json()
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let ref_path = join_path(tmp_dir, "far_end_ref.wav")
+    let target_path = join_path(tmp_dir, "near_target.wav")
+    let mic_path = join_path(tmp_dir, "echoed_mic_stereo.wav")
+    let out_wav = join_path(tmp_dir, "cleaned.wav")
+    let out_json = join_path(tmp_dir, "receipt.json")
+    let out_md = join_path(tmp_dir, "receipt.md")
+
+    let cfg = bs_audio_vqe_live.VqePipelineConfig.default()
+    let ref_sig = lcg_noise(SELF_TEST_FRAMES, 0x5EED_BEEF_1234_5678u64, 0.28f32)
+    let near_sig = synth_harmonic_vowel(SELF_TEST_FRAMES, SAMPLE_RATE, 150.0f64)
+    let mic_stereo = synth_stereo_echo_mic(ref_sig, near_sig, SAMPLE_RATE, cfg.mic_spacing_m, 25.0f32)
+
+    let _ref_bytes = write_wav_or_err(ref_path, ref_sig, SAMPLE_RATE, 1u16)?
+    let _tgt_bytes = write_wav_or_err(target_path, near_sig, SAMPLE_RATE, 1u16)?
+    let _mic_bytes = write_wav_or_err(mic_path, mic_stereo, SAMPLE_RATE, 2u16)?
+
+    let vqe_res = match bs_audio_vqe_live.run_vqe_files_with_target(mic_path, ref_path, target_path, cfg) {
+        .Ok(r) => r,
+        .Err(err) => return .Err("VQE pipeline failed: ${err.label()}"),
+    }
+    let outputs = match bs_audio_vqe_live.write_vqe_outputs(vqe_res, out_wav, out_json, out_md) {
+        .Ok(p) => p,
+        .Err(err) => return .Err("write_vqe_outputs failed: ${err.label()}"),
+    }
+    let cleaned_report = try {
+        bs_audio_play.analyze_audio_file(out_wav, .EbuR128)?
+    } catch {
+        bs_audio_play.PlayError { message, .. } => return .Err("cleaned WAV audit failed: ${message}"),
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"schema\":\"audio_bench_self_test.v1\",\"ok\":true,\"hardware\":")
+    out.push_str(devices_json)
+    out.push_str(",\"vqe\":")
+    out.push_str(vqe_res.receipt_json())
+    out.push_str(",\"cleaned_wav_analysis\":")
+    out.push_str(cleaned_report.snapshot_json())
+    out.push_str(",\"receipts\":{\"wav_bytes\":")
+    out.push_u64(outputs.wav_bytes)
+    out.push_str(",\"json_bytes\":")
+    out.push_u64(outputs.json_bytes)
+    out.push_str(",\"markdown_bytes\":")
+    out.push_u64(outputs.markdown_bytes)
+    out.push_str("}}")
+    .Ok(out.into_str_lossy())
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host, bs_audio_live.AudioLiveSys } {
+        let args = std.os.args()
+        let mode = match parse_args(args) {
+            .Ok(m) => m,
+            .Err(err) => {
+                write_stderr_line(err.message())
+                write_stderr_line(usage_text())
+                return 2u8
+            },
+        }
+        match mode {
+            .Help => {
+                if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+            },
+            .Devices => {
+                let json = run_devices_json()
+                if write_stdout_line(json) { 0u8 } else { 1u8 }
+            },
+            .Analyze { path } => match run_analyze_json(path) {
+                .Ok(json) => if write_stdout_line(json) { 0u8 } else { 1u8 },
+                .Err(err) => {
+                    write_stderr_line("analyze failed: ${err.message}")
+                    1u8
+                },
+            },
+            .SelfTest => match run_self_test_json() {
+                .Ok(json) => if write_stdout_line(json) { 0u8 } else { 1u8 },
+                .Err(msg) => {
+                    write_stderr_line("self-test failed: ${msg}")
+                    1u8
+                },
+            },
+        }
+    }
+}
