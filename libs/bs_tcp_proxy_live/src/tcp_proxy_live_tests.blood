@@ -1,0 +1,744 @@
+namespace bs_tcp_proxy_live
+
+priv fn s2v(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn v2s(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        b.push_byte(bytes[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(((i + seed.to_u64()) % 251u64).to_u8())
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let i = 0u64
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_err<T, E>(r: Result<T, E>) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn is_ok<T, E>(r: Result<T, E>) -> bool {
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn proxy_bind_is_err(move r: Result<TcpProxy, ProxyError>) -> bool needs { std.sys.Net } {
+    match move r {
+        .Ok(p) => {
+            TcpProxy.close(move p)
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+priv fn accept_with_pump(mut proxy: TcpProxy, upstream: TcpListener, timeout_ms: u64) -> Option<TcpConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let max_ns = timeout_ms * 1000000u64
+    loop {
+        let _ = TcpProxy.poll_once(mut proxy, 5u64)
+        match tcp_accept_now(upstream) {
+            .Ok(.Some(conn)) => return .Some(conn),
+            .Ok(.None) => (),
+            .Err(_) => return .None,
+        }
+        if std.sys.Clock.now() - start >= max_ns {
+            return .None
+        }
+    }
+}
+
+priv fn pump_until_read_exact(mut proxy: TcpProxy, conn: TcpConn, count: u64, timeout_ms: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let start = std.sys.Clock.now()
+    let max_ns = timeout_ms * 1000000u64
+    while out.len() < count {
+        let _ = TcpProxy.poll_once(mut proxy, 5u64)
+        let want = count - out.len()
+        let step = if want < 16384u64 { want } else { 16384u64 }
+        match tcp_read_some(conn, step, 5u64) {
+            .Ok(got) => {
+                if got.len() == 0u64 {
+                    break
+                }
+                for i in 0u64..got.len() {
+                    out.push(got[i])
+                }
+            },
+            .Err(.TimedOut) => (),
+            .Err(_) => break,
+        }
+        if std.sys.Clock.now() - start >= max_ns {
+            break
+        }
+    }
+    out
+}
+
+priv fn pump_until_eof(mut proxy: TcpProxy, conn: TcpConn, max_bytes: u64, timeout_ms: u64) -> (Vec<u8>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let start = std.sys.Clock.now()
+    let max_ns = timeout_ms * 1000000u64
+    loop {
+        let _ = TcpProxy.poll_once(mut proxy, 5u64)
+        match tcp_read_some(conn, 16384u64, 5u64) {
+            .Ok(got) => {
+                if got.len() == 0u64 {
+                    return (out, true)
+                }
+                if out.len() + got.len() <= max_bytes {
+                    for i in 0u64..got.len() {
+                        out.push(got[i])
+                    }
+                }
+            },
+            .Err(.TimedOut) => (),
+            .Err(_) => return (out, false),
+        }
+        if std.sys.Clock.now() - start >= max_ns {
+            return (out, false)
+        }
+    }
+}
+
+test "ephemeral loopback bind reports non-zero port" {
+    provide { std.sys.Host } {
+        let cfg = ProxyConfig.loopback(9999u16, FaultPolicy.clean(1u64))
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer TcpProxy.close(move proxy)
+        assert TcpProxy.local_port(proxy) > 0u16
+        assert TcpProxy.active_connections(proxy) == 0u64
+    }
+}
+
+test "bidirectional echo relay forwards exact bytes both ways" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(7u64))
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let c2u = s2v("hello-upstream-from-client")
+        assert is_ok(tcp_write_all(client, c2u, 1000u64))
+        let got_up = pump_until_read_exact(mut proxy, up_conn, c2u.len(), 1000u64)
+        assert v2s(got_up) == "hello-upstream-from-client"
+
+        let u2c = s2v("hello-client-from-upstream")
+        assert is_ok(tcp_write_all(up_conn, u2c, 1000u64))
+        let got_cl = pump_until_read_exact(mut proxy, client, u2c.len(), 1000u64)
+        assert v2s(got_cl) == "hello-client-from-upstream"
+
+        let t = TcpProxy.telemetry(proxy)
+        assert t.accepted_connections == 1u64
+        assert t.c2u.bytes_in == c2u.len()
+        assert t.c2u.bytes_out == c2u.len()
+        assert t.u2c.bytes_in == u2c.len()
+        assert t.u2c.bytes_out == u2c.len()
+    }
+}
+
+test "multi-chunk large stream fidelity across chunk boundaries" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(11u64))
+        cfg.max_chunk_bytes = 4096u64
+        cfg.max_buffer_bytes = 16384u64
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let payload = make_pattern(65536u64, 17u8)
+        let sent = 0u64
+        let received: Vec<u8> = Vec.with_capacity(payload.len())
+        let start = std.sys.Clock.now()
+        while received.len() < payload.len() && (std.sys.Clock.now() - start) < 4000000000u64 {
+            if sent < payload.len() {
+                let end = if sent + 8192u64 < payload.len() { sent + 8192u64 } else { payload.len() }
+                let slice: Vec<u8> = Vec.with_capacity(end - sent)
+                for i in sent..end {
+                    slice.push(payload[i])
+                }
+                if is_ok(tcp_write_all(client, slice, 200u64)) {
+                    sent = end
+                }
+            }
+            let _ = TcpProxy.poll_once(mut proxy, 5u64)
+            match tcp_read_some(up_conn, 8192u64, 5u64) {
+                .Ok(got) => {
+                    for i in 0u64..got.len() {
+                        received.push(got[i])
+                    }
+                },
+                .Err(.TimedOut) => (),
+                .Err(_) => break,
+            }
+        }
+        assert received.len() == payload.len()
+        assert bytes_eq(received, payload)
+        let t = TcpProxy.telemetry(proxy)
+        assert t.c2u.chunks_out >= 16u64
+        assert t.c2u.bytes_out == payload.len()
+    }
+}
+
+test "multiple concurrent sessions relay independently" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(21u64))
+        cfg.max_connections = 4u64
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let c1 = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move c1)
+        let u1 = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move u1)
+
+        let c2 = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move c2)
+        let u2 = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move u2)
+
+        assert TcpProxy.active_connections(proxy) == 2u64
+        let m1 = s2v("session-one")
+        let m2 = s2v("session-two")
+        assert is_ok(tcp_write_all(c1, m1, 1000u64))
+        assert is_ok(tcp_write_all(c2, m2, 1000u64))
+        let g1 = pump_until_read_exact(mut proxy, u1, m1.len(), 1000u64)
+        let g2 = pump_until_read_exact(mut proxy, u2, m2.len(), 1000u64)
+        assert v2s(g1) == "session-one"
+        assert v2s(g2) == "session-two"
+    }
+}
+
+test "added latency delays chunk delivery by configured ms" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let fault = FaultPolicy.clean(33u64)
+        fault.added_latency_ms = 80u64
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), fault)
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let msg = s2v("delayed-payload")
+        let t0 = std.sys.Clock.now()
+        assert is_ok(tcp_write_all(client, msg, 1000u64))
+        let got = pump_until_read_exact(mut proxy, up_conn, msg.len(), 2000u64)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert v2s(got) == "delayed-payload"
+        assert elapsed_ms >= 65u64
+        let t = TcpProxy.telemetry(proxy)
+        assert t.c2u.rtt_samples >= 1u64
+        assert t.c2u.max_rtt_ms >= 65u64
+    }
+}
+
+test "deterministic 100 percent drop policy drops all chunks and counts telemetry" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let fault = FaultPolicy.clean(42u64)
+        fault.drop_prob_ppm = bm_net_sim.PPM_SCALE
+        fault.mode = .DropChunk
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), fault)
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let msg = s2v("drop-me")
+        assert is_ok(tcp_write_all(client, msg, 1000u64))
+        let _ = TcpProxy.pump_for(mut proxy, 60u64)
+        assert is_err(tcp_read_some(up_conn, 64u64, 30u64))
+        let t = TcpProxy.telemetry(proxy)
+        assert t.c2u.dropped_chunks >= 1u64
+        assert t.c2u.dropped_bytes == msg.len()
+        assert t.c2u.bytes_out == 0u64
+    }
+}
+
+test "simulate RST fault closes both sides and increments rst_disconnects" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let fault = FaultPolicy.clean(55u64)
+        fault.rst_prob_ppm = bm_net_sim.PPM_SCALE
+        fault.mode = .SimulateRst
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), fault)
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        assert is_ok(tcp_write_all(client, s2v("boom"), 1000u64))
+        let _ = TcpProxy.pump_for(mut proxy, 60u64)
+        assert TcpProxy.active_connections(proxy) == 0u64
+        let t = TcpProxy.telemetry(proxy)
+        assert t.rst_disconnects == 1u64
+        assert t.c2u.rst_count == 1u64
+        assert t.closed_connections == 1u64
+        let (_, saw_eof) = pump_until_eof(mut proxy, client, 64u64, 200u64)
+        assert saw_eof
+    }
+}
+
+test "delay retrans mode holds chunk and increments retrans_count" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let fault = FaultPolicy.clean(61u64)
+        fault.drop_prob_ppm = bm_net_sim.PPM_SCALE
+        fault.mode = .DelayRetrans
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), fault)
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let engine = FaultEngine.new(fault, 0u64)
+        let d = engine.decide(128u64, 0u64)
+        let ok = match d {
+            .Forward { delay_ms, throttled: _, retrans } => retrans && delay_ms > 0u64,
+            _ => false,
+        }
+        assert ok
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        assert is_ok(tcp_write_all(client, s2v("retrans"), 1000u64))
+        let _ = TcpProxy.pump_for(mut proxy, 40u64)
+        let t = TcpProxy.telemetry(proxy)
+        assert t.c2u.retrans_count >= 1u64
+        assert t.c2u.bytes_out == 0u64
+    }
+}
+
+test "token bucket max_bytes_per_sec throttles and increments throttle counters" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let fault = FaultPolicy.from_profile(.Throttled, 99u64)
+        fault.max_bytes_per_sec = 4000u64
+        fault.burst_bytes = 64u64
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), fault)
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let payload = make_pattern(300u64, 3u8)
+        assert is_ok(tcp_write_all(client, payload, 1000u64))
+        let got = pump_until_read_exact(mut proxy, up_conn, payload.len(), 2000u64)
+        assert bytes_eq(got, payload)
+        let t = TcpProxy.telemetry(proxy)
+        assert t.c2u.throttled_count >= 1u64
+        assert t.c2u.throttled_bytes == payload.len()
+    }
+}
+
+test "max_connections limit rejects excess client and counts rejection" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(12u64))
+        cfg.max_connections = 1u64
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let c1 = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move c1)
+        let u1 = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move u1)
+
+        let c2 = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move c2)
+        let saw_reject = false
+        let start = std.sys.Clock.now()
+        while !saw_reject && (std.sys.Clock.now() - start) < 1000000000u64 {
+            match TcpProxy.poll_once(mut proxy, 20u64) {
+                .Ok(.RejectedLimit) => { saw_reject = true },
+                _ => (),
+            }
+        }
+        assert saw_reject
+        assert TcpProxy.active_connections(proxy) == 1u64
+        let t = TcpProxy.telemetry(proxy)
+        assert t.rejected_connections == 1u64
+        let (_, saw_eof) = pump_until_eof(mut proxy, c2, 64u64, 300u64)
+        assert saw_eof
+    }
+}
+
+test "upstream refused closes client cleanly and increments failure counter" {
+    provide { std.sys.Host } {
+        let tmp = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        let dead_port = TcpListener.local_port(tmp)
+        TcpListener.close(move tmp)
+
+        let cfg = ProxyConfig.loopback(dead_port, FaultPolicy.clean(19u64))
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+
+        let _ = TcpProxy.pump_for(mut proxy, 250u64)
+        assert TcpProxy.active_connections(proxy) == 0u64
+        let t = TcpProxy.telemetry(proxy)
+        assert t.upstream_connect_failures >= 1u64
+    }
+}
+
+test "half-close EOF propagation drains pending client bytes then shuts down upstream write" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let fault = FaultPolicy.clean(77u64)
+        fault.added_latency_ms = 25u64
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), fault)
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let msg = s2v("drain-before-fin")
+        assert is_ok(tcp_write_all(client, msg, 1000u64))
+        assert is_ok(TcpConn.shutdown_write(client))
+
+        let (got_up, up_eof) = pump_until_eof(mut proxy, up_conn, 1024u64, 1500u64)
+        assert up_eof
+        assert v2s(got_up) == "drain-before-fin"
+
+        let reply = s2v("reply-after-half-close")
+        assert is_ok(tcp_write_all(up_conn, reply, 1000u64))
+        assert is_ok(TcpConn.shutdown_write(up_conn))
+
+        let (got_cl, cl_eof) = pump_until_eof(mut proxy, client, 1024u64, 1500u64)
+        assert cl_eof
+        assert v2s(got_cl) == "reply-after-half-close"
+        let _ = TcpProxy.pump_for(mut proxy, 30u64)
+        assert TcpProxy.active_connections(proxy) == 0u64
+        let t = TcpProxy.telemetry(proxy)
+        assert t.c2u.eof_count == 1u64
+        assert t.u2c.eof_count == 1u64
+    }
+}
+
+test "idle timeout closes quiet session and increments idle_timeouts" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(88u64))
+        cfg.idle_timeout_ms = 60u64
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let _ = TcpProxy.pump_for(mut proxy, 160u64)
+        assert TcpProxy.active_connections(proxy) == 0u64
+        let t = TcpProxy.telemetry(proxy)
+        assert t.idle_timeouts == 1u64
+        assert t.closed_connections == 1u64
+    }
+}
+
+test "telemetry snapshot_json emits deterministic single-line JSON with all fields" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(12345u64))
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let msg = s2v("telemetry-check")
+        assert is_ok(tcp_write_all(client, msg, 1000u64))
+        let got = pump_until_read_exact(mut proxy, up_conn, msg.len(), 1000u64)
+        assert got.len() == msg.len()
+
+        let j1 = TcpProxy.snapshot_json(proxy)
+        let j2 = TcpProxy.snapshot_json(proxy)
+        assert j1 == j2
+        assert str_contains(j1, "\"seed\":12345")
+        assert str_contains(j1, "\"accepted_connections\":1")
+        assert str_contains(j1, "\"rejected_connections\":0")
+        assert str_contains(j1, "\"c2u\":{")
+        assert str_contains(j1, "\"u2c\":{")
+        assert str_contains(j1, "\"bytes_out\":15")
+        assert str_contains(j1, "\"retrans_count\":0")
+        assert str_contains(j1, "\"throttled_count\":0")
+        assert str_contains(j1, "\"srtt_ms\":")
+    }
+}
+
+test "bm_net_sim determinism produces identical fault decisions for identical seeds" {
+    let p = FaultPolicy.from_profile(.Lossy, 20261224u64)
+    let e1 = FaultEngine.new(p, 0u64)
+    let e2 = FaultEngine.new(p, 0u64)
+    let e3 = FaultEngine.new(FaultPolicy.from_profile(.Lossy, 20261225u64), 0u64)
+    let diff_other_seed = false
+    for i in 0u64..64u64 {
+        let now_ms = i * 10u64
+        let d1 = e1.decide(1024u64, now_ms)
+        let d2 = e2.decide(1024u64, now_ms)
+        let d3 = e3.decide(1024u64, now_ms)
+        let same = match (d1, d2) {
+            (.Forward { delay_ms: a, throttled: ta, retrans: ra }, .Forward { delay_ms: b, throttled: tb, retrans: rb }) => a == b && ta == tb && ra == rb,
+            (.Drop { throttled: ta }, .Drop { throttled: tb }) => ta == tb,
+            (.Reset, .Reset) => true,
+            _ => false,
+        }
+        assert same
+        let same_other = match (d1, d3) {
+            (.Forward { delay_ms: a, throttled: ta, retrans: ra }, .Forward { delay_ms: b, throttled: tb, retrans: rb }) => a == b && ta == tb && ra == rb,
+            (.Drop { throttled: ta }, .Drop { throttled: tb }) => ta == tb,
+            (.Reset, .Reset) => true,
+            _ => false,
+        }
+        if !same_other {
+            diff_other_seed = true
+        }
+    }
+    assert diff_other_seed
+}
+
+test "Gilbert-Elliott burst loss profile drops deterministically" {
+    let p = FaultPolicy.from_profile(.BurstLoss, 777u64)
+    let e1 = FaultEngine.new(p, 0u64)
+    let e2 = FaultEngine.new(p, 0u64)
+    let drops1 = 0u64
+    let drops2 = 0u64
+    for i in 0u64..200u64 {
+        match e1.decide(512u64, i * 5u64) {
+            .Drop { .. } => { drops1 = drops1 + 1u64 },
+            _ => (),
+        }
+        match e2.decide(512u64, i * 5u64) {
+            .Drop { .. } => { drops2 = drops2 + 1u64 },
+            _ => (),
+        }
+    }
+    assert drops1 == drops2
+    assert drops1 > 0u64
+    assert drops1 < 200u64
+}
+
+test "malformed config rejection guards hosts, ports, bounds, and ppm limits" {
+    provide { std.sys.Host } {
+        let base = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+
+        let bad_port = ProxyConfig.loopback(0u16, FaultPolicy.clean(1u64))
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, bad_port))
+
+        let empty_up = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        empty_up.upstream_host = ""
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, empty_up))
+
+        let garbage_up = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        garbage_up.upstream_host = "not-an-ip-address"
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, garbage_up))
+
+        let bad_bind = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        assert proxy_bind_is_err(TcpProxy.bind("bad-host", 0u16, bad_bind))
+
+        let zero_conns = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        zero_conns.max_connections = 0u64
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, zero_conns))
+
+        let huge_conns = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        huge_conns.max_connections = MAX_CONNECTIONS_CAP + 1u64
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, huge_conns))
+
+        let bad_buf = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        bad_buf.max_chunk_bytes = 8192u64
+        bad_buf.max_buffer_bytes = 4096u64
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, bad_buf))
+
+        let bad_idle = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        bad_idle.idle_timeout_ms = 0u64
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, bad_idle))
+
+        let bad_ppm = FaultPolicy.clean(1u64)
+        bad_ppm.drop_prob_ppm = bm_net_sim.PPM_SCALE + 1u64
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, ProxyConfig.loopback(8080u16, bad_ppm)))
+
+        let bad_burst = FaultPolicy.clean(1u64)
+        bad_burst.max_bytes_per_sec = 1000u64
+        bad_burst.burst_bytes = 0u64
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, ProxyConfig.loopback(8080u16, bad_burst)))
+
+        assert is_ok(ProxyConfig.validate(base))
+    }
+}
+
+test "explicit host guard rejects non-loopback addresses unless allowed" {
+    provide { std.sys.Host } {
+        let non_lo_up = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        non_lo_up.upstream_host = "192.0.2.1"
+        assert is_err(ProxyConfig.validate(non_lo_up))
+        assert proxy_bind_is_err(TcpProxy.bind_loopback(0u16, non_lo_up))
+
+        let allowed_up = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        allowed_up.upstream_host = "192.0.2.1"
+        allowed_up.allow_non_loopback = true
+        assert is_ok(ProxyConfig.validate(allowed_up))
+
+        let cfg = ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))
+        assert proxy_bind_is_err(TcpProxy.bind("0.0.0.0", 0u16, cfg))
+
+        let explicit_lo = match TcpProxy.bind("127.0.0.1", 0u16, ProxyConfig.loopback(8080u16, FaultPolicy.clean(1u64))) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer TcpProxy.close(move explicit_lo)
+        assert TcpProxy.local_port(explicit_lo) > 0u16
+    }
+}
+
+test "bounded buffer cap applies backpressure without losing bytes" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(105u64))
+        cfg.max_chunk_bytes = 256u64
+        cfg.max_buffer_bytes = 512u64
+        cfg.max_pending_chunks = 2u64
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let client = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move client)
+        let up_conn = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move up_conn)
+
+        let payload = make_pattern(2048u64, 9u8)
+        assert is_ok(tcp_write_all(client, payload, 1000u64))
+        let _ = TcpProxy.pump_for(mut proxy, 25u64)
+        let t_mid = TcpProxy.telemetry(proxy)
+        assert t_mid.c2u.bytes_in <= 2048u64
+        let got = pump_until_read_exact(mut proxy, up_conn, payload.len(), 2000u64)
+        assert bytes_eq(got, payload)
+        let t_end = TcpProxy.telemetry(proxy)
+        assert t_end.c2u.dropped_chunks == 0u64
+    }
+}
+
+test "close_session and close_all_sessions clean up active sessions" {
+    provide { std.sys.Host } {
+        let up_listener = match tcp_listen_loopback(0u16) { .Ok(l) => l, .Err(_) => { assert false; return } }
+        defer TcpListener.close(move up_listener)
+        let cfg = ProxyConfig.loopback(TcpListener.local_port(up_listener), FaultPolicy.clean(111u64))
+        let proxy = match TcpProxy.bind_loopback(0u16, cfg) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        defer TcpProxy.close(move proxy)
+
+        let c1 = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move c1)
+        let u1 = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move u1)
+
+        let c2 = match tcp_connect_loopback(TcpProxy.local_port(proxy), 1000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer TcpConn.close(move c2)
+        let u2 = match accept_with_pump(mut proxy, up_listener, 1000u64) { .Some(c) => c, .None => { assert false; return } }
+        defer TcpConn.close(move u2)
+
+        assert TcpProxy.active_connections(proxy) == 2u64
+        assert TcpProxy.close_session(mut proxy, 1u64)
+        assert !TcpProxy.close_session(mut proxy, 999u64)
+        assert TcpProxy.active_connections(proxy) == 1u64
+        assert TcpProxy.close_all_sessions(mut proxy) == 1u64
+        assert TcpProxy.active_connections(proxy) == 0u64
+    }
+}

@@ -37,6 +37,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_pcap_live` | `[.Fs, .Clock]` | `bm_pcap_inspect` | Real on-disk classic `.pcap` (LE/BE) & `.pcapng` (SHB/IDB/EPB) reader/writer, streaming iterator, BPF-like filter (`proto dns`, `host`) & flow tracker |
 | `libs/bs_srt_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_media_ingest` | Real OS UDP SRT-style ARQ transport (`HANDSHAKE`/`KEEPALIVE`/`ACK`/`NAK`/retransmit ring/reorder buffer) + MPEG-TS `0x47` 188B streaming & `passphrase=` redaction |
 | `libs/bs_fts_kv_live` | `[.Clock, .Fs, .Stdio]` | `bsqlite`, `bm_fulltext_index`, `bm_btree_kv` | Real on-disk WAL SQLite3 + `bm_btree_kv` ordered KV & `bm_fulltext_index` BM25 hybrid store with atomic transactions & cold-start hydration |
+| `libs/bs_tcp_proxy_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_net_sim` | Real OS non-blocking TCP L4 reverse proxy & deterministic fault injector (latency/jitter/Gilbert-Elliott burst loss/rate pacing/RST/retrans) |
 
 ## Runnable CLI Examples
 
@@ -45,6 +46,9 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_probe_cli` | `[.Clock, .Env, .Stdio]` | `bs_audio_live`, `bs_camera_live`, `bs_midi_live`, `bs_serial_live`, `bs_sysinfo_live` | `blood run bs_probe_cli.main -- --human` (`--json`, `--section <name>`) |
 | `examples/bs_live_hub` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_sysinfo_live`, `bs_db_live`, `bs_metrics_live`, `bs_http_server`, `bs_archive_live` | `blood run bs_live_hub.main -- --self-test` |
 | `examples/bs_audio_bench` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_audio_live`, `bs_audio_play`, `bs_audio_vqe_live` | `blood run bs_audio_bench.main -- --self-test` (`--devices`) |
+| `examples/bs_ws_bridge_cli` | `[.Net, .Process, .Clock, .Env, .Stdio]` | `bs_ws_server`, `bs_process_live` | `blood run bs_ws_bridge_cli.main -- --self-test` |
+| `examples/bs_pcap_inspect_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_pcap_live`, `bs_dns_server` | `blood run bs_pcap_inspect_cli.main -- --self-test` (`--file <path> --filter <expr>`) |
+| `examples/bs_search_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_fts_kv_live`, `bm_fulltext_index` | `blood run bs_search_cli.main -- --self-test` (`--db <path> --put/--get/--index/--search`) |
 
 ## Requirements
 
@@ -73,6 +77,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_audio_vqe_live` process real `/tmp/` WAV/AIFF files and verify ERLE/F0/receipts; `bs_hls_live` generates real `ffmpeg` HLS playlists & `.ts` segments served over loopback TCP; `bs_upnp_live` exercises 2-stage UDP SSDP + TCP HTTP XML with XXE/SSRF blocks; `bs_stun_live` verifies live UDP STUN bindings and HMAC-SHA256 integrity.
 - Automated tests in `bs_rtsp_live` exercise real TCP RTSP 1.0 + SDP + UDP RTP v2 loopback; `bs_probe_cli`, `bs_live_hub`, and `bs_audio_bench` run real read-only hardware probes, SQLite/StatsD/Prometheus/`BLAR` self-tests, and audio VQE/loudness benchmarks with zero TCC prompts or audible playback.
 - Automated tests in `bs_ws_server` and `bs_srt_live` bind real OS loopback sockets (`127.0.0.1:0`) with RFC 6455 masking/upgrade guards and deliberate UDP drop + `NAK` retransmit recovery; `bs_pcap_live` and `bs_fts_kv_live` verify on-disk `/tmp/` roundtrips and cold-start SQLite hydration cleaned up via `defer`.
+- Automated tests in `bs_tcp_proxy_live`, `bs_ws_bridge_cli`, `bs_pcap_inspect_cli`, and `bs_search_cli` exercise real loopback L4 fault-injecting TCP relays, live WS<->MCP stdio child roundtrips, live DNS->`.pcap`/`.pcapng` BPF-lite flow inspection, and SQLite+FTS+KV persistence/hydration.
 
 ## License
 

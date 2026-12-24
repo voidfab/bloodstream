@@ -1,0 +1,1754 @@
+namespace bs_tcp_proxy_live
+
+/// Default maximum concurrent proxied TCP sessions.
+pub const DEFAULT_MAX_CONNECTIONS: u64 = 64u64
+/// Hard ceiling on configured `max_connections`.
+pub const MAX_CONNECTIONS_CAP: u64 = 1024u64
+/// Default per-syscall TCP read/write chunk size (16 KiB).
+pub const DEFAULT_MAX_CHUNK_BYTES: u64 = 16384u64
+/// Hard ceiling on configured `max_chunk_bytes` (1 MiB).
+pub const MAX_CHUNK_BYTES_CAP: u64 = 1048576u64
+/// Default per-direction in-flight pending buffer cap (256 KiB).
+pub const DEFAULT_MAX_BUFFER_BYTES: u64 = 262144u64
+/// Hard ceiling on configured `max_buffer_bytes` (4 MiB).
+pub const MAX_BUFFER_BYTES_CAP: u64 = 4194304u64
+/// Default per-direction idle timeout in milliseconds.
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30000u64
+/// Default hard ceiling on added latency or jitter in milliseconds.
+pub const MAX_LATENCY_MS_CAP: u64 = 60000u64
+/// Default maximum pending chunks per direction queue.
+pub const DEFAULT_MAX_PENDING_CHUNKS: u64 = 256u64
+/// Default listener accept backlog.
+pub const DEFAULT_BACKLOG: i32 = 128i32
+/// Default minimum RTO for `bm_net_sim.RttEstimator`.
+pub const DEFAULT_MIN_RTO_MS: u64 = 20u64
+/// Default maximum RTO for `bm_net_sim.RttEstimator`.
+pub const DEFAULT_MAX_RTO_MS: u64 = 5000u64
+
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const B_ZERO: u8 = 48u8
+priv const MAX_THROTTLE_WAIT_MS: u64 = 1000u64
+priv const DEFAULT_BURST_FALLBACK: u64 = 65536u64
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > MAX_U64 / b { MAX_U64 } else { a * b }
+}
+
+priv fn now_ms_from_ns(now_ns: u64) -> u64 {
+    now_ns / NS_PER_MS
+}
+
+priv fn elapsed_ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / NS_PER_MS }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    sat_add_u64(now, delta)
+}
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other(code) => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => -2i32,
+        .BrokenPipe => -3i32,
+        .UnexpectedEof => -4i32,
+        .Denied => -5i32,
+        .NotFound => -6i32,
+        _ => -1i32,
+    }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn shutdown_write_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        let _res: Result<(), std.sys.IoError> = try {
+            std.sys.Net.shutdown_write(f)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+    }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, value: u64, first: bool) {
+    if !first {
+        out.push_str(",")
+    }
+    out.push_str("\"")
+    out.push_str(key)
+    out.push_str("\":")
+    push_u64_dec(mut out, value)
+}
+
+/// Errors returned by proxy configuration, socket setup, and live polling operations.
+@derive(Copy)
+pub enum ProxyError {
+    InvalidBindHost,
+    InvalidUpstreamHost,
+    NonLoopbackDenied,
+    InvalidPort,
+    InvalidConfig,
+    IoFailed { code: i32 },
+    PollFailed,
+    TimedOut,
+    Eof,
+    BufferExceeded,
+}
+
+/// Action taken when the deterministic fault injector triggers on a chunk.
+@derive(Copy)
+pub enum FaultMode {
+    DropChunk,
+    SimulateRst,
+    DelayRetrans,
+}
+
+/// Built-in deterministic fault profiles backed by `bm_net_sim`.
+@derive(Copy)
+pub enum FaultProfile {
+    Clean,
+    HighLatency,
+    Lossy,
+    BurstLoss,
+    FlakyRst,
+    Throttled,
+}
+
+/// Traffic direction through the L4 proxy.
+@derive(Copy)
+pub enum Direction {
+    ClientToUpstream,
+    UpstreamToClient,
+}
+
+/// Outcome emitted by `FaultEngine.decide` for one chunk.
+@derive(Copy)
+pub enum FaultDecision {
+    Forward { delay_ms: u64, throttled: bool, retrans: bool },
+    Drop { throttled: bool },
+    Reset,
+}
+
+/// Deterministic fault-injection and rate-shaping policy for a proxy.
+pub struct FaultPolicy {
+    pub seed: u64,
+    pub added_latency_ms: u64,
+    pub jitter_ms: u64,
+    pub drop_prob_ppm: u64,
+    pub rst_prob_ppm: u64,
+    pub p_good_to_bad_ppm: u64,
+    pub p_bad_to_good_ppm: u64,
+    pub loss_good_ppm: u64,
+    pub loss_bad_ppm: u64,
+    pub max_bytes_per_sec: u64,
+    pub burst_bytes: u64,
+    pub mode: FaultMode,
+}
+
+/// Returns a pass-through clean fault policy with no delay, loss, RST, or rate limit.
+pub fn FaultPolicy.clean(seed: u64) -> FaultPolicy {
+    FaultPolicy {
+        seed: seed,
+        added_latency_ms: 0u64,
+        jitter_ms: 0u64,
+        drop_prob_ppm: 0u64,
+        rst_prob_ppm: 0u64,
+        p_good_to_bad_ppm: 0u64,
+        p_bad_to_good_ppm: 0u64,
+        loss_good_ppm: 0u64,
+        loss_bad_ppm: 0u64,
+        max_bytes_per_sec: 0u64,
+        burst_bytes: DEFAULT_BURST_FALLBACK,
+        mode: .DropChunk,
+    }
+}
+
+/// Constructs a fault policy from a named preset profile and deterministic `seed`.
+pub fn FaultPolicy.from_profile(profile: FaultProfile, seed: u64) -> FaultPolicy {
+    match profile {
+        .Clean => FaultPolicy.clean(seed),
+        .HighLatency => FaultPolicy {
+            seed: seed,
+            added_latency_ms: 50u64,
+            jitter_ms: 20u64,
+            drop_prob_ppm: 0u64,
+            rst_prob_ppm: 0u64,
+            p_good_to_bad_ppm: 0u64,
+            p_bad_to_good_ppm: 0u64,
+            loss_good_ppm: 0u64,
+            loss_bad_ppm: 0u64,
+            max_bytes_per_sec: 0u64,
+            burst_bytes: DEFAULT_BURST_FALLBACK,
+            mode: .DropChunk,
+        },
+        .Lossy => FaultPolicy {
+            seed: seed,
+            added_latency_ms: 10u64,
+            jitter_ms: 5u64,
+            drop_prob_ppm: 250000u64,
+            rst_prob_ppm: 0u64,
+            p_good_to_bad_ppm: 0u64,
+            p_bad_to_good_ppm: 0u64,
+            loss_good_ppm: 0u64,
+            loss_bad_ppm: 0u64,
+            max_bytes_per_sec: 0u64,
+            burst_bytes: DEFAULT_BURST_FALLBACK,
+            mode: .DropChunk,
+        },
+        .BurstLoss => FaultPolicy {
+            seed: seed,
+            added_latency_ms: 5u64,
+            jitter_ms: 5u64,
+            drop_prob_ppm: 0u64,
+            rst_prob_ppm: 0u64,
+            p_good_to_bad_ppm: 400000u64,
+            p_bad_to_good_ppm: 250000u64,
+            loss_good_ppm: 0u64,
+            loss_bad_ppm: 850000u64,
+            max_bytes_per_sec: 0u64,
+            burst_bytes: DEFAULT_BURST_FALLBACK,
+            mode: .DropChunk,
+        },
+        .FlakyRst => FaultPolicy {
+            seed: seed,
+            added_latency_ms: 0u64,
+            jitter_ms: 0u64,
+            drop_prob_ppm: 0u64,
+            rst_prob_ppm: 200000u64,
+            p_good_to_bad_ppm: 0u64,
+            p_bad_to_good_ppm: 0u64,
+            loss_good_ppm: 0u64,
+            loss_bad_ppm: 0u64,
+            max_bytes_per_sec: 0u64,
+            burst_bytes: DEFAULT_BURST_FALLBACK,
+            mode: .SimulateRst,
+        },
+        .Throttled => FaultPolicy {
+            seed: seed,
+            added_latency_ms: 0u64,
+            jitter_ms: 0u64,
+            drop_prob_ppm: 0u64,
+            rst_prob_ppm: 0u64,
+            p_good_to_bad_ppm: 0u64,
+            p_bad_to_good_ppm: 0u64,
+            loss_good_ppm: 0u64,
+            loss_bad_ppm: 0u64,
+            max_bytes_per_sec: 16384u64,
+            burst_bytes: 1024u64,
+            mode: .DropChunk,
+        },
+    }
+}
+
+/// Validates that all fault policy probabilities, delays, and rate limits are within bounds.
+pub fn FaultPolicy.validate(policy: FaultPolicy) -> Result<(), ProxyError> {
+    if policy.added_latency_ms > MAX_LATENCY_MS_CAP {
+        return .Err(.InvalidConfig)
+    }
+    if policy.jitter_ms > MAX_LATENCY_MS_CAP {
+        return .Err(.InvalidConfig)
+    }
+    if policy.drop_prob_ppm > bm_net_sim.PPM_SCALE {
+        return .Err(.InvalidConfig)
+    }
+    if policy.rst_prob_ppm > bm_net_sim.PPM_SCALE {
+        return .Err(.InvalidConfig)
+    }
+    if policy.p_good_to_bad_ppm > bm_net_sim.PPM_SCALE {
+        return .Err(.InvalidConfig)
+    }
+    if policy.p_bad_to_good_ppm > bm_net_sim.PPM_SCALE {
+        return .Err(.InvalidConfig)
+    }
+    if policy.loss_good_ppm > bm_net_sim.PPM_SCALE {
+        return .Err(.InvalidConfig)
+    }
+    if policy.loss_bad_ppm > bm_net_sim.PPM_SCALE {
+        return .Err(.InvalidConfig)
+    }
+    if policy.max_bytes_per_sec > 0u64 && policy.burst_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Configuration for a live TCP L4 reverse proxy.
+pub struct ProxyConfig {
+    pub upstream_host: str,
+    pub upstream_port: u16,
+    pub allow_non_loopback: bool,
+    pub max_connections: u64,
+    pub max_chunk_bytes: u64,
+    pub max_buffer_bytes: u64,
+    pub max_pending_chunks: u64,
+    pub idle_timeout_ms: u64,
+    pub fault: FaultPolicy,
+}
+
+/// Constructs a loopback `ProxyConfig` targeting `127.0.0.1:upstream_port`.
+pub fn ProxyConfig.loopback(upstream_port: u16, fault: FaultPolicy) -> ProxyConfig {
+    ProxyConfig {
+        upstream_host: "127.0.0.1",
+        upstream_port: upstream_port,
+        allow_non_loopback: false,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+        max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+        max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
+        max_pending_chunks: DEFAULT_MAX_PENDING_CHUNKS,
+        idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+        fault: fault.clone(),
+    }
+}
+
+priv fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let oct = std.sys.Ipv4Addr.octets(v4)
+            oct[0u64] == 127u8
+        },
+        .V6(v6) => v6.hi == 0u64 && v6.lo == 1u64,
+    }
+}
+
+priv fn parse_host_addr(host: str, port: u16, allow_non_loopback: bool, is_upstream: bool) -> Result<std.sys.SocketAddr, ProxyError> {
+    if host.len() == 0u64 {
+        return .Err(if is_upstream { .InvalidUpstreamHost } else { .InvalidBindHost })
+    }
+    if host == "localhost" {
+        return .Ok(std.sys.SocketAddr.localhost(port))
+    }
+    let parsed: Result<std.sys.IpAddr, ProxyError> = try {
+        .Ok(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .Err(if is_upstream { .InvalidUpstreamHost } else { .InvalidBindHost }),
+    }
+    let ip = parsed?
+    if !allow_non_loopback && !is_loopback_ip(ip) {
+        return .Err(.NonLoopbackDenied)
+    }
+    .Ok(std.sys.SocketAddr.from_ip(ip, port))
+}
+
+/// Validates a `ProxyConfig` and returns the parsed upstream `SocketAddr`.
+pub fn ProxyConfig.validate(cfg: ProxyConfig) -> Result<std.sys.SocketAddr, ProxyError> {
+    if cfg.upstream_port == 0u16 {
+        return .Err(.InvalidPort)
+    }
+    if cfg.max_connections == 0u64 || cfg.max_connections > MAX_CONNECTIONS_CAP {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_chunk_bytes == 0u64 || cfg.max_chunk_bytes > MAX_CHUNK_BYTES_CAP {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_buffer_bytes == 0u64 || cfg.max_buffer_bytes < cfg.max_chunk_bytes || cfg.max_buffer_bytes > MAX_BUFFER_BYTES_CAP {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_pending_chunks == 0u64 || cfg.max_pending_chunks > 4096u64 {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.idle_timeout_ms == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    FaultPolicy.validate(cfg.fault)?
+    parse_host_addr(cfg.upstream_host, cfg.upstream_port, cfg.allow_non_loopback, true)
+}
+
+/// Stateful deterministic fault engine built directly on `bm_net_sim`.
+pub struct FaultEngine {
+    pub policy: FaultPolicy,
+    pub rng: bm_net_sim.NetRng,
+    pub ge: bm_net_sim.GilbertElliott,
+    pub shaper: bm_net_sim.TokenBucket,
+    pub rtt: bm_net_sim.RttEstimator,
+}
+
+/// Creates a `FaultEngine` seeded deterministically from `policy.seed` at `start_ms`.
+pub fn FaultEngine.new(policy: FaultPolicy, start_ms: u64) -> FaultEngine {
+    let burst = if policy.burst_bytes > 0u64 { policy.burst_bytes } else { DEFAULT_BURST_FALLBACK }
+    FaultEngine {
+        policy: policy.clone(),
+        rng: bm_net_sim.NetRng.new(policy.seed),
+        ge: bm_net_sim.GilbertElliott.new(
+            policy.p_good_to_bad_ppm,
+            policy.p_bad_to_good_ppm,
+            policy.loss_good_ppm,
+            policy.loss_bad_ppm,
+        ),
+        shaper: bm_net_sim.TokenBucket.new(policy.max_bytes_per_sec, burst, start_ms),
+        rtt: bm_net_sim.RttEstimator.new(DEFAULT_MIN_RTO_MS, DEFAULT_MAX_RTO_MS, bm_net_sim.DEFAULT_GRANULARITY_MS),
+    }
+}
+
+priv fn compute_throttle_delay_ms(rate: u64, deficit_bytes: u64) -> u64 {
+    if rate == 0u64 || deficit_bytes == 0u64 {
+        return 0u64
+    }
+    let num = sat_mul_u64(deficit_bytes, 1000u64)
+    let raw = if num == MAX_U64 { MAX_THROTTLE_WAIT_MS } else { (num + rate - 1u64) / rate }
+    let floored = if raw == 0u64 { 1u64 } else { raw }
+    if floored > MAX_THROTTLE_WAIT_MS { MAX_THROTTLE_WAIT_MS } else { floored }
+}
+
+/// Evaluates the fault policy for one chunk of `size_bytes` arriving at `now_ms`.
+pub fn FaultEngine.decide(mut engine: FaultEngine, size_bytes: u64, now_ms: u64) -> FaultDecision {
+    let p = engine.policy
+    if p.rst_prob_ppm > 0u64 && engine.rng.next_bool_ppm(p.rst_prob_ppm) {
+        return .Reset
+    }
+    let throttled = false
+    let throttle_delay = 0u64
+    if p.max_bytes_per_sec > 0u64 {
+        if !engine.shaper.try_consume(size_bytes, now_ms) {
+            throttled = true
+            let avail = engine.shaper.available_tokens()
+            let deficit = if size_bytes > avail { size_bytes - avail } else { 1u64 }
+            throttle_delay = compute_throttle_delay_ms(p.max_bytes_per_sec, deficit)
+        }
+    }
+    let burst_enabled = p.p_good_to_bad_ppm > 0u64 || p.loss_good_ppm > 0u64 || p.loss_bad_ppm > 0u64
+    let lost_burst = if burst_enabled { engine.ge.step_dropped(mut engine.rng) } else { false }
+    let lost_rand = if p.drop_prob_ppm > 0u64 { engine.rng.next_bool_ppm(p.drop_prob_ppm) } else { false }
+    let jitter = if p.jitter_ms > 0u64 {
+        engine.rng.next_u64_below(sat_add_u64(p.jitter_ms, 1u64))
+    } else {
+        0u64
+    }
+    let base_delay = sat_add_u64(sat_add_u64(p.added_latency_ms, jitter), throttle_delay)
+    if lost_burst || lost_rand {
+        return match p.mode {
+            .DropChunk => .Drop { throttled: throttled },
+            .SimulateRst => .Reset,
+            .DelayRetrans => {
+                engine.rtt.backoff()
+                let retrans_delay = sat_add_u64(base_delay, engine.rtt.rto_ms)
+                .Forward { delay_ms: retrans_delay, throttled: throttled, retrans: true }
+            },
+        }
+    }
+    .Forward { delay_ms: base_delay, throttled: throttled, retrans: false }
+}
+
+/// Records an observed chunk transit latency sample in milliseconds.
+pub fn FaultEngine.observe_rtt(mut engine: FaultEngine, sample_ms: u64) {
+    engine.rtt.observe(sample_ms)
+}
+
+/// Per-direction traffic, fault, throttle, and RTT telemetry counters.
+pub struct DirectionStats {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub chunks_in: u64,
+    pub chunks_out: u64,
+    pub dropped_chunks: u64,
+    pub dropped_bytes: u64,
+    pub retrans_count: u64,
+    pub throttled_count: u64,
+    pub throttled_bytes: u64,
+    pub rst_count: u64,
+    pub eof_count: u64,
+    pub srtt_ms: u64,
+    pub rttvar_ms: u64,
+    pub rto_ms: u64,
+    pub last_rtt_ms: u64,
+    pub min_rtt_ms: u64,
+    pub max_rtt_ms: u64,
+    pub rtt_samples: u64,
+}
+
+/// Returns zero-initialized per-direction telemetry counters.
+pub fn DirectionStats.zero() -> DirectionStats {
+    DirectionStats {
+        bytes_in: 0u64,
+        bytes_out: 0u64,
+        chunks_in: 0u64,
+        chunks_out: 0u64,
+        dropped_chunks: 0u64,
+        dropped_bytes: 0u64,
+        retrans_count: 0u64,
+        throttled_count: 0u64,
+        throttled_bytes: 0u64,
+        rst_count: 0u64,
+        eof_count: 0u64,
+        srtt_ms: 0u64,
+        rttvar_ms: 0u64,
+        rto_ms: bm_net_sim.DEFAULT_INITIAL_RTO_MS,
+        last_rtt_ms: 0u64,
+        min_rtt_ms: 0u64,
+        max_rtt_ms: 0u64,
+        rtt_samples: 0u64,
+    }
+}
+
+priv fn push_direction_json(mut out: std.bytes.Bytes, st: DirectionStats) {
+    out.push_str("{")
+    push_json_u64(mut out, "bytes_in", st.bytes_in, true)
+    push_json_u64(mut out, "bytes_out", st.bytes_out, false)
+    push_json_u64(mut out, "chunks_in", st.chunks_in, false)
+    push_json_u64(mut out, "chunks_out", st.chunks_out, false)
+    push_json_u64(mut out, "dropped_chunks", st.dropped_chunks, false)
+    push_json_u64(mut out, "dropped_bytes", st.dropped_bytes, false)
+    push_json_u64(mut out, "retrans_count", st.retrans_count, false)
+    push_json_u64(mut out, "throttled_count", st.throttled_count, false)
+    push_json_u64(mut out, "throttled_bytes", st.throttled_bytes, false)
+    push_json_u64(mut out, "rst_count", st.rst_count, false)
+    push_json_u64(mut out, "eof_count", st.eof_count, false)
+    push_json_u64(mut out, "srtt_ms", st.srtt_ms, false)
+    push_json_u64(mut out, "rttvar_ms", st.rttvar_ms, false)
+    push_json_u64(mut out, "rto_ms", st.rto_ms, false)
+    push_json_u64(mut out, "last_rtt_ms", st.last_rtt_ms, false)
+    push_json_u64(mut out, "min_rtt_ms", st.min_rtt_ms, false)
+    push_json_u64(mut out, "max_rtt_ms", st.max_rtt_ms, false)
+    push_json_u64(mut out, "rtt_samples", st.rtt_samples, false)
+    out.push_str("}")
+}
+
+/// Live aggregate telemetry snapshot for a `TcpProxy`.
+pub struct ProxyTelemetry {
+    pub seed: u64,
+    pub accepted_connections: u64,
+    pub active_connections: u64,
+    pub closed_connections: u64,
+    pub rejected_connections: u64,
+    pub upstream_connect_failures: u64,
+    pub idle_timeouts: u64,
+    pub rst_disconnects: u64,
+    pub io_errors: u64,
+    pub c2u: DirectionStats,
+    pub u2c: DirectionStats,
+}
+
+/// Returns zero-initialized proxy telemetry for `seed`.
+pub fn ProxyTelemetry.zero(seed: u64) -> ProxyTelemetry {
+    ProxyTelemetry {
+        seed: seed,
+        accepted_connections: 0u64,
+        active_connections: 0u64,
+        closed_connections: 0u64,
+        rejected_connections: 0u64,
+        upstream_connect_failures: 0u64,
+        idle_timeouts: 0u64,
+        rst_disconnects: 0u64,
+        io_errors: 0u64,
+        c2u: DirectionStats.zero(),
+        u2c: DirectionStats.zero(),
+    }
+}
+
+/// Serializes `t` into a deterministic single-line JSON snapshot.
+pub fn ProxyTelemetry.snapshot_json(t: ProxyTelemetry) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{")
+    push_json_u64(mut out, "seed", t.seed, true)
+    push_json_u64(mut out, "accepted_connections", t.accepted_connections, false)
+    push_json_u64(mut out, "active_connections", t.active_connections, false)
+    push_json_u64(mut out, "closed_connections", t.closed_connections, false)
+    push_json_u64(mut out, "rejected_connections", t.rejected_connections, false)
+    push_json_u64(mut out, "upstream_connect_failures", t.upstream_connect_failures, false)
+    push_json_u64(mut out, "idle_timeouts", t.idle_timeouts, false)
+    push_json_u64(mut out, "rst_disconnects", t.rst_disconnects, false)
+    push_json_u64(mut out, "io_errors", t.io_errors, false)
+    out.push_str(",\"c2u\":")
+    push_direction_json(mut out, t.c2u)
+    out.push_str(",\"u2c\":")
+    push_direction_json(mut out, t.u2c)
+    out.push_str("}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+/// Event returned by `TcpProxy.poll_once`.
+@derive(Copy)
+pub enum ProxyEvent {
+    Idle,
+    Accepted { session_id: u64 },
+    RejectedLimit,
+    UpstreamFailed { session_id: u64, code: i32 },
+    Forwarded { session_id: u64, dir: Direction, bytes: u64 },
+    Dropped { session_id: u64, dir: Direction, bytes: u64 },
+    Closed { session_id: u64 },
+    Reset { session_id: u64 },
+    TimedOut { session_id: u64 },
+    IoError { session_id: u64, code: i32 },
+}
+
+/// Non-blocking live OS TCP listener.
+pub linear struct TcpListener {
+    priv fd: i32,
+    pub port: u16,
+}
+
+/// Non-blocking live OS TCP stream connection.
+pub linear struct TcpConn {
+    priv fd: i32,
+}
+
+/// Returns the bound port assigned by the OS kernel.
+pub fn TcpListener.local_port(listener: TcpListener) -> u16 {
+    listener.port
+}
+
+/// Closes a live `TcpListener` cleanly.
+pub fn TcpListener.close(move listener: TcpListener) needs { std.sys.Net } {
+    let TcpListener { fd: raw, port: _ } = move listener
+    close_raw_fd(raw)
+}
+
+/// Closes a live `TcpConn` cleanly.
+pub fn TcpConn.close(move conn: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd: raw } = move conn
+    close_raw_fd(raw)
+}
+
+/// Shuts down the write half of a live `TcpConn` cleanly.
+pub fn TcpConn.shutdown_write(conn: TcpConn) -> Result<(), ProxyError> needs { std.sys.Net } {
+    let f = std.os.from_raw(conn.fd)
+    let res: Result<(), ProxyError> = try {
+        std.sys.Net.shutdown_write(f)?
+        .Ok(())
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn poll_fd_ready(fd: i32, want_write: bool, timeout_ms: u64) -> Result<bool, ProxyError> needs { std.sys.Poll, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err(.PollFailed),
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    let reg_err: Option<ProxyError> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if reg_err is .Some(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.PollFailed)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let out: Result<bool, ProxyError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Ok(false)
+        }
+        let rem_ns = deadline - now
+        ready.clear()
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut ready, .Some(rem_ns))?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(count) => {
+                if count == 0u64 {
+                    break .Ok(false)
+                }
+                let hit = false
+                for i in 0u64..ready.len() {
+                    let ev = ready[i]
+                    if ev.token.raw == token.raw {
+                        if want_write && (ev.writable || ev.hangup || ev.error) {
+                            hit = true
+                        } else if !want_write && (ev.readable || ev.hangup || ev.error) {
+                            hit = true
+                        }
+                    }
+                }
+                if hit {
+                    break .Ok(true)
+                }
+                continue
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    continue
+                }
+                break .Err(.PollFailed)
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn listen_on_addr(addr: std.sys.SocketAddr) -> Result<(i32, u16), ProxyError> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: DEFAULT_BACKLOG })?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let nb_err: Option<ProxyError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if nb_err is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(e)
+    }
+    let bound_port: Result<u16, ProxyError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match bound_port {
+        .Ok(p) => .Ok((std.os.into_raw(move listener), p)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+/// Opens a non-blocking TCP listener on `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn tcp_listen_loopback(port: u16) -> Result<TcpListener, ProxyError> needs { std.sys.Net } {
+    let (fd, bound_port) = listen_on_addr(std.sys.SocketAddr.localhost(port))?
+    .Ok(TcpListener { fd: fd, port: bound_port })
+}
+
+/// Connects a non-blocking TCP client socket to `127.0.0.1:port`.
+pub fn tcp_connect_loopback(port: u16, timeout_ms: u64) -> Result<TcpConn, ProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_err: Option<ProxyError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: std.os.into_raw(move fd) })
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<ProxyError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            let raw_after = std.os.into_raw(move f)
+            if finish_err is .Some(e) {
+                close_raw_fd(raw_after)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: raw_after })
+        },
+    }
+}
+
+/// Attempts one non-blocking accept on `listener`, returning `None` if no connection is queued.
+pub fn tcp_accept_now(listener: TcpListener) -> Result<Option<TcpConn>, ProxyError> needs { std.sys.Net } {
+    let raw = accept_raw_fd(listener.fd)?
+    match raw {
+        .Some(fd) => .Ok(.Some(TcpConn { fd: fd })),
+        .None => .Ok(.None),
+    }
+}
+
+priv fn accept_raw_fd(listener_fd: i32) -> Result<Option<i32>, ProxyError> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener_fd)
+    let res: Result<Option<i32>, ProxyError> = try {
+        let client = std.sys.Net.accept_nonblocking(l)?
+        let nb_err: Option<ProxyError> = try {
+            std.sys.Net.set_nonblocking(client, true)?
+            .None
+        } catch {
+            err => .Some(.IoFailed { code: io_error_code(err) }),
+        }
+        if nb_err is .Some(e) {
+            std.sys.Net.close_quiet(move client)
+            .Err(e)
+        } else {
+            .Ok(.Some(std.os.into_raw(move client)))
+        }
+    } catch {
+        err => {
+            if is_retryable(err) {
+                .Ok(.None)
+            } else {
+                .Err(.IoFailed { code: io_error_code(err) })
+            }
+        },
+    }
+    let _ = std.os.into_raw(move l)
+    res
+}
+
+/// Writes all bytes in `data` to `conn` within `timeout_ms`.
+pub fn tcp_write_all(conn: TcpConn, data: [u8], timeout_ms: u64) -> Result<(), ProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..total {
+        tx.push_byte(data[i])
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(conn.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                sent = sent + n
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        return .Err(.TimedOut)
+                    }
+                    let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+                    if !poll_fd_ready(conn.fd, true, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Reads up to `max_bytes` from `conn` within `timeout_ms` (empty `Vec` signals clean EOF).
+pub fn tcp_read_some(conn: TcpConn, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, ProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cap = if max_bytes == 0u64 { 1u64 } else { max_bytes }
+    let deadline = deadline_from_ms(timeout_ms)
+    let chunk = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        let f = std.os.from_raw(conn.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                let out: Vec<u8> = Vec.with_capacity(n)
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+                return .Ok(out)
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        return .Err(.TimedOut)
+                    }
+                    let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+                    if !poll_fd_ready(conn.fd, false, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+}
+
+/// Reads exactly `count` bytes from `conn` within `timeout_ms`.
+pub fn tcp_read_exact(conn: TcpConn, count: u64, timeout_ms: u64) -> Result<Vec<u8>, ProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    if count == 0u64 {
+        return .Ok(out)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    while out.len() < count {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err(.TimedOut)
+        }
+        let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+        let want = count - out.len()
+        let step = if want < DEFAULT_MAX_CHUNK_BYTES { want } else { DEFAULT_MAX_CHUNK_BYTES }
+        let got = tcp_read_some(conn, step, rem_ms)?
+        if got.len() == 0u64 {
+            return .Err(.Eof)
+        }
+        for i in 0u64..got.len() {
+            out.push(got[i])
+        }
+    }
+    .Ok(out)
+}
+
+/// Reads bytes from `conn` until EOF, enforcing `max_bytes` and `timeout_ms`.
+pub fn tcp_read_until_eof(conn: TcpConn, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, ProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let deadline = deadline_from_ms(timeout_ms)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err(.TimedOut)
+        }
+        let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+        let room = if out.len() >= max_bytes { 1u64 } else { max_bytes - out.len() }
+        let step = if room < DEFAULT_MAX_CHUNK_BYTES { room } else { DEFAULT_MAX_CHUNK_BYTES }
+        let got = tcp_read_some(conn, step, rem_ms)?
+        if got.len() == 0u64 {
+            return .Ok(out)
+        }
+        if out.len() + got.len() > max_bytes {
+            return .Err(.BufferExceeded)
+        }
+        for i in 0u64..got.len() {
+            out.push(got[i])
+        }
+    }
+}
+
+priv struct PendingChunk {
+    data: std.bytes.Bytes,
+    offset: u64,
+    enqueued_ns: u64,
+    deliver_ns: u64,
+}
+
+priv struct ProxySession {
+    id: u64,
+    client_fd: i32,
+    upstream_fd: i32,
+    connecting: bool,
+    last_activity_ns: u64,
+    c2u_eof_read: bool,
+    u2c_eof_read: bool,
+    c_write_shut: bool,
+    u_write_shut: bool,
+    c2u_queue: Vec<PendingChunk>,
+    u2c_queue: Vec<PendingChunk>,
+    c2u_buffered: u64,
+    u2c_buffered: u64,
+}
+
+/// Live non-blocking OS TCP L4 reverse proxy with deterministic `bm_net_sim` fault injection.
+pub linear struct TcpProxy {
+    priv listener_fd: i32,
+    pub port: u16,
+    pub cfg: ProxyConfig,
+    priv upstream_addr: std.sys.SocketAddr,
+    priv next_session_id: u64,
+    priv sessions: Vec<ProxySession>,
+    priv engine: FaultEngine,
+    priv stats: ProxyTelemetry,
+}
+
+/// Binds a live TCP L4 reverse proxy to `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn TcpProxy.bind_loopback(port: u16, cfg: ProxyConfig) -> Result<TcpProxy, ProxyError> needs { std.sys.Net, std.sys.Clock } {
+    TcpProxy.bind("127.0.0.1", port, cfg)
+}
+
+/// Binds a live TCP L4 reverse proxy to explicit `bind_host:port` after validating config and host guards.
+pub fn TcpProxy.bind(bind_host: str, port: u16, cfg: ProxyConfig) -> Result<TcpProxy, ProxyError> needs { std.sys.Net, std.sys.Clock } {
+    let upstream_addr = ProxyConfig.validate(cfg)?
+    let bind_addr = parse_host_addr(bind_host, port, cfg.allow_non_loopback, false)?
+    let (lfd, bound_port) = listen_on_addr(bind_addr)?
+    let now_ms = now_ms_from_ns(std.sys.Clock.now())
+    let seed = cfg.fault.seed
+    .Ok(TcpProxy {
+        listener_fd: lfd,
+        port: bound_port,
+        cfg: cfg.clone(),
+        upstream_addr: upstream_addr,
+        next_session_id: 1u64,
+        sessions: [],
+        engine: FaultEngine.new(cfg.fault, now_ms),
+        stats: ProxyTelemetry.zero(seed),
+    })
+}
+
+/// Returns the local TCP port bound by the proxy listener.
+pub fn TcpProxy.local_port(proxy: TcpProxy) -> u16 {
+    proxy.port
+}
+
+/// Returns the number of currently active proxied sessions.
+pub fn TcpProxy.active_connections(proxy: TcpProxy) -> u64 {
+    proxy.sessions.len()
+}
+
+/// Returns a copy of the live telemetry counters.
+pub fn TcpProxy.telemetry(proxy: TcpProxy) -> ProxyTelemetry {
+    let out = proxy.stats.clone()
+    out.active_connections = proxy.sessions.len()
+    out
+}
+
+/// Serializes live proxy telemetry into a single-line JSON string.
+pub fn TcpProxy.snapshot_json(proxy: TcpProxy) -> str {
+    ProxyTelemetry.snapshot_json(TcpProxy.telemetry(proxy))
+}
+
+priv fn close_session_fds(s: ProxySession) needs { std.sys.Net } {
+    close_raw_fd(s.client_fd)
+    close_raw_fd(s.upstream_fd)
+}
+
+priv fn remove_session_at(mut proxy: TcpProxy, idx: u64) -> u64 needs { std.sys.Net } {
+    let sid = proxy.sessions[idx].id
+    close_session_fds(proxy.sessions[idx])
+    let kept: Vec<ProxySession> = Vec.with_capacity(if proxy.sessions.len() > 0u64 { proxy.sessions.len() - 1u64 } else { 0u64 })
+    for i in 0u64..proxy.sessions.len() {
+        if i != idx {
+            kept.push(proxy.sessions[i].clone())
+        }
+    }
+    proxy.sessions = kept
+    proxy.stats.active_connections = proxy.sessions.len()
+    proxy.stats.closed_connections = sat_add_u64(proxy.stats.closed_connections, 1u64)
+    sid
+}
+
+/// Closes a single active session by `session_id`, returning `true` if found.
+pub fn TcpProxy.close_session(mut proxy: TcpProxy, session_id: u64) -> bool needs { std.sys.Net } {
+    for i in 0u64..proxy.sessions.len() {
+        if proxy.sessions[i].id == session_id {
+            let _ = remove_session_at(mut proxy, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Closes all active sessions cleanly and returns the number closed.
+pub fn TcpProxy.close_all_sessions(mut proxy: TcpProxy) -> u64 needs { std.sys.Net } {
+    let n = proxy.sessions.len()
+    for i in 0u64..n {
+        close_session_fds(proxy.sessions[i])
+    }
+    proxy.sessions = []
+    proxy.stats.active_connections = 0u64
+    proxy.stats.closed_connections = sat_add_u64(proxy.stats.closed_connections, n)
+    n
+}
+
+/// Closes all active sessions and the listening socket cleanly.
+pub fn TcpProxy.close(move proxy: TcpProxy) needs { std.sys.Net } {
+    let TcpProxy { listener_fd, port: _, cfg: _, upstream_addr: _, next_session_id: _, sessions, engine: _, stats: _ } = move proxy
+    for i in 0u64..sessions.len() {
+        close_session_fds(sessions[i])
+    }
+    close_raw_fd(listener_fd)
+}
+
+priv fn record_rtt_sample(mut st: DirectionStats, engine: FaultEngine, sample_ms: u64) {
+    st.last_rtt_ms = sample_ms
+    if st.rtt_samples == 0u64 || sample_ms < st.min_rtt_ms {
+        st.min_rtt_ms = sample_ms
+    }
+    if sample_ms > st.max_rtt_ms {
+        st.max_rtt_ms = sample_ms
+    }
+    st.rtt_samples = sat_add_u64(st.rtt_samples, 1u64)
+    st.srtt_ms = engine.rtt.srtt_ms
+    st.rttvar_ms = engine.rtt.rttvar_ms
+    st.rto_ms = engine.rtt.rto_ms
+}
+
+priv fn drop_head_chunk(mut q: Vec<PendingChunk>) -> u64 {
+    let len = q.len()
+    if len == 0u64 {
+        return 0u64
+    }
+    let dropped_bytes = q[0u64].data.len()
+    let kept: Vec<PendingChunk> = Vec.with_capacity(len - 1u64)
+    for i in 1u64..len {
+        kept.push(q[i].clone())
+    }
+    q = kept
+    dropped_bytes
+}
+
+priv fn raw_send_step(fd: i32, tx: std.bytes.Bytes, from: u64) -> Result<Option<u64>, i32> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let out: Result<Option<u64>, i32> = try {
+        .Ok(.Some(std.sys.Net.send_from(f, tx, from)?))
+    } catch {
+        err => {
+            if is_retryable(err) {
+                .Ok(.None)
+            } else {
+                .Err(io_error_code(err))
+            }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+priv fn raw_recv_step(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Result<Option<u64>, i32> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let out: Result<Option<u64>, i32> = try {
+        .Ok(.Some(std.sys.Net.recv_upto(f, mut into, max_bytes)?))
+    } catch {
+        err => {
+            if is_retryable(err) {
+                .Ok(.None)
+            } else {
+                .Err(io_error_code(err))
+            }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    out
+}
+
+priv fn try_accept_session(mut proxy: TcpProxy, now_ns: u64) -> Result<Option<ProxyEvent>, ProxyError> needs { std.sys.Net } {
+    let accepted = accept_raw_fd(proxy.listener_fd)?
+    let client_fd = match accepted {
+        .Some(fd) => fd,
+        .None => return .Ok(.None),
+    }
+    if proxy.sessions.len() >= proxy.cfg.max_connections {
+        close_raw_fd(client_fd)
+        proxy.stats.rejected_connections = sat_add_u64(proxy.stats.rejected_connections, 1u64)
+        return .Ok(.Some(.RejectedLimit))
+    }
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(proxy.upstream_addr)?)
+    } catch {
+        err => .Err(err),
+    }
+    let (upstream_fd, connecting) = match started {
+        .Ok(.Connected { fd }) => {
+            let nb_err: Option<i32> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(io_error_code(err)),
+            }
+            if nb_err is .Some(code) {
+                std.sys.Net.close_quiet(move fd)
+                close_raw_fd(client_fd)
+                proxy.stats.upstream_connect_failures = sat_add_u64(proxy.stats.upstream_connect_failures, 1u64)
+                return .Ok(.Some(.UpstreamFailed { session_id: 0u64, code: code }))
+            }
+            (std.os.into_raw(move fd), false)
+        },
+        .Ok(.InProgress { fd }) => {
+            let ufd = std.os.into_raw(move fd)
+            let f = std.os.from_raw(ufd)
+            let nb_err: Option<i32> = try {
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(io_error_code(err)),
+            }
+            let ufd_after = std.os.into_raw(move f)
+            if nb_err is .Some(code) {
+                close_raw_fd(ufd_after)
+                close_raw_fd(client_fd)
+                proxy.stats.upstream_connect_failures = sat_add_u64(proxy.stats.upstream_connect_failures, 1u64)
+                return .Ok(.Some(.UpstreamFailed { session_id: 0u64, code: code }))
+            }
+            (ufd_after, true)
+        },
+        .Err(err) => {
+            close_raw_fd(client_fd)
+            proxy.stats.upstream_connect_failures = sat_add_u64(proxy.stats.upstream_connect_failures, 1u64)
+            return .Ok(.Some(.UpstreamFailed { session_id: 0u64, code: io_error_code(err) }))
+        },
+    }
+    let sid = proxy.next_session_id
+    proxy.next_session_id = sat_add_u64(sid, 1u64)
+    proxy.sessions.push(ProxySession {
+        id: sid,
+        client_fd: client_fd,
+        upstream_fd: upstream_fd,
+        connecting: connecting,
+        last_activity_ns: now_ns,
+        c2u_eof_read: false,
+        u2c_eof_read: false,
+        c_write_shut: false,
+        u_write_shut: false,
+        c2u_queue: [],
+        u2c_queue: [],
+        c2u_buffered: 0u64,
+        u2c_buffered: 0u64,
+    })
+    proxy.stats.accepted_connections = sat_add_u64(proxy.stats.accepted_connections, 1u64)
+    proxy.stats.active_connections = proxy.sessions.len()
+    .Ok(.Some(.Accepted { session_id: sid }))
+}
+
+priv fn finish_upstream_connect(mut proxy: TcpProxy, idx: u64, now_ns: u64) -> Option<ProxyEvent> needs { std.sys.Net } {
+    let f = std.os.from_raw(proxy.sessions[idx].upstream_fd)
+    let err_opt: Option<i32> = try {
+        std.sys.Net.connect_finish(f)?
+        .None
+    } catch {
+        err => {
+            if is_retryable(err) {
+                .Some(0i32)
+            } else {
+                .Some(io_error_code(err))
+            }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    match err_opt {
+        .None => {
+            proxy.sessions[idx].connecting = false
+            proxy.sessions[idx].last_activity_ns = now_ns
+            .None
+        },
+        .Some(0i32) => .None,
+        .Some(code) => {
+            let sid = remove_session_at(mut proxy, idx)
+            proxy.stats.upstream_connect_failures = sat_add_u64(proxy.stats.upstream_connect_failures, 1u64)
+            .Some(.UpstreamFailed { session_id: sid, code: code })
+        },
+    }
+}
+
+priv fn flush_queue(mut proxy: TcpProxy, idx: u64, dir: Direction, now_ns: u64) -> Option<ProxyEvent> needs { std.sys.Net } {
+    let is_c2u = match dir { .ClientToUpstream => true, .UpstreamToClient => false }
+    let dst_fd = if is_c2u { proxy.sessions[idx].upstream_fd } else { proxy.sessions[idx].client_fd }
+    let q_len = if is_c2u { proxy.sessions[idx].c2u_queue.len() } else { proxy.sessions[idx].u2c_queue.len() }
+    if q_len == 0u64 {
+        return .None
+    }
+    let head = if is_c2u { proxy.sessions[idx].c2u_queue[0u64] } else { proxy.sessions[idx].u2c_queue[0u64] }
+    if head.deliver_ns > now_ns {
+        return .None
+    }
+    match raw_send_step(dst_fd, head.data, head.offset) {
+        .Ok(.Some(n)) => {
+            if n == 0u64 {
+                let sid = remove_session_at(mut proxy, idx)
+                return .Some(.Closed { session_id: sid })
+            }
+            proxy.sessions[idx].last_activity_ns = now_ns
+            let sid = proxy.sessions[idx].id
+            let new_off = head.offset + n
+            let finished = new_off >= head.data.len()
+            let sample_ms = elapsed_ms_since(head.enqueued_ns, now_ns)
+            if is_c2u {
+                proxy.stats.c2u.bytes_out = sat_add_u64(proxy.stats.c2u.bytes_out, n)
+                if finished {
+                    let removed = drop_head_chunk(mut proxy.sessions[idx].c2u_queue)
+                    proxy.sessions[idx].c2u_buffered = if proxy.sessions[idx].c2u_buffered >= removed {
+                        proxy.sessions[idx].c2u_buffered - removed
+                    } else {
+                        0u64
+                    }
+                    proxy.stats.c2u.chunks_out = sat_add_u64(proxy.stats.c2u.chunks_out, 1u64)
+                    proxy.engine.observe_rtt(sample_ms)
+                    record_rtt_sample(mut proxy.stats.c2u, proxy.engine, sample_ms)
+                } else {
+                    proxy.sessions[idx].c2u_queue[0u64].offset = new_off
+                }
+            } else {
+                proxy.stats.u2c.bytes_out = sat_add_u64(proxy.stats.u2c.bytes_out, n)
+                if finished {
+                    let removed = drop_head_chunk(mut proxy.sessions[idx].u2c_queue)
+                    proxy.sessions[idx].u2c_buffered = if proxy.sessions[idx].u2c_buffered >= removed {
+                        proxy.sessions[idx].u2c_buffered - removed
+                    } else {
+                        0u64
+                    }
+                    proxy.stats.u2c.chunks_out = sat_add_u64(proxy.stats.u2c.chunks_out, 1u64)
+                    proxy.engine.observe_rtt(sample_ms)
+                    record_rtt_sample(mut proxy.stats.u2c, proxy.engine, sample_ms)
+                } else {
+                    proxy.sessions[idx].u2c_queue[0u64].offset = new_off
+                }
+            }
+            .Some(.Forwarded { session_id: sid, dir: dir, bytes: n })
+        },
+        .Ok(.None) => .None,
+        .Err(code) => {
+            let sid = remove_session_at(mut proxy, idx)
+            proxy.stats.io_errors = sat_add_u64(proxy.stats.io_errors, 1u64)
+            .Some(.IoError { session_id: sid, code: code })
+        },
+    }
+}
+
+priv fn read_into_queue(mut proxy: TcpProxy, idx: u64, dir: Direction, now_ns: u64) -> Option<ProxyEvent> needs { std.sys.Net } {
+    let is_c2u = match dir { .ClientToUpstream => true, .UpstreamToClient => false }
+    let eof_already = if is_c2u { proxy.sessions[idx].c2u_eof_read } else { proxy.sessions[idx].u2c_eof_read }
+    if eof_already {
+        return .None
+    }
+    let buffered = if is_c2u { proxy.sessions[idx].c2u_buffered } else { proxy.sessions[idx].u2c_buffered }
+    let q_len = if is_c2u { proxy.sessions[idx].c2u_queue.len() } else { proxy.sessions[idx].u2c_queue.len() }
+    if buffered >= proxy.cfg.max_buffer_bytes || q_len >= proxy.cfg.max_pending_chunks {
+        return .None
+    }
+    let room = proxy.cfg.max_buffer_bytes - buffered
+    let max_read = if room < proxy.cfg.max_chunk_bytes { room } else { proxy.cfg.max_chunk_bytes }
+    let src_fd = if is_c2u { proxy.sessions[idx].client_fd } else { proxy.sessions[idx].upstream_fd }
+    let buf = std.bytes.Bytes.with_capacity(max_read)
+    match raw_recv_step(src_fd, mut buf, max_read) {
+        .Ok(.Some(n)) => {
+            if n == 0u64 {
+                proxy.sessions[idx].last_activity_ns = now_ns
+                if is_c2u {
+                    proxy.sessions[idx].c2u_eof_read = true
+                    proxy.stats.c2u.eof_count = sat_add_u64(proxy.stats.c2u.eof_count, 1u64)
+                } else {
+                    proxy.sessions[idx].u2c_eof_read = true
+                    proxy.stats.u2c.eof_count = sat_add_u64(proxy.stats.u2c.eof_count, 1u64)
+                }
+                return .None
+            }
+            proxy.sessions[idx].last_activity_ns = now_ns
+            let sid = proxy.sessions[idx].id
+            let decision = proxy.engine.decide(n, now_ms_from_ns(now_ns))
+            if is_c2u {
+                proxy.stats.c2u.bytes_in = sat_add_u64(proxy.stats.c2u.bytes_in, n)
+                proxy.stats.c2u.chunks_in = sat_add_u64(proxy.stats.c2u.chunks_in, 1u64)
+            } else {
+                proxy.stats.u2c.bytes_in = sat_add_u64(proxy.stats.u2c.bytes_in, n)
+                proxy.stats.u2c.chunks_in = sat_add_u64(proxy.stats.u2c.chunks_in, 1u64)
+            }
+            match decision {
+                .Reset => {
+                    if is_c2u {
+                        proxy.stats.c2u.rst_count = sat_add_u64(proxy.stats.c2u.rst_count, 1u64)
+                        proxy.stats.c2u.dropped_chunks = sat_add_u64(proxy.stats.c2u.dropped_chunks, 1u64)
+                        proxy.stats.c2u.dropped_bytes = sat_add_u64(proxy.stats.c2u.dropped_bytes, n)
+                    } else {
+                        proxy.stats.u2c.rst_count = sat_add_u64(proxy.stats.u2c.rst_count, 1u64)
+                        proxy.stats.u2c.dropped_chunks = sat_add_u64(proxy.stats.u2c.dropped_chunks, 1u64)
+                        proxy.stats.u2c.dropped_bytes = sat_add_u64(proxy.stats.u2c.dropped_bytes, n)
+                    }
+                    proxy.stats.rst_disconnects = sat_add_u64(proxy.stats.rst_disconnects, 1u64)
+                    let dead_sid = remove_session_at(mut proxy, idx)
+                    .Some(.Reset { session_id: dead_sid })
+                },
+                .Drop { throttled } => {
+                    if is_c2u {
+                        proxy.stats.c2u.dropped_chunks = sat_add_u64(proxy.stats.c2u.dropped_chunks, 1u64)
+                        proxy.stats.c2u.dropped_bytes = sat_add_u64(proxy.stats.c2u.dropped_bytes, n)
+                        if throttled {
+                            proxy.stats.c2u.throttled_count = sat_add_u64(proxy.stats.c2u.throttled_count, 1u64)
+                            proxy.stats.c2u.throttled_bytes = sat_add_u64(proxy.stats.c2u.throttled_bytes, n)
+                        }
+                    } else {
+                        proxy.stats.u2c.dropped_chunks = sat_add_u64(proxy.stats.u2c.dropped_chunks, 1u64)
+                        proxy.stats.u2c.dropped_bytes = sat_add_u64(proxy.stats.u2c.dropped_bytes, n)
+                        if throttled {
+                            proxy.stats.u2c.throttled_count = sat_add_u64(proxy.stats.u2c.throttled_count, 1u64)
+                            proxy.stats.u2c.throttled_bytes = sat_add_u64(proxy.stats.u2c.throttled_bytes, n)
+                        }
+                    }
+                    .Some(.Dropped { session_id: sid, dir: dir, bytes: n })
+                },
+                .Forward { delay_ms, throttled, retrans } => {
+                    if is_c2u {
+                        if throttled {
+                            proxy.stats.c2u.throttled_count = sat_add_u64(proxy.stats.c2u.throttled_count, 1u64)
+                            proxy.stats.c2u.throttled_bytes = sat_add_u64(proxy.stats.c2u.throttled_bytes, n)
+                        }
+                        if retrans {
+                            proxy.stats.c2u.retrans_count = sat_add_u64(proxy.stats.c2u.retrans_count, 1u64)
+                        }
+                    } else {
+                        if throttled {
+                            proxy.stats.u2c.throttled_count = sat_add_u64(proxy.stats.u2c.throttled_count, 1u64)
+                            proxy.stats.u2c.throttled_bytes = sat_add_u64(proxy.stats.u2c.throttled_bytes, n)
+                        }
+                        if retrans {
+                            proxy.stats.u2c.retrans_count = sat_add_u64(proxy.stats.u2c.retrans_count, 1u64)
+                        }
+                    }
+                    let deliver_ns = sat_add_u64(now_ns, sat_mul_u64(delay_ms, NS_PER_MS))
+                    let chunk = PendingChunk {
+                        data: buf,
+                        offset: 0u64,
+                        enqueued_ns: now_ns,
+                        deliver_ns: deliver_ns,
+                    }
+                    if is_c2u {
+                        proxy.sessions[idx].c2u_queue.push(chunk)
+                        proxy.sessions[idx].c2u_buffered = sat_add_u64(proxy.sessions[idx].c2u_buffered, n)
+                    } else {
+                        proxy.sessions[idx].u2c_queue.push(chunk)
+                        proxy.sessions[idx].u2c_buffered = sat_add_u64(proxy.sessions[idx].u2c_buffered, n)
+                    }
+                    .None
+                },
+            }
+        },
+        .Ok(.None) => .None,
+        .Err(code) => {
+            let sid = remove_session_at(mut proxy, idx)
+            proxy.stats.io_errors = sat_add_u64(proxy.stats.io_errors, 1u64)
+            .Some(.IoError { session_id: sid, code: code })
+        },
+    }
+}
+
+priv fn propagate_half_close(mut proxy: TcpProxy, idx: u64) -> Option<ProxyEvent> needs { std.sys.Net } {
+    if proxy.sessions[idx].c2u_eof_read && proxy.sessions[idx].c2u_queue.len() == 0u64 && !proxy.sessions[idx].u_write_shut {
+        shutdown_write_raw_fd(proxy.sessions[idx].upstream_fd)
+        proxy.sessions[idx].u_write_shut = true
+    }
+    if proxy.sessions[idx].u2c_eof_read && proxy.sessions[idx].u2c_queue.len() == 0u64 && !proxy.sessions[idx].c_write_shut {
+        shutdown_write_raw_fd(proxy.sessions[idx].client_fd)
+        proxy.sessions[idx].c_write_shut = true
+    }
+    if proxy.sessions[idx].u_write_shut && proxy.sessions[idx].c_write_shut {
+        let sid = remove_session_at(mut proxy, idx)
+        return .Some(.Closed { session_id: sid })
+    }
+    .None
+}
+
+priv fn next_wait_ns(proxy: TcpProxy, now_ns: u64, timeout_ms: u64) -> u64 {
+    let best = sat_mul_u64(timeout_ms, NS_PER_MS)
+    let idle_ns = sat_mul_u64(proxy.cfg.idle_timeout_ms, NS_PER_MS)
+    for i in 0u64..proxy.sessions.len() {
+        let s = proxy.sessions[i]
+        let idle_deadline = sat_add_u64(s.last_activity_ns, idle_ns)
+        let rem_idle = if idle_deadline <= now_ns { 0u64 } else { idle_deadline - now_ns }
+        if rem_idle < best {
+            best = rem_idle
+        }
+        if s.c2u_queue.len() > 0u64 {
+            let d = s.c2u_queue[0u64].deliver_ns
+            let rem = if d <= now_ns { 0u64 } else { d - now_ns }
+            if rem < best {
+                best = rem
+            }
+        }
+        if s.u2c_queue.len() > 0u64 {
+            let d = s.u2c_queue[0u64].deliver_ns
+            let rem = if d <= now_ns { 0u64 } else { d - now_ns }
+            if rem < best {
+                best = rem
+            }
+        }
+    }
+    best
+}
+
+priv fn step_ready_sessions(mut proxy: TcpProxy, now_ns: u64) -> Option<ProxyEvent> needs { std.sys.Net } {
+    let idle_ns = sat_mul_u64(proxy.cfg.idle_timeout_ms, NS_PER_MS)
+    let i = 0u64
+    while i < proxy.sessions.len() {
+        if now_ns >= sat_add_u64(proxy.sessions[i].last_activity_ns, idle_ns) {
+            proxy.stats.idle_timeouts = sat_add_u64(proxy.stats.idle_timeouts, 1u64)
+            let sid = remove_session_at(mut proxy, i)
+            return .Some(.TimedOut { session_id: sid })
+        }
+        if !proxy.sessions[i].connecting {
+            if flush_queue(mut proxy, i, .ClientToUpstream, now_ns) is .Some(ev) {
+                return .Some(ev)
+            }
+            if flush_queue(mut proxy, i, .UpstreamToClient, now_ns) is .Some(ev) {
+                return .Some(ev)
+            }
+            if propagate_half_close(mut proxy, i) is .Some(ev) {
+                return .Some(ev)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn fd_interest(want_read: bool, want_write: bool) -> Option<std.sys.Interest> {
+    if want_read && want_write {
+        .Some(std.sys.Interest.with(std.sys.Interest.of(.Readable), .Writable))
+    } else if want_read {
+        .Some(std.sys.Interest.of(.Readable))
+    } else if want_write {
+        .Some(std.sys.Interest.of(.Writable))
+    } else {
+        .None
+    }
+}
+
+priv fn cleanup_poll(mut poll: std.sys.Poller, proxy: TcpProxy) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, proxy.listener_fd) ?? ()
+    for i in 0u64..proxy.sessions.len() {
+        std.sys.Poll.deregister(mut poll, proxy.sessions[i].client_fd) ?? ()
+        std.sys.Poll.deregister(mut poll, proxy.sessions[i].upstream_fd) ?? ()
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Runs one non-blocking poll iteration accepting clients, advancing fault queues, and relaying TCP data.
+pub fn TcpProxy.poll_once(mut proxy: TcpProxy, timeout_ms: u64) -> Result<ProxyEvent, ProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if step_ready_sessions(mut proxy, now_ns) is .Some(ev) {
+        return .Ok(ev)
+    }
+    if try_accept_session(mut proxy, now_ns)? is .Some(ev) {
+        return .Ok(ev)
+    }
+    let wait_ns = next_wait_ns(proxy, now_ns, timeout_ms)
+    if wait_ns == 0u64 && proxy.sessions.len() > 0u64 {
+        if step_ready_sessions(mut proxy, std.sys.Clock.now()) is .Some(ev) {
+            return .Ok(ev)
+        }
+    }
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err(.PollFailed),
+    }
+    let l_tok = std.sys.Token { raw: 1u64 }
+    let l_err: Option<ProxyError> = try {
+        std.sys.Poll.register(mut poll, proxy.listener_fd, l_tok, std.sys.Interest.of(.Readable))?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if l_err is .Some(e) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(e)
+    }
+    let reg_failed: Option<u64> = .None
+    for i in 0u64..proxy.sessions.len() {
+        let s = proxy.sessions[i]
+        let c_want_read = !s.connecting && !s.c2u_eof_read && s.c2u_buffered < proxy.cfg.max_buffer_bytes && s.c2u_queue.len() < proxy.cfg.max_pending_chunks
+        let c_want_write = s.u2c_queue.len() > 0u64 && s.u2c_queue[0u64].deliver_ns <= now_ns
+        if fd_interest(c_want_read, c_want_write) is .Some(ci) {
+            let c_tok = std.sys.Token { raw: (i * 2u64) + 2u64 }
+            let ce: Option<i32> = try {
+                std.sys.Poll.register(mut poll, s.client_fd, c_tok, ci)?
+                .None
+            } catch {
+                err => .Some(io_error_code(err)),
+            }
+            if ce is .Some(_) && reg_failed is .None {
+                reg_failed = .Some(i)
+            }
+        }
+        let u_want_read = !s.connecting && !s.u2c_eof_read && s.u2c_buffered < proxy.cfg.max_buffer_bytes && s.u2c_queue.len() < proxy.cfg.max_pending_chunks
+        let u_want_write = s.connecting || (s.c2u_queue.len() > 0u64 && s.c2u_queue[0u64].deliver_ns <= now_ns)
+        if fd_interest(u_want_read, u_want_write) is .Some(ui) {
+            let u_tok = std.sys.Token { raw: (i * 2u64) + 3u64 }
+            let ue: Option<i32> = try {
+                std.sys.Poll.register(mut poll, s.upstream_fd, u_tok, ui)?
+                .None
+            } catch {
+                err => .Some(io_error_code(err)),
+            }
+            if ue is .Some(_) && reg_failed is .None {
+                reg_failed = .Some(i)
+            }
+        }
+    }
+    if reg_failed is .Some(fi) {
+        cleanup_poll(mut poll, proxy)
+        let sid = remove_session_at(mut proxy, fi)
+        proxy.stats.io_errors = sat_add_u64(proxy.stats.io_errors, 1u64)
+        return .Ok(.IoError { session_id: sid, code: -1i32 })
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?)
+    } catch {
+        err => .Err(err),
+    }
+    cleanup_poll(mut poll, proxy)
+    let count = match wait_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            if is_retryable(err) {
+                return .Ok(.Idle)
+            }
+            return .Err(.PollFailed)
+        },
+    }
+    let after_ns = std.sys.Clock.now()
+    if count == 0u64 {
+        if step_ready_sessions(mut proxy, after_ns) is .Some(ev) {
+            return .Ok(ev)
+        }
+        return .Ok(.Idle)
+    }
+    for r in 0u64..ready.len() {
+        let ev = ready[r]
+        if ev.token.raw == 1u64 {
+            if ev.readable {
+                if try_accept_session(mut proxy, after_ns)? is .Some(ae) {
+                    return .Ok(ae)
+                }
+            }
+        } else if ev.token.raw >= 2u64 {
+            let offset = ev.token.raw - 2u64
+            let idx = offset / 2u64
+            let is_upstream = (offset % 2u64) == 1u64
+            if idx >= proxy.sessions.len() {
+                continue
+            }
+            if is_upstream && proxy.sessions[idx].connecting && (ev.writable || ev.hangup || ev.error) {
+                if finish_upstream_connect(mut proxy, idx, after_ns) is .Some(fe) {
+                    return .Ok(fe)
+                }
+                continue
+            }
+            if !is_upstream && ev.writable {
+                if flush_queue(mut proxy, idx, .UpstreamToClient, after_ns) is .Some(fe) {
+                    return .Ok(fe)
+                }
+                if idx < proxy.sessions.len() && propagate_half_close(mut proxy, idx) is .Some(ce) {
+                    return .Ok(ce)
+                }
+            }
+            if is_upstream && ev.writable {
+                if flush_queue(mut proxy, idx, .ClientToUpstream, after_ns) is .Some(fe) {
+                    return .Ok(fe)
+                }
+                if idx < proxy.sessions.len() && propagate_half_close(mut proxy, idx) is .Some(ce) {
+                    return .Ok(ce)
+                }
+            }
+            if idx >= proxy.sessions.len() {
+                continue
+            }
+            if !is_upstream && (ev.readable || ev.hangup || ev.error) {
+                if read_into_queue(mut proxy, idx, .ClientToUpstream, after_ns) is .Some(re) {
+                    return .Ok(re)
+                }
+                if idx < proxy.sessions.len() {
+                    if flush_queue(mut proxy, idx, .ClientToUpstream, after_ns) is .Some(fe) {
+                        return .Ok(fe)
+                    }
+                    if idx < proxy.sessions.len() && propagate_half_close(mut proxy, idx) is .Some(ce) {
+                        return .Ok(ce)
+                    }
+                }
+            }
+            if is_upstream && (ev.readable || ev.hangup || ev.error) {
+                if read_into_queue(mut proxy, idx, .UpstreamToClient, after_ns) is .Some(re) {
+                    return .Ok(re)
+                }
+                if idx < proxy.sessions.len() {
+                    if flush_queue(mut proxy, idx, .UpstreamToClient, after_ns) is .Some(fe) {
+                        return .Ok(fe)
+                    }
+                    if idx < proxy.sessions.len() && propagate_half_close(mut proxy, idx) is .Some(ce) {
+                        return .Ok(ce)
+                    }
+                }
+            }
+        }
+    }
+    if step_ready_sessions(mut proxy, std.sys.Clock.now()) is .Some(ev) {
+        return .Ok(ev)
+    }
+    .Ok(.Idle)
+}
+
+/// Repeatedly polls the proxy until `duration_ms` elapses, returning the number of non-idle events.
+pub fn TcpProxy.pump_for(mut proxy: TcpProxy, duration_ms: u64) -> Result<u64, ProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_from_ms(duration_ms)
+    let events = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Ok(events)
+        }
+        let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+        let step_ms = if rem_ms < 25u64 { rem_ms } else { 25u64 }
+        match TcpProxy.poll_once(mut proxy, step_ms)? {
+            .Idle => (),
+            _ => {
+                events = sat_add_u64(events, 1u64)
+            },
+        }
+    }
+}
