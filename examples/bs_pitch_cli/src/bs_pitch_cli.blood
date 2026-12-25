@@ -1,0 +1,501 @@
+namespace bs_pitch_cli
+
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_LF: u8 = 10u8
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+
+priv const DEMO_SAMPLE_RATE: u32 = 16000u32
+priv const DEMO_FRAMES: u64 = 8192u64
+priv const DEMO_FREQ_HZ: f64 = 440.0f64
+priv const DEMO_AMP: f64 = 0.5f64
+priv const DEMO_SHIFT_ST: f64 = 12.0f64
+priv const DEMO_STRETCH_RATIO: f64 = 1.5f64
+
+pub const EXIT_ERR: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+@derive(Copy)
+pub struct CliConfig {
+    pub self_test: bool,
+    pub show_help: bool,
+    pub format: OutputFormat,
+}
+
+pub struct CliOutput {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(Eq, Show)
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+priv struct TempPaths {
+    pub in_wav: str,
+    pub pitch_wav: str,
+    pub pitch_json: str,
+    pub pv_wav: str,
+    pub pv_json: str,
+    pub wsola_wav: str,
+    pub wsola_json: str,
+    pub guard_wav: str,
+    pub guard_json: str,
+}
+
+priv struct StageSummary {
+    pub receipt: bs_pitch_shift_live.PitchShiftReceipt,
+    pub disk_frames: u64,
+    pub disk_sample_rate: u32,
+    pub json_bytes: u64,
+    pub receipt_verified: bool,
+}
+
+priv struct SelfTestRun {
+    pub ok: bool,
+    pub sample_rate: u32,
+    pub input_frames: u64,
+    pub input_wav_bytes: u64,
+    pub pitch: StageSummary,
+    pub vocoder: StageSummary,
+    pub wsola: StageSummary,
+    pub receipts_verified: bool,
+    pub path_traversal_rejected: bool,
+    pub out_of_range_semitones_rejected: bool,
+}
+
+pub fn usage_text() -> str {
+    "usage: bs_pitch_cli [--self-test] [--json|--human] [--help|-h]\n"
+}
+
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let self_test = false
+    let show_help = false
+    let format = OutputFormat.Json
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else {
+            return .Err(CliError { code: EXIT_USAGE, message: "unknown flag: ${arg}" })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        self_test: self_test,
+        show_help: show_help,
+        format: format,
+    })
+}
+
+priv fn contains_sub(hay: str, needle: str) -> bool {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let lim = n - m + 1u64
+    for i in 0u64..lim {
+        let matched = for j in 0u64..m {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let safe = if std.f64.is_finite(v) {
+        if v < -1.0e9f64 { -1.0e9f64 } else if v > 1.0e9f64 { 1.0e9f64 } else { v }
+    } else {
+        0.0f64
+    }
+    let ax = std.f64.abs(safe)
+    if ax < 0.00005f64 {
+        out.push_str("0.0000")
+        return
+    }
+    if safe < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let scaled = (ax * 10000.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    out.push_byte(B_DOT)
+    out.push_byte(B_ZERO + (frac / 1000u64).to_u8())
+    out.push_byte(B_ZERO + ((frac / 100u64) % 10u64).to_u8())
+    out.push_byte(B_ZERO + ((frac / 10u64) % 10u64).to_u8())
+    out.push_byte(B_ZERO + (frac % 10u64).to_u8())
+}
+
+priv fn remove_if_present(path: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let _ok = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+priv fn make_temp_base(tag: str) -> str needs { std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_pitch_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    buf.push_u64(std.sys.Clock.now())
+    buf.into_str_lossy()
+}
+
+priv fn make_temp_paths(base: str) -> TempPaths {
+    TempPaths {
+        in_wav: "${base}.in.wav",
+        pitch_wav: "${base}.pitch.wav",
+        pitch_json: "${base}.pitch.json",
+        pv_wav: "${base}.pv.wav",
+        pv_json: "${base}.pv.json",
+        wsola_wav: "${base}.wsola.wav",
+        wsola_json: "${base}.wsola.json",
+        guard_wav: "${base}.guard.wav",
+        guard_json: "${base}.guard.json",
+    }
+}
+
+priv fn cleanup_paths(p: TempPaths) needs { std.sys.Fs } {
+    remove_if_present(p.in_wav)
+    remove_if_present(p.pitch_wav)
+    remove_if_present(p.pitch_json)
+    remove_if_present(p.pv_wav)
+    remove_if_present(p.pv_json)
+    remove_if_present(p.wsola_wav)
+    remove_if_present(p.wsola_json)
+    remove_if_present(p.guard_wav)
+    remove_if_present(p.guard_json)
+}
+
+priv fn build_sine_wav(frames: u64, sr: u32, freq_hz: f64, amp: f64) -> bs_pitch_shift_live.WavData {
+    let samples: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let sr_f = sr.to_f64()
+    for i in 0u64..frames {
+        samples.push(amp * std.f64.sin(TAU_F64 * freq_hz * i.to_f64() / sr_f))
+    }
+    bs_pitch_shift_live.WavData {
+        sample_rate: sr,
+        channels: 1u16,
+        bits_per_sample: 16u16,
+        frames: frames,
+        samples: samples,
+    }
+}
+
+priv fn verify_stage_outputs(
+    move res: bs_pitch_shift_live.PitchShiftRunResult,
+    wav_path: str,
+    json_path: str,
+    expected_mode: str,
+    cfg: bs_pitch_shift_live.PitchShiftConfig,
+) -> Result<StageSummary, bs_pitch_shift_live.PitchShiftLiveError> needs { std.sys.Fs } {
+    let (disk_wav, _meta) = bs_pitch_shift_live.read_wav_file(wav_path, cfg.max_file_bytes, cfg.max_frames)?
+    let disk_json = bs_pitch_shift_live.read_receipt_file(json_path, cfg.max_file_bytes)?
+    let mode_tag = "\"mode\":\"${expected_mode}\""
+    let verified = disk_wav.frames == res.receipt.output_frames
+        && disk_wav.sample_rate == res.receipt.sample_rate
+        && disk_json.len() > 0u64
+        && contains_sub(disk_json, mode_tag)
+        && contains_sub(disk_json, "\"dominant_freq_in\":")
+        && contains_sub(disk_json, "\"dominant_freq_out\":")
+        && contains_sub(disk_json, "\"measured_ratio\":")
+        && contains_sub(disk_json, "\"peak_db\":")
+        && res.receipt.snapshot_json() == disk_json
+    .Ok(StageSummary {
+        receipt: res.receipt,
+        disk_frames: disk_wav.frames,
+        disk_sample_rate: disk_wav.sample_rate,
+        json_bytes: disk_json.len(),
+        receipt_verified: verified,
+    })
+}
+
+priv fn err_out(code: u8, msg: str) -> CliOutput {
+    CliOutput {
+        exit_code: code,
+        stdout: "",
+        stderr: "bs_pitch_cli: ${msg}\n",
+    }
+}
+
+priv fn pitch_err_code(err: bs_pitch_shift_live.PitchShiftLiveError) -> u8 {
+    match err {
+        .EmptyPath | .InvalidPathByte | .WindowsDrivePath | .PathTraversal | .InvalidSemitones | .InvalidStretchRatio => EXIT_USAGE,
+        _ => EXIT_ERR,
+    }
+}
+
+priv fn execute_self_test(base: str) -> Result<SelfTestRun, bs_pitch_shift_live.PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let paths = make_temp_paths(base)
+    cleanup_paths(paths)
+    defer { cleanup_paths(paths) }
+
+    let cfg = bs_pitch_shift_live.PitchShiftConfig.default()
+    let sine = build_sine_wav(DEMO_FRAMES, DEMO_SAMPLE_RATE, DEMO_FREQ_HZ, DEMO_AMP)
+    let input_wav_bytes = bs_pitch_shift_live.write_wav_atomic(paths.in_wav, sine, bs_pitch_shift_live.WavEncoding.Pcm16)?
+
+    let pitch_res = bs_pitch_shift_live.shift_wav_pitch_file(
+        paths.in_wav,
+        paths.pitch_wav,
+        paths.pitch_json,
+        DEMO_SHIFT_ST,
+        cfg,
+    )?
+    let pitch = verify_stage_outputs(move pitch_res, paths.pitch_wav, paths.pitch_json, "pitch_shift", cfg)?
+
+    let pv_res = bs_pitch_shift_live.stretch_wav_phase_vocoder_file(
+        paths.in_wav,
+        paths.pv_wav,
+        paths.pv_json,
+        DEMO_STRETCH_RATIO,
+        cfg,
+    )?
+    let vocoder = verify_stage_outputs(move pv_res, paths.pv_wav, paths.pv_json, "phase_vocoder", cfg)?
+
+    let wsola_res = bs_pitch_shift_live.stretch_wav_wsola_file(
+        paths.in_wav,
+        paths.wsola_wav,
+        paths.wsola_json,
+        DEMO_STRETCH_RATIO,
+        cfg,
+    )?
+    let wsola = verify_stage_outputs(move wsola_res, paths.wsola_wav, paths.wsola_json, "wsola", cfg)?
+
+    let read_trav = match bs_pitch_shift_live.read_wav_file("../escape.wav", cfg.max_file_bytes, cfg.max_frames) {
+        .Err(bs_pitch_shift_live.PitchShiftLiveError.PathTraversal) => true,
+        _ => false,
+    }
+    let write_trav = match bs_pitch_shift_live.shift_wav_pitch_file(paths.in_wav, "/tmp/../escape.wav", paths.guard_json, DEMO_SHIFT_ST, cfg) {
+        .Err(bs_pitch_shift_live.PitchShiftLiveError.PathTraversal) => true,
+        _ => false,
+    }
+    let path_traversal_rejected = read_trav && write_trav
+
+    let hi_st = match bs_pitch_shift_live.shift_wav_pitch_file(paths.in_wav, paths.guard_wav, paths.guard_json, 30.0f64, cfg) {
+        .Err(bs_pitch_shift_live.PitchShiftLiveError.InvalidSemitones) => true,
+        _ => false,
+    }
+    let lo_st = match bs_pitch_shift_live.shift_wav_pitch_file(paths.in_wav, paths.guard_wav, paths.guard_json, -30.0f64, cfg) {
+        .Err(bs_pitch_shift_live.PitchShiftLiveError.InvalidSemitones) => true,
+        _ => false,
+    }
+    let out_of_range_semitones_rejected = hi_st && lo_st
+
+    let pitch_ok = pitch.receipt.input_frames == DEMO_FRAMES
+        && pitch.receipt.output_frames == DEMO_FRAMES
+        && approx_eq(pitch.receipt.measured_ratio, 1.0f64, 0.001f64)
+        && approx_eq(pitch.receipt.dominant_freq_in, DEMO_FREQ_HZ, 12.0f64)
+        && approx_eq(pitch.receipt.dominant_freq_out, DEMO_FREQ_HZ * 2.0f64, 25.0f64)
+        && pitch.receipt.peak_db > -20.0f64
+        && pitch.receipt.peak_db <= 0.1f64
+        && pitch.receipt_verified
+
+    let vocoder_ok = approx_eq(vocoder.receipt.measured_ratio, DEMO_STRETCH_RATIO, 0.01f64)
+        && approx_eq(vocoder.receipt.dominant_freq_in, DEMO_FREQ_HZ, 12.0f64)
+        && approx_eq(vocoder.receipt.dominant_freq_out, DEMO_FREQ_HZ, 15.0f64)
+        && vocoder.receipt_verified
+
+    let wsola_ok = approx_eq(wsola.receipt.measured_ratio, DEMO_STRETCH_RATIO, 0.01f64)
+        && approx_eq(wsola.receipt.dominant_freq_in, DEMO_FREQ_HZ, 12.0f64)
+        && approx_eq(wsola.receipt.dominant_freq_out, DEMO_FREQ_HZ, 20.0f64)
+        && wsola.receipt_verified
+
+    let receipts_verified = pitch.receipt_verified && vocoder.receipt_verified && wsola.receipt_verified
+    let ok = input_wav_bytes > 44u64
+        && pitch_ok
+        && vocoder_ok
+        && wsola_ok
+        && path_traversal_rejected
+        && out_of_range_semitones_rejected
+
+    .Ok(SelfTestRun {
+        ok: ok,
+        sample_rate: DEMO_SAMPLE_RATE,
+        input_frames: DEMO_FRAMES,
+        input_wav_bytes: input_wav_bytes,
+        pitch: pitch,
+        vocoder: vocoder,
+        wsola: wsola,
+        receipts_verified: receipts_verified,
+        path_traversal_rejected: path_traversal_rejected,
+        out_of_range_semitones_rejected: out_of_range_semitones_rejected,
+    })
+}
+
+priv fn push_stage_json(mut out: std.bytes.Bytes, s: StageSummary) {
+    out.push_str("{\"mode\":")
+    push_json_str(mut out, s.receipt.mode)
+    out.push_str(",\"target_param\":")
+    push_f64_fixed4(mut out, s.receipt.target_param)
+    out.push_str(",\"input_frames\":")
+    out.push_u64(s.receipt.input_frames)
+    out.push_str(",\"output_frames\":")
+    out.push_u64(s.receipt.output_frames)
+    out.push_str(",\"measured_ratio\":")
+    push_f64_fixed4(mut out, s.receipt.measured_ratio)
+    out.push_str(",\"dominant_freq_in\":")
+    push_f64_fixed4(mut out, s.receipt.dominant_freq_in)
+    out.push_str(",\"dominant_freq_out\":")
+    push_f64_fixed4(mut out, s.receipt.dominant_freq_out)
+    out.push_str(",\"peak_db\":")
+    push_f64_fixed4(mut out, s.receipt.peak_db)
+    out.push_str(",\"wav_bytes\":")
+    out.push_u64(s.receipt.output_bytes)
+    out.push_str(",\"json_bytes\":")
+    out.push_u64(s.json_bytes)
+    out.push_str(",\"disk_frames\":")
+    out.push_u64(s.disk_frames)
+    out.push_str(",\"disk_sample_rate\":")
+    out.push_u64(s.disk_sample_rate.to_u64())
+    out.push_str(",\"receipt_verified\":")
+    push_json_bool(mut out, s.receipt_verified)
+    out.push_str("}")
+}
+
+priv fn format_self_test(r: SelfTestRun, format: OutputFormat) -> str {
+    let out = std.bytes.Bytes.with_capacity(896u64)
+    match format {
+        .Json => {
+            out.push_str("{\"schema\":\"bs_pitch_cli_self_test.v1\",\"ok\":")
+            push_json_bool(mut out, r.ok)
+            out.push_str(",\"sample_rate\":")
+            out.push_u64(r.sample_rate.to_u64())
+            out.push_str(",\"input_frames\":")
+            out.push_u64(r.input_frames)
+            out.push_str(",\"input_wav_bytes\":")
+            out.push_u64(r.input_wav_bytes)
+            out.push_str(",\"pitch_shift\":")
+            push_stage_json(mut out, r.pitch)
+            out.push_str(",\"phase_vocoder\":")
+            push_stage_json(mut out, r.vocoder)
+            out.push_str(",\"wsola\":")
+            push_stage_json(mut out, r.wsola)
+            out.push_str(",\"receipts_verified\":")
+            push_json_bool(mut out, r.receipts_verified)
+            out.push_str(",\"path_traversal_rejected\":")
+            push_json_bool(mut out, r.path_traversal_rejected)
+            out.push_str(",\"out_of_range_semitones_rejected\":")
+            push_json_bool(mut out, r.out_of_range_semitones_rejected)
+            out.push_str("}\n")
+        },
+        .Human => {
+            out.push_str("bs_pitch_cli self-test ok=")
+            push_json_bool(mut out, r.ok)
+            out.push_str(" sr=")
+            out.push_u64(r.sample_rate.to_u64())
+            out.push_str(" frames=")
+            out.push_u64(r.input_frames)
+            out.push_str(" pitch_f_out=")
+            push_f64_fixed4(mut out, r.pitch.receipt.dominant_freq_out)
+            out.push_str(" pv_ratio=")
+            push_f64_fixed4(mut out, r.vocoder.receipt.measured_ratio)
+            out.push_str(" wsola_ratio=")
+            push_f64_fixed4(mut out, r.wsola.receipt.measured_ratio)
+            out.push_str(" receipts_verified=")
+            push_json_bool(mut out, r.receipts_verified)
+            out.push_str(" path_traversal_rejected=")
+            push_json_bool(mut out, r.path_traversal_rejected)
+            out.push_str(" out_of_range_semitones_rejected=")
+            push_json_bool(mut out, r.out_of_range_semitones_rejected)
+            out.push_byte(B_LF)
+        },
+    }
+    out.into_str_lossy()
+}
+
+pub fn run_self_test(format: OutputFormat) -> CliOutput needs { std.sys.Fs, std.sys.Clock } {
+    let base = make_temp_base("selftest")
+    let run = match execute_self_test(base) {
+        .Ok(r) => r,
+        .Err(e) => return err_out(pitch_err_code(e), "self-test failed: ${bs_pitch_shift_live.PitchShiftLiveError.label(e)}"),
+    }
+    let ok = run.ok
+    CliOutput {
+        exit_code: if ok { 0u8 } else { EXIT_ERR },
+        stdout: format_self_test(run, format),
+        stderr: "",
+    }
+}
+
+pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => return err_out(err.code, err.message),
+    }
+    if cfg.show_help {
+        return CliOutput { exit_code: 0u8, stdout: usage_text(), stderr: "" }
+    }
+    run_self_test(cfg.format)
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    if text.is_empty() { return true }
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let out = run_cli(std.os.args())
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr)
+        }
+        if !write_stdout(out.stdout) {
+            return EXIT_ERR
+        }
+        out.exit_code
+    }
+}

@@ -77,6 +77,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_nav_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_nav_planner_live`, `bm_astar_grid` | `blood run bs_nav_cli.main -- --self-test` (`--human`) |
 | `examples/bs_arm_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_arm_servo_live` | `blood run bs_arm_cli.main -- --self-test` (`--human`) |
 | `examples/bs_slam_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_lidar_udp_live` | `blood run bs_slam_cli.main -- --self-test` (`--human`) |
+| `examples/bs_spatial_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_spatial_audio_live` | `blood run bs_spatial_cli.main -- --self-test` (`--human`) |
+| `examples/bs_master_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_master_chain_live`, `bm_dynamics_master` | `blood run bs_master_cli.main -- --self-test` (`--human`) |
+| `examples/bs_pitch_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pitch_shift_live` | `blood run bs_pitch_cli.main -- --self-test` (`--human`) |
+| `examples/bs_granular_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_granular_render_live`, `bm_granular_synth`, `bm_audio_io` | `blood run bs_granular_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -113,6 +117,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_control_loop_live`, `bs_nav_planner_live`, `bs_arm_servo_live`, and `bs_lidar_udp_live` verify real UDP closed-loop PID/Kalman/MPC, on-disk PGM (`P2`/`P5`) A*/LOS planning, UDP 6-DOF FK/IK/E-Stop servo safety, and UDP 2D SLAM loop-closure + atomic PGM export.
 - Automated tests in `bs_ctrl_cli`, `bs_nav_cli`, `bs_arm_cli`, and `bs_slam_cli` exercise end-to-end UDP closed-loop control, PGM A*/Dijkstra/Theta* LOS planning receipts, UDP 6-DOF FK/IK/E-Stop telemetry, and UDP 2D SLAM drift relaxation + atomic PGM roundtrips.
 - Automated tests in `bs_spatial_audio_live`, `bs_master_chain_live`, `bs_pitch_shift_live`, and `bs_granular_render_live` process real on-disk `/tmp/` WAV files (cleaned via `defer`) verifying HRTF ITD/ILD/FOA/IR, 4x true-peak ceilings, pitch-shift dominant frequencies, granular stereo width, `O_NOFOLLOW`, and atomic receipt writes.
+- Automated tests in `bs_spatial_cli`, `bs_master_cli`, `bs_pitch_cli`, and `bs_granular_cli` exercise end-to-end binaural/FOA/IR WAV renders, 4x true-peak mastering receipts (`<= -1.0 dBTP`), `+12` st / `1.5x` PV & WSOLA renders, and granular cloud/shimmer stereo renders.
 
 ## License
 
