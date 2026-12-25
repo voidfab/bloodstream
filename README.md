@@ -85,6 +85,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_master_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_master_chain_live`, `bm_dynamics_master` | `blood run bs_master_cli.main -- --self-test` (`--human`) |
 | `examples/bs_pitch_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pitch_shift_live` | `blood run bs_pitch_cli.main -- --self-test` (`--human`) |
 | `examples/bs_granular_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_granular_render_live`, `bm_granular_synth`, `bm_audio_io` | `blood run bs_granular_cli.main -- --self-test` (`--human`) |
+| `examples/bs_policy_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_policy_gate_live`, `bm_policy_eval` | `blood run bs_policy_cli.main -- --self-test` (`--human`) |
+| `examples/bs_token_audit_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_token_audit_live`, `bm_token_claims` | `blood run bs_token_audit_cli.main -- --self-test` (`--human`; framing-only/redacted, not crypto) |
+| `examples/bs_rate_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_rate_proxy_live`, `bm_rate_governor` | `blood run bs_rate_cli.main -- --self-test` (`--human`) |
+| `examples/bs_mesh_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_mesh_router_live`, `bm_circuit_mesh` | `blood run bs_mesh_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -123,6 +127,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_spatial_audio_live`, `bs_master_chain_live`, `bs_pitch_shift_live`, and `bs_granular_render_live` process real on-disk `/tmp/` WAV files (cleaned via `defer`) verifying HRTF ITD/ILD/FOA/IR, 4x true-peak ceilings, pitch-shift dominant frequencies, granular stereo width, `O_NOFOLLOW`, and atomic receipt writes.
 - Automated tests in `bs_spatial_cli`, `bs_master_cli`, `bs_pitch_cli`, and `bs_granular_cli` exercise end-to-end binaural/FOA/IR WAV renders, 4x true-peak mastering receipts (`<= -1.0 dBTP`), `+12` st / `1.5x` PV & WSOLA renders, and granular cloud/shimmer stereo renders.
 - Automated tests in `bs_policy_gate_live`, `bs_token_audit_live`, `bs_rate_proxy_live`, and `bs_mesh_router_live` bind real OS loopback sockets (`127.0.0.1:0`) and use `/tmp/` files cleaned up via `defer`; `bs_token_audit_live` performs non-cryptographic framing/claims inspection only and redacts raw tokens and signatures.
+- Automated tests in `bs_policy_cli`, `bs_token_audit_cli`, `bs_rate_cli`, and `bs_mesh_cli` exercise end-to-end loopback HTTP policy gating + atomic reload, framing-only redacted JWS audit receipts (`"framing_only":true`), loopback rate limiting + AIMD shedding, and L4 mesh routing + circuit-breaker fallback.
 
 ## License
 

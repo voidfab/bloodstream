@@ -1,0 +1,470 @@
+/// `bs_policy_cli`: runnable live HTTP/JSON policy gate self-test CLI
+/// composing `bs_policy_gate_live` and `bm_policy_eval`.
+namespace bs_policy_cli
+
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+priv const B_LF: u8 = 10u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_policy_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured telemetry emitted by the live policy gate self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub policy_id: str,
+    pub policy_version: u32,
+    pub rule_count: u64,
+    pub bundle_bytes: u64,
+    pub bundle_crc32c: u32,
+    pub loopback_bound: bool,
+    pub healthz_status: u16,
+    pub allow_status: u16,
+    pub explicit_deny_status: u16,
+    pub default_deny_status: u16,
+    pub bad_request_status: u16,
+    pub snapshot_status: u16,
+    pub bad_reload_status: u16,
+    pub allow_count: u64,
+    pub deny_count: u64,
+    pub bad_request_count: u64,
+    pub audit_log_entries: u64,
+    pub active_policy_preserved: bool,
+    pub traversal_guard_rejected: bool,
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_policy_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(s)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn vec1(a: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    move v
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_policy_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    buf.push_u64(std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn make_sample_policy(version: u32) -> bm_policy_eval.PolicySet {
+    let ps = bm_policy_eval.PolicySet.new("edge-gate", version)
+    let r_allow = bm_policy_eval.Rule.new("allow-read", .Allow, vec1("doc:read"), vec1("docs/*"))
+    r_allow.roles = vec1("reader")
+    let c_dept = ps.add_cond(bm_policy_eval.cond_eq("subject.dept", "eng"))
+    r_allow.cond_root = c_dept
+    let _a1 = ps.add_rule(r_allow)
+
+    let r_cidr = bm_policy_eval.Rule.new("allow-admin-lan", .Allow, vec1("admin:*"), vec1("sys/*"))
+    r_cidr.roles = vec1("admin")
+    let c_lan = ps.add_cond(bm_policy_eval.cond_cidr("source_ip", "10.20.0.0/16"))
+    r_cidr.cond_root = c_lan
+    let _a2 = ps.add_rule(r_cidr)
+
+    let r_deny = bm_policy_eval.Rule.new("deny-secret", .Deny, vec1("*"), vec1("docs/secret"))
+    let _a3 = ps.add_rule(r_deny)
+    move ps
+}
+
+priv fn make_limits() -> bs_policy_gate_live.GateLimits {
+    let lim = bs_policy_gate_live.GateLimits.defaults()
+    lim.poll_timeout_ms = 1000u64
+    lim
+}
+
+priv fn flip_file_byte(path: str, idx: u64, mask: u8) -> Result<(), str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("read_failed: ${kind.message()}"),
+    }
+    if idx >= raw.len() {
+        return .Err("tamper_index_oob")
+    }
+    raw[idx] = raw[idx] ^ mask
+    try {
+        std.sys.Fs.write(path, raw)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write_failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+priv fn check_traversal_guard(lim: bs_policy_gate_live.GateLimits) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v = bs_policy_gate_live.validate_path("/tmp/../etc/policy.bmpe") is .Err(.PathTraversal)
+    let s = bs_policy_gate_live.save_policy_bundle("/tmp/../evil.bmpe", make_sample_policy(1u32), lim) is .Err(.PathTraversal)
+    let l = bs_policy_gate_live.load_policy_bundle("/tmp/../evil.bmpe", lim) is .Err(.PathTraversal)
+    let a = bs_policy_gate_live.read_audit_log("/tmp/../evil.jsonl", lim) is .Err(.PathTraversal)
+    v && s && l && a
+}
+
+priv fn format_crc_kv(crc: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"crc32c\":")
+    out.push_u64(crc.to_u64())
+    out.into_str_lossy()
+}
+
+priv fn send_checked(
+    mut srv: bs_policy_gate_live.PolicyGateServer,
+    method: str,
+    path: str,
+    body: str,
+) -> Result<bs_policy_gate_live.HttpResponseData, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let req = bs_policy_gate_live.build_http_request(method, path, body)
+    match bs_policy_gate_live.send_raw_http_loopback(mut srv, req) {
+        .Ok(resp) => .Ok(resp),
+        .Err(e) => .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+}
+
+/// Runs the live end-to-end policy gate self-test over loopback TCP with `/tmp/` cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let pol_path = join_path(tmp_dir, "policy.bmpe")
+    let aud_path = join_path(tmp_dir, "audit.jsonl")
+    let lim = make_limits()
+    let saved = match bs_policy_gate_live.save_policy_bundle(pol_path, make_sample_policy(1u32), lim) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    let gate = match bs_policy_gate_live.PolicyGate.load(pol_path, aud_path, lim) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    let srv = match bs_policy_gate_live.PolicyGateServer.bind_loopback(0u16, move gate) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    defer bs_policy_gate_live.PolicyGateServer.close(move srv)
+
+    let loopback_bound = bs_policy_gate_live.PolicyGateServer.local_port(srv) > 0u16
+    let crc_field = format_crc_kv(saved.crc32c)
+
+    let hz = send_checked(mut srv, "GET", "/healthz", "")?
+    let allow_body = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/plan.txt\"}"
+    let r_allow = send_checked(mut srv, "POST", "/v1/decide", allow_body)?
+    let cidr_body = "{\"subject_id\":\"root\",\"roles\":[\"admin\"],\"action\":\"admin:sync\",\"resource\":\"sys/cfg\",\"source_ip\":\"10.20.5.42\"}"
+    let r_cidr = send_checked(mut srv, "POST", "/v1/decide", cidr_body)?
+    let exp_deny_body = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/secret\"}"
+    let r_exp_deny = send_checked(mut srv, "POST", "/v1/decide", exp_deny_body)?
+    let def_deny_body = "{\"subject_id\":\"bob\",\"roles\":[\"guest\"],\"action\":\"doc:delete\",\"resource\":\"docs/plan.txt\"}"
+    let r_def_deny = send_checked(mut srv, "POST", "/v1/decide", def_deny_body)?
+    let r_bad = send_checked(mut srv, "POST", "/v1/decide", "{not-json")?
+    let snap = send_checked(mut srv, "GET", "/v1/snapshot", "")?
+
+    flip_file_byte(pol_path, 16u64, 0x01u8)?
+    let bad_reload = send_checked(mut srv, "POST", "/v1/reload", "")?
+    let hz_after = send_checked(mut srv, "GET", "/healthz", "")?
+    let snap_after = send_checked(mut srv, "GET", "/v1/snapshot", "")?
+
+    let audit_lines = match bs_policy_gate_live.read_audit_log(aud_path, lim) {
+        .Ok(ls) => ls,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    let audit_ok = audit_lines.len() == 4u64
+        && audit_lines[0u64].contains("\"allowed\":true")
+        && audit_lines[1u64].contains("\"allowed\":true")
+        && audit_lines[2u64].contains("\"allowed\":false")
+        && audit_lines[3u64].contains("\"allowed\":false")
+
+    let preserved = bad_reload.status_code == 400u16
+        && bad_reload.body.contains("checksum_mismatch")
+        && hz_after.status_code == 200u16
+        && hz_after.body.contains("\"version\":1")
+        && hz_after.body.contains(crc_field)
+        && snap_after.status_code == 200u16
+        && snap_after.body.contains("\"reload_count\":0")
+        && snap_after.body.contains(crc_field)
+
+    let snap_ok = snap.status_code == 200u16
+        && snap.body.contains("\"total_decisions\":4")
+        && snap.body.contains("\"allowed_count\":2")
+        && snap.body.contains("\"denied_count\":2")
+        && snap.body.contains("\"bad_request_count\":1")
+        && snap.body.contains("\"audit_written\":4")
+
+    let traversal_ok = check_traversal_guard(lim)
+    let allow_status = if r_allow.status_code == 200u16 && r_cidr.status_code == 200u16 {
+        200u16
+    } else if r_allow.status_code != 200u16 {
+        r_allow.status_code
+    } else {
+        r_cidr.status_code
+    }
+    let ok = loopback_bound
+        && hz.status_code == 200u16
+        && hz.body.contains("\"status\":\"ok\"")
+        && allow_status == 200u16
+        && r_allow.body.contains("\"allowed\":true")
+        && r_cidr.body.contains("\"winning_rule_id\":\"allow-admin-lan\"")
+        && r_exp_deny.status_code == 403u16
+        && r_exp_deny.body.contains("\"winning_rule_id\":\"deny-secret\"")
+        && r_def_deny.status_code == 403u16
+        && r_def_deny.body.contains("default deny")
+        && r_bad.status_code == 400u16
+        && r_bad.body.contains("malformed_json")
+        && snap_ok
+        && preserved
+        && audit_ok
+        && traversal_ok
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        policy_id: saved.policy_id,
+        policy_version: saved.version,
+        rule_count: saved.rule_count,
+        bundle_bytes: saved.frame_bytes,
+        bundle_crc32c: saved.crc32c,
+        loopback_bound: loopback_bound,
+        healthz_status: hz.status_code,
+        allow_status: allow_status,
+        explicit_deny_status: r_exp_deny.status_code,
+        default_deny_status: r_def_deny.status_code,
+        bad_request_status: r_bad.status_code,
+        snapshot_status: snap.status_code,
+        bad_reload_status: bad_reload.status_code,
+        allow_count: 2u64,
+        deny_count: 2u64,
+        bad_request_count: 1u64,
+        audit_log_entries: audit_lines.len(),
+        active_policy_preserved: preserved,
+        traversal_guard_rejected: traversal_ok,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":\"bs_policy_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"policy_id\":")
+    push_json_str(mut out, r.policy_id)
+    out.push_str(",\"policy_version\":")
+    out.push_u64(r.policy_version.to_u64())
+    out.push_str(",\"rule_count\":")
+    out.push_u64(r.rule_count)
+    out.push_str(",\"bundle_bytes\":")
+    out.push_u64(r.bundle_bytes)
+    out.push_str(",\"bundle_crc32c\":")
+    out.push_u64(r.bundle_crc32c.to_u64())
+    out.push_str(",\"loopback_bound\":")
+    push_json_bool(mut out, r.loopback_bound)
+    out.push_str(",\"healthz_status\":")
+    out.push_u64(r.healthz_status.to_u64())
+    out.push_str(",\"allow_status\":")
+    out.push_u64(r.allow_status.to_u64())
+    out.push_str(",\"explicit_deny_status\":")
+    out.push_u64(r.explicit_deny_status.to_u64())
+    out.push_str(",\"default_deny_status\":")
+    out.push_u64(r.default_deny_status.to_u64())
+    out.push_str(",\"bad_request_status\":")
+    out.push_u64(r.bad_request_status.to_u64())
+    out.push_str(",\"snapshot_status\":")
+    out.push_u64(r.snapshot_status.to_u64())
+    out.push_str(",\"bad_reload_status\":")
+    out.push_u64(r.bad_reload_status.to_u64())
+    out.push_str(",\"allow_count\":")
+    out.push_u64(r.allow_count)
+    out.push_str(",\"deny_count\":")
+    out.push_u64(r.deny_count)
+    out.push_str(",\"bad_request_count\":")
+    out.push_u64(r.bad_request_count)
+    out.push_str(",\"audit_log_entries\":")
+    out.push_u64(r.audit_log_entries)
+    out.push_str(",\"active_policy_preserved\":")
+    push_json_bool(mut out, r.active_policy_preserved)
+    out.push_str(",\"traversal_guard_rejected\":")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("bs_policy_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str(" policy_id=")
+    out.push_str(r.policy_id)
+    out.push_str(" version=")
+    out.push_u64(r.policy_version.to_u64())
+    out.push_str(" rules=")
+    out.push_u64(r.rule_count)
+    out.push_str("\nbundle: bytes=")
+    out.push_u64(r.bundle_bytes)
+    out.push_str(" crc32c=")
+    out.push_u64(r.bundle_crc32c.to_u64())
+    out.push_str(" active_preserved=")
+    push_json_bool(mut out, r.active_policy_preserved)
+    out.push_str("\nhttp: healthz=")
+    out.push_u64(r.healthz_status.to_u64())
+    out.push_str(" allow=")
+    out.push_u64(r.allow_status.to_u64())
+    out.push_str(" explicit_deny=")
+    out.push_u64(r.explicit_deny_status.to_u64())
+    out.push_str(" default_deny=")
+    out.push_u64(r.default_deny_status.to_u64())
+    out.push_str(" bad_request=")
+    out.push_u64(r.bad_request_status.to_u64())
+    out.push_str(" snapshot=")
+    out.push_u64(r.snapshot_status.to_u64())
+    out.push_str(" bad_reload=")
+    out.push_u64(r.bad_reload_status.to_u64())
+    out.push_str("\ncounts: allow=")
+    out.push_u64(r.allow_count)
+    out.push_str(" deny=")
+    out.push_u64(r.deny_count)
+    out.push_str(" bad_request=")
+    out.push_u64(r.bad_request_count)
+    out.push_str(" audit_entries=")
+    out.push_u64(r.audit_log_entries)
+    out.push_str(" traversal_rejected=")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return 1u8
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !write_stdout_line(body) {
+        return 1u8
+    }
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
