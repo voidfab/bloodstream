@@ -101,6 +101,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_graph_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_graph_dot_live`, `bm_graph_algos` | `blood run bs_graph_cli.main -- --self-test` (`--human`) |
 | `examples/bs_cron_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_cron_daemon_live`, `bm_cron_sched` | `blood run bs_cron_cli.main -- --self-test` (`--human`) |
 | `examples/bs_schema_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_schema_http_live`, `bm_schema_valid` | `blood run bs_schema_cli.main -- --self-test` (`--human`) |
+| `examples/bs_rf_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_rf_iq_live`, `bm_rf_dsp` | `blood run bs_rf_cli.main -- --self-test` (`--human`) |
+| `examples/bs_fec_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_fec_stream_live`, `bm_fec_codec` | `blood run bs_fec_cli.main -- --self-test` (`--human`) |
+| `examples/bs_ble_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_ble_scan_live`, `bm_ble_gatt` | `blood run bs_ble_cli.main -- --self-test` (`--human`; framing-only, no radio/crypto) |
+| `examples/bs_can_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_can_log_live`, `bm_can_bus` | `blood run bs_can_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -143,6 +147,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_peg_file_live`, `bs_graph_dot_live`, `bs_cron_daemon_live`, and `bs_schema_http_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback sockets verifying `O_NOFOLLOW`, traversal guards, atomic reloads preserving active state, left-recursion/fuel limits, DOT/JSON analysis exports, cron scheduling/HTTP control, and RFC 6901 HTTP schema validation (`200`/`422`/`400`/`413`).
 - Automated tests in `bs_peg_cli`, `bs_graph_cli`, `bs_cron_cli`, and `bs_schema_cli` exercise end-to-end batch PEG parsing + JSON/JSONL export, DOT/edge-list graph analysis roundtrips, loopback HTTP cron scheduling + atomic reload, and loopback HTTP JSON Schema validation (`200`/`422`/`400`/`413`) + `$ref` cycle guards.
 - Automated tests in `bs_rf_iq_live`, `bs_fec_stream_live`, `bs_ble_scan_live`, and `bs_can_log_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback UDP/TCP sockets verifying `.cf32`/`.cu8` IQ + `BRFQ` PSD/demod, live `RS(255,223)`/`SECDED`/`Viterbi` corruption healing, framing-only `BBLE`/`.pcap` DLT 256 & ATT/GATT roundtrips (`"framing_only":true`), and `candump`/CAN-FD DBC + ISO-TP reassembly.
+- Automated tests in `bs_rf_cli`, `bs_fec_cli`, `bs_ble_cli`, and `bs_can_cli` exercise end-to-end `.cf32`/`.cu8` + `BRFQ` UDP RF pipelines, disk & UDP `RS(255,223)`/`SECDED`/`Viterbi` healing, framing-only BLE capture + UDP/TCP ATT receipts (`"framing_only":true`), and `candump`/CAN-FD + ISO-TP SN-wrap reassembly.
 
 ## License
 
