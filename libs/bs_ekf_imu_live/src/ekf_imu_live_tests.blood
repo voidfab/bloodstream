@@ -1,0 +1,1124 @@
+// SPDX-License-Identifier: MIT
+namespace bs_ekf_imu_live
+
+priv fn temp_path(tag: str, ext: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_ekf_imu_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.push_str(ext)
+    out.into_str_lossy()
+}
+
+priv fn remove_quiet_t(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn write_text_t(path: str, text: str) needs { std.sys.Fs } {
+    let data: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        data.push(text.byte(i))
+    }
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        _ => { assert false }
+    }
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_curved_flight_samples(
+    steps: u64,
+    dt: f64,
+    inject_spoofs: bool,
+) -> (Vec<ImuSample>, bm_ekf_fusion.Vec3) {
+    let out: Vec<ImuSample> = Vec.with_capacity(steps)
+    let pos = bm_ekf_fusion.Vec3.zero()
+    let vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+    let g_world = bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: bm_ekf_fusion.GRAVITY_MPS2 }
+    for step in 1u64..(steps + 1u64) {
+        let t = step.to_f64() * dt
+        let ax = 0.4f64 * std.f64.cos(0.5f64 * t)
+        let ay = 0.6f64 * std.f64.sin(0.5f64 * t)
+        let az = 0.05f64
+        pos = bm_ekf_fusion.Vec3 {
+            x: pos.x + vel.x * dt + 0.5f64 * ax * dt * dt,
+            y: pos.y + vel.y * dt + 0.5f64 * ay * dt * dt,
+            z: pos.z + vel.z * dt + 0.5f64 * az * dt * dt,
+        }
+        vel = bm_ekf_fusion.Vec3 {
+            x: vel.x + ax * dt,
+            y: vel.y + ay * dt,
+            z: vel.z + az * dt,
+        }
+        let has_gps = (step % 5u64) == 0u64
+        let is_spoof = inject_spoofs && (step == 60u64 || step == 120u64 || step == 180u64)
+        let gps_pos = if is_spoof {
+            bm_ekf_fusion.Vec3 {
+                x: pos.x + 500.0f64,
+                y: pos.y - 350.0f64,
+                z: pos.z + 120.0f64,
+            }
+        } else if has_gps {
+            pos
+        } else {
+            bm_ekf_fusion.Vec3.zero()
+        }
+        out.push(ImuSample {
+            dt_s: dt,
+            gyro: bm_ekf_fusion.Vec3.zero(),
+            accel: bm_ekf_fusion.Vec3 { x: ax, y: ay, z: az + g_world.z },
+            has_gps: has_gps,
+            gps_pos: gps_pos,
+        })
+    }
+    (move out, pos)
+}
+
+test "01_csv_disk_write_read_and_3d_trajectory_tracking" {
+    provide { std.sys.Host } {
+        let p = temp_path("track_3d", ".csv")
+        defer remove_quiet_t(p)
+
+        let (samples, final_true_pos) = build_curved_flight_samples(200u64, 0.02f64, false)
+        let rcpt = match write_imu_log_csv(p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rcpt.bytes_written > 1000u64
+        assert rcpt.crc32c != 0u32
+        assert !str_contains(rcpt.output_name, "/")
+
+        let cfg = EkfFusionConfig.defaults()
+        cfg.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        cfg.ahrs = bm_ekf_fusion.AhrsConfig { kp: 0.0f64, ki: 0.0f64 }
+        let rep = match run_imu_log_csv(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.sample_count == 200u64
+        assert rep.gps_fix_count == 40u64
+        assert rep.gps_accepted_count == 40u64
+        assert rep.gps_gated_count == 0u64
+        assert approx_eq(rep.total_time_s, 4.0f64, 1.0e-9f64)
+        assert rep.max_symmetry_residual < 1.0e-10f64
+        assert rep.min_diag_variance > 0.0f64
+
+        let pos_err = match bm_ekf_fusion.Vec3.distance(rep.final_metrics.position, final_true_pos) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert pos_err < 0.05f64
+    }
+}
+
+test "02_csv_tilted_body_imu_acceleration_and_attitude" {
+    provide { std.sys.Host } {
+        let p = temp_path("tilted_imu", ".csv")
+        defer remove_quiet_t(p)
+
+        let q_true = match bm_ekf_fusion.Quat.from_euler(bm_ekf_fusion.EulerAngles {
+            roll: 18.0f64 * bm_ekf_fusion.DEG_TO_RAD,
+            pitch: -12.0f64 * bm_ekf_fusion.DEG_TO_RAD,
+            yaw: 25.0f64 * bm_ekf_fusion.DEG_TO_RAD,
+        }) {
+            .Ok(q) => q,
+            .Err(_) => { assert false; return }
+        }
+        let g_world = bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: bm_ekf_fusion.GRAVITY_MPS2 }
+        let a_lin = bm_ekf_fusion.Vec3 { x: 0.45f64, y: 0.2f64, z: 0.0f64 }
+        let sf_world = bm_ekf_fusion.Vec3 { x: a_lin.x, y: a_lin.y, z: a_lin.z + g_world.z }
+        let accel_body = match bm_ekf_fusion.Quat.rotate_vec_inv(q_true, sf_world) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+
+        let dt = 0.02f64
+        let true_p = bm_ekf_fusion.Vec3.zero()
+        let true_v = bm_ekf_fusion.Vec3.zero()
+        let samples: Vec<ImuSample> = Vec.with_capacity(150u64)
+        for step in 1u64..151u64 {
+            true_p = bm_ekf_fusion.Vec3 {
+                x: true_p.x + true_v.x * dt + 0.5f64 * a_lin.x * dt * dt,
+                y: true_p.y + true_v.y * dt + 0.5f64 * a_lin.y * dt * dt,
+                z: true_p.z + true_v.z * dt + 0.5f64 * a_lin.z * dt * dt,
+            }
+            true_v = bm_ekf_fusion.Vec3 {
+                x: true_v.x + a_lin.x * dt,
+                y: true_v.y + a_lin.y * dt,
+                z: true_v.z + a_lin.z * dt,
+            }
+            let has_gps = (step % 5u64) == 0u64
+            samples.push(ImuSample {
+                dt_s: dt,
+                gyro: bm_ekf_fusion.Vec3.zero(),
+                accel: accel_body,
+                has_gps: has_gps,
+                gps_pos: if has_gps { true_p } else { bm_ekf_fusion.Vec3.zero() },
+            })
+        }
+        let _ = match write_imu_log_csv(p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        let cfg = EkfFusionConfig.defaults()
+        cfg.init_attitude = q_true
+        cfg.ahrs = bm_ekf_fusion.AhrsConfig { kp: 0.0f64, ki: 0.0f64 }
+        let rep = match run_imu_log_csv(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let pos_err = match bm_ekf_fusion.Vec3.distance(rep.final_metrics.position, true_p) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert pos_err < 0.05f64
+        assert approx_eq(rep.final_metrics.attitude_euler.roll, 18.0f64 * bm_ekf_fusion.DEG_TO_RAD, 1.0e-3f64)
+        assert approx_eq(rep.final_metrics.attitude_euler.pitch, -12.0f64 * bm_ekf_fusion.DEG_TO_RAD, 1.0e-3f64)
+    }
+}
+
+test "03_ahrs_gyro_bias_rejection_on_disk_flight_log" {
+    provide { std.sys.Host } {
+        let p = temp_path("gyro_bias", ".csv")
+        defer remove_quiet_t(p)
+
+        let true_bias = bm_ekf_fusion.Vec3 { x: 0.06f64, y: -0.05f64, z: 0.0f64 }
+        let g_meas = bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: bm_ekf_fusion.GRAVITY_MPS2 }
+        let dt = 0.01f64
+        let samples: Vec<ImuSample> = Vec.with_capacity(800u64)
+        for step in 1u64..801u64 {
+            let has_gps = (step % 20u64) == 0u64
+            samples.push(ImuSample {
+                dt_s: dt,
+                gyro: true_bias,
+                accel: g_meas,
+                has_gps: has_gps,
+                gps_pos: bm_ekf_fusion.Vec3.zero(),
+            })
+        }
+        let _ = match write_imu_log_csv(p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        let cfg = EkfFusionConfig.defaults()
+        cfg.ahrs = bm_ekf_fusion.AhrsConfig { kp: 3.0f64, ki: 1.5f64 }
+        let rep = match run_imu_log_csv(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert approx_eq(rep.final_metrics.gyro_bias.x, true_bias.x, 0.01f64)
+        assert approx_eq(rep.final_metrics.gyro_bias.y, true_bias.y, 0.01f64)
+        assert std.f64.abs(rep.final_metrics.attitude_euler.roll) < 0.02f64
+        assert std.f64.abs(rep.final_metrics.attitude_euler.pitch) < 0.02f64
+        assert rep.max_symmetry_residual < 1.0e-10f64
+    }
+}
+
+test "04_mahalanobis_gating_rejects_500m_gps_spoof_spikes" {
+    provide { std.sys.Host } {
+        let p = temp_path("gps_spoof", ".csv")
+        defer remove_quiet_t(p)
+
+        let (samples, final_true_pos) = build_curved_flight_samples(200u64, 0.02f64, true)
+        let _ = match write_imu_log_csv(p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        let cfg = EkfFusionConfig.defaults()
+        cfg.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        cfg.ahrs = bm_ekf_fusion.AhrsConfig { kp: 0.0f64, ki: 0.0f64 }
+        let rep = match run_imu_log_csv(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.gps_fix_count == 40u64
+        assert rep.gps_gated_count == 3u64
+        assert rep.gps_accepted_count == 37u64
+        assert rep.final_metrics.gated_outliers == 3u64
+        assert rep.max_mahalanobis_sq > bm_ekf_fusion.DEFAULT_MAHALANOBIS_GATE_3DOF
+        assert rep.max_symmetry_residual < 1.0e-10f64
+
+        let pos_err = match bm_ekf_fusion.Vec3.distance(rep.final_metrics.position, final_true_pos) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert pos_err < 0.1f64
+        assert rep.trajectory[59u64].gps_gated
+        assert !rep.trajectory[59u64].gps_accepted
+        assert rep.trajectory[119u64].gps_gated
+        assert rep.trajectory[179u64].gps_gated
+    }
+}
+
+test "05_joseph_covariance_symmetry_under_extreme_gps_variance" {
+    provide { std.sys.Host } {
+        let p = temp_path("joseph_sym", ".csv")
+        defer remove_quiet_t(p)
+
+        let (samples, _) = build_curved_flight_samples(120u64, 0.02f64, false)
+        let _ = match write_imu_log_csv(p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        let cfg_tight = EkfFusionConfig.defaults()
+        cfg_tight.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        cfg_tight.gps_pos_var = 1.0e-4f64
+        let rep_tight = match run_imu_log_csv(p, cfg_tight) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep_tight.max_symmetry_residual < 1.0e-10f64
+        assert rep_tight.min_diag_variance > 0.0f64
+
+        let cfg_loose = EkfFusionConfig.defaults()
+        cfg_loose.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        cfg_loose.gps_pos_var = 100.0f64
+        let rep_loose = match run_imu_log_csv(p, cfg_loose) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep_loose.max_symmetry_residual < 1.0e-10f64
+        assert rep_loose.min_diag_variance > 0.0f64
+        assert rep_loose.final_metrics.cov_trace > rep_tight.final_metrics.cov_trace
+    }
+}
+
+test "06_csv_header_case_insensitive_crlf_and_bool_variants" {
+    provide { std.sys.Host } {
+        let csv = "\r\nDT_S,GX,GY,GZ,AX,AY,AZ,HAS_GPS,GPS_X,GPS_Y,GPS_Z\r\n2.0e-2, 0.0, 0.0, 0.0, 0.0, 0.0, 9.80665, false, 0.0, 0.0, 0.0\r\n\r\n0.02, 0, 0, 0, 0, 0, 9.80665, TRUE, 0.04, 0.0, 0.0\r\n0.02, 0, 0, 0, 0, 0, 9.80665, 1, 0.06, 0.0, 0.0\r\n0.02, 0, 0, 0, 0, 0, 9.80665, 0, 0, 0, 0\r\n"
+        let samples = match parse_imu_log_csv(csv, 100u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert samples.len() == 4u64
+        assert !samples[0u64].has_gps
+        assert samples[1u64].has_gps
+        assert samples[2u64].has_gps
+        assert !samples[3u64].has_gps
+        assert approx_eq(samples[0u64].dt_s, 0.02f64, 1.0e-12f64)
+        assert approx_eq(samples[1u64].gps_pos.x, 0.04f64, 1.0e-12f64)
+    }
+}
+
+test "07_malformed_csv_invalid_header_nonfinite_and_bounds_rejected" {
+    provide { std.sys.Host } {
+        let hdr = "dt_s,gx,gy,gz,ax,ay,az,has_gps,gps_x,gps_y,gps_z\n"
+        let e_empty = match parse_imu_log_csv("  \n\n", 100u64) { .Err(.EmptyCsv) => true, _ => false }
+        let e_hdr_only = match parse_imu_log_csv(hdr, 100u64) { .Err(.EmptyCsv) => true, _ => false }
+        let e_bad_hdr = match parse_imu_log_csv("dt,gx,gy\n0.02,0,0\n", 100u64) {
+            .Err(.InvalidHeader) => true,
+            _ => false,
+        }
+        let e_cols = match parse_imu_log_csv("${hdr}0.02,0,0,0\n", 100u64) {
+            .Err(.MalformedRow { row: 2u64 }) => true,
+            _ => false,
+        }
+        let e_flag = match parse_imu_log_csv("${hdr}0.02,0,0,0,0,0,9.8,maybe,0,0,0\n", 100u64) {
+            .Err(.MalformedRow { row: 2u64 }) => true,
+            _ => false,
+        }
+        let e_nan = match parse_imu_log_csv("${hdr}0.02,NaN,0,0,0,0,9.8,0,0,0,0\n", 100u64) {
+            .Err(.NonFiniteValue { row: 2u64 }) => true,
+            _ => false,
+        }
+        let e_inf = match parse_imu_log_csv("${hdr}0.02,0,0,0,0,0,inf,0,0,0,0\n", 100u64) {
+            .Err(.NonFiniteValue { row: 2u64 }) => true,
+            _ => false,
+        }
+        let e_dt = match parse_imu_log_csv("${hdr}0.0,0,0,0,0,0,9.8,0,0,0,0\n", 100u64) {
+            .Err(.InvalidSample { row: 2u64 }) => true,
+            _ => false,
+        }
+        let e_cap = match parse_imu_log_csv(
+            "${hdr}0.02,0,0,0,0,0,9.8,0,0,0,0\n0.02,0,0,0,0,0,9.8,0,0,0,0\n",
+            1u64,
+        ) {
+            .Err(.MaxSamplesExceeded) => true,
+            _ => false,
+        }
+        assert e_empty && e_hdr_only && e_bad_hdr && e_cols && e_flag && e_nan && e_inf && e_dt && e_cap
+    }
+}
+
+test "08_udp_frame_encode_decode_exact_bit_roundtrip" {
+    provide { std.sys.Host } {
+        let s1 = ImuSample {
+            dt_s: 0.0125f64,
+            gyro: bm_ekf_fusion.Vec3 { x: 0.01f64, y: -0.02f64, z: 0.03f64 },
+            accel: bm_ekf_fusion.Vec3 { x: 0.15f64, y: -0.25f64, z: 9.80665f64 },
+            has_gps: true,
+            gps_pos: bm_ekf_fusion.Vec3 { x: 12.3456789f64, y: -98.7654321f64, z: 42.125f64 },
+        }
+        let s2 = ImuSample {
+            dt_s: 0.025f64,
+            gyro: bm_ekf_fusion.Vec3 { x: -0.005f64, y: 0.004f64, z: -0.001f64 },
+            accel: bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: 9.81f64 },
+            has_gps: false,
+            gps_pos: bm_ekf_fusion.Vec3.zero(),
+        }
+        let raw = match encode_imu_udp_frame(
+            0x10203040u32,
+            7u32,
+            UDP_FLAG_END_OF_STREAM,
+            [s1.clone(), s2.clone()],
+        ) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        assert raw.len() == UDP_FRAME_HEADER_BYTES + 2u64 * UDP_SAMPLE_BYTES + UDP_FRAME_TRAILER_BYTES
+        let f = match decode_imu_udp_frame(raw.view_of()) {
+            .Ok(fr) => fr,
+            .Err(_) => { assert false; return }
+        }
+        assert f.version == FORMAT_VERSION
+        assert f.flags == UDP_FLAG_END_OF_STREAM
+        assert f.stream_id == 0x10203040u32
+        assert f.seq == 7u32
+        assert f.samples.len() == 2u64
+        assert f.samples[0u64].dt_s.to_bits() == s1.dt_s.to_bits()
+        assert f.samples[0u64].gps_pos.x.to_bits() == s1.gps_pos.x.to_bits()
+        assert f.samples[0u64].has_gps
+        assert !f.samples[1u64].has_gps
+        assert f.samples[1u64].accel.z.to_bits() == s2.accel.z.to_bits()
+    }
+}
+
+test "09_udp_frame_rejects_corrupt_crc_truncated_magic_and_nan" {
+    provide { std.sys.Host } {
+        let s = ImuSample {
+            dt_s: 0.02f64,
+            gyro: bm_ekf_fusion.Vec3.zero(),
+            accel: bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: 9.80665f64 },
+            has_gps: false,
+            gps_pos: bm_ekf_fusion.Vec3.zero(),
+        }
+        let valid = match encode_imu_udp_frame(1u32, 0u32, 0u16, [s.clone()]) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        let bad_crc: Vec<u8> = Vec.with_capacity(valid.len())
+        for i in 0u64..valid.len() {
+            bad_crc.push(valid[i])
+        }
+        bad_crc[UDP_FRAME_HEADER_BYTES] = bad_crc[UDP_FRAME_HEADER_BYTES] ^ 0x55u8
+        let e_crc = match decode_imu_udp_frame(bad_crc.view_of()) { .Err(.CrcMismatch) => true, _ => false }
+
+        let bad_magic: Vec<u8> = Vec.with_capacity(valid.len())
+        for i in 0u64..valid.len() {
+            bad_magic.push(valid[i])
+        }
+        bad_magic[0u64] = 0x00u8
+        let e_magic = match decode_imu_udp_frame(bad_magic.view_of()) { .Err(.MalformedFrame) => true, _ => false }
+
+        let e_trunc = match decode_imu_udp_frame(valid[0u64..(valid.len() - 4u64)]) {
+            .Err(.MalformedFrame) => true,
+            _ => false,
+        }
+        let e_short = match decode_imu_udp_frame([1u8, 2u8, 3u8]) {
+            .Err(.MalformedFrame) => true,
+            _ => false,
+        }
+        let e_flags = match encode_imu_udp_frame(1u32, 0u32, 0x0004u16, [s.clone()]) {
+            .Err(.MalformedFrame) => true,
+            _ => false,
+        }
+        let nan_v = std.f64.from_bits(0x7ff8000000000000u64)
+        let bad_s = ImuSample {
+            dt_s: 0.02f64,
+            gyro: bm_ekf_fusion.Vec3 { x: nan_v, y: 0.0f64, z: 0.0f64 },
+            accel: bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: 9.80665f64 },
+            has_gps: false,
+            gps_pos: bm_ekf_fusion.Vec3.zero(),
+        }
+        let e_nan = match encode_imu_udp_frame(1u32, 0u32, 0u16, [bad_s]) {
+            .Err(.NonFiniteValue { row: _ }) => true,
+            _ => false,
+        }
+        let too_many: Vec<ImuSample> = Vec.with_capacity(MAX_UDP_SAMPLES_PER_FRAME + 1u64)
+        for _i in 0u64..(MAX_UDP_SAMPLES_PER_FRAME + 1u64) {
+            too_many.push(s.clone())
+        }
+        let e_big = match encode_imu_udp_frame(1u32, 0u32, 0u16, too_many) {
+            .Err(.DatagramTooLarge) => true,
+            _ => false,
+        }
+        assert e_crc && e_magic && e_trunc && e_short && e_flags && e_nan && e_big
+    }
+}
+
+test "10_live_loopback_udp_imu_stream_matches_offline_csv_fusion" {
+    provide { std.sys.Host } {
+        let p = temp_path("udp_parity", ".csv")
+        defer remove_quiet_t(p)
+
+        let (samples, _) = build_curved_flight_samples(200u64, 0.02f64, true)
+        let _ = match write_imu_log_csv(p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let csv_text = match read_text_file_safe(p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return }
+        }
+        let parsed = match parse_imu_log_csv(csv_text, DEFAULT_MAX_SAMPLES) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+
+        let cfg = EkfFusionConfig.defaults()
+        cfg.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        cfg.ahrs = bm_ekf_fusion.AhrsConfig { kp: 0.0f64, ki: 0.0f64 }
+        let offline = match run_imu_log_csv(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        let col = match ImuUdpCollector.bind_loopback("live_imu_stream", cfg) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        defer col.close()
+        let tx = match ImuUdpSender.bind_loopback(0x4801u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer tx.close()
+        tx.set_remote(col.local_addr())
+
+        let sent_frames = match tx.send_stream(parsed, 20u64) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        let rx_frames = match col.recv_until_eos(32u64, DEFAULT_TIMEOUT_MS) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        assert sent_frames == 10u64 && rx_frames == 10u64 && col.end_of_stream
+        assert col.rx_samples == 200u64 && col.rx_rejected == 0u64
+
+        let live = match col.build_report() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert live.sample_count == offline.sample_count
+        assert live.gps_accepted_count == offline.gps_accepted_count
+        assert live.gps_gated_count == offline.gps_gated_count
+        assert approx_eq(live.final_metrics.position.x, offline.final_metrics.position.x, 1.0e-12f64)
+        assert approx_eq(live.final_metrics.position.y, offline.final_metrics.position.y, 1.0e-12f64)
+        assert approx_eq(live.final_metrics.position.z, offline.final_metrics.position.z, 1.0e-12f64)
+        assert approx_eq(live.final_metrics.velocity.x, offline.final_metrics.velocity.x, 1.0e-12f64)
+        assert approx_eq(live.final_metrics.cov_trace, offline.final_metrics.cov_trace, 1.0e-12f64)
+        assert live.max_symmetry_residual < 1.0e-10f64
+    }
+}
+
+test "11_udp_collector_rejects_corrupt_and_truncated_frames_preserving_state" {
+    provide { std.sys.Host } {
+        let cfg = EkfFusionConfig.defaults()
+        let col = match ImuUdpCollector.bind_loopback("resilient_stream", cfg) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        defer col.close()
+        let tx = match ImuUdpSender.bind_loopback(0x4802u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer tx.close()
+        tx.set_remote(col.local_addr())
+
+        let s1 = ImuSample {
+            dt_s: 0.02f64,
+            gyro: bm_ekf_fusion.Vec3.zero(),
+            accel: bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: bm_ekf_fusion.GRAVITY_MPS2 },
+            has_gps: true,
+            gps_pos: bm_ekf_fusion.Vec3 { x: 1.0f64, y: 0.0f64, z: 0.0f64 },
+        }
+        let _ = match tx.send_frame(0u16, [s1.clone()]) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        let _ = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) {
+            .Ok(f) => f,
+            .Err(_) => { assert false; return }
+        }
+        let pos_after_f0 = col.session.ekf.position
+
+        // Send a corrupt CRC frame and a truncated frame
+        let good_f1 = match encode_imu_udp_frame(0x4802u32, 1u32, 0u16, [s1.clone()]) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        let bad_f1: Vec<u8> = Vec.with_capacity(good_f1.len())
+        for i in 0u64..good_f1.len() {
+            bad_f1.push(good_f1[i])
+        }
+        bad_f1[bad_f1.len() - 1u64] = bad_f1[bad_f1.len() - 1u64] ^ 0xffu8
+        let _ = match tx.send_raw(bad_f1.view_of()) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        let e1 = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) {
+            .Err(.CrcMismatch) => true,
+            _ => false,
+        }
+        let _ = match tx.send_raw([0x4bu8, 0x45u8, 0x53u8, 0x42u8, 1u8]) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        let e2 = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) {
+            .Err(.MalformedFrame) => true,
+            _ => false,
+        }
+        assert e1 && e2
+        assert col.rx_rejected == 2u64
+        assert approx_eq(col.session.ekf.position.x, pos_after_f0.x, 1.0e-12f64)
+
+        // Subsequent valid frame seq=1 still accepted cleanly
+        let _ = match tx.send_frame(UDP_FLAG_END_OF_STREAM, [s1]) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        let _ = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) {
+            .Ok(f) => f,
+            .Err(_) => { assert false; return }
+        }
+        assert col.rx_frames == 2u64 && col.rx_samples == 2u64 && col.end_of_stream
+    }
+}
+
+test "12_udp_collector_rejects_sequence_gap_and_stream_id_mismatch" {
+    provide { std.sys.Host } {
+        let cfg = EkfFusionConfig.defaults()
+        let col = match ImuUdpCollector.bind_loopback("seq_guard", cfg) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        defer col.close()
+        let tx = match ImuUdpSender.bind_loopback(0x4803u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer tx.close()
+        tx.set_remote(col.local_addr())
+
+        let s = ImuSample {
+            dt_s: 0.02f64,
+            gyro: bm_ekf_fusion.Vec3.zero(),
+            accel: bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: bm_ekf_fusion.GRAVITY_MPS2 },
+            has_gps: false,
+            gps_pos: bm_ekf_fusion.Vec3.zero(),
+        }
+        let _ = match tx.send_frame(0u16, [s.clone()]) { .Ok(n) => n, .Err(_) => { assert false; return } }
+        let _ = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) { .Ok(f) => f, .Err(_) => { assert false; return } }
+
+        // Sequence gap (seq=5 instead of 1)
+        let gap_pkt = match encode_imu_udp_frame(0x4803u32, 5u32, 0u16, [s.clone()]) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        let _ = match tx.send_raw(gap_pkt.view_of()) { .Ok(n) => n, .Err(_) => { assert false; return } }
+        let e_gap = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) {
+            .Err(.SequenceGap) => true,
+            _ => false,
+        }
+
+        // Stream ID mismatch
+        let wrong_stream = match encode_imu_udp_frame(0x9999u32, 1u32, 0u16, [s.clone()]) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        let _ = match tx.send_raw(wrong_stream.view_of()) { .Ok(n) => n, .Err(_) => { assert false; return } }
+        let e_stream = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) {
+            .Err(.StreamMismatch) => true,
+            _ => false,
+        }
+        assert e_gap && e_stream
+        assert col.rx_seq_gaps == 1u64 && col.rx_rejected == 2u64
+    }
+}
+
+test "13_udp_timeout_remote_not_set_and_closed_socket_guards" {
+    provide { std.sys.Host } {
+        let cfg = EkfFusionConfig.defaults()
+        let col = match ImuUdpCollector.bind_loopback("timeout_chk", cfg) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let tx = match ImuUdpSender.bind_loopback(0x4804u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert col.local_port() > 0u16 && tx.local_port() > 0u16
+
+        let s = ImuSample {
+            dt_s: 0.02f64,
+            gyro: bm_ekf_fusion.Vec3.zero(),
+            accel: bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: bm_ekf_fusion.GRAVITY_MPS2 },
+            has_gps: false,
+            gps_pos: bm_ekf_fusion.Vec3.zero(),
+        }
+        let e_norem = match tx.send_frame(0u16, [s.clone()]) { .Err(.RemoteNotSet) => true, _ => false }
+        let e_to = match col.recv_and_fuse_frame(20u64) { .Err(.TimedOut) => true, _ => false }
+        let e_badto = match col.recv_and_fuse_frame(MAX_TIMEOUT_MS + 1u64) {
+            .Err(.InvalidTimeout) => true,
+            _ => false,
+        }
+        tx.close()
+        col.close()
+        let e_tx_closed = match tx.send_frame(0u16, [s.clone()]) { .Err(.SocketClosed) => true, _ => false }
+        let e_rx_closed = match col.recv_and_fuse_frame(20u64) { .Err(.SocketClosed) => true, _ => false }
+        assert e_norem && e_to && e_badto && e_tx_closed && e_rx_closed
+    }
+}
+
+test "14_udp_collector_snapshot_json_framing_only_and_redacted" {
+    provide { std.sys.Host } {
+        let cfg = EkfFusionConfig.defaults()
+        let col = match ImuUdpCollector.bind_loopback("/tmp/secret_flight/uav01.csv", cfg) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        defer col.close()
+        let tx = match ImuUdpSender.bind_loopback(0x4805u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer tx.close()
+        tx.set_remote(col.local_addr())
+
+        let s = ImuSample {
+            dt_s: 0.02f64,
+            gyro: bm_ekf_fusion.Vec3.zero(),
+            accel: bm_ekf_fusion.Vec3 { x: 0.0f64, y: 0.0f64, z: bm_ekf_fusion.GRAVITY_MPS2 },
+            has_gps: true,
+            gps_pos: bm_ekf_fusion.Vec3 { x: 2.0f64, y: -1.0f64, z: 0.5f64 },
+        }
+        let _ = match tx.send_frame(UDP_FLAG_END_OF_STREAM, [s]) { .Ok(n) => n, .Err(_) => { assert false; return } }
+        let _ = match col.recv_and_fuse_frame(DEFAULT_TIMEOUT_MS) { .Ok(f) => f, .Err(_) => { assert false; return } }
+
+        let snap = col.snapshot_json()
+        assert str_contains(snap, "\"framing_only\":true")
+        assert str_contains(snap, "\"endpoints_redacted\":true")
+        assert str_contains(snap, "\"paths_redacted\":true")
+        assert str_contains(snap, "\"protocol\":\"bs_ekf_imu_live.v1\"")
+        assert str_contains(snap, "\"source_name\":\"uav01.csv\"")
+        assert str_contains(snap, "\"ekf_snapshot\":")
+        assert !str_contains(snap, "127.0.0.1")
+        assert !str_contains(snap, "/tmp/")
+        assert !str_contains(snap, "secret_flight")
+    }
+}
+
+test "15_atomic_json_report_write_and_deterministic_schema" {
+    provide { std.sys.Host } {
+        let json_p = temp_path("report", ".json")
+        defer remove_quiet_t(json_p)
+
+        let (samples, _) = build_curved_flight_samples(80u64, 0.02f64, true)
+        let cfg = EkfFusionConfig.defaults()
+        cfg.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        cfg.ahrs = bm_ekf_fusion.AhrsConfig { kp: 0.0f64, ki: 0.0f64 }
+        let rep = match run_imu_samples("/tmp/private_dir/flight_01.csv", samples, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let j1 = render_ekf_report_json(rep)
+        let j2 = render_ekf_report_json(rep)
+        assert j1 == j2
+
+        let rcpt = match write_ekf_report_json(json_p, rep) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rcpt.bytes_written == j1.len()
+        assert rcpt.crc32c != 0u32
+
+        let back = match read_text_file_safe(json_p, DEFAULT_MAX_EXPORT_BYTES) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert back == j1
+        assert str_contains(back, "\"framing_only\":true")
+        assert str_contains(back, "\"endpoints_redacted\":true")
+        assert str_contains(back, "\"paths_redacted\":true")
+        assert str_contains(back, "\"source_name\":\"flight_01.csv\"")
+        assert str_contains(back, "\"gps_gated_count\":1")
+        assert str_contains(back, "\"final_metrics\":")
+        assert str_contains(back, "\"trajectory\":[")
+        assert !str_contains(back, "/tmp/")
+        assert !str_contains(back, "private_dir")
+    }
+}
+
+test "16_atomic_postindustrial_svg_trajectory_spoof_and_attitude_export" {
+    provide { std.sys.Host } {
+        let svg_p = temp_path("traj", ".svg")
+        defer remove_quiet_t(svg_p)
+
+        let (samples, _) = build_curved_flight_samples(140u64, 0.02f64, true)
+        let cfg = EkfFusionConfig.defaults()
+        cfg.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        let rep = match run_imu_samples("flight_mission.csv", samples, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let rcpt = match write_ekf_svg_report(svg_p, rep) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rcpt.bytes_written > 1500u64
+        assert rcpt.crc32c != 0u32
+
+        let svg = match read_text_file_safe(svg_p, DEFAULT_MAX_EXPORT_BYTES) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(svg, "<svg ")
+        assert str_contains(svg, "</svg>")
+        assert str_contains(svg, "#050607")
+        assert str_contains(svg, "#0e1012")
+        assert str_contains(svg, "#1b1e21")
+        assert str_contains(svg, "#f3f2eb")
+        assert str_contains(svg, "#ff713d")
+        assert str_contains(svg, "<polyline ")
+        assert str_contains(svg, "<circle ")
+        assert str_contains(svg, "GATED SPOOFS: 2")
+        assert str_contains(svg, "ATTITUDE CURVES")
+        assert !str_contains(svg, "<script")
+        assert !str_contains(svg, "/tmp/")
+    }
+}
+
+test "17_svg_report_xml_escapes_special_source_names" {
+    provide { std.sys.Host } {
+        let (samples, _) = build_curved_flight_samples(25u64, 0.02f64, false)
+        let rep = match run_imu_samples("uav<a&b>\"c'", samples, EkfFusionConfig.defaults()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let svg = match render_ekf_svg_report(rep) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(svg, "uav&lt;a&amp;b&gt;&quot;c&#39;")
+        assert !str_contains(svg, "<a&b>")
+    }
+}
+
+test "18_path_traversal_and_invalid_paths_rejected" {
+    provide { std.sys.Host } {
+        let (samples, _) = build_curved_flight_samples(20u64, 0.02f64, false)
+        let rep = match run_imu_samples("guard.csv", samples, EkfFusionConfig.defaults()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let bad_paths: Vec<str> = [
+            "../escape.csv",
+            "/tmp/../etc/passwd",
+            "a\\..\\b.json",
+        ]
+        for i in 0u64..bad_paths.len() {
+            let bp = bad_paths[i]
+            let e_rd = match run_imu_log_csv(bp, EkfFusionConfig.defaults()) {
+                .Err(.PathTraversal) => true,
+                _ => false,
+            }
+            let e_wr = match write_imu_log_csv(bp, samples) {
+                .Err(.PathTraversal) => true,
+                _ => false,
+            }
+            let e_js = match write_ekf_report_json(bp, rep) {
+                .Err(.PathTraversal) => true,
+                _ => false,
+            }
+            let e_sv = match write_ekf_svg_report(bp, rep) {
+                .Err(.PathTraversal) => true,
+                _ => false,
+            }
+            assert e_rd && e_wr && e_js && e_sv
+        }
+
+        let e_empty = match validate_safe_path("") { .Err(.EmptyPath) => true, _ => false }
+        let e_slash = match validate_safe_path("/tmp/dir/") { .Err(.InvalidPathByte) => true, _ => false }
+        let e_ctrl = match validate_safe_path("/tmp/bad\nname") { .Err(.InvalidPathByte) => true, _ => false }
+        let e_drive = match validate_safe_path("C:/tmp/log.csv") { .Err(.InvalidPathByte) => true, _ => false }
+        assert e_empty && e_slash && e_ctrl && e_drive
+    }
+}
+
+test "19_symlink_directory_and_not_found_rejected_fail_closed" {
+    provide { std.sys.Host } {
+        let real_p = temp_path("sym_real", ".csv")
+        let link_p = temp_path("sym_link", ".csv")
+        let missing_p = temp_path("missing", ".csv")
+        defer remove_quiet_t(link_p)
+        defer remove_quiet_t(real_p)
+
+        let (samples, _) = build_curved_flight_samples(25u64, 0.02f64, false)
+        let _ = match write_imu_log_csv(real_p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        try {
+            std.sys.Fs.symlink(real_p, link_p)?
+        } catch {
+            _ => { assert false; return }
+        }
+        let rep = match run_imu_samples("sym_guard", samples, EkfFusionConfig.defaults()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        let e_rd = match run_imu_log_csv(link_p, EkfFusionConfig.defaults()) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        let e_wr = match write_imu_log_csv(link_p, samples) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        let e_js = match write_ekf_report_json(link_p, rep) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        let e_sv = match write_ekf_svg_report(link_p, rep) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        let e_nf = match run_imu_log_csv(missing_p, EkfFusionConfig.defaults()) {
+            .Err(.NotFound) => true,
+            _ => false,
+        }
+        let e_dir = match run_imu_log_csv("/usr", EkfFusionConfig.defaults()) {
+            .Err(.IsDir) => true,
+            _ => false,
+        }
+        assert e_rd && e_wr && e_js && e_sv && e_nf && e_dir
+    }
+}
+
+test "20_oversized_csv_file_rejected_fail_closed" {
+    provide { std.sys.Host } {
+        let p = temp_path("oversize", ".csv")
+        defer remove_quiet_t(p)
+
+        let (samples, _) = build_curved_flight_samples(60u64, 0.02f64, false)
+        let _ = match write_imu_log_csv(p, samples) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let cfg = EkfFusionConfig.defaults()
+        cfg.max_file_bytes = 128u64
+        let rejected = match run_imu_log_csv(p, cfg) {
+            .Err(.MaxFileBytesExceeded) => true,
+            _ => false,
+        }
+        assert rejected
+    }
+}
+
+test "21_config_validation_rejects_invalid_parameters" {
+    provide { std.sys.Host } {
+        let c1 = EkfFusionConfig.defaults()
+        c1.gps_pos_var = 0.0f64
+        let e1 = match EkfFusionConfig.validate(c1) { .Err(.InvalidConfig) => true, _ => false }
+
+        let c2 = EkfFusionConfig.defaults()
+        c2.ahrs.kp = -1.0f64
+        let e2 = match EkfFusionConfig.validate(c2) { .Err(.InvalidConfig) => true, _ => false }
+
+        let c3 = EkfFusionConfig.defaults()
+        c3.ekf.mahalanobis_gate = 0.0f64
+        let e3 = match EkfFusionConfig.validate(c3) { .Err(.InvalidConfig) => true, _ => false }
+
+        let c4 = EkfFusionConfig.defaults()
+        c4.max_samples = 0u64
+        let e4 = match EkfFusionConfig.validate(c4) { .Err(.InvalidConfig) => true, _ => false }
+
+        let c5 = EkfFusionConfig.defaults()
+        c5.init_attitude = bm_ekf_fusion.Quat { w: 0.0f64, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        let e5 = match EkfFusionConfig.validate(c5) { .Err(.InvalidConfig) => true, _ => false }
+
+        assert e1 && e2 && e3 && e4 && e5
+    }
+}
+
+test "22_error_label_returns_stable_lowercase_identifiers" {
+    provide { std.sys.Host } {
+        assert EkfLiveError.label(.PathTraversal) == "path_traversal"
+        assert EkfLiveError.label(.SymlinkRejected) == "symlink_rejected"
+        assert EkfLiveError.label(.CrcMismatch) == "crc_mismatch"
+        assert EkfLiveError.label(.SequenceGap) == "sequence_gap"
+        assert EkfLiveError.label(.StreamMismatch) == "stream_mismatch"
+        assert EkfLiveError.label(.MalformedRow { row: 3u64 }) == "malformed_row"
+        assert EkfLiveError.label(.FusionFailed { err: .SingularInnovation }) == "singular_innovation"
+        assert EkfLiveError.label(.IoFailed { code: 5i32 }) == "io_failed"
+    }
+}
+
+test "23_end_to_end_csv_to_udp_live_fusion_to_json_and_svg" {
+    provide { std.sys.Host } {
+        let csv_p = temp_path("e2e_flight", ".csv")
+        let json_p = temp_path("e2e_report", ".json")
+        let svg_p = temp_path("e2e_traj", ".svg")
+        defer remove_quiet_t(csv_p)
+        defer remove_quiet_t(json_p)
+        defer remove_quiet_t(svg_p)
+
+        let (samples, final_true_pos) = build_curved_flight_samples(200u64, 0.02f64, true)
+        write_text_t(csv_p, render_imu_log_csv(samples))
+
+        let text = match read_text_file_safe(csv_p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return }
+        }
+        let parsed = match parse_imu_log_csv(text, DEFAULT_MAX_SAMPLES) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+
+        let cfg = EkfFusionConfig.defaults()
+        cfg.init_vel = bm_ekf_fusion.Vec3 { x: 4.0f64, y: 0.0f64, z: 0.0f64 }
+        cfg.ahrs = bm_ekf_fusion.AhrsConfig { kp: 0.0f64, ki: 0.0f64 }
+
+        let col = match ImuUdpCollector.bind_loopback("e2e_uav_flight", cfg) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        defer col.close()
+        let tx = match ImuUdpSender.bind_loopback(0x4899u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer tx.close()
+        tx.set_remote(col.local_addr())
+
+        let sent = match tx.send_stream(parsed, 25u64) { .Ok(n) => n, .Err(_) => { assert false; return } }
+        let recvd = match col.recv_until_eos(16u64, DEFAULT_TIMEOUT_MS) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        assert sent == 8u64 && recvd == 8u64 && col.end_of_stream
+
+        let rep = match col.build_report() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.gps_gated_count == 3u64
+        assert rep.max_symmetry_residual < 1.0e-10f64
+        let pos_err = match bm_ekf_fusion.Vec3.distance(rep.final_metrics.position, final_true_pos) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert pos_err < 0.1f64
+
+        let _ = match write_ekf_report_json(json_p, rep) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match write_ekf_svg_report(svg_p, rep) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        let json_txt = match read_text_file_safe(json_p, DEFAULT_MAX_EXPORT_BYTES) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let svg_txt = match read_text_file_safe(svg_p, DEFAULT_MAX_EXPORT_BYTES) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(json_txt, "\"source_name\":\"e2e_uav_flight\"")
+        assert str_contains(json_txt, "\"gps_gated_count\":3")
+        assert str_contains(svg_txt, "#050607")
+        assert str_contains(svg_txt, "#ff713d")
+        assert str_contains(svg_txt, "e2e_uav_flight")
+    }
+}
+
+test "24_property_udp_frame_bit_fidelity_and_joseph_symmetry" {
+    verify.property(seed: 20264801u64, trials: 40u64, name: "ekf_udp_frame_and_symmetry") { mut rng =>
+        let count = rng.uint_span(1u64, 8u64)
+        let samples: Vec<ImuSample> = Vec.with_capacity(count)
+        for _i in 0u64..count {
+            let dt = 0.005f64 + (rng.uint_span(1u64, 50u64).to_f64() * 0.001f64)
+            let gx = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.002f64
+            let gy = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.002f64
+            let gz = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.002f64
+            let ax = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.01f64
+            let ay = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.01f64
+            let az = bm_ekf_fusion.GRAVITY_MPS2 + (rng.uint_span(0u64, 100u64).to_f64() - 50.0f64) * 0.01f64
+            let has_gps = (rng.uint_span(0u64, 1u64)) == 1u64
+            let gps_x = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.02f64
+            let gps_y = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.02f64
+            let gps_z = (rng.uint_span(0u64, 200u64).to_f64() - 100.0f64) * 0.02f64
+            samples.push(ImuSample {
+                dt_s: dt,
+                gyro: bm_ekf_fusion.Vec3 { x: gx, y: gy, z: gz },
+                accel: bm_ekf_fusion.Vec3 { x: ax, y: ay, z: az },
+                has_gps: has_gps,
+                gps_pos: bm_ekf_fusion.Vec3 { x: gps_x, y: gps_y, z: gps_z },
+            })
+        }
+        let wire = match encode_imu_udp_frame(0x1111u32, 0u32, UDP_FLAG_END_OF_STREAM, samples) {
+            .Ok(b) => b,
+            .Err(_) => return false,
+        }
+        let decoded = match decode_imu_udp_frame(wire.view_of()) {
+            .Ok(f) => f,
+            .Err(_) => return false,
+        }
+        if decoded.samples.len() != samples.len() {
+            return false
+        }
+        for i in 0u64..samples.len() {
+            if decoded.samples[i].dt_s.to_bits() != samples[i].dt_s.to_bits()
+                || decoded.samples[i].accel.z.to_bits() != samples[i].accel.z.to_bits()
+                || decoded.samples[i].has_gps != samples[i].has_gps
+            {
+                return false
+            }
+        }
+        let rep = match run_imu_samples("prop", decoded.samples, EkfFusionConfig.defaults()) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        rep.max_symmetry_residual < 1.0e-10f64 && rep.min_diag_variance > 0.0f64
+    }
+}
