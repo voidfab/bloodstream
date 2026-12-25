@@ -141,6 +141,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_reach_doors_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_doors_live`, `bm_reach_doors` | `blood run bs_reach_doors_cli.main -- --self-test` (`--human`; framing-only, redacted) |
 | `examples/bs_reach_wake_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_wake_live`, `bm_reach_wake` | `blood run bs_reach_wake_cli.main -- --self-test` (`--human`; framing-only, redacted) |
 | `examples/bs_reach_blobs_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_blobs_live`, `bm_reach_blobs` | `blood run bs_reach_blobs_cli.main -- --self-test` (`--human`) |
+| `examples/bs_film_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_film_ffmpeg_live`, `bm_film_timeline` | `blood run bs_film_cli.main -- --self-test` (`--human`) |
+| `examples/bs_motion_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_motion_export_live`, `bm_motion_spring` | `blood run bs_motion_cli.main -- --self-test` (`--human`) |
+| `examples/bs_frame_pipe_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_frame_pipe_live`, `bm_frame_render` | `blood run bs_frame_pipe_cli.main -- --self-test` (`--human`) |
+| `examples/bs_caption_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_caption_burn_live`, `bm_subtitle_caption` | `blood run bs_caption_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -193,6 +197,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_reach_pairing_live`, `bs_reach_doors_live`, `bs_reach_wake_live`, and `bs_reach_blobs_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying redacted `0600` pairing/custody (`"framing_only":true`), door seat quotas/WebTransport/WebRTC framing & backpressure, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 disk/network blob transfers.
 - Automated tests in `bs_reach_pairing_cli`, `bs_reach_doors_cli`, `bs_reach_wake_cli`, and `bs_reach_blobs_cli` exercise end-to-end redacted pairing/custody (`0600` reload), WebTransport/WebRTC door seats & `RelayDoorWindow` recovery, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 blob transfer receipts (`"framing_only":true`).
 - Automated tests in `bs_film_ffmpeg_live`, `bs_motion_export_live`, `bs_frame_pipe_live`, and `bs_caption_burn_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`/traversal guards, atomic EDL/OTIO/JSONL/`.motion`/SVG/PPM/SRT/VTT/ASS roundtrips, `FNV-1a` 1-px tamper detection, and live `ffmpeg` H.264 `.mp4` -> `ffprobe` verification.
+- Automated tests in `bs_film_cli`, `bs_motion_cli`, `bs_frame_pipe_cli`, and `bs_caption_cli` exercise end-to-end 29.97 DF/60fps EDL/OTIO/`ffmpeg` renders, `.motion`/CSV/SVG/shake exports, 12-frame PostIndustrial PPM `FNV-1a` tamper-lock + H.264 `.mp4` pipelines, and VTT/SRT/ASS conform + CPS/collision QC receipts.
 
 ## License
 
