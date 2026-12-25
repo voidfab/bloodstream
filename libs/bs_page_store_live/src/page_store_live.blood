@@ -1,0 +1,1810 @@
+// Copyright (c) 2026 Voidfab. Licensed under the MIT License.
+namespace bs_page_store_live
+
+/// Adapter storage and snapshot format version.
+pub const FORMAT_VERSION: u16 = 1u16
+/// Fixed slotted heap page size in bytes (4 KiB, matching `bm_wal_frames.PAGE_SIZE`).
+pub const PAGE_SIZE: u64 = bm_wal_frames.PAGE_SIZE
+/// Heap page file name inside a store workspace directory.
+pub const PAGES_FILE_NAME: str = "pages.db"
+/// CRC32C-framed Write-Ahead Log file name inside a store workspace directory.
+pub const WAL_FILE_NAME: str = "pages.wal"
+/// Default maximum heap page file size in bytes (64 MiB = 16,384 pages).
+pub const DEFAULT_MAX_PAGE_FILE_BYTES: u64 = 67108864u64
+/// Default maximum WAL file size in bytes (64 MiB).
+pub const DEFAULT_MAX_WAL_BYTES: u64 = 67108864u64
+/// Default maximum single tuple payload size in bytes (fits inside a 4KB slotted page).
+pub const DEFAULT_MAX_RECORD_BYTES: u64 = 4060u64
+/// Default maximum WAL physical frame chunk payload size before fragmenting.
+pub const DEFAULT_WAL_CHUNK_BYTES: u64 = bm_wal_frames.WAL_DEFAULT_CHUNK_SIZE
+/// Maximum host filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Canonical schema identifier emitted in `DiskPageStore.snapshot_json`.
+pub const STORE_SNAPSHOT_SCHEMA: str = "bs.page_store.snapshot.v1"
+
+priv const OP_ALLOC_PAGE: u8 = 1u8
+priv const OP_INSERT_RECORD: u8 = 2u8
+priv const OP_DELETE_RECORD: u8 = 3u8
+priv const OP_COMPACT_PAGE: u8 = 4u8
+priv const OP_CHECKPOINT: u8 = 5u8
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const NONE_IDX: u64 = 0xffffffffffffffffu64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const EEXIST_POSIX: i32 = 17i32
+priv const MAX_U16_U64: u64 = 65535u64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DEL: u8 = 127u8
+
+/// I/O, file size, and WAL chunking bounds enforced by `DiskPageStore`.
+@derive(Copy, Eq)
+pub struct PageStoreLimits {
+    /// Maximum permitted byte size of `pages.db`.
+    pub max_page_file_bytes: u64,
+    /// Maximum permitted byte size of `pages.wal`.
+    pub max_wal_bytes: u64,
+    /// Maximum permitted single tuple payload byte length.
+    pub max_record_bytes: u64,
+    /// Maximum payload bytes per physical WAL frame chunk before fragmenting.
+    pub wal_chunk_bytes: u64,
+}
+
+/// Returns default conservative bounds for `DiskPageStore`.
+pub fn PageStoreLimits.defaults() -> PageStoreLimits {
+    PageStoreLimits {
+        max_page_file_bytes: DEFAULT_MAX_PAGE_FILE_BYTES,
+        max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
+        max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
+        wal_chunk_bytes: DEFAULT_WAL_CHUNK_BYTES,
+    }
+}
+
+/// Constructs custom file, record, and WAL chunking bounds for `DiskPageStore`.
+pub fn PageStoreLimits.custom(
+    max_page_file_bytes: u64,
+    max_wal_bytes: u64,
+    max_record_bytes: u64,
+    wal_chunk_bytes: u64,
+) -> PageStoreLimits {
+    PageStoreLimits {
+        max_page_file_bytes: max_page_file_bytes,
+        max_wal_bytes: max_wal_bytes,
+        max_record_bytes: max_record_bytes,
+        wal_chunk_bytes: wal_chunk_bytes,
+    }
+}
+
+/// Controls filesystem path visibility in `snapshot_json` output.
+@derive(Copy, Eq)
+pub struct JsonExportOptions {
+    /// When false, path fields serialize as JSON `null`.
+    pub include_paths: bool,
+    /// When true and `include_paths` is true, directory roots are redacted and files show basenames only.
+    pub redact_temp_paths: bool,
+}
+
+/// Omits all filesystem paths from JSON snapshots (default, zero temp-path leakage).
+pub fn JsonExportOptions.sanitized() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: false,
+        redact_temp_paths: true,
+    }
+}
+
+/// Emits `<redacted>` for directory roots and basenames only for files.
+pub fn JsonExportOptions.basename_only() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: true,
+    }
+}
+
+/// Emits unmodified validated paths in JSON snapshots.
+pub fn JsonExportOptions.full_paths() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: false,
+    }
+}
+
+/// Structured fail-closed error returned by `DiskPageStore` operations.
+@derive(Copy, Eq)
+pub enum PageStoreError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    SymlinkRejected,
+    NotRegularFile,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+    MaxFileBytesExceeded,
+    MaxRecordBytesExceeded { size: u64, limit: u64 },
+    InvalidPageFileSize { got: u64 },
+    InvalidPageId { page_id: u64, page_count: u64 },
+    PageIdMismatch { expected: u64, actual: u64 },
+    CorruptWalPayload { lsn: u64 },
+    WalFrame { err: bm_wal_frames.WalFrameError },
+}
+
+/// Returns a stable lowercase machine-readable label for `err`.
+pub fn PageStoreError.label(err: PageStoreError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+        .MaxFileBytesExceeded => "max_file_bytes_exceeded",
+        .MaxRecordBytesExceeded { size: _, limit: _ } => "max_record_bytes_exceeded",
+        .InvalidPageFileSize { got: _ } => "invalid_page_file_size",
+        .InvalidPageId { page_id: _, page_count: _ } => "invalid_page_id",
+        .PageIdMismatch { expected: _, actual: _ } => "page_id_mismatch",
+        .CorruptWalPayload { lsn: _ } => "corrupt_wal_payload",
+        .WalFrame { err: inner } => inner.label(),
+    }
+}
+
+/// Resident buffer-pool page entry pairing a logical `page_id` with its 4KB `SlottedPage`.
+pub struct ResidentPage {
+    /// Logical 0-based page identifier.
+    pub page_id: u64,
+    /// In-memory 4096-byte slotted page image.
+    pub page: bm_wal_frames.SlottedPage,
+}
+
+/// Receipt returned by `DiskPageStore.checkpoint`.
+@derive(Copy, Eq)
+pub struct CheckpointReceipt {
+    /// LSN of the durably appended WAL checkpoint record.
+    pub checkpoint_lsn: u64,
+    /// Number of dirty resident pages flushed to `pages.db` during this checkpoint.
+    pub flushed_pages: u64,
+    /// Total allocated 4KB pages persisted in `pages.db`.
+    pub total_pages: u64,
+    /// Cumulative `pages.wal` file size on disk in bytes after checkpoint record append.
+    pub wal_bytes_on_disk: u64,
+}
+
+/// On-disk integrity report returned by `verify_all_pages_on_disk`.
+@derive(Eq)
+pub struct PageDiskVerifyReport {
+    /// True when every 4KB page in `pages.db` and every frame in `pages.wal` verified cleanly.
+    pub verified: bool,
+    /// Number of 4KB slotted pages verified in `pages.db`.
+    pub pages_verified: u64,
+    /// Sum of slot directory entries across all verified pages.
+    pub total_slots: u64,
+    /// Sum of live (non-tombstoned) tuple slots across all verified pages.
+    pub live_slots: u64,
+    /// Sum of contiguous free bytes across all verified pages.
+    pub total_free_bytes: u64,
+    /// Highest `page_lsn` observed across all verified pages.
+    pub max_page_lsn: u64,
+    /// Number of logical WAL records verified in `pages.wal`.
+    pub wal_record_count: u64,
+    /// Byte length of `pages.db` on disk.
+    pub page_file_bytes: u64,
+    /// Byte length of `pages.wal` on disk.
+    pub wal_bytes: u64,
+}
+
+/// Live on-disk 4KB slotted-page heap store with CRC32C-framed WAL recovery
+/// and S3-FIFO / Clock / LRU buffer pool powered by `bm_wal_frames`.
+pub struct DiskPageStore {
+    /// Validated workspace directory path.
+    pub store_dir: str,
+    /// Validated path to the fixed 4KB heap file (`pages.db`).
+    pub pages_path: str,
+    /// Validated path to the CRC32C-framed WAL file (`pages.wal`).
+    pub wal_path: str,
+    /// Enforced file, record, and WAL chunk bounds.
+    pub limits: PageStoreLimits,
+    /// Active buffer-pool replacement engine (`Lru`, `Clock`, or `S3Fifo`).
+    pub cache: bm_wal_frames.PageCacheSim,
+    /// Resident 4KB pages currently held in the buffer pool.
+    pub resident_pages: Vec<ResidentPage>,
+    /// Total logical pages allocated (0-indexed: `0..page_count`).
+    pub page_count: u64,
+    /// Number of 4KB pages materialized in `pages.db`.
+    pub disk_page_count: u64,
+    /// Highest committed WAL LSN (`0` on a fresh store).
+    pub last_lsn: u64,
+    /// LSN of the latest durable WAL checkpoint (`0` if none yet).
+    pub checkpoint_lsn: u64,
+    /// Current byte length of `pages.wal` on disk.
+    pub wal_bytes_on_disk: u64,
+    /// Count of WAL redo records replayed during startup recovery.
+    pub recovered_redo_count: u64,
+    /// True if startup recovery detected and truncated a torn WAL tail.
+    pub had_torn_tail: bool,
+    /// Trailing torn WAL bytes discarded during startup recovery.
+    pub truncated_tail_bytes: u64,
+}
+
+// ===========================================================================
+// Path Safety, Symlink Rejection, Bounded Reads & Atomic Writes
+// ===========================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return ""
+    }
+    let start = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_SLASH || b == B_BSLASH {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        out.push_byte(path.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> PageStoreError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+/// Validates a host filesystem path against empty input, excessive length, control bytes,
+/// trailing separators, Windows drive prefixes, and `..` path-traversal segments.
+pub fn validate_safe_path(path: str) -> Result<str, PageStoreError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(n - 1u64) == B_SLASH || path.byte(n - 1u64) == B_BSLASH {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.InvalidPathByte)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn check_dir_not_symlink(dir_path: str) -> Result<(), PageStoreError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let st = try {
+        std.sys.Fs.lstat(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .Dir => .Ok(()),
+        .Symlink => .Err(.SymlinkRejected),
+        .File => .Err(.NotDir),
+        _ => .Err(.NotDir),
+    }
+}
+
+priv fn ensure_dir_safe(dir_path: str) -> Result<str, PageStoreError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_dir)?
+        match st.kind {
+            .Dir => 1i32,
+            .Symlink => 2i32,
+            .File => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        try {
+            std.sys.Fs.create_dir(valid_dir)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        check_dir_not_symlink(valid_dir)?
+        return .Ok(valid_dir)
+    }
+    if status == 1i32 {
+        return .Ok(valid_dir)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    .Err(.NotDir)
+}
+
+priv fn check_file_presence_safe(path: str) -> Result<bool, PageStoreError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            .Dir => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        return .Ok(false)
+    }
+    if status == 1i32 {
+        return .Ok(true)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 3i32 {
+        return .Err(.IsDir)
+    }
+    .Err(.NotRegularFile)
+}
+
+/// Safely reads bytes from a regular file using `lstat`, `O_NOFOLLOW`, `stat_fd`, and `max_bytes`.
+pub fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, PageStoreError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(out)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32, attempt: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 56u64)
+    b.push_str(target)
+    b.push_str(".ps_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    if attempt > 0u64 {
+        b.push_str(".")
+        b.push_u64(attempt)
+    }
+    b.into_str_lossy()
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<u64, PageStoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    let _present = check_file_presence_safe(valid_path)?
+    let len = bytes.len()
+    if len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let crc = std.hash.crc32c(bytes[0u64..len])
+    let now = std.sys.Clock.now()
+    let attempt = 0u64
+    while attempt < 8u64 {
+        let tmp_path = make_tmp_path(valid_path, now, crc, attempt)
+        let opened: Result<std.os.Fd, PageStoreError> = try {
+            .Ok(std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(map_io_err(e)),
+        }
+        match opened {
+            .Err(err) => {
+                match err {
+                    .IoFailed { code } => {
+                        if code == EEXIST_POSIX && attempt + 1u64 < 8u64 {
+                            attempt += 1u64
+                            continue
+                        }
+                        return .Err(err)
+                    }
+                    _ => return .Err(err),
+                }
+            }
+            .Ok(fd) => {
+                let write_res: Result<(), PageStoreError> = try {
+                    if len > 0u64 {
+                        std.sys.Fs.write_all(fd, bytes)?
+                    }
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                let close_res: Result<(), PageStoreError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                match write_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                match close_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                try {
+                    std.sys.Fs.rename(tmp_path, valid_path)?
+                } catch {
+                    e => {
+                        remove_quiet(tmp_path)
+                        return .Err(map_io_err(e))
+                    }
+                }
+                return .Ok(len)
+            }
+        }
+    }
+    .Err(.IoFailed { code: EEXIST_POSIX })
+}
+
+priv fn append_wal_bytes_durable(
+    store_dir: str,
+    wal_path: str,
+    frame: Vec<u8>,
+    max_wal_bytes: u64,
+) -> Result<u64, PageStoreError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store_dir)?
+    let valid_wal = validate_safe_path(wal_path)?
+    let present = check_file_presence_safe(valid_wal)?
+    if !present {
+        return .Err(.NotFound)
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_wal, std.sys.OpenHow.Append)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(map_io_err(e))
+        }
+    }
+    match st.kind {
+        .File => {},
+        .Dir => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.IsDir)
+        }
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.NotRegularFile)
+        }
+    }
+    if frame.len() > max_wal_bytes || st.len > max_wal_bytes - frame.len() {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let write_res: Result<(), PageStoreError> = try {
+        std.sys.Fs.write_all(fd, frame)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), PageStoreError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    .Ok(st.len + frame.len())
+}
+
+priv fn write_all_at(
+    fd: std.os.Fd,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<(), PageStoreError> needs { std.sys.Fs } {
+    let total = data.len()
+    let written = 0u64
+    while written < total {
+        let n = try {
+            std.sys.Fs.write_at(fd, offset + written, data[written..total])?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if n == 0u64 {
+            return .Err(.IoFailed { code: -1i32 })
+        }
+        written += n
+    }
+    .Ok(())
+}
+
+// ===========================================================================
+// Byte & SlottedPage Helpers
+// ===========================================================================
+
+priv fn bytes_to_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    let n = b.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(b.byte(i))
+    }
+    out
+}
+
+priv fn vec_to_bytes(v: Vec<u8>) -> std.bytes.Bytes {
+    let n = v.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(v[i])
+    }
+    move out
+}
+
+priv fn vec_slice_to_bytes(v: Vec<u8>, start: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte(v[start + i])
+    }
+    move out
+}
+
+priv fn clone_bytes(b: std.bytes.Bytes) -> std.bytes.Bytes {
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(b.byte(i))
+    }
+    move out
+}
+
+priv fn push_bytes_into(mut dst: std.bytes.Bytes, src: std.bytes.Bytes) {
+    let n = src.len()
+    for i in 0u64..n {
+        dst.push_byte(src.byte(i))
+    }
+}
+
+priv fn clone_slotted_page(p: bm_wal_frames.SlottedPage) -> bm_wal_frames.SlottedPage {
+    let n = p.data.len()
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        buf.push(p.data[i])
+    }
+    bm_wal_frames.SlottedPage { data: buf }
+}
+
+// ===========================================================================
+// WAL Logical Operation Payload Codec (Varint / Length-Delimited via bm_wal_frames)
+// ===========================================================================
+
+priv fn encode_op_alloc_page(page_id: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(OP_ALLOC_PAGE)
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(page_id))
+    move out
+}
+
+priv fn encode_op_insert_record(
+    page_id: u64,
+    slot_id: u16,
+    payload: std.bytes.Bytes,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(24u64 + payload.len())
+    out.push_byte(OP_INSERT_RECORD)
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(page_id))
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(slot_id.to_u64()))
+    push_bytes_into(mut out, bm_wal_frames.encode_length_delimited(payload))
+    move out
+}
+
+priv fn encode_op_delete_record(page_id: u64, slot_id: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_byte(OP_DELETE_RECORD)
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(page_id))
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(slot_id.to_u64()))
+    move out
+}
+
+priv fn encode_op_compact_page(page_id: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(OP_COMPACT_PAGE)
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(page_id))
+    move out
+}
+
+priv fn encode_op_checkpoint(page_count: u64, checkpoint_lsn: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_byte(OP_CHECKPOINT)
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(page_count))
+    push_bytes_into(mut out, bm_wal_frames.encode_varint_u64(checkpoint_lsn))
+    move out
+}
+
+priv fn encode_single_wal_record(
+    move rec: bm_wal_frames.WalRecord,
+    wal_chunk_bytes: u64,
+) -> Result<Vec<u8>, PageStoreError> {
+    let batch: Vec<bm_wal_frames.WalRecord> = [move rec]
+    let encoded = match bm_wal_frames.encode_wal_stream(batch, wal_chunk_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    .Ok(bytes_to_vec(encoded))
+}
+
+priv fn apply_redo_record(
+    mut disk_pages: Vec<bm_wal_frames.SlottedPage>,
+    rec: bm_wal_frames.WalRecord,
+    max_record_bytes: u64,
+) -> Result<bool, PageStoreError> {
+    let data = rec.payload
+    if data.len() == 0u64 {
+        return .Err(.CorruptWalPayload { lsn: rec.lsn })
+    }
+    let op = data.byte(0u64)
+    if op == OP_ALLOC_PAGE {
+        let pid_dec = match bm_wal_frames.decode_varint_u64(data, 1u64) {
+            .Ok(d) => d,
+            .Err(_) => return .Err(.CorruptWalPayload { lsn: rec.lsn }),
+        }
+        if pid_dec.next_offset != data.len() {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        let pid = pid_dec.value
+        if pid == disk_pages.len() {
+            disk_pages.push(bm_wal_frames.SlottedPage.new(pid, rec.lsn))
+            return .Ok(true)
+        }
+        if pid < disk_pages.len() {
+            if disk_pages[pid].page_lsn() < rec.lsn {
+                disk_pages[pid] = bm_wal_frames.SlottedPage.new(pid, rec.lsn)
+                return .Ok(true)
+            }
+            return .Ok(false)
+        }
+        return .Err(.CorruptWalPayload { lsn: rec.lsn })
+    }
+
+    if op == OP_INSERT_RECORD {
+        let pid_dec = match bm_wal_frames.decode_varint_u64(data, 1u64) {
+            .Ok(d) => d,
+            .Err(_) => return .Err(.CorruptWalPayload { lsn: rec.lsn }),
+        }
+        let slot_dec = match bm_wal_frames.decode_varint_u64(data, pid_dec.next_offset) {
+            .Ok(d) => d,
+            .Err(_) => return .Err(.CorruptWalPayload { lsn: rec.lsn }),
+        }
+        let pay_dec = match bm_wal_frames.decode_length_delimited(
+            data,
+            slot_dec.next_offset,
+            max_record_bytes,
+        ) {
+            .Ok(d) => d,
+            .Err(_) => return .Err(.CorruptWalPayload { lsn: rec.lsn }),
+        }
+        if pay_dec.next_offset != data.len() || slot_dec.value > MAX_U16_U64 {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        let pid = pid_dec.value
+        if pid >= disk_pages.len() {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        if disk_pages[pid].page_lsn() >= rec.lsn {
+            return .Ok(false)
+        }
+        let pg = clone_slotted_page(disk_pages[pid])
+        let slot = match pg.insert_tuple(pay_dec.payload) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(.WalFrame { err: e }),
+        }
+        if slot.to_u64() != slot_dec.value {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        pg.set_page_lsn(rec.lsn)
+        let _crc = pg.seal_crc()
+        disk_pages[pid] = pg
+        return .Ok(true)
+    }
+
+    if op == OP_DELETE_RECORD {
+        let pid_dec = match bm_wal_frames.decode_varint_u64(data, 1u64) {
+            .Ok(d) => d,
+            .Err(_) => return .Err(.CorruptWalPayload { lsn: rec.lsn }),
+        }
+        let slot_dec = match bm_wal_frames.decode_varint_u64(data, pid_dec.next_offset) {
+            .Ok(d) => d,
+            .Err(_) => return .Err(.CorruptWalPayload { lsn: rec.lsn }),
+        }
+        if slot_dec.next_offset != data.len() || slot_dec.value > MAX_U16_U64 {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        let pid = pid_dec.value
+        if pid >= disk_pages.len() {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        if disk_pages[pid].page_lsn() >= rec.lsn {
+            return .Ok(false)
+        }
+        let pg = clone_slotted_page(disk_pages[pid])
+        match pg.delete_tuple(slot_dec.value.to_u16()) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(.WalFrame { err: e }),
+        }
+        pg.set_page_lsn(rec.lsn)
+        let _crc = pg.seal_crc()
+        disk_pages[pid] = pg
+        return .Ok(true)
+    }
+
+    if op == OP_COMPACT_PAGE {
+        let pid_dec = match bm_wal_frames.decode_varint_u64(data, 1u64) {
+            .Ok(d) => d,
+            .Err(_) => return .Err(.CorruptWalPayload { lsn: rec.lsn }),
+        }
+        if pid_dec.next_offset != data.len() {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        let pid = pid_dec.value
+        if pid >= disk_pages.len() {
+            return .Err(.CorruptWalPayload { lsn: rec.lsn })
+        }
+        if disk_pages[pid].page_lsn() >= rec.lsn {
+            return .Ok(false)
+        }
+        let pg = clone_slotted_page(disk_pages[pid])
+        let _reclaimed = pg.compact_page()
+        pg.set_page_lsn(rec.lsn)
+        let _crc = pg.seal_crc()
+        disk_pages[pid] = pg
+        return .Ok(true)
+    }
+
+    .Err(.CorruptWalPayload { lsn: rec.lsn })
+}
+
+// ===========================================================================
+// Random-Access 4KB Page Disk I/O & Buffer Pool Integration
+// ===========================================================================
+
+priv fn find_resident_index(pages: Vec<ResidentPage>, page_id: u64) -> u64 {
+    for i in 0u64..pages.len() {
+        if pages[i].page_id == page_id {
+            return i
+        }
+    }
+    NONE_IDX
+}
+
+priv fn cache_has_evictable_frame(cache: bm_wal_frames.PageCacheSim) -> bool {
+    if cache.frames.len() < cache.capacity {
+        return true
+    }
+    for i in 0u64..cache.frames.len() {
+        if cache.frames[i].pin_count == 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_page_from_disk(
+    store_dir: str,
+    pages_path: str,
+    page_id: u64,
+    max_page_file_bytes: u64,
+) -> Result<bm_wal_frames.SlottedPage, PageStoreError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store_dir)?
+    let valid_path = validate_safe_path(pages_path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_page_file_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    if st.len % PAGE_SIZE != 0u64 {
+        return .Err(.InvalidPageFileSize { got: st.len })
+    }
+    let disk_pages = st.len / PAGE_SIZE
+    if page_id >= disk_pages {
+        return .Err(.InvalidPageId { page_id: page_id, page_count: disk_pages })
+    }
+    let offset = page_id * PAGE_SIZE
+    let raw = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+    let scratch = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+    let got_total = 0u64
+    while got_total < PAGE_SIZE {
+        scratch.clear()
+        let want = PAGE_SIZE - got_total
+        let got = try {
+            std.sys.Fs.read_at(fd, offset + got_total, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            return .Err(.WalFrame { err: .InvalidPageSize { got: got_total } })
+        }
+        for i in 0u64..got {
+            raw.push_byte(scratch.byte(i))
+        }
+        got_total += got
+    }
+    let page = match bm_wal_frames.SlottedPage.from_bytes(raw) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    let hdr_pid = page.page_id()
+    if hdr_pid != page_id {
+        return .Err(.PageIdMismatch { expected: page_id, actual: hdr_pid })
+    }
+    .Ok(page)
+}
+
+priv fn write_page_to_disk(
+    mut store: DiskPageStore,
+    page_id: u64,
+    page: bm_wal_frames.SlottedPage,
+) -> Result<(), PageStoreError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store.store_dir)?
+    let valid_path = validate_safe_path(store.pages_path)?
+    let present = check_file_presence_safe(valid_path)?
+    if !present {
+        return .Err(.NotFound)
+    }
+    let end_offset = (page_id + 1u64) * PAGE_SIZE
+    if end_offset > store.limits.max_page_file_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadWriteNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(map_io_err(e))
+        }
+    }
+    match st.kind {
+        .File => {},
+        .Dir => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.IsDir)
+        }
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.NotRegularFile)
+        }
+    }
+    if st.len % PAGE_SIZE != 0u64 {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.InvalidPageFileSize { got: st.len })
+    }
+    let cur_disk_pages = st.len / PAGE_SIZE
+    let write_res: Result<(), PageStoreError> = {
+        // Fill any lower unmaterialized page slots with sealed empty pages (page_lsn = 0)
+        // so pages.db never contains unsealed zero-holes while preserving WAL redo.
+        let gap_id = cur_disk_pages
+        let ok = true
+        let first_err: Option<PageStoreError> = .None
+        while gap_id < page_id {
+            let empty_pg = bm_wal_frames.SlottedPage.new(gap_id, 0u64)
+            match write_all_at(fd, gap_id * PAGE_SIZE, empty_pg.data) {
+                .Ok(()) => {},
+                .Err(e) => {
+                    ok = false
+                    first_err = .Some(e)
+                    break
+                }
+            }
+            gap_id += 1u64
+        }
+        if !ok {
+            match first_err {
+                .Some(e) => .Err(e),
+                .None => .Err(.IoFailed { code: -1i32 }),
+            }
+        } else {
+            let sealed = clone_slotted_page(page)
+            let _crc = sealed.seal_crc()
+            match write_all_at(fd, page_id * PAGE_SIZE, sealed.data) {
+                .Ok(()) => {
+                    try {
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                        .Ok(())
+                    } catch {
+                        e => .Err(map_io_err(e)),
+                    }
+                }
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+    let close_res: Result<(), PageStoreError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    if page_id + 1u64 > store.disk_page_count {
+        store.disk_page_count = page_id + 1u64
+    }
+    .Ok(())
+}
+
+priv fn admit_page_into_pool(
+    mut store: DiskPageStore,
+    page_id: u64,
+    move page: bm_wal_frames.SlottedPage,
+    for_write: bool,
+) -> Result<u64, PageStoreError> needs { std.sys.Fs } {
+    let outcome = match store.cache.access(page_id, for_write) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    match outcome.evicted_page {
+        .Some(victim_id) => {
+            let vidx = find_resident_index(store.resident_pages, victim_id)
+            if vidx == NONE_IDX {
+                return .Err(.WalFrame { err: .PageNotFound { page_id: victim_id } })
+            }
+            if outcome.flushed_dirty {
+                let victim_page = clone_slotted_page(store.resident_pages[vidx].page)
+                write_page_to_disk(mut store, victim_id, victim_page)?
+            }
+            store.resident_pages[vidx] = ResidentPage {
+                page_id: page_id,
+                page: move page,
+            }
+            .Ok(vidx)
+        }
+        .None => {
+            let idx = store.resident_pages.len()
+            store.resident_pages.push(ResidentPage {
+                page_id: page_id,
+                page: move page,
+            })
+            .Ok(idx)
+        }
+    }
+}
+
+priv fn ensure_page_resident(
+    mut store: DiskPageStore,
+    page_id: u64,
+    for_write: bool,
+) -> Result<u64, PageStoreError> needs { std.sys.Fs } {
+    if page_id >= store.page_count {
+        return .Err(.InvalidPageId { page_id: page_id, page_count: store.page_count })
+    }
+    let existing = find_resident_index(store.resident_pages, page_id)
+    if existing != NONE_IDX {
+        let _outcome = match store.cache.access(page_id, for_write) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(.WalFrame { err: e }),
+        }
+        return .Ok(existing)
+    }
+    if !cache_has_evictable_frame(store.cache) {
+        return .Err(.WalFrame { err: .AllPagesPinned })
+    }
+    let loaded = read_page_from_disk(
+        store.store_dir,
+        store.pages_path,
+        page_id,
+        store.limits.max_page_file_bytes,
+    )?
+    admit_page_into_pool(mut store, page_id, move loaded, for_write)
+}
+
+// ===========================================================================
+// Public Verification & Recovery Functions
+// ===========================================================================
+
+/// Verifies every 4KB slotted page in `pages.db` (size alignment, magic, layout, page ID,
+/// and Castagnoli CRC32C) and strictly decodes `pages.wal` under `limits`.
+pub fn verify_all_pages_on_disk_at_with_limits(
+    dir: str,
+    limits: PageStoreLimits,
+) -> Result<PageDiskVerifyReport, PageStoreError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir)?
+    check_dir_not_symlink(valid_dir)?
+    let pages_path = validate_safe_path(join_path(valid_dir, PAGES_FILE_NAME))?
+    let wal_path = validate_safe_path(join_path(valid_dir, WAL_FILE_NAME))?
+    let has_pages = check_file_presence_safe(pages_path)?
+    let has_wal = check_file_presence_safe(wal_path)?
+
+    let pages_verified = 0u64
+    let total_slots = 0u64
+    let live_slots = 0u64
+    let total_free_bytes = 0u64
+    let max_page_lsn = 0u64
+    let page_file_bytes = 0u64
+
+    if has_pages {
+        let raw_db = read_regular_file_bounded(pages_path, limits.max_page_file_bytes)?
+        page_file_bytes = raw_db.len()
+        if page_file_bytes % PAGE_SIZE != 0u64 {
+            return .Err(.InvalidPageFileSize { got: page_file_bytes })
+        }
+        let num_pages = page_file_bytes / PAGE_SIZE
+        for p in 0u64..num_pages {
+            let slice = vec_slice_to_bytes(raw_db, p * PAGE_SIZE, PAGE_SIZE)
+            let pg = match bm_wal_frames.SlottedPage.from_bytes(slice) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(.WalFrame { err: e }),
+            }
+            let hdr_pid = pg.page_id()
+            if hdr_pid != p {
+                return .Err(.PageIdMismatch { expected: p, actual: hdr_pid })
+            }
+            pages_verified += 1u64
+            total_slots += pg.slot_count().to_u64()
+            live_slots += pg.live_slot_count().to_u64()
+            total_free_bytes += pg.free_space_bytes()
+            let plsn = pg.page_lsn()
+            if plsn > max_page_lsn {
+                max_page_lsn = plsn
+            }
+        }
+    }
+
+    let wal_record_count = 0u64
+    let wal_bytes = 0u64
+    if has_wal {
+        let raw_wal = read_regular_file_bounded(wal_path, limits.max_wal_bytes)?
+        wal_bytes = raw_wal.len()
+        let wal_b = vec_to_bytes(raw_wal)
+        let records = match bm_wal_frames.decode_wal_stream(wal_b) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(.WalFrame { err: e }),
+        }
+        wal_record_count = records.len()
+    }
+
+    .Ok(PageDiskVerifyReport {
+        verified: true,
+        pages_verified: pages_verified,
+        total_slots: total_slots,
+        live_slots: live_slots,
+        total_free_bytes: total_free_bytes,
+        max_page_lsn: max_page_lsn,
+        wal_record_count: wal_record_count,
+        page_file_bytes: page_file_bytes,
+        wal_bytes: wal_bytes,
+    })
+}
+
+/// Verifies every 4KB slotted page in `pages.db` and `pages.wal` at `dir` under default limits.
+pub fn verify_all_pages_on_disk_at(
+    dir: str,
+) -> Result<PageDiskVerifyReport, PageStoreError> needs { std.sys.Fs } {
+    verify_all_pages_on_disk_at_with_limits(dir, PageStoreLimits.defaults())
+}
+
+// ===========================================================================
+// DiskPageStore Lifecycle & Public API
+// ===========================================================================
+
+/// Opens an existing `DiskPageStore` (verifying `pages.db` CRCs, replaying uncommitted WAL
+/// records, and cleanly truncating any torn WAL tail while failing closed on middle CRC
+/// corruption) or initializes a fresh store under `limits`.
+pub fn DiskPageStore.open_with_limits(
+    dir: str,
+    cache_capacity: u64,
+    policy: bm_wal_frames.EvictionPolicy,
+    limits: PageStoreLimits,
+) -> Result<DiskPageStore, PageStoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let cache = match bm_wal_frames.PageCacheSim.new(cache_capacity, policy) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    if limits.wal_chunk_bytes == 0u64 || limits.wal_chunk_bytes > bm_wal_frames.WAL_MAX_RECORD_PAYLOAD {
+        return .Err(.WalFrame { err: .InvalidChunkSize })
+    }
+    let valid_dir = ensure_dir_safe(dir)?
+    let pages_path = validate_safe_path(join_path(valid_dir, PAGES_FILE_NAME))?
+    let wal_path = validate_safe_path(join_path(valid_dir, WAL_FILE_NAME))?
+    let has_pages = check_file_presence_safe(pages_path)?
+    let has_wal = check_file_presence_safe(wal_path)?
+
+    if !has_pages && !has_wal {
+        let empty_db: Vec<u8> = []
+        let _w1 = write_file_atomic(pages_path, empty_db, limits.max_page_file_bytes)?
+        let empty_wal: Vec<u8> = []
+        let _w2 = write_file_atomic(wal_path, empty_wal, limits.max_wal_bytes)?
+        return .Ok(DiskPageStore {
+            store_dir: valid_dir,
+            pages_path: pages_path,
+            wal_path: wal_path,
+            limits: limits,
+            cache: cache,
+            resident_pages: Vec.with_capacity(cache_capacity),
+            page_count: 0u64,
+            disk_page_count: 0u64,
+            last_lsn: 0u64,
+            checkpoint_lsn: 0u64,
+            wal_bytes_on_disk: 0u64,
+            recovered_redo_count: 0u64,
+            had_torn_tail: false,
+            truncated_tail_bytes: 0u64,
+        })
+    }
+
+    // 1. Validate every existing 4KB slotted page in pages.db (fail closed on any CRC/magic/size error).
+    let disk_pages: Vec<bm_wal_frames.SlottedPage> = []
+    if has_pages {
+        let raw_db = read_regular_file_bounded(pages_path, limits.max_page_file_bytes)?
+        if raw_db.len() % PAGE_SIZE != 0u64 {
+            return .Err(.InvalidPageFileSize { got: raw_db.len() })
+        }
+        let num_pages = raw_db.len() / PAGE_SIZE
+        for p in 0u64..num_pages {
+            let slice = vec_slice_to_bytes(raw_db, p * PAGE_SIZE, PAGE_SIZE)
+            let pg = match bm_wal_frames.SlottedPage.from_bytes(slice) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(.WalFrame { err: e }),
+            }
+            let hdr_pid = pg.page_id()
+            if hdr_pid != p {
+                return .Err(.PageIdMismatch { expected: p, actual: hdr_pid })
+            }
+            disk_pages.push(pg)
+        }
+    }
+
+    // 2. Plan WAL recovery via bm_wal_frames.plan_recovery (fails closed on middle CorruptCrc,
+    //    schedules clean prefix truncation on torn tail).
+    let checkpoint_lsn = 0u64
+    let last_lsn = 0u64
+    let wal_bytes_on_disk = 0u64
+    let recovered_redo_count = 0u64
+    let had_torn_tail = false
+    let truncated_tail_bytes = 0u64
+    let pages_modified = false
+
+    if has_wal {
+        let raw_wal = read_regular_file_bounded(wal_path, limits.max_wal_bytes)?
+        let wal_b = vec_to_bytes(raw_wal)
+        let plan = match bm_wal_frames.plan_recovery(wal_b) {
+            .Ok(pl) => pl,
+            .Err(e) => return .Err(.WalFrame { err: e }),
+        }
+        checkpoint_lsn = plan.checkpoint_lsn
+        last_lsn = plan.last_valid_lsn
+        wal_bytes_on_disk = plan.valid_bytes
+        had_torn_tail = plan.torn_tail
+        truncated_tail_bytes = plan.truncated_bytes
+
+        // 3. Replay uncommitted WAL redo records into disk_pages (idempotent via page_lsn).
+        for i in 0u64..plan.redo_records.len() {
+            let applied = apply_redo_record(
+                mut disk_pages,
+                bm_wal_frames.WalRecord {
+                    lsn: plan.redo_records[i].lsn,
+                    is_checkpoint: plan.redo_records[i].is_checkpoint,
+                    flags: plan.redo_records[i].flags,
+                    payload: clone_bytes(plan.redo_records[i].payload),
+                },
+                limits.max_record_bytes,
+            )?
+            if applied {
+                pages_modified = true
+                recovered_redo_count += 1u64
+            }
+        }
+
+        // 4. Persist recovered pages.db atomically BEFORE healing torn WAL tail so recovery is crash-safe.
+        if pages_modified || !has_pages {
+            let total_bytes = disk_pages.len() * PAGE_SIZE
+            if total_bytes > limits.max_page_file_bytes {
+                return .Err(.MaxFileBytesExceeded)
+            }
+            let flat: Vec<u8> = Vec.with_capacity(total_bytes)
+            for p in 0u64..disk_pages.len() {
+                for b in 0u64..PAGE_SIZE {
+                    flat.push(disk_pages[p].data[b])
+                }
+            }
+            let _w = write_file_atomic(pages_path, flat, limits.max_page_file_bytes)?
+        }
+
+        // 5. Atomically truncate torn WAL tail so future appends land on a clean frame boundary.
+        if plan.torn_tail {
+            let clean_wal: Vec<u8> = Vec.with_capacity(plan.valid_bytes)
+            for i in 0u64..plan.valid_bytes {
+                clean_wal.push(raw_wal[i])
+            }
+            let _w = write_file_atomic(wal_path, clean_wal, limits.max_wal_bytes)?
+        }
+    } else {
+        let empty_wal: Vec<u8> = []
+        let _w = write_file_atomic(wal_path, empty_wal, limits.max_wal_bytes)?
+    }
+
+    let final_pages = disk_pages.len()
+    .Ok(DiskPageStore {
+        store_dir: valid_dir,
+        pages_path: pages_path,
+        wal_path: wal_path,
+        limits: limits,
+        cache: cache,
+        resident_pages: Vec.with_capacity(cache_capacity),
+        page_count: final_pages,
+        disk_page_count: final_pages,
+        last_lsn: last_lsn,
+        checkpoint_lsn: checkpoint_lsn,
+        wal_bytes_on_disk: wal_bytes_on_disk,
+        recovered_redo_count: recovered_redo_count,
+        had_torn_tail: had_torn_tail,
+        truncated_tail_bytes: truncated_tail_bytes,
+    })
+}
+
+/// Opens or initializes a `DiskPageStore` at `dir` with `cache_capacity` and `policy` under default limits.
+pub fn DiskPageStore.open(
+    dir: str,
+    cache_capacity: u64,
+    policy: bm_wal_frames.EvictionPolicy,
+) -> Result<DiskPageStore, PageStoreError> needs { std.sys.Fs, std.sys.Clock } {
+    DiskPageStore.open_with_limits(dir, cache_capacity, policy, PageStoreLimits.defaults())
+}
+
+/// Allocates a new 4KB slotted page (logging WAL record first, then admitting the dirty page into the buffer pool).
+pub fn DiskPageStore.allocate_page(
+    mut store: DiskPageStore,
+) -> Result<u64, PageStoreError> needs { std.sys.Fs } {
+    let new_page_id = store.page_count
+    let needed_db_bytes = (new_page_id + 1u64) * PAGE_SIZE
+    if needed_db_bytes > store.limits.max_page_file_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    if !cache_has_evictable_frame(store.cache) {
+        return .Err(.WalFrame { err: .AllPagesPinned })
+    }
+    let next_lsn = store.last_lsn + 1u64
+    let wal_payload = encode_op_alloc_page(new_page_id)
+    let wal_rec = bm_wal_frames.WalRecord.new(next_lsn, 0u8, wal_payload)
+    let wal_frame = encode_single_wal_record(move wal_rec, store.limits.wal_chunk_bytes)?
+    let new_wal_bytes = append_wal_bytes_durable(
+        store.store_dir,
+        store.wal_path,
+        wal_frame,
+        store.limits.max_wal_bytes,
+    )?
+    let page = bm_wal_frames.SlottedPage.new(new_page_id, next_lsn)
+    let _idx = admit_page_into_pool(mut store, new_page_id, move page, true)?
+    store.page_count = new_page_id + 1u64
+    store.last_lsn = next_lsn
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(new_page_id)
+}
+
+/// Inserts `payload` into `page_id`, logging the WAL record durably first before mutating
+/// the slotted page in the buffer pool and marking it dirty.
+pub fn DiskPageStore.insert_record(
+    mut store: DiskPageStore,
+    page_id: u64,
+    payload: std.bytes.Bytes,
+) -> Result<u16, PageStoreError> needs { std.sys.Fs } {
+    if payload.len() > store.limits.max_record_bytes {
+        return .Err(.MaxRecordBytesExceeded {
+            size: payload.len(),
+            limit: store.limits.max_record_bytes,
+        })
+    }
+    let ridx = ensure_page_resident(mut store, page_id, false)?
+    let staged = clone_slotted_page(store.resident_pages[ridx].page)
+    let expected_slot = match staged.insert_tuple(clone_bytes(payload)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    let next_lsn = store.last_lsn + 1u64
+    let wal_payload = encode_op_insert_record(page_id, expected_slot, payload)
+    let wal_rec = bm_wal_frames.WalRecord.new(next_lsn, 0u8, wal_payload)
+    let wal_frame = encode_single_wal_record(move wal_rec, store.limits.wal_chunk_bytes)?
+    let new_wal_bytes = append_wal_bytes_durable(
+        store.store_dir,
+        store.wal_path,
+        wal_frame,
+        store.limits.max_wal_bytes,
+    )?
+    staged.set_page_lsn(next_lsn)
+    let _crc = staged.seal_crc()
+    store.resident_pages[ridx].page = staged
+    match store.cache.mark_dirty(page_id) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    store.last_lsn = next_lsn
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(expected_slot)
+}
+
+/// Reads the live tuple payload stored at `(page_id, slot_id)` through the buffer pool.
+pub fn DiskPageStore.read_record(
+    mut store: DiskPageStore,
+    page_id: u64,
+    slot_id: u16,
+) -> Result<std.bytes.Bytes, PageStoreError> needs { std.sys.Fs } {
+    let ridx = ensure_page_resident(mut store, page_id, false)?
+    match store.resident_pages[ridx].page.get_tuple(slot_id) {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(.WalFrame { err: e }),
+    }
+}
+
+/// Tombstones `(page_id, slot_id)` after durably logging the deletion to `pages.wal`.
+pub fn DiskPageStore.delete_record(
+    mut store: DiskPageStore,
+    page_id: u64,
+    slot_id: u16,
+) -> Result<(), PageStoreError> needs { std.sys.Fs } {
+    let ridx = ensure_page_resident(mut store, page_id, false)?
+    let staged = clone_slotted_page(store.resident_pages[ridx].page)
+    match staged.delete_tuple(slot_id) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    let next_lsn = store.last_lsn + 1u64
+    let wal_payload = encode_op_delete_record(page_id, slot_id)
+    let wal_rec = bm_wal_frames.WalRecord.new(next_lsn, 0u8, wal_payload)
+    let wal_frame = encode_single_wal_record(move wal_rec, store.limits.wal_chunk_bytes)?
+    let new_wal_bytes = append_wal_bytes_durable(
+        store.store_dir,
+        store.wal_path,
+        wal_frame,
+        store.limits.max_wal_bytes,
+    )?
+    staged.set_page_lsn(next_lsn)
+    let _crc = staged.seal_crc()
+    store.resident_pages[ridx].page = staged
+    match store.cache.mark_dirty(page_id) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    store.last_lsn = next_lsn
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(())
+}
+
+/// Defragments `page_id` to reclaim tombstoned tuple bytes after durably logging to `pages.wal`.
+/// Returns the number of reclaimed bytes.
+pub fn DiskPageStore.compact_page(
+    mut store: DiskPageStore,
+    page_id: u64,
+) -> Result<u64, PageStoreError> needs { std.sys.Fs } {
+    let ridx = ensure_page_resident(mut store, page_id, false)?
+    let staged = clone_slotted_page(store.resident_pages[ridx].page)
+    let reclaimed = staged.compact_page()
+    let next_lsn = store.last_lsn + 1u64
+    let wal_payload = encode_op_compact_page(page_id)
+    let wal_rec = bm_wal_frames.WalRecord.new(next_lsn, 0u8, wal_payload)
+    let wal_frame = encode_single_wal_record(move wal_rec, store.limits.wal_chunk_bytes)?
+    let new_wal_bytes = append_wal_bytes_durable(
+        store.store_dir,
+        store.wal_path,
+        wal_frame,
+        store.limits.max_wal_bytes,
+    )?
+    staged.set_page_lsn(next_lsn)
+    let _crc = staged.seal_crc()
+    store.resident_pages[ridx].page = staged
+    match store.cache.mark_dirty(page_id) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.WalFrame { err: e }),
+    }
+    store.last_lsn = next_lsn
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(reclaimed)
+}
+
+/// Fetches `page_id` into the buffer pool if absent and increments its pin count.
+pub fn DiskPageStore.pin_page(
+    mut store: DiskPageStore,
+    page_id: u64,
+) -> Result<u32, PageStoreError> needs { std.sys.Fs } {
+    let _ridx = ensure_page_resident(mut store, page_id, false)?
+    match store.cache.pin(page_id) {
+        .Ok(c) => .Ok(c),
+        .Err(e) => .Err(.WalFrame { err: e }),
+    }
+}
+
+/// Decrements the pin count on resident `page_id`.
+pub fn DiskPageStore.unpin_page(
+    mut store: DiskPageStore,
+    page_id: u64,
+) -> Result<u32, PageStoreError> {
+    match store.cache.unpin(page_id) {
+        .Ok(c) => .Ok(c),
+        .Err(e) => .Err(.WalFrame { err: e }),
+    }
+}
+
+/// Returns current buffer-pool hit/miss/eviction/dirty-flush telemetry.
+pub fn DiskPageStore.cache_telemetry(store: DiskPageStore) -> bm_wal_frames.CacheTelemetry {
+    store.cache.telemetry()
+}
+
+/// Flushes every dirty resident 4KB page (with sealed CRC32C) to `pages.db`, syncs `pages.db`,
+/// clears dirty flags in the buffer pool, and durably appends a WAL `.Checkpoint` record.
+pub fn DiskPageStore.checkpoint(
+    mut store: DiskPageStore,
+) -> Result<CheckpointReceipt, PageStoreError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store.store_dir)?
+    let _has_pages = check_file_presence_safe(store.pages_path)?
+    let _has_wal = check_file_presence_safe(store.wal_path)?
+
+    // Flush dirty resident pages in ascending page_id order so pages.db grows without gaps.
+    let dirty_indices: Vec<u64> = []
+    for i in 0u64..store.resident_pages.len() {
+        let pid = store.resident_pages[i].page_id
+        if store.cache.is_dirty(pid) {
+            dirty_indices.push(i)
+        }
+    }
+    for i in 1u64..dirty_indices.len() {
+        let key_idx = dirty_indices[i]
+        let key_pid = store.resident_pages[key_idx].page_id
+        let j = i
+        while j > 0u64 && store.resident_pages[dirty_indices[j - 1u64]].page_id > key_pid {
+            dirty_indices[j] = dirty_indices[j - 1u64]
+            j -= 1u64
+        }
+        dirty_indices[j] = key_idx
+    }
+
+    for k in 0u64..dirty_indices.len() {
+        let idx = dirty_indices[k]
+        let pid = store.resident_pages[idx].page_id
+        let pg = clone_slotted_page(store.resident_pages[idx].page)
+        let _crc = pg.seal_crc()
+        store.resident_pages[idx].page = clone_slotted_page(pg)
+        write_page_to_disk(mut store, pid, pg)?
+    }
+
+    let flushed = store.cache.flush_dirty()
+    let next_lsn = store.last_lsn + 1u64
+    let cp_payload = encode_op_checkpoint(store.page_count, next_lsn)
+    let cp_rec = bm_wal_frames.WalRecord.checkpoint(next_lsn, 0u8, cp_payload)
+    let cp_frame = encode_single_wal_record(move cp_rec, store.limits.wal_chunk_bytes)?
+    let new_wal_bytes = append_wal_bytes_durable(
+        store.store_dir,
+        store.wal_path,
+        cp_frame,
+        store.limits.max_wal_bytes,
+    )?
+    store.last_lsn = next_lsn
+    store.checkpoint_lsn = next_lsn
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(CheckpointReceipt {
+        checkpoint_lsn: next_lsn,
+        flushed_pages: flushed,
+        total_pages: store.page_count,
+        wal_bytes_on_disk: new_wal_bytes,
+    })
+}
+
+/// Strictly verifies every 4KB slotted page in `pages.db` and every frame in `pages.wal` for `store`.
+pub fn DiskPageStore.verify_all_pages_on_disk(
+    store: DiskPageStore,
+) -> Result<PageDiskVerifyReport, PageStoreError> needs { std.sys.Fs } {
+    verify_all_pages_on_disk_at_with_limits(store.store_dir, store.limits)
+}
+
+// ===========================================================================
+// Canonical Deterministic JSON Snapshot with Safe Path Redaction
+// ===========================================================================
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < B_SPACE {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_digit(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn push_json_dir_field(mut out: std.bytes.Bytes, dir: str, opts: JsonExportOptions) {
+    out.push_str("\"store_dir\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str(mut out, "<redacted>")
+    } else {
+        push_json_str(mut out, dir)
+    }
+}
+
+priv fn push_json_path_field(
+    mut out: std.bytes.Bytes,
+    key: str,
+    path: str,
+    opts: JsonExportOptions,
+) {
+    push_json_str(mut out, key)
+    out.push_str(":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str(mut out, path_basename(path))
+    } else {
+        push_json_str(mut out, path)
+    }
+}
+
+/// Emits a deterministic canonical JSON snapshot of `store` honoring `opts` for path redaction.
+pub fn DiskPageStore.snapshot_json_with_options(
+    store: DiskPageStore,
+    opts: JsonExportOptions,
+) -> str {
+    let cache_json = bm_wal_frames.render_cache_snapshot_json(store.cache)
+    let out = std.bytes.Bytes.with_capacity(512u64 + cache_json.len())
+    out.push_str("{\"schema\":")
+    push_json_str(mut out, STORE_SNAPSHOT_SCHEMA)
+    out.push_str(",\"format_version\":")
+    out.push_u64(FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_dir_field(mut out, store.store_dir, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "pages_path", store.pages_path, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "wal_path", store.wal_path, opts)
+    out.push_str(",\"page_size\":")
+    out.push_u64(PAGE_SIZE)
+    out.push_str(",\"page_count\":")
+    out.push_u64(store.page_count)
+    out.push_str(",\"disk_page_count\":")
+    out.push_u64(store.disk_page_count)
+    out.push_str(",\"last_lsn\":")
+    out.push_u64(store.last_lsn)
+    out.push_str(",\"checkpoint_lsn\":")
+    out.push_u64(store.checkpoint_lsn)
+    out.push_str(",\"wal_bytes_on_disk\":")
+    out.push_u64(store.wal_bytes_on_disk)
+    out.push_str(",\"recovered_redo_count\":")
+    out.push_u64(store.recovered_redo_count)
+    out.push_str(",\"had_torn_tail\":")
+    push_json_bool(mut out, store.had_torn_tail)
+    out.push_str(",\"truncated_tail_bytes\":")
+    out.push_u64(store.truncated_tail_bytes)
+    out.push_str(",\"cache\":")
+    out.push_str(cache_json)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Emits a sanitized deterministic JSON snapshot of `store` with zero host path leakage.
+pub fn DiskPageStore.snapshot_json(store: DiskPageStore) -> str {
+    store.snapshot_json_with_options(JsonExportOptions.sanitized())
+}

@@ -1,0 +1,913 @@
+// Copyright (c) 2026 Voidfab. Licensed under the MIT License.
+namespace bs_page_store_live
+
+priv fn temp_dir(tag: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_page_store_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.into_str_lossy()
+}
+
+priv fn remove_quiet_t(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn cleanup_store_dir(dir: str) needs { std.sys.Fs } {
+    remove_quiet_t(join_path(dir, PAGES_FILE_NAME))
+    remove_quiet_t(join_path(dir, WAL_FILE_NAME))
+    remove_quiet_t(dir)
+}
+
+priv fn str_bytes(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    move out
+}
+
+priv fn fill_bytes(byte_val: u8, count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _i in 0u64..count {
+        out.push_byte(byte_val)
+    }
+    move out
+}
+
+priv fn read_raw_t(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    match read_regular_file_bounded(path, DEFAULT_MAX_PAGE_FILE_BYTES) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn write_raw_t(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        _ => { assert false }
+    }
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+test "01 fresh store open creates pages.db and pages.wal on disk and passes verify_all_pages_on_disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t01_fresh")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert store.page_count == 0u64
+        assert store.disk_page_count == 0u64
+        assert store.last_lsn == 0u64
+        assert store.checkpoint_lsn == 0u64
+        assert store.wal_bytes_on_disk == 0u64
+        assert !store.had_torn_tail
+
+        let rep = match store.verify_all_pages_on_disk() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.verified
+        assert rep.pages_verified == 0u64
+        assert rep.wal_record_count == 0u64
+        assert rep.page_file_bytes == 0u64
+        assert rep.wal_bytes == 0u64
+    }
+}
+
+test "02 multi-page insert and read persist across checkpoint and cold-start reopen" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t02_multipage_persist")
+        defer cleanup_store_dir(dir)
+
+        let p0 = 0u64
+        let p1 = 0u64
+        let p2 = 0u64
+        {
+            let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            p1 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            p2 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            assert p0 == 0u64 && p1 == 1u64 && p2 == 2u64
+
+            let s0a = match store.insert_record(p0, str_bytes("page0-alpha")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let s0b = match store.insert_record(p0, str_bytes("page0-beta")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let s1a = match store.insert_record(p1, str_bytes("page1-gamma")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let s2a = match store.insert_record(p2, str_bytes("page2-delta")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            assert s0a == 0u16 && s0b == 1u16 && s1a == 0u16 && s2a == 0u16
+
+            let cp = match store.checkpoint() { .Ok(r) => r, .Err(_) => { assert false; return } }
+            assert cp.flushed_pages == 3u64
+            assert cp.total_pages == 3u64
+            assert read_raw_t(store.pages_path).len() == 3u64 * PAGE_SIZE
+        }
+
+        let reopened = match DiskPageStore.open(dir, 8u64, .Lru) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.page_count == 3u64
+        assert reopened.recovered_redo_count == 0u64
+
+        let v0a = match reopened.read_record(0u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let v0b = match reopened.read_record(0u64, 1u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let v1a = match reopened.read_record(1u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let v2a = match reopened.read_record(2u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(v0a, str_bytes("page0-alpha"))
+        assert bm_wal_frames.bytes_eq(v0b, str_bytes("page0-beta"))
+        assert bm_wal_frames.bytes_eq(v1a, str_bytes("page1-gamma"))
+        assert bm_wal_frames.bytes_eq(v2a, str_bytes("page2-delta"))
+
+        let rep = match reopened.verify_all_pages_on_disk() { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert rep.verified
+        assert rep.pages_verified == 3u64
+        assert rep.live_slots == 4u64
+    }
+}
+
+test "03 delete_record tombstones slot preserving higher slot IDs and persists across reopen" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t03_delete")
+        defer cleanup_store_dir(dir)
+
+        {
+            let store = match DiskPageStore.open(dir, 4u64, .Clock) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let pid = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _s0 = match store.insert_record(pid, str_bytes("row-0")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let s1 = match store.insert_record(pid, str_bytes("row-1-todelete")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _s2 = match store.insert_record(pid, str_bytes("row-2-stays")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            assert match store.delete_record(pid, s1) { .Ok(()) => true, .Err(_) => false }
+            assert match store.checkpoint() { .Ok(_) => true, .Err(_) => false }
+        }
+
+        let reopened = match DiskPageStore.open(dir, 4u64, .Clock) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r0 = match reopened.read_record(0u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let r2 = match reopened.read_record(0u64, 2u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(r0, str_bytes("row-0"))
+        assert bm_wal_frames.bytes_eq(r2, str_bytes("row-2-stays"))
+        match reopened.read_record(0u64, 1u16) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "slot_deleted" }
+        }
+        let rep = match reopened.verify_all_pages_on_disk() { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert rep.total_slots == 3u64
+        assert rep.live_slots == 2u64
+    }
+}
+
+test "04 compact_page reclaims tombstoned tuple space enabling new inserts and persists across reopen" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t04_compact")
+        defer cleanup_store_dir(dir)
+
+        {
+            let store = match DiskPageStore.open(dir, 4u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let pid = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let s0 = match store.insert_record(pid, fill_bytes(65u8, 1200u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let s1 = match store.insert_record(pid, fill_bytes(66u8, 1200u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _s2 = match store.insert_record(pid, fill_bytes(67u8, 1200u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+            // Page is nearly full; inserting 1800 bytes must fail with PageFull.
+            match store.insert_record(pid, fill_bytes(68u8, 1800u64)) {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert e.label() == "page_full" }
+            }
+
+            // Delete slots 0 and 1, then compact to reclaim 2400 bytes.
+            assert match store.delete_record(pid, s0) { .Ok(()) => true, .Err(_) => false }
+            assert match store.delete_record(pid, s1) { .Ok(()) => true, .Err(_) => false }
+            let reclaimed = match store.compact_page(pid) { .Ok(n) => n, .Err(_) => { assert false; return } }
+            assert reclaimed == 2400u64
+
+            // Now inserting 1800 bytes succeeds cleanly while slot 2 retains its exact ID and payload.
+            let s3 = match store.insert_record(pid, fill_bytes(68u8, 1800u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            assert s3 == 3u16
+            assert match store.checkpoint() { .Ok(_) => true, .Err(_) => false }
+        }
+
+        let reopened = match DiskPageStore.open(dir, 4u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let v2 = match reopened.read_record(0u64, 2u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let v3 = match reopened.read_record(0u64, 3u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(v2, fill_bytes(67u8, 1200u64))
+        assert bm_wal_frames.bytes_eq(v3, fill_bytes(68u8, 1800u64))
+        assert match reopened.verify_all_pages_on_disk() { .Ok(r) => r.verified && r.live_slots == 2u64, .Err(_) => false }
+    }
+}
+
+test "05 crash simulation without flushing pages.db restores all records identically via WAL redo" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t05_crash_redo")
+        defer cleanup_store_dir(dir)
+
+        {
+            let store = match DiskPageStore.open(dir, 16u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let p1 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("unflushed-p0-slot0")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("unflushed-p0-slot1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p1, str_bytes("unflushed-p1-slot0")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+            // Confirm pages.db was NEVER flushed (0 bytes) while pages.wal holds all 5 WAL frames!
+            assert read_raw_t(store.pages_path).len() == 0u64
+            assert read_raw_t(store.wal_path).len() > 0u64
+            // Drop store without calling checkpoint() — simulates abrupt power loss!
+        }
+
+        let recovered = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert recovered.page_count == 2u64
+        assert recovered.disk_page_count == 2u64
+        assert recovered.recovered_redo_count == 5u64
+        assert !recovered.had_torn_tail
+        assert read_raw_t(recovered.pages_path).len() == 2u64 * PAGE_SIZE
+
+        let a = match recovered.read_record(0u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let b = match recovered.read_record(0u64, 1u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let c = match recovered.read_record(1u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(a, str_bytes("unflushed-p0-slot0"))
+        assert bm_wal_frames.bytes_eq(b, str_bytes("unflushed-p0-slot1"))
+        assert bm_wal_frames.bytes_eq(c, str_bytes("unflushed-p1-slot0"))
+        assert match recovered.verify_all_pages_on_disk() { .Ok(r) => r.verified && r.pages_verified == 2u64, .Err(_) => false }
+    }
+}
+
+test "06 crash simulation replays delete and compact WAL redo records after partial eviction flush" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t06_crash_mixed_evict")
+        defer cleanup_store_dir(dir)
+
+        {
+            // Small capacity (2) so page 0 is evicted & flushed to disk while later edits stay dirty in RAM.
+            let store = match DiskPageStore.open(dir, 2u64, .Lru) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let s0 = match store.insert_record(p0, fill_bytes(88u8, 500u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _s1 = match store.insert_record(p0, fill_bytes(89u8, 500u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p1 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p1, str_bytes("page1-data")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            // Allocating p2 evicts p0 (flushing p0's pre-delete state to pages.db!).
+            let p2 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p2, str_bytes("page2-data")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+            // Now bring p0 back, delete s0 and compact p0 WITHOUT checkpointing!
+            assert match store.delete_record(p0, s0) { .Ok(()) => true, .Err(_) => false }
+            let rec = match store.compact_page(p0) { .Ok(n) => n, .Err(_) => { assert false; return } }
+            assert rec == 500u64
+        }
+
+        let recovered = match DiskPageStore.open(dir, 4u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert recovered.page_count == 3u64
+        match recovered.read_record(0u64, 0u16) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "slot_deleted" }
+        }
+        let v1 = match recovered.read_record(0u64, 1u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let vp2 = match recovered.read_record(2u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(v1, fill_bytes(89u8, 500u64))
+        assert bm_wal_frames.bytes_eq(vp2, str_bytes("page2-data"))
+        assert match recovered.verify_all_pages_on_disk() { .Ok(r) => r.verified && r.pages_verified == 3u64, .Err(_) => false }
+    }
+}
+
+test "07 torn-tail WAL crash mid-payload cleanly recovers committed prefix and heals WAL" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t07_torn_payload")
+        defer cleanup_store_dir(dir)
+
+        let good_wal_len = 0u64
+        {
+            let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("committed-before-crash")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            good_wal_len = store.wal_bytes_on_disk
+            let _ = match store.insert_record(p0, str_bytes("torn-uncommitted-payload-record")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+            // Truncate last 12 bytes of the final WAL frame to simulate a mid-payload power cut.
+            let full = read_raw_t(store.wal_path)
+            let cut = full.len() - 12u64
+            let torn: Vec<u8> = []
+            for i in 0u64..cut { torn.push(full[i]) }
+            write_raw_t(store.wal_path, torn)
+        }
+
+        // Strict verify rejects torn tail before recovery.
+        match verify_all_pages_on_disk_at(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "torn_tail" }
+        }
+
+        // Open recovers clean prefix, heals pages.wal, and allows new writes cleanly.
+        let healed = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert healed.had_torn_tail
+        assert healed.truncated_tail_bytes > 0u64
+        assert healed.wal_bytes_on_disk == good_wal_len
+        assert healed.last_lsn == 2u64
+        let v0 = match healed.read_record(0u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(v0, str_bytes("committed-before-crash"))
+        match healed.read_record(0u64, 1u16) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "invalid_slot" }
+        }
+
+        let s1 = match healed.insert_record(0u64, str_bytes("post-heal-commit")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert s1 == 1u16
+        assert match healed.checkpoint() { .Ok(_) => true, .Err(_) => false }
+        assert match healed.verify_all_pages_on_disk() { .Ok(r) => r.verified && r.live_slots == 2u64, .Err(_) => false }
+    }
+}
+
+test "08 torn-tail WAL crash mid-header cleanly recovers committed prefix" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t08_torn_header")
+        defer cleanup_store_dir(dir)
+
+        let good_wal_len = 0u64
+        {
+            let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("safe-lsn-2")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            good_wal_len = store.wal_bytes_on_disk
+            let _ = match store.insert_record(p0, str_bytes("cut-in-header-lsn-3")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+            // Keep only 9 bytes of the 18-byte header of LSN 3.
+            let full = read_raw_t(store.wal_path)
+            let torn: Vec<u8> = []
+            for i in 0u64..(good_wal_len + 9u64) { torn.push(full[i]) }
+            write_raw_t(store.wal_path, torn)
+        }
+
+        let healed = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert healed.had_torn_tail
+        assert healed.truncated_tail_bytes == 9u64
+        assert healed.wal_bytes_on_disk == good_wal_len
+        assert healed.last_lsn == 2u64
+        let v0 = match healed.read_record(0u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(v0, str_bytes("safe-lsn-2"))
+        assert match healed.verify_all_pages_on_disk() { .Ok(r) => r.verified, .Err(_) => false }
+    }
+}
+
+test "09 torn fragmented multi-chunk WAL record discards incomplete logical record cleanly" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t09_torn_fragment")
+        defer cleanup_store_dir(dir)
+
+        let limits = PageStoreLimits.custom(
+            DEFAULT_MAX_PAGE_FILE_BYTES,
+            DEFAULT_MAX_WAL_BYTES,
+            DEFAULT_MAX_RECORD_BYTES,
+            64u64,
+        )
+        let good_wal_len = 0u64
+        {
+            let store = match DiskPageStore.open_with_limits(dir, 8u64, .S3Fifo, limits) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("small-ok")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            good_wal_len = store.wal_bytes_on_disk
+
+            // Insert a 240-byte payload (> 64B chunk size -> First + Middle + Middle + Last).
+            let _ = match store.insert_record(p0, fill_bytes(90u8, 240u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let full = read_raw_t(store.wal_path)
+            // Keep complete First frame (18 + 64 = 82 bytes) only, dropping Middle/Last!
+            let torn_len = good_wal_len + bm_wal_frames.WAL_HEADER_SIZE + 64u64
+            let torn: Vec<u8> = []
+            for i in 0u64..torn_len { torn.push(full[i]) }
+            write_raw_t(store.wal_path, torn)
+        }
+
+        let healed = match DiskPageStore.open_with_limits(dir, 8u64, .S3Fifo, limits) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert healed.had_torn_tail
+        assert healed.wal_bytes_on_disk == good_wal_len
+        assert healed.last_lsn == 2u64
+        let v0 = match healed.read_record(0u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(v0, str_bytes("small-ok"))
+        assert match healed.verify_all_pages_on_disk() { .Ok(r) => r.verified && r.live_slots == 1u64, .Err(_) => false }
+    }
+}
+
+test "10 1-bit corruption in middle of WAL payload fails closed with CorruptCrc" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t10_wal_mid_bitflip")
+        defer cleanup_store_dir(dir)
+
+        let mid_start = 0u64
+        {
+            let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            mid_start = store.wal_bytes_on_disk
+            let _ = match store.insert_record(p0, str_bytes("middle-record-protected-by-crc32c")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("tail-record-valid")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        }
+
+        // Flip exactly 1 bit inside the middle frame's payload on disk.
+        let wal_path = join_path(dir, WAL_FILE_NAME)
+        let raw = read_raw_t(wal_path)
+        let flip_pos = mid_start + bm_wal_frames.WAL_HEADER_SIZE + 5u64
+        raw[flip_pos] = raw[flip_pos] ^ 0x01u8
+        write_raw_t(wal_path, raw)
+
+        match DiskPageStore.open(dir, 8u64, .S3Fifo) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "corrupt_crc" }
+        }
+        match verify_all_pages_on_disk_at(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "corrupt_crc" }
+        }
+    }
+}
+
+test "11 1-bit corruption in middle WAL header CRC fails closed with CorruptCrc" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t11_wal_hdr_bitflip")
+        defer cleanup_store_dir(dir)
+
+        {
+            let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("rec-1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        }
+
+        let wal_path = join_path(dir, WAL_FILE_NAME)
+        let raw = read_raw_t(wal_path)
+        raw[0u64] = raw[0u64] ^ 0x80u8
+        write_raw_t(wal_path, raw)
+
+        match DiskPageStore.open(dir, 8u64, .S3Fifo) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "corrupt_crc" }
+        }
+    }
+}
+
+test "12 1-bit corruption in a 4KB page in pages.db is caught by verify_all_pages_on_disk and open" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t12_page_crc_bitflip")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let p1 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let _ = match store.insert_record(p0, str_bytes("page0-integrity")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let _ = match store.insert_record(p1, str_bytes("page1-integrity")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert match store.checkpoint() { .Ok(_) => true, .Err(_) => false }
+
+        // Flip 1 bit in page 1's tuple area on disk (offset 4096 + 4090).
+        let raw = read_raw_t(store.pages_path)
+        let flip_idx = PAGE_SIZE + PAGE_SIZE - 6u64
+        raw[flip_idx] = raw[flip_idx] ^ 0x01u8
+        write_raw_t(store.pages_path, raw)
+
+        match store.verify_all_pages_on_disk() {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "page_crc_mismatch" }
+        }
+        match DiskPageStore.open(dir, 8u64, .S3Fifo) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "page_crc_mismatch" }
+        }
+    }
+}
+
+test "13 1-bit corruption in 4KB page header magic is caught as InvalidPageMagic" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t13_page_magic_flip")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 4u64, .Lru) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let _ = match store.insert_record(p0, str_bytes("magic-check")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert match store.checkpoint() { .Ok(_) => true, .Err(_) => false }
+
+        let raw = read_raw_t(store.pages_path)
+        raw[0u64] = raw[0u64] ^ 0x01u8
+        write_raw_t(store.pages_path, raw)
+
+        match store.verify_all_pages_on_disk() {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "invalid_page_magic" }
+        }
+    }
+}
+
+test "14 non-4KB-aligned pages.db fails closed with InvalidPageFileSize" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t14_unaligned_db")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 4u64, .Lru) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let _ = match store.insert_record(p0, str_bytes("aligned-page")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert match store.checkpoint() { .Ok(_) => true, .Err(_) => false }
+
+        // Truncate pages.db to 3000 bytes (not a multiple of 4096).
+        let raw = read_raw_t(store.pages_path)
+        let short: Vec<u8> = []
+        for i in 0u64..3000u64 { short.push(raw[i]) }
+        write_raw_t(store.pages_path, short)
+
+        match verify_all_pages_on_disk_at(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "invalid_page_file_size" }
+        }
+        match DiskPageStore.open(dir, 4u64, .Lru) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "invalid_page_file_size" }
+        }
+    }
+}
+
+test "15 buffer pool eviction flushes dirty pages safely to disk when cache_capacity < total_pages" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t15_evict_flush")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 3u64, .Lru) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        for i in 0u64..10u64 {
+            let pid = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            assert pid == i
+            let tag = std.bytes.Bytes.new()
+            tag.push_str("tuple-on-page-")
+            tag.push_u64(i)
+            let s = match store.insert_record(pid, tag) { .Ok(slot) => slot, .Err(_) => { assert false; return } }
+            assert s == 0u16
+        }
+
+        let tel = store.cache_telemetry()
+        assert tel.resident_pages == 3u64
+        assert tel.evictions == 7u64
+        assert tel.dirty_flushes == 7u64
+
+        // Re-read all 10 pages (including all 7 evicted pages reloaded from pages.db with CRC32C check!).
+        for i in 0u64..10u64 {
+            let got = match store.read_record(i, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+            let want = std.bytes.Bytes.new()
+            want.push_str("tuple-on-page-")
+            want.push_u64(i)
+            assert bm_wal_frames.bytes_eq(got, want)
+        }
+
+        assert match store.checkpoint() { .Ok(_) => true, .Err(_) => false }
+        let rep = match store.verify_all_pages_on_disk() { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert rep.verified
+        assert rep.pages_verified == 10u64
+        assert rep.live_slots == 10u64
+    }
+}
+
+test "16 Clock eviction policy flushes dirty pages on eviction and preserves all tuples on disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t16_clock_evict")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 4u64, .Clock) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        for i in 0u64..12u64 {
+            let pid = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let payload = std.bytes.Bytes.new()
+            payload.push_str("clock-page-")
+            payload.push_u64(i)
+            assert match store.insert_record(pid, payload) { .Ok(0u16) => true, .Ok(_) => false, .Err(_) => false }
+        }
+        assert store.cache_telemetry().evictions == 8u64
+        assert store.cache_telemetry().dirty_flushes == 8u64
+
+        for i in 0u64..12u64 {
+            let got = match store.read_record(i, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+            let want = std.bytes.Bytes.new()
+            want.push_str("clock-page-")
+            want.push_u64(i)
+            assert bm_wal_frames.bytes_eq(got, want)
+        }
+        assert match store.checkpoint() { .Ok(_) => true, .Err(_) => false }
+        assert match store.verify_all_pages_on_disk() { .Ok(r) => r.verified && r.pages_verified == 12u64, .Err(_) => false }
+    }
+}
+
+test "17 S3-FIFO outperforms LRU on real disk scan-resistant hot-set workload" {
+    provide { std.sys.Host } {
+        let dir_lru = temp_dir("t17_scan_lru")
+        let dir_s3 = temp_dir("t17_scan_s3")
+        defer cleanup_store_dir(dir_lru)
+        defer cleanup_store_dir(dir_s3)
+
+        // Populate 26 real 4KB pages on disk (pages 0..6 = hot working set, 6..26 = one-shot cold scan).
+        let total_pages = 26u64
+        let hot_pages = 6u64
+        let cap = 10u64
+
+        {
+            let s_lru_init = match DiskPageStore.open(dir_lru, cap, .Lru) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let s_s3_init = match DiskPageStore.open(dir_s3, cap, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            for i in 0u64..total_pages {
+                let p_a = match s_lru_init.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+                let p_b = match s_s3_init.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+                let body_a = std.bytes.Bytes.new()
+                body_a.push_str("scan-record-")
+                body_a.push_u64(i)
+                let body_b = std.bytes.Bytes.new()
+                body_b.push_str("scan-record-")
+                body_b.push_u64(i)
+                assert match s_lru_init.insert_record(p_a, body_a) { .Ok(0u16) => true, .Ok(_) => false, .Err(_) => false }
+                assert match s_s3_init.insert_record(p_b, body_b) { .Ok(0u16) => true, .Ok(_) => false, .Err(_) => false }
+            }
+            assert match s_lru_init.checkpoint() { .Ok(_) => true, .Err(_) => false }
+            assert match s_s3_init.checkpoint() { .Ok(_) => true, .Err(_) => false }
+        }
+
+        // Cold-start both stores with identical capacity=10 and execute identical real disk reads.
+        let lru = match DiskPageStore.open(dir_lru, cap, .Lru) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let s3 = match DiskPageStore.open(dir_s3, cap, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        // Warm hot set (pages 0..6) three times so S3-FIFO promotes hot pages to Main queue.
+        for _round in 0u64..3u64 {
+            for h in 0u64..hot_pages {
+                let b1 = match lru.read_record(h, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+                let b2 = match s3.read_record(h, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+                assert bm_wal_frames.bytes_eq(b1, b2)
+            }
+        }
+
+        // Interleave 3 rounds of full cold sequential scan (6..26) + hot working set queries (0..6).
+        for _round in 0u64..3u64 {
+            for c in hot_pages..total_pages {
+                let _ = match lru.read_record(c, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+                let _ = match s3.read_record(c, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+            }
+            for h in 0u64..hot_pages {
+                let b1 = match lru.read_record(h, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+                let b2 = match s3.read_record(h, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+                assert bm_wal_frames.bytes_eq(b1, b2)
+            }
+        }
+
+        let t_lru = lru.cache_telemetry()
+        let t_s3 = s3.cache_telemetry()
+        assert t_s3.hits > t_lru.hits
+        assert t_s3.hit_rate_bps > t_lru.hit_rate_bps
+        assert t_s3.misses < t_lru.misses
+    }
+}
+
+test "18 pinned pages resist eviction and AllPagesPinned fails closed without polluting WAL" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t18_pinned")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 2u64, .Lru) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let p1 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        assert match store.pin_page(p0) { .Ok(1u32) => true, .Ok(_) => false, .Err(_) => false }
+        assert match store.pin_page(p1) { .Ok(1u32) => true, .Ok(_) => false, .Err(_) => false }
+
+        let wal_before = store.wal_bytes_on_disk
+        let lsn_before = store.last_lsn
+        match store.allocate_page() {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "all_pages_pinned" }
+        }
+        assert store.wal_bytes_on_disk == wal_before
+        assert store.last_lsn == lsn_before
+        assert store.page_count == 2u64
+
+        // Unpinning p0 allows allocation of p2, evicting p0 while keeping p1 pinned!
+        assert match store.unpin_page(p0) { .Ok(0u32) => true, .Ok(_) => false, .Err(_) => false }
+        let p2 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        assert p2 == 2u64
+        assert store.cache.contains(p1)
+        assert store.cache.contains(p2)
+        assert !store.cache.contains(p0)
+    }
+}
+
+test "19 invalid page_id invalid slot_id deleted slot and PageFull fail closed leaving WAL untouched" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t19_invalid_ops")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 4u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let s0 = match store.insert_record(p0, str_bytes("only-row")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert match store.delete_record(p0, s0) { .Ok(()) => true, .Err(_) => false }
+
+        let wal_before = store.wal_bytes_on_disk
+        let lsn_before = store.last_lsn
+
+        assert match store.read_record(99u64, 0u16) { .Err(e) => e.label() == "invalid_page_id", .Ok(_) => false }
+        assert match store.insert_record(99u64, str_bytes("x")) { .Err(e) => e.label() == "invalid_page_id", .Ok(_) => false }
+        assert match store.delete_record(99u64, 0u16) { .Err(e) => e.label() == "invalid_page_id", .Ok(_) => false }
+        assert match store.compact_page(99u64) { .Err(e) => e.label() == "invalid_page_id", .Ok(_) => false }
+        assert match store.read_record(p0, 5u16) { .Err(e) => e.label() == "invalid_slot", .Ok(_) => false }
+        assert match store.delete_record(p0, 5u16) { .Err(e) => e.label() == "invalid_slot", .Ok(_) => false }
+        assert match store.delete_record(p0, s0) { .Err(e) => e.label() == "slot_deleted", .Ok(_) => false }
+        assert match store.insert_record(p0, fill_bytes(65u8, 4059u64)) { .Err(e) => e.label() == "page_full", .Ok(_) => false }
+
+        assert store.wal_bytes_on_disk == wal_before
+        assert store.last_lsn == lsn_before
+        assert read_raw_t(store.wal_path).len() == wal_before
+    }
+}
+
+test "20 checkpoint skips pre-checkpoint WAL redo and replays only post-checkpoint writes on reopen" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t20_checkpoint_tail")
+        defer cleanup_store_dir(dir)
+
+        let cp_lsn = 0u64
+        {
+            let store = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("before-cp-1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("before-cp-2")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let cp = match store.checkpoint() { .Ok(r) => r, .Err(_) => { assert false; return } }
+            cp_lsn = cp.checkpoint_lsn
+            assert cp.flushed_pages == 1u64
+            assert store.cache_telemetry().dirty_pages == 0u64
+
+            // Append two post-checkpoint records WITHOUT checkpointing again.
+            let _ = match store.insert_record(p0, str_bytes("after-cp-1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+            let _ = match store.insert_record(p0, str_bytes("after-cp-2")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        }
+
+        let reopened = match DiskPageStore.open(dir, 8u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert reopened.checkpoint_lsn == cp_lsn
+        assert reopened.recovered_redo_count == 2u64
+        let v0 = match reopened.read_record(0u64, 0u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let v3 = match reopened.read_record(0u64, 3u16) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bm_wal_frames.bytes_eq(v0, str_bytes("before-cp-1"))
+        assert bm_wal_frames.bytes_eq(v3, str_bytes("after-cp-2"))
+        assert match reopened.verify_all_pages_on_disk() { .Ok(r) => r.verified && r.live_slots == 4u64, .Err(_) => false }
+    }
+}
+
+test "21 snapshot_json sanitized mode prevents temp-path leakage and honors JsonExportOptions" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t21_snapshot_json")
+        defer cleanup_store_dir(dir)
+
+        let store = match DiskPageStore.open(dir, 6u64, .S3Fifo) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let _ = match store.insert_record(p0, str_bytes("snap-test")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        let sanitized = store.snapshot_json()
+        assert str_contains(sanitized, "\"schema\":\"bs.page_store.snapshot.v1\"")
+        assert str_contains(sanitized, "\"store_dir\":null")
+        assert str_contains(sanitized, "\"pages_path\":null")
+        assert str_contains(sanitized, "\"wal_path\":null")
+        assert str_contains(sanitized, "\"page_size\":4096")
+        assert str_contains(sanitized, "\"policy\":\"s3_fifo\"")
+        assert !str_contains(sanitized, "/tmp/")
+
+        let base_only = store.snapshot_json_with_options(JsonExportOptions.basename_only())
+        assert str_contains(base_only, "\"store_dir\":\"<redacted>\"")
+        assert str_contains(base_only, "\"pages_path\":\"pages.db\"")
+        assert str_contains(base_only, "\"wal_path\":\"pages.wal\"")
+        assert !str_contains(base_only, "/tmp/")
+
+        let full = store.snapshot_json_with_options(JsonExportOptions.full_paths())
+        assert str_contains(full, dir)
+    }
+}
+
+test "22 path traversal dot-dot empty path control bytes trailing slash and drive prefix rejected" {
+    provide { std.sys.Host } {
+        assert match DiskPageStore.open("", 4u64, .Lru) { .Err(e) => e.label() == "empty_path", .Ok(_) => false }
+        assert match DiskPageStore.open("/tmp/safe/../escape", 4u64, .Lru) { .Err(e) => e.label() == "path_traversal", .Ok(_) => false }
+        assert match DiskPageStore.open("../relative_escape", 4u64, .Lru) { .Err(e) => e.label() == "path_traversal", .Ok(_) => false }
+        assert match DiskPageStore.open("C:\\pages", 4u64, .Lru) { .Err(e) => e.label() == "invalid_path_byte", .Ok(_) => false }
+        assert match DiskPageStore.open("/tmp/bad\npath", 4u64, .Lru) { .Err(e) => e.label() == "invalid_path_byte", .Ok(_) => false }
+        assert match DiskPageStore.open("/tmp/trailing/", 4u64, .Lru) { .Err(e) => e.label() == "invalid_path_byte", .Ok(_) => false }
+        assert match DiskPageStore.open("/tmp/zero_cap", 0u64, .Lru) { .Err(e) => e.label() == "invalid_cache_capacity", .Ok(_) => false }
+
+        assert match verify_all_pages_on_disk_at("/tmp/a/../b") { .Err(e) => e.label() == "path_traversal", .Ok(_) => false }
+        assert match verify_all_pages_on_disk_at("") { .Err(e) => e.label() == "empty_path", .Ok(_) => false }
+    }
+}
+
+test "23 symlink workspace directory symlink pages.db and symlink pages.wal rejected fail-closed" {
+    provide { std.sys.Host } {
+        let base = temp_dir("t23_symlink")
+        let real_dir = join_path(base, "real")
+        let sym_dir = join_path(base, "sym_dir")
+        let host_dir = join_path(base, "host")
+        let decoy = join_path(base, "decoy.bin")
+        let sym_db = join_path(host_dir, PAGES_FILE_NAME)
+        let sym_wal = join_path(host_dir, WAL_FILE_NAME)
+
+        defer {
+            remove_quiet_t(sym_db)
+            remove_quiet_t(sym_wal)
+            remove_quiet_t(sym_dir)
+            remove_quiet_t(decoy)
+            remove_quiet_t(host_dir)
+            remove_quiet_t(real_dir)
+            remove_quiet_t(base)
+        }
+
+        try {
+            std.sys.Fs.create_dir(base)?
+            std.sys.Fs.create_dir(real_dir)?
+            std.sys.Fs.create_dir(host_dir)?
+            std.sys.Fs.write(decoy, [1u8, 2u8, 3u8])?
+            std.sys.Fs.symlink(real_dir, sym_dir)?
+            std.sys.Fs.symlink(decoy, sym_db)?
+        } catch {
+            _ => { assert false; return }
+        }
+
+        assert match DiskPageStore.open(sym_dir, 4u64, .S3Fifo) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+        assert match DiskPageStore.open(host_dir, 4u64, .S3Fifo) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+        assert match verify_all_pages_on_disk_at(host_dir) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+
+        remove_quiet_t(sym_db)
+        try {
+            std.sys.Fs.symlink(decoy, sym_wal)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert match DiskPageStore.open(host_dir, 4u64, .S3Fifo) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+        assert match verify_all_pages_on_disk_at(host_dir) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+    }
+}
+
+test "24 bounded file and record limits reject oversized writes without corrupting disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t24_limits")
+        defer cleanup_store_dir(dir)
+
+        // Allow at most 2 pages (8192 bytes), 160 bytes WAL, 64 bytes per record.
+        let tight = PageStoreLimits.custom(2u64 * PAGE_SIZE, 160u64, 64u64, 64u64)
+        let store = match DiskPageStore.open_with_limits(dir, 4u64, .S3Fifo, tight) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let p0 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        let p1 = match store.allocate_page() { .Ok(id) => id, .Err(_) => { assert false; return } }
+        assert p0 == 0u64 && p1 == 1u64
+
+        // 3rd page exceeds max_page_file_bytes (2 * 4096).
+        match store.allocate_page() {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "max_file_bytes_exceeded" }
+        }
+
+        // Record > 64 bytes exceeds max_record_bytes.
+        match store.insert_record(p0, fill_bytes(65u8, 80u64)) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "max_record_bytes_exceeded" }
+        }
+
+        // Fill WAL until max_wal_bytes (160) rejects further appends without corrupting WAL.
+        let _ = match store.insert_record(p0, fill_bytes(66u8, 50u64)) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let wal_before = store.wal_bytes_on_disk
+        match store.insert_record(p1, fill_bytes(67u8, 60u64)) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "max_file_bytes_exceeded" }
+        }
+        assert store.wal_bytes_on_disk == wal_before
+        assert read_raw_t(store.wal_path).len() == wal_before
+        assert match store.verify_all_pages_on_disk() { .Ok(r) => r.verified, .Err(_) => false }
+    }
+}

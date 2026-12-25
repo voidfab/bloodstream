@@ -1,0 +1,2879 @@
+// Copyright (c) 2026 Voidfab. Licensed under the MIT License.
+namespace bs_lsm_disk_live
+
+/// On-disk manifest and WAL format version.
+pub const FORMAT_VERSION: u16 = 1u16
+/// Binary MANIFEST magic (`"LMAN"` in little-endian u32).
+pub const MANIFEST_MAGIC: u32 = 0x4e414d4cu32
+/// Binary MemTable WAL frame magic (`"LWAL"` in little-endian u32).
+pub const WAL_MAGIC: u32 = 0x4c41574cu32
+/// Fixed MemTable WAL frame header size in bytes.
+pub const WAL_FRAME_HEADER_BYTES: u64 = 24u64
+/// Fixed MemTable WAL frame trailer size in bytes (CRC32C).
+pub const WAL_FRAME_TRAILER_BYTES: u64 = 4u64
+/// Manifest filename inside a store directory.
+pub const MANIFEST_FILE_NAME: str = "MANIFEST"
+/// MemTable WAL filename inside a store directory.
+pub const WAL_FILE_NAME: str = "memtable.wal"
+/// Maximum host filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Default maximum SSTable file size read or written in bytes (16 MiB).
+pub const DEFAULT_MAX_SST_BYTES: u64 = 16777216u64
+/// Default maximum MANIFEST file size read or written in bytes (16 MiB).
+pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 16777216u64
+/// Default maximum MemTable WAL file size read or written in bytes (64 MiB).
+pub const DEFAULT_MAX_WAL_BYTES: u64 = 67108864u64
+/// Default maximum JSON snapshot size in bytes (16 MiB).
+pub const DEFAULT_MAX_EXPORT_BYTES: u64 = 16777216u64
+/// Canonical schema identifier emitted by `snapshot_json`.
+pub const SNAPSHOT_SCHEMA: str = "bs.lsm.disk.v1"
+
+priv const WAL_OP_PUT: u8 = 1u8
+priv const WAL_OP_DELETE: u8 = 2u8
+priv const MANIFEST_FLAG_WAL_ENABLED: u16 = 1u16
+priv const MANIFEST_FLAG_AUTO_FLUSH: u16 = 2u16
+priv const MANIFEST_FLAG_AUTO_COMPACT: u16 = 4u16
+priv const MANIFEST_FIXED_HEADER_BYTES: u64 = 116u64
+priv const MIN_LEVELS: u64 = 2u64
+priv const MAX_LEVELS: u64 = 6u64
+priv const MAX_MANIFEST_TABLES: u64 = 65536u64
+priv const RECORD_OVERHEAD_BYTES: u64 = 16u64
+priv const FNV32_OFFSET: u64 = 2166136261u64
+priv const FNV32_PRIME: u64 = 16777619u64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const EEXIST_POSIX: i32 = 17i32
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DEL: u8 = 127u8
+
+/// I/O file-size bounds enforced across all live on-disk LSM operations.
+@derive(Copy, Eq)
+pub struct LsmDiskLimits {
+    pub max_sst_bytes: u64,
+    pub max_manifest_bytes: u64,
+    pub max_wal_bytes: u64,
+    pub max_export_bytes: u64,
+}
+
+/// Returns default conservative file-size limits for SSTables, MANIFEST, WAL, and exports.
+pub fn LsmDiskLimits.defaults() -> LsmDiskLimits {
+    LsmDiskLimits {
+        max_sst_bytes: DEFAULT_MAX_SST_BYTES,
+        max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
+        max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
+        max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+    }
+}
+
+/// Constructs custom file-size limits.
+pub fn LsmDiskLimits.custom(
+    max_sst_bytes: u64,
+    max_manifest_bytes: u64,
+    max_wal_bytes: u64,
+    max_export_bytes: u64,
+) -> LsmDiskLimits {
+    LsmDiskLimits {
+        max_sst_bytes: max_sst_bytes,
+        max_manifest_bytes: max_manifest_bytes,
+        max_wal_bytes: max_wal_bytes,
+        max_export_bytes: max_export_bytes,
+    }
+}
+
+/// Configuration for `LsmDiskStore`, combining `bm_lsm_memtable.LsmConfig`, WAL toggle, and I/O limits.
+@derive(Eq)
+pub struct LsmDiskConfig {
+    pub lsm: bm_lsm_memtable.LsmConfig,
+    pub wal_enabled: bool,
+    pub limits: LsmDiskLimits,
+}
+
+/// Returns the default `LsmDiskConfig` (3 levels L0..L2, WAL enabled, conservative limits).
+pub fn LsmDiskConfig.default() -> LsmDiskConfig {
+    LsmDiskConfig {
+        lsm: bm_lsm_memtable.LsmConfig.default(),
+        wal_enabled: true,
+        limits: LsmDiskLimits.defaults(),
+    }
+}
+
+/// Controls filesystem path visibility in exported JSON snapshots.
+@derive(Copy, Eq)
+pub struct JsonExportOptions {
+    pub include_paths: bool,
+    pub redact_temp_paths: bool,
+}
+
+/// Omits filesystem paths from JSON snapshots (zero temporary-path leakage).
+pub fn JsonExportOptions.sanitized() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: false,
+        redact_temp_paths: true,
+    }
+}
+
+/// Emits basenames and redacts directory roots in JSON snapshots.
+pub fn JsonExportOptions.basename_only() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: true,
+    }
+}
+
+/// Emits unmodified validated paths in JSON snapshots.
+pub fn JsonExportOptions.full_paths() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: false,
+    }
+}
+
+/// Structured fail-closed error returned by `LsmDiskStore` operations.
+pub enum LsmDiskError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    SymlinkRejected,
+    NotRegularFile,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+    MaxFileBytesExceeded,
+    InvalidUtf8,
+    ManifestBadMagic,
+    ManifestBadVersion,
+    ManifestCrcMismatch,
+    ManifestCorrupted { reason: str },
+    ManifestPathUnsafe,
+    SstMissing { filename: str },
+    SstCrcMismatch { filename: str },
+    SstMetadataMismatch { filename: str, reason: str },
+    SstDecodeFailed { filename: str, err: bm_lsm_memtable.LsmError },
+    WalCrcMismatch { offset: u64 },
+    WalCorrupted { offset: u64, reason: str },
+    WalSeqMismatch { expected: u64, actual: u64 },
+    Lsm { err: bm_lsm_memtable.LsmError },
+}
+
+/// Returns a stable lowercase machine-readable label for `err`.
+pub fn LsmDiskError.label(err: LsmDiskError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+        .MaxFileBytesExceeded => "max_file_bytes_exceeded",
+        .InvalidUtf8 => "invalid_utf8",
+        .ManifestBadMagic => "manifest_bad_magic",
+        .ManifestBadVersion => "manifest_bad_version",
+        .ManifestCrcMismatch => "manifest_crc_mismatch",
+        .ManifestCorrupted { reason: _ } => "manifest_corrupted",
+        .ManifestPathUnsafe => "manifest_path_unsafe",
+        .SstMissing { filename: _ } => "sst_missing",
+        .SstCrcMismatch { filename: _ } => "sst_crc_mismatch",
+        .SstMetadataMismatch { filename: _, reason: _ } => "sst_metadata_mismatch",
+        .SstDecodeFailed { filename: _, err: _ } => "sst_decode_failed",
+        .WalCrcMismatch { offset: _ } => "wal_crc_mismatch",
+        .WalCorrupted { offset: _, reason: _ } => "wal_corrupted",
+        .WalSeqMismatch { expected: _, actual: _ } => "wal_seq_mismatch",
+        .Lsm { err: _ } => "lsm_error",
+    }
+}
+
+/// Live on-disk SSTable descriptor paired with its verified decoded `bm_lsm_memtable.SstTable`.
+pub struct DiskSstEntry {
+    pub table_id: u64,
+    pub level: u64,
+    pub filename: str,
+    pub byte_size: u64,
+    pub file_crc32c: u32,
+    pub table: bm_lsm_memtable.SstTable,
+}
+
+/// Receipt emitted after flushing the active MemTable to an immutable `.sst` file on disk.
+pub struct FlushReceipt {
+    pub table_id: u64,
+    pub level: u64,
+    pub filename: str,
+    pub entry_count: u64,
+    pub tombstone_count: u64,
+    pub byte_size: u64,
+    pub file_crc32c: u32,
+    pub min_key: str,
+    pub max_key: str,
+    pub min_seq: u64,
+    pub max_seq: u64,
+}
+
+/// Receipt emitted after compacting a level on disk and unlinking obsolete `.sst` files.
+pub struct DiskCompactionReceipt {
+    pub src_level: u64,
+    pub dst_level: u64,
+    pub input_tables: u64,
+    pub output_tables: u64,
+    pub records_written: u64,
+    pub tombstones_dropped: u64,
+    pub bytes_written: u64,
+    pub is_bottom_level: bool,
+    pub obsolete_files_removed: u64,
+    pub output_filenames: Vec<str>,
+}
+
+/// Verification summary emitted by `verify_all_sstables_on_disk`.
+pub struct DiskVerifyReport {
+    pub verified: bool,
+    pub has_manifest: bool,
+    pub has_wal: bool,
+    pub sstables_verified: u64,
+    pub total_sst_bytes: u64,
+    pub total_entries: u64,
+    pub total_tombstones: u64,
+    pub wal_records_verified: u64,
+    pub wal_bytes: u64,
+    pub manifest_bytes: u64,
+    pub next_table_id: u64,
+    pub next_seq: u64,
+}
+
+/// Cold-start recovery result returned by `recover_from_disk`.
+pub struct RecoveredLsmDiskStore {
+    pub store: LsmDiskStore,
+    pub loaded_from_manifest: bool,
+    pub sstables_loaded: u64,
+    pub total_sst_bytes_verified: u64,
+    pub wal_records_replayed: u64,
+    pub wal_records_skipped: u64,
+    pub next_seq: u64,
+    pub state_hash: u32,
+}
+
+/// Persistent on-disk LSM-Tree SSTable Storage Engine backed by `bm_lsm_memtable`.
+pub struct LsmDiskStore {
+    pub store_dir: str,
+    pub manifest_path: str,
+    pub wal_path: str,
+    pub config: LsmDiskConfig,
+    memtable: bm_lsm_memtable.MemTable,
+    levels: Vec<Vec<DiskSstEntry>>,
+    pub next_table_id: u64,
+    pub manifest_next_seq: u64,
+    pub logical_bytes_written: u64,
+    pub sst_bytes_written: u64,
+    pub memtable_flushes: u64,
+    pub compactions: u64,
+    pub tombstones_gc_dropped: u64,
+    pub point_reads: u64,
+    pub memtable_hits: u64,
+    pub sst_hits: u64,
+    pub bloom_skips: u64,
+    pub range_skips: u64,
+    pub wal_bytes_on_disk: u64,
+    pub obsolete_files_unlinked: u64,
+}
+
+priv struct ManifestTableMeta {
+    table_id: u64,
+    level: u64,
+    byte_size: u64,
+    entry_count: u64,
+    tombstone_count: u64,
+    min_seq: u64,
+    max_seq: u64,
+    file_crc32c: u32,
+    filename: str,
+    min_key: str,
+    max_key: str,
+}
+
+priv struct DecodedManifest {
+    lsm_config: bm_lsm_memtable.LsmConfig,
+    wal_enabled: bool,
+    next_table_id: u64,
+    manifest_next_seq: u64,
+    logical_bytes_written: u64,
+    sst_bytes_written: u64,
+    memtable_flushes: u64,
+    compactions: u64,
+    tombstones_gc_dropped: u64,
+    tables: Vec<ManifestTableMeta>,
+    manifest_bytes: u64,
+}
+
+@derive(Copy)
+priv struct WalReplayResult {
+    replayed: u64,
+    skipped: u64,
+    total_frames: u64,
+    wal_bytes: u64,
+}
+
+priv struct MergeOutcome {
+    records: Vec<bm_lsm_memtable.LsmRecord>,
+    tombstones_dropped: u64,
+}
+
+priv struct KeyRange {
+    min_key: str,
+    max_key: str,
+}
+
+priv struct SstLookupDetail {
+    result: bm_lsm_memtable.LookupResult,
+    range_skipped: bool,
+    bloom_skipped: bool,
+}
+
+// ===========================================================================
+// Low-Level Byte, String, Hash & Clone Primitives
+// ===========================================================================
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if na < nb {
+        -1i64
+    } else if na > nb {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn ranges_overlap(a: KeyRange, b: KeyRange) -> bool {
+    str_cmp(a.min_key, b.max_key) <= 0i64 && str_cmp(b.min_key, a.max_key) <= 0i64
+}
+
+priv fn read_u16_le(bytes: [u8], offset: u64) -> u16 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    (b0 | (b1 << 8u64)).to_u16()
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1u64].to_u64()
+    let b2 = bytes[offset + 2u64].to_u64()
+    let b3 = bytes[offset + 3u64].to_u64()
+    (b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)).to_u32()
+}
+
+priv fn read_u64_le(bytes: [u8], offset: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (bytes[offset + i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn decode_utf8_slice(bytes: [u8], start: u64, len: u64) -> Result<str, LsmDiskError> {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        buf.push_byte(bytes[start + i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn bytes_to_vec_u8(b: std.bytes.Bytes) -> Vec<u8> {
+    let v = b.view_of()
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        out.push(v[i])
+    }
+    move out
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_record(r: bm_lsm_memtable.LsmRecord) -> bm_lsm_memtable.LsmRecord {
+    bm_lsm_memtable.LsmRecord {
+        key: r.key.clone(),
+        value: r.value.clone(),
+        seq: r.seq,
+        is_tombstone: r.is_tombstone,
+    }
+}
+
+priv fn clone_records(recs: [bm_lsm_memtable.LsmRecord]) -> Vec<bm_lsm_memtable.LsmRecord> {
+    let out: Vec<bm_lsm_memtable.LsmRecord> = Vec.with_capacity(recs.len())
+    for i in 0u64..recs.len() {
+        out.push(clone_record(recs[i]))
+    }
+    move out
+}
+
+priv fn clone_bloom(bf: bm_lsm_memtable.BloomFilter) -> bm_lsm_memtable.BloomFilter {
+    bm_lsm_memtable.BloomFilter {
+        words: clone_u64_vec(bf.words.view_of()),
+        num_hashes: bf.num_hashes,
+    }
+}
+
+priv fn clone_block_index(
+    entries: [bm_lsm_memtable.SstBlockIndexEntry],
+) -> Vec<bm_lsm_memtable.SstBlockIndexEntry> {
+    let out: Vec<bm_lsm_memtable.SstBlockIndexEntry> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        out.push(bm_lsm_memtable.SstBlockIndexEntry {
+            offset: e.offset,
+            size: e.size,
+            entry_count: e.entry_count,
+            first_key: e.first_key.clone(),
+            last_key: e.last_key.clone(),
+        })
+    }
+    move out
+}
+
+priv fn clone_blocks(blocks: [bm_lsm_memtable.SstBlock]) -> Vec<bm_lsm_memtable.SstBlock> {
+    let out: Vec<bm_lsm_memtable.SstBlock> = Vec.with_capacity(blocks.len())
+    for i in 0u64..blocks.len() {
+        let b = blocks[i]
+        out.push(bm_lsm_memtable.SstBlock {
+            index: b.index,
+            offset: b.offset,
+            size: b.size,
+            entry_count: b.entry_count,
+            restart_offsets: clone_u64_vec(b.restart_offsets.view_of()),
+            first_key: b.first_key.clone(),
+            last_key: b.last_key.clone(),
+            crc32c: b.crc32c,
+            records: clone_records(b.records.view_of()),
+        })
+    }
+    move out
+}
+
+priv fn clone_sst_table(t: bm_lsm_memtable.SstTable) -> bm_lsm_memtable.SstTable {
+    bm_lsm_memtable.SstTable {
+        table_id: t.table_id,
+        level: t.level,
+        restart_interval: t.restart_interval,
+        min_key: t.min_key.clone(),
+        max_key: t.max_key.clone(),
+        min_seq: t.min_seq,
+        max_seq: t.max_seq,
+        entry_count: t.entry_count,
+        tombstone_count: t.tombstone_count,
+        byte_size: t.byte_size,
+        bloom: clone_bloom(t.bloom),
+        block_index: clone_block_index(t.block_index.view_of()),
+        blocks: clone_blocks(t.blocks.view_of()),
+        encoded_bytes: clone_u8_vec(t.encoded_bytes.view_of()),
+    }
+}
+
+priv fn clone_disk_entry(e: DiskSstEntry) -> DiskSstEntry {
+    DiskSstEntry {
+        table_id: e.table_id,
+        level: e.level,
+        filename: e.filename.clone(),
+        byte_size: e.byte_size,
+        file_crc32c: e.file_crc32c,
+        table: clone_sst_table(e.table),
+    }
+}
+
+priv fn record_approx_size(key: str, value: str) -> u64 {
+    key.len() + value.len() + RECORD_OVERHEAD_BYTES
+}
+
+priv fn fnv32_mix_byte(h: u64, b: u8) -> u64 {
+    ((h ^ b.to_u64()).wrapping_mul(FNV32_PRIME)) & U32_MASK
+}
+
+priv fn fnv32_mix_str(h_in: u64, s: str) -> u64 {
+    let h = h_in
+    let n = s.len()
+    for i in 0u64..4u64 {
+        h = fnv32_mix_byte(h, ((n >> (i * 8u64)) & 255u64).to_u8())
+    }
+    for i in 0u64..n {
+        h = fnv32_mix_byte(h, s.byte(i))
+    }
+    h
+}
+
+priv fn fnv32_mix_u64(h_in: u64, v: u64) -> u64 {
+    let h = h_in
+    for i in 0u64..8u64 {
+        h = fnv32_mix_byte(h, ((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+    h
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let d = v & 15u8
+    if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    let masked = v & U32_MASK
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((masked >> shift) & 15u64).to_u8()
+        out.push_byte(hex_digit_lower(nib))
+    }
+}
+
+priv fn push_ratio_6dp(mut out: std.bytes.Bytes, num: u64, den: u64) {
+    if den == 0u64 {
+        out.push_str("0.000000")
+        return
+    }
+    let whole = num / den
+    let rem = num % den
+    let frac6 = 0u64
+    let r = rem
+    for _step in 0u64..6u64 {
+        let num_step = r * 10u64
+        let digit = num_step / den
+        r = num_step % den
+        frac6 = frac6 * 10u64 + digit
+    }
+    let round_up = if r * 2u64 >= den { 1u64 } else { 0u64 }
+    let rounded = frac6 + round_up
+    let carry = rounded / 1000000u64
+    let f = rounded % 1000000u64
+    out.push_u64(whole + carry)
+    out.push_byte(B_DOT)
+    out.push_byte((48u64 + ((f / 100000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 10000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 1000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 100u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((f / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (f % 10u64)).to_u8())
+}
+
+/// Formats the canonical on-disk SSTable filename (`L<level>_<06-table_id>.sst`).
+pub fn sstable_filename(level: u64, table_id: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_str("L")
+    out.push_u64(level)
+    out.push_str("_")
+    if table_id < 1000000u64 {
+        out.push_byte((48u64 + ((table_id / 100000u64) % 10u64)).to_u8())
+        out.push_byte((48u64 + ((table_id / 10000u64) % 10u64)).to_u8())
+        out.push_byte((48u64 + ((table_id / 1000u64) % 10u64)).to_u8())
+        out.push_byte((48u64 + ((table_id / 100u64) % 10u64)).to_u8())
+        out.push_byte((48u64 + ((table_id / 10u64) % 10u64)).to_u8())
+        out.push_byte((48u64 + (table_id % 10u64)).to_u8())
+    } else {
+        out.push_u64(table_id)
+    }
+    out.push_str(".sst")
+    out.into_str_lossy()
+}
+
+// ===========================================================================
+// Path Safety, Symlink Rejection, Bounded Reads & Atomic Writes
+// ===========================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return ""
+    }
+    let start = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_SLASH || b == B_BSLASH {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        out.push_byte(path.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> LsmDiskError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+/// Validates a host filesystem path against empty input, excessive length, NUL/control
+/// bytes, trailing separators, Windows drive prefixes, and `..` traversal segments.
+pub fn validate_safe_path(path: str) -> Result<str, LsmDiskError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(n - 1u64) == B_SLASH || path.byte(n - 1u64) == B_BSLASH {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.InvalidPathByte)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn validate_bare_filename(name: str) -> Result<str, LsmDiskError> {
+    let n = name.len()
+    if n == 0u64 || n > 128u64 {
+        return .Err(.ManifestPathUnsafe)
+    }
+    if (n == 1u64 && name.byte(0u64) == B_DOT)
+        || (n == 2u64 && name.byte(0u64) == B_DOT && name.byte(1u64) == B_DOT)
+    {
+        return .Err(.ManifestPathUnsafe)
+    }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if b < B_SPACE || b == B_DEL || b == B_SLASH || b == B_BSLASH || b == B_COLON {
+            return .Err(.ManifestPathUnsafe)
+        }
+    }
+    .Ok(name.clone())
+}
+
+priv fn check_dir_not_symlink(dir_path: str) -> Result<(), LsmDiskError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let st = try {
+        std.sys.Fs.lstat(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .Dir => .Ok(()),
+        .Symlink => .Err(.SymlinkRejected),
+        .File => .Err(.NotDir),
+        _ => .Err(.NotDir),
+    }
+}
+
+priv fn ensure_dir_safe(dir_path: str) -> Result<str, LsmDiskError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_dir)?
+        match st.kind {
+            .Dir => 1i32,
+            .Symlink => 2i32,
+            .File => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        try {
+            std.sys.Fs.create_dir(valid_dir)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        check_dir_not_symlink(valid_dir)?
+        return .Ok(valid_dir)
+    }
+    if status == 1i32 {
+        return .Ok(valid_dir)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    .Err(.NotDir)
+}
+
+priv fn check_file_presence_safe(path: str) -> Result<bool, LsmDiskError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            .Dir => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        return .Ok(false)
+    }
+    if status == 1i32 {
+        return .Ok(true)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 3i32 {
+        return .Err(.IsDir)
+    }
+    .Err(.NotRegularFile)
+}
+
+/// Safely reads bytes from a regular file using `lstat`, `O_NOFOLLOW`, `stat_fd`, and `max_bytes`.
+pub fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, LsmDiskError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(move out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(move out)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32, attempt: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 56u64)
+    b.push_str(target)
+    b.push_str(".lsm_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    if attempt > 0u64 {
+        b.push_str(".")
+        b.push_u64(attempt)
+    }
+    b.into_str_lossy()
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<(u64, u32), LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    let _present = check_file_presence_safe(valid_path)?
+    let len = bytes.len()
+    if len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let crc = bm_lsm_memtable.crc32c(bytes.view_of())
+    let now = std.sys.Clock.now()
+    let attempt = 0u64
+    while attempt < 8u64 {
+        let tmp_path = make_tmp_path(valid_path, now, crc, attempt)
+        let opened: Result<std.os.Fd, LsmDiskError> = try {
+            .Ok(std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(map_io_err(e)),
+        }
+        match opened {
+            .Err(err) => {
+                match err {
+                    .IoFailed { code } => {
+                        if code == EEXIST_POSIX && attempt + 1u64 < 8u64 {
+                            attempt += 1u64
+                            continue
+                        }
+                        return .Err(err)
+                    }
+                    _ => return .Err(err),
+                }
+            }
+            .Ok(fd) => {
+                let write_res: Result<(), LsmDiskError> = try {
+                    if len > 0u64 {
+                        std.sys.Fs.write_all(fd, bytes)?
+                    }
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                let close_res: Result<(), LsmDiskError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                match write_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                match close_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                try {
+                    std.sys.Fs.rename(tmp_path, valid_path)?
+                } catch {
+                    e => {
+                        remove_quiet(tmp_path)
+                        return .Err(map_io_err(e))
+                    }
+                }
+                return .Ok((len, crc))
+            }
+        }
+    }
+    .Err(.IoFailed { code: EEXIST_POSIX })
+}
+
+priv fn append_wal_frame_durable(
+    store_dir: str,
+    wal_path: str,
+    frame: Vec<u8>,
+    max_wal_bytes: u64,
+) -> Result<u64, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    check_dir_not_symlink(store_dir)?
+    let valid_wal = validate_safe_path(wal_path)?
+    let present = check_file_presence_safe(valid_wal)?
+    if !present {
+        let empty: Vec<u8> = []
+        let (_w, _c) = write_file_atomic(valid_wal, empty, max_wal_bytes)?
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_wal, std.sys.OpenHow.Append)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(map_io_err(e))
+        }
+    }
+    match st.kind {
+        .File => {},
+        .Dir => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.IsDir)
+        }
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.NotRegularFile)
+        }
+    }
+    if frame.len() > max_wal_bytes || st.len > max_wal_bytes - frame.len() {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let write_res: Result<(), LsmDiskError> = try {
+        std.sys.Fs.write_all(fd, frame)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), LsmDiskError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    .Ok(st.len + frame.len())
+}
+
+// ===========================================================================
+// Config Validation, MANIFEST Binary Codec & MemTable WAL Codec
+// ===========================================================================
+
+priv fn validate_lsm_config(cfg: bm_lsm_memtable.LsmConfig) -> Result<(), LsmDiskError> {
+    if cfg.memtable_flush_bytes == 0u64
+        || cfg.block_target_bytes == 0u64
+        || cfg.restart_interval == 0u64
+        || cfg.l0_compaction_trigger == 0u64
+        || cfg.l1_compaction_trigger == 0u64
+        || cfg.max_levels < MIN_LEVELS
+        || cfg.max_levels > MAX_LEVELS
+    {
+        return .Err(.Lsm { err: .InvalidConfig })
+    }
+    .Ok(())
+}
+
+priv fn validate_key_value(key: str, value: str, is_delete: bool) -> Result<(), LsmDiskError> {
+    if key.is_empty() {
+        return .Err(.Lsm { err: .EmptyKey })
+    }
+    if key.len() > bm_lsm_memtable.MAX_KEY_BYTES {
+        return .Err(.Lsm { err: .KeyTooLarge })
+    }
+    if !is_delete && value.len() > bm_lsm_memtable.MAX_VALUE_BYTES {
+        return .Err(.Lsm { err: .ValueTooLarge })
+    }
+    .Ok(())
+}
+
+priv fn encode_manifest(
+    cfg: LsmDiskConfig,
+    next_table_id: u64,
+    manifest_next_seq: u64,
+    logical_bytes_written: u64,
+    sst_bytes_written: u64,
+    memtable_flushes: u64,
+    compactions: u64,
+    tombstones_gc_dropped: u64,
+    levels: [Vec<DiskSstEntry>],
+) -> Vec<u8> {
+    let total_tables = 0u64
+    for lvl in 0u64..levels.len() {
+        total_tables += levels[lvl].len()
+    }
+    let flags = 0u16
+    if cfg.wal_enabled {
+        flags = flags | MANIFEST_FLAG_WAL_ENABLED
+    }
+    if cfg.lsm.auto_flush {
+        flags = flags | MANIFEST_FLAG_AUTO_FLUSH
+    }
+    if cfg.lsm.auto_compact {
+        flags = flags | MANIFEST_FLAG_AUTO_COMPACT
+    }
+
+    let out = std.bytes.Bytes.with_capacity(MANIFEST_FIXED_HEADER_BYTES + total_tables * 96u64 + 8u64)
+    out.push_u32_le(MANIFEST_MAGIC)
+    out.push_u16_le(FORMAT_VERSION)
+    out.push_u16_le(flags)
+    out.push_u64_le(cfg.lsm.memtable_flush_bytes)
+    out.push_u64_le(cfg.lsm.block_target_bytes)
+    out.push_u64_le(cfg.lsm.restart_interval)
+    out.push_u64_le(cfg.lsm.l0_compaction_trigger)
+    out.push_u64_le(cfg.lsm.l1_compaction_trigger)
+    out.push_u64_le(cfg.lsm.max_levels)
+    out.push_u64_le(next_table_id)
+    out.push_u64_le(manifest_next_seq)
+    out.push_u64_le(logical_bytes_written)
+    out.push_u64_le(sst_bytes_written)
+    out.push_u64_le(memtable_flushes)
+    out.push_u64_le(compactions)
+    out.push_u64_le(tombstones_gc_dropped)
+    out.push_u32_le(total_tables.to_u32())
+
+    for lvl in 0u64..levels.len() {
+        let lvl_tbls = levels[lvl]
+        for i in 0u64..lvl_tbls.len() {
+            let e = lvl_tbls[i]
+            out.push_u64_le(e.table_id)
+            out.push_u64_le(e.level)
+            out.push_u64_le(e.byte_size)
+            out.push_u64_le(e.table.entry_count)
+            out.push_u64_le(e.table.tombstone_count)
+            out.push_u64_le(e.table.min_seq)
+            out.push_u64_le(e.table.max_seq)
+            out.push_u32_le(e.file_crc32c)
+            out.push_u32_le(e.filename.len().to_u32())
+            out.push_str(e.filename)
+            out.push_u32_le(e.table.min_key.len().to_u32())
+            out.push_str(e.table.min_key)
+            out.push_u32_le(e.table.max_key.len().to_u32())
+            out.push_str(e.table.max_key)
+        }
+    }
+
+    let pre = out.view_of()
+    let crc = bm_lsm_memtable.crc32c_slice(pre, 0u64, pre.len())
+    out.push_u32_le(crc)
+    bytes_to_vec_u8(out)
+}
+
+priv fn decode_manifest(bytes: [u8]) -> Result<DecodedManifest, LsmDiskError> {
+    let total_len = bytes.len()
+    if total_len < MANIFEST_FIXED_HEADER_BYTES + 4u64 {
+        return .Err(.ManifestCorrupted { reason: "manifest_truncated" })
+    }
+    if read_u32_le(bytes, 0u64) != MANIFEST_MAGIC {
+        return .Err(.ManifestBadMagic)
+    }
+    if read_u16_le(bytes, 4u64) != FORMAT_VERSION {
+        return .Err(.ManifestBadVersion)
+    }
+    let payload_end = total_len - 4u64
+    let expected_crc = read_u32_le(bytes, payload_end)
+    let actual_crc = bm_lsm_memtable.crc32c_slice(bytes, 0u64, payload_end)
+    if actual_crc != expected_crc {
+        return .Err(.ManifestCrcMismatch)
+    }
+
+    let flags = read_u16_le(bytes, 6u64)
+    if (flags & 65528u16) != 0u16 {
+        return .Err(.ManifestBadVersion)
+    }
+    let wal_enabled = (flags & MANIFEST_FLAG_WAL_ENABLED) != 0u16
+    let auto_flush = (flags & MANIFEST_FLAG_AUTO_FLUSH) != 0u16
+    let auto_compact = (flags & MANIFEST_FLAG_AUTO_COMPACT) != 0u16
+
+    let lsm_cfg = bm_lsm_memtable.LsmConfig {
+        memtable_flush_bytes: read_u64_le(bytes, 8u64),
+        block_target_bytes: read_u64_le(bytes, 16u64),
+        restart_interval: read_u64_le(bytes, 24u64),
+        l0_compaction_trigger: read_u64_le(bytes, 32u64),
+        l1_compaction_trigger: read_u64_le(bytes, 40u64),
+        max_levels: read_u64_le(bytes, 48u64),
+        auto_flush: auto_flush,
+        auto_compact: auto_compact,
+    }
+    validate_lsm_config(lsm_cfg)?
+
+    let next_table_id = read_u64_le(bytes, 56u64)
+    let manifest_next_seq = read_u64_le(bytes, 64u64)
+    let logical_bytes_written = read_u64_le(bytes, 72u64)
+    let sst_bytes_written = read_u64_le(bytes, 80u64)
+    let memtable_flushes = read_u64_le(bytes, 88u64)
+    let compactions = read_u64_le(bytes, 96u64)
+    let tombstones_gc_dropped = read_u64_le(bytes, 104u64)
+    let table_count = read_u32_le(bytes, 112u64).to_u64()
+
+    if next_table_id == 0u64 || manifest_next_seq == 0u64 || table_count > MAX_MANIFEST_TABLES {
+        return .Err(.ManifestCorrupted { reason: "invalid_manifest_counters" })
+    }
+
+    let pos = MANIFEST_FIXED_HEADER_BYTES
+    let tables: Vec<ManifestTableMeta> = Vec.with_capacity(table_count)
+    for _i in 0u64..table_count {
+        if payload_end - pos < 64u64 {
+            return .Err(.ManifestCorrupted { reason: "truncated_table_entry" })
+        }
+        let table_id = read_u64_le(bytes, pos)
+        let level = read_u64_le(bytes, pos + 8u64)
+        let byte_size = read_u64_le(bytes, pos + 16u64)
+        let entry_count = read_u64_le(bytes, pos + 24u64)
+        let tombstone_count = read_u64_le(bytes, pos + 32u64)
+        let min_seq = read_u64_le(bytes, pos + 40u64)
+        let max_seq = read_u64_le(bytes, pos + 48u64)
+        let file_crc32c = read_u32_le(bytes, pos + 56u64)
+        let fname_len = read_u32_le(bytes, pos + 60u64).to_u64()
+        pos += 64u64
+
+        if level >= lsm_cfg.max_levels || table_id == 0u64 || table_id >= next_table_id {
+            return .Err(.ManifestCorrupted { reason: "invalid_table_level_or_id" })
+        }
+        if fname_len == 0u64 || fname_len > 128u64 || payload_end - pos < fname_len + 4u64 {
+            return .Err(.ManifestCorrupted { reason: "invalid_filename_len" })
+        }
+        let fname_raw = decode_utf8_slice(bytes, pos, fname_len)?
+        let fname = validate_bare_filename(fname_raw)?
+        pos += fname_len
+
+        let mink_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if mink_len == 0u64
+            || mink_len > bm_lsm_memtable.MAX_KEY_BYTES
+            || payload_end - pos < mink_len + 4u64
+        {
+            return .Err(.ManifestCorrupted { reason: "invalid_min_key_len" })
+        }
+        let min_key = decode_utf8_slice(bytes, pos, mink_len)?
+        pos += mink_len
+
+        let maxk_len = read_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if maxk_len == 0u64
+            || maxk_len > bm_lsm_memtable.MAX_KEY_BYTES
+            || payload_end - pos < maxk_len
+        {
+            return .Err(.ManifestCorrupted { reason: "invalid_max_key_len" })
+        }
+        let max_key = decode_utf8_slice(bytes, pos, maxk_len)?
+        pos += maxk_len
+
+        tables.push(ManifestTableMeta {
+            table_id: table_id,
+            level: level,
+            byte_size: byte_size,
+            entry_count: entry_count,
+            tombstone_count: tombstone_count,
+            min_seq: min_seq,
+            max_seq: max_seq,
+            file_crc32c: file_crc32c,
+            filename: fname,
+            min_key: min_key,
+            max_key: max_key,
+        })
+    }
+
+    if pos != payload_end {
+        return .Err(.ManifestCorrupted { reason: "trailing_manifest_bytes" })
+    }
+
+    .Ok(DecodedManifest {
+        lsm_config: lsm_cfg,
+        wal_enabled: wal_enabled,
+        next_table_id: next_table_id,
+        manifest_next_seq: manifest_next_seq,
+        logical_bytes_written: logical_bytes_written,
+        sst_bytes_written: sst_bytes_written,
+        memtable_flushes: memtable_flushes,
+        compactions: compactions,
+        tombstones_gc_dropped: tombstones_gc_dropped,
+        tables: move tables,
+        manifest_bytes: total_len,
+    })
+}
+
+priv fn encode_wal_frame(op: u8, seq: u64, key: str, value: str) -> Vec<u8> {
+    let val_len = if op == WAL_OP_DELETE { 0u64 } else { value.len() }
+    let out = std.bytes.Bytes.with_capacity(
+        WAL_FRAME_HEADER_BYTES + key.len() + val_len + WAL_FRAME_TRAILER_BYTES,
+    )
+    out.push_u32_le(WAL_MAGIC)
+    out.push_u16_le(FORMAT_VERSION)
+    out.push_byte(op)
+    out.push_byte(0u8)
+    out.push_u64_le(seq)
+    out.push_u32_le(key.len().to_u32())
+    out.push_u32_le(val_len.to_u32())
+    out.push_str(key)
+    if op == WAL_OP_PUT && val_len > 0u64 {
+        out.push_str(value)
+    }
+    let pre = out.view_of()
+    let crc = bm_lsm_memtable.crc32c_slice(pre, 0u64, pre.len())
+    out.push_u32_le(crc)
+    bytes_to_vec_u8(out)
+}
+
+priv fn replay_wal_bytes(
+    bytes: [u8],
+    manifest_next_seq: u64,
+    mut mt: bm_lsm_memtable.MemTable,
+    apply_to_memtable: bool,
+) -> Result<WalReplayResult, LsmDiskError> {
+    let total_len = bytes.len()
+    let pos = 0u64
+    let replayed = 0u64
+    let skipped = 0u64
+    let total_frames = 0u64
+
+    while pos < total_len {
+        let frame_start = pos
+        if total_len - pos < WAL_FRAME_HEADER_BYTES + WAL_FRAME_TRAILER_BYTES {
+            return .Err(.WalCorrupted { offset: frame_start, reason: "truncated_wal_header" })
+        }
+        if read_u32_le(bytes, pos) != WAL_MAGIC {
+            return .Err(.WalCorrupted { offset: frame_start, reason: "bad_wal_magic" })
+        }
+        if read_u16_le(bytes, pos + 4u64) != FORMAT_VERSION {
+            return .Err(.WalCorrupted { offset: frame_start, reason: "bad_wal_version" })
+        }
+        let op = bytes[pos + 6u64]
+        let reserved = bytes[pos + 7u64]
+        if (op != WAL_OP_PUT && op != WAL_OP_DELETE) || reserved != 0u8 {
+            return .Err(.WalCorrupted { offset: frame_start, reason: "bad_wal_op" })
+        }
+        let seq = read_u64_le(bytes, pos + 8u64)
+        let key_len = read_u32_le(bytes, pos + 16u64).to_u64()
+        let val_len = read_u32_le(bytes, pos + 20u64).to_u64()
+        if key_len == 0u64
+            || key_len > bm_lsm_memtable.MAX_KEY_BYTES
+            || val_len > bm_lsm_memtable.MAX_VALUE_BYTES
+        {
+            return .Err(.WalCorrupted { offset: frame_start, reason: "invalid_wal_kv_len" })
+        }
+        if op == WAL_OP_DELETE && val_len != 0u64 {
+            return .Err(.WalCorrupted { offset: frame_start, reason: "delete_with_value" })
+        }
+        let frame_body_len = WAL_FRAME_HEADER_BYTES + key_len + val_len
+        if total_len - pos < frame_body_len + WAL_FRAME_TRAILER_BYTES {
+            return .Err(.WalCorrupted { offset: frame_start, reason: "truncated_wal_payload" })
+        }
+        let expected_crc = read_u32_le(bytes, pos + frame_body_len)
+        let actual_crc = bm_lsm_memtable.crc32c_slice(bytes, pos, pos + frame_body_len)
+        if actual_crc != expected_crc {
+            return .Err(.WalCrcMismatch { offset: frame_start })
+        }
+        let key = decode_utf8_slice(bytes, pos + WAL_FRAME_HEADER_BYTES, key_len)?
+        let value = if val_len == 0u64 {
+            ""
+        } else {
+            decode_utf8_slice(bytes, pos + WAL_FRAME_HEADER_BYTES + key_len, val_len)?
+        }
+        pos += frame_body_len + WAL_FRAME_TRAILER_BYTES
+        total_frames += 1u64
+
+        if seq < manifest_next_seq {
+            skipped += 1u64
+        } else if apply_to_memtable {
+            let expected_seq = mt.next_seq()
+            if seq != expected_seq {
+                return .Err(.WalSeqMismatch { expected: expected_seq, actual: seq })
+            }
+            if op == WAL_OP_PUT {
+                match mt.put(key, value) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(.Lsm { err: e }),
+                }
+            } else {
+                match mt.delete(key) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(.Lsm { err: e }),
+                }
+            }
+            replayed += 1u64
+        } else {
+            replayed += 1u64
+        }
+    }
+
+    .Ok(WalReplayResult {
+        replayed: replayed,
+        skipped: skipped,
+        total_frames: total_frames,
+        wal_bytes: total_len,
+    })
+}
+
+// ===========================================================================
+// On-Disk SSTable Loading, Verification, Lookup & K-Way Merge
+// ===========================================================================
+
+priv fn load_and_verify_sst_from_disk(
+    store_dir: str,
+    meta: ManifestTableMeta,
+    max_sst_bytes: u64,
+) -> Result<DiskSstEntry, LsmDiskError> needs { std.sys.Fs } {
+    let fname = validate_bare_filename(meta.filename)?
+    let full_path = join_path(store_dir, fname)
+    let raw = match read_regular_file_bounded(full_path, max_sst_bytes) {
+        .Ok(v) => v,
+        .Err(.NotFound) => return .Err(.SstMissing { filename: fname }),
+        .Err(e) => return .Err(e),
+    }
+    let table = match bm_lsm_memtable.decode_sstable(raw.view_of()) {
+        .Ok(t) => t,
+        .Err(.CrcMismatch) => return .Err(.SstCrcMismatch { filename: fname }),
+        .Err(e) => return .Err(.SstDecodeFailed { filename: fname, err: e }),
+    }
+    let actual_file_crc = bm_lsm_memtable.crc32c(raw.view_of())
+    if actual_file_crc != meta.file_crc32c {
+        return .Err(.SstCrcMismatch { filename: fname })
+    }
+    if table.table_id != meta.table_id
+        || table.level != meta.level
+        || table.byte_size != meta.byte_size
+        || table.entry_count != meta.entry_count
+        || table.tombstone_count != meta.tombstone_count
+        || table.min_seq != meta.min_seq
+        || table.max_seq != meta.max_seq
+        || str_cmp(table.min_key, meta.min_key) != 0i64
+        || str_cmp(table.max_key, meta.max_key) != 0i64
+    {
+        return .Err(.SstMetadataMismatch { filename: fname, reason: "manifest_sst_mismatch" })
+    }
+    .Ok(DiskSstEntry {
+        table_id: meta.table_id,
+        level: meta.level,
+        filename: fname,
+        byte_size: table.byte_size,
+        file_crc32c: actual_file_crc,
+        table: clone_sst_table(table),
+    })
+}
+
+priv fn load_entry_records_verified_from_disk(
+    store_dir: str,
+    entry: DiskSstEntry,
+    max_sst_bytes: u64,
+) -> Result<Vec<bm_lsm_memtable.LsmRecord>, LsmDiskError> needs { std.sys.Fs } {
+    let meta = ManifestTableMeta {
+        table_id: entry.table_id,
+        level: entry.level,
+        byte_size: entry.byte_size,
+        entry_count: entry.table.entry_count,
+        tombstone_count: entry.table.tombstone_count,
+        min_seq: entry.table.min_seq,
+        max_seq: entry.table.max_seq,
+        file_crc32c: entry.file_crc32c,
+        filename: entry.filename.clone(),
+        min_key: entry.table.min_key.clone(),
+        max_key: entry.table.max_key.clone(),
+    }
+    let verified = load_and_verify_sst_from_disk(store_dir, meta, max_sst_bytes)?
+    .Ok(verified.table.records())
+}
+
+priv fn kway_merge_runs(
+    runs: Vec<Vec<bm_lsm_memtable.LsmRecord>>,
+    drop_tombstones: bool,
+) -> MergeOutcome {
+    let k = runs.len()
+    let cursors: Vec<u64> = Vec.with_capacity(k)
+    for _i in 0u64..k {
+        cursors.push(0u64)
+    }
+    let out: Vec<bm_lsm_memtable.LsmRecord> = []
+    let dropped = 0u64
+
+    while true {
+        let min_key_set = false
+        let min_key = ""
+        for s in 0u64..k {
+            let c = cursors[s]
+            if c < runs[s].len() {
+                let candidate = runs[s][c].key
+                if !min_key_set || str_cmp(candidate, min_key) < 0i64 {
+                    min_key = candidate.clone()
+                    min_key_set = true
+                }
+            }
+        }
+        if !min_key_set {
+            break
+        }
+
+        let has_winner = false
+        let winner = bm_lsm_memtable.LsmRecord {
+            key: "",
+            value: "",
+            seq: 0u64,
+            is_tombstone: false,
+        }
+        for s in 0u64..k {
+            while cursors[s] < runs[s].len() && str_cmp(runs[s][cursors[s]].key, min_key) == 0i64 {
+                let rec = runs[s][cursors[s]]
+                cursors[s] += 1u64
+                if !has_winner || rec.seq > winner.seq {
+                    winner = clone_record(rec)
+                    has_winner = true
+                }
+            }
+        }
+        if has_winner {
+            if drop_tombstones && winner.is_tombstone {
+                dropped += 1u64
+            } else {
+                out.push(winner)
+            }
+        }
+    }
+
+    MergeOutcome {
+        records: move out,
+        tombstones_dropped: dropped,
+    }
+}
+
+priv fn sort_disk_entries_by_min_key(mut entries: Vec<DiskSstEntry>) {
+    let n = entries.len()
+    for i in 1u64..n {
+        let key_ent = clone_disk_entry(entries[i])
+        let j = i
+        while j > 0u64 && str_cmp(entries[j - 1u64].table.min_key, key_ent.table.min_key) > 0i64 {
+            entries[j] = clone_disk_entry(entries[j - 1u64])
+            j -= 1u64
+        }
+        entries[j] = key_ent
+    }
+}
+
+priv fn sst_lookup_detail(table: bm_lsm_memtable.SstTable, key: str) -> SstLookupDetail {
+    if str_cmp(key, table.min_key) < 0i64 || str_cmp(key, table.max_key) > 0i64 {
+        return SstLookupDetail {
+            result: .NotFound,
+            range_skipped: true,
+            bloom_skipped: false,
+        }
+    }
+    if !table.bloom.may_contain(key) {
+        return SstLookupDetail {
+            result: .NotFound,
+            range_skipped: false,
+            bloom_skipped: true,
+        }
+    }
+    SstLookupDetail {
+        result: table.lookup(key),
+        range_skipped: false,
+        bloom_skipped: false,
+    }
+}
+
+priv fn level_trigger_for(cfg: bm_lsm_memtable.LsmConfig, level: u64) -> u64 {
+    if level == 0u64 {
+        cfg.l0_compaction_trigger
+    } else if level == 1u64 {
+        cfg.l1_compaction_trigger
+    } else {
+        cfg.l1_compaction_trigger * (1u64 << (level - 1u64))
+    }
+}
+
+priv fn make_empty_levels(max_levels: u64) -> Vec<Vec<DiskSstEntry>> {
+    let levels: Vec<Vec<DiskSstEntry>> = Vec.with_capacity(max_levels)
+    for _lvl in 0u64..max_levels {
+        let empty: Vec<DiskSstEntry> = []
+        levels.push(move empty)
+    }
+    move levels
+}
+
+priv fn clone_levels(levels: [Vec<DiskSstEntry>]) -> Vec<Vec<DiskSstEntry>> {
+    let out: Vec<Vec<DiskSstEntry>> = Vec.with_capacity(levels.len())
+    for lvl in 0u64..levels.len() {
+        let src = levels[lvl]
+        let dst: Vec<DiskSstEntry> = Vec.with_capacity(src.len())
+        for i in 0u64..src.len() {
+            dst.push(clone_disk_entry(src[i]))
+        }
+        out.push(move dst)
+    }
+    move out
+}
+
+// ===========================================================================
+// Recovery & Full On-Disk Verification
+// ===========================================================================
+
+/// Cold-start recovers an `LsmDiskStore` from `MANIFEST`, all `.sst` files, and any `memtable.wal`
+/// tail under `dir`, verifying every Castagnoli CRC32C checksum before returning.
+pub fn recover_from_disk_with_limits(
+    dir: str,
+    limits: LsmDiskLimits,
+) -> Result<RecoveredLsmDiskStore, LsmDiskError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir)?
+    check_dir_not_symlink(valid_dir)?
+
+    let manifest_path = join_path(valid_dir, MANIFEST_FILE_NAME)
+    let wal_path = join_path(valid_dir, WAL_FILE_NAME)
+    let has_manifest = check_file_presence_safe(manifest_path)?
+    let has_wal = check_file_presence_safe(wal_path)?
+
+    if !has_manifest {
+        let cfg = LsmDiskConfig {
+            lsm: bm_lsm_memtable.LsmConfig.default(),
+            wal_enabled: true,
+            limits: limits,
+        }
+        let mt = bm_lsm_memtable.MemTable.new(cfg.lsm.memtable_flush_bytes, 1u64)
+        let wal_replayed = 0u64
+        let wal_skipped = 0u64
+        let wal_bytes = 0u64
+        if has_wal {
+            let raw_wal = read_regular_file_bounded(wal_path, limits.max_wal_bytes)?
+            let wr = replay_wal_bytes(raw_wal.view_of(), 1u64, mut mt, true)?
+            wal_replayed = wr.replayed
+            wal_skipped = wr.skipped
+            wal_bytes = wr.wal_bytes
+        }
+        let store = LsmDiskStore {
+            store_dir: valid_dir,
+            manifest_path: manifest_path,
+            wal_path: wal_path,
+            config: cfg,
+            memtable: mt,
+            levels: make_empty_levels(cfg.lsm.max_levels),
+            next_table_id: 1u64,
+            manifest_next_seq: 1u64,
+            logical_bytes_written: 0u64,
+            sst_bytes_written: 0u64,
+            memtable_flushes: 0u64,
+            compactions: 0u64,
+            tombstones_gc_dropped: 0u64,
+            point_reads: 0u64,
+            memtable_hits: 0u64,
+            sst_hits: 0u64,
+            bloom_skips: 0u64,
+            range_skips: 0u64,
+            wal_bytes_on_disk: wal_bytes,
+            obsolete_files_unlinked: 0u64,
+        }
+        let next_s = store.next_seq()
+        let h = store.state_hash()
+        return .Ok(RecoveredLsmDiskStore {
+            store: store,
+            loaded_from_manifest: false,
+            sstables_loaded: 0u64,
+            total_sst_bytes_verified: 0u64,
+            wal_records_replayed: wal_replayed,
+            wal_records_skipped: wal_skipped,
+            next_seq: next_s,
+            state_hash: h,
+        })
+    }
+
+    let raw_manifest = read_regular_file_bounded(manifest_path, limits.max_manifest_bytes)?
+    let decoded = decode_manifest(raw_manifest.view_of())?
+    let levels = make_empty_levels(decoded.lsm_config.max_levels)
+    let total_sst_bytes = 0u64
+    let loaded_count = 0u64
+
+    for i in 0u64..decoded.tables.len() {
+        let meta = decoded.tables[i]
+        let entry = load_and_verify_sst_from_disk(valid_dir, meta, limits.max_sst_bytes)?
+        total_sst_bytes += entry.byte_size
+        loaded_count += 1u64
+        levels[entry.level].push(entry)
+    }
+
+    for lvl in 1u64..decoded.lsm_config.max_levels {
+        sort_disk_entries_by_min_key(mut levels[lvl])
+        let lvl_tbls = levels[lvl]
+        for i in 1u64..lvl_tbls.len() {
+            if str_cmp(lvl_tbls[i - 1u64].table.max_key, lvl_tbls[i].table.min_key) >= 0i64 {
+                return .Err(.ManifestCorrupted { reason: "overlapping_non_l0_tables" })
+            }
+        }
+    }
+
+    let mt = bm_lsm_memtable.MemTable.new(
+        decoded.lsm_config.memtable_flush_bytes,
+        decoded.manifest_next_seq,
+    )
+    let wal_replayed = 0u64
+    let wal_skipped = 0u64
+    let wal_bytes = 0u64
+    if has_wal {
+        let raw_wal = read_regular_file_bounded(wal_path, limits.max_wal_bytes)?
+        let wr = replay_wal_bytes(raw_wal.view_of(), decoded.manifest_next_seq, mut mt, true)?
+        wal_replayed = wr.replayed
+        wal_skipped = wr.skipped
+        wal_bytes = wr.wal_bytes
+    }
+
+    let cfg = LsmDiskConfig {
+        lsm: decoded.lsm_config,
+        wal_enabled: decoded.wal_enabled,
+        limits: limits,
+    }
+    let store = LsmDiskStore {
+        store_dir: valid_dir,
+        manifest_path: manifest_path,
+        wal_path: wal_path,
+        config: cfg,
+        memtable: mt,
+        levels: move levels,
+        next_table_id: decoded.next_table_id,
+        manifest_next_seq: decoded.manifest_next_seq,
+        logical_bytes_written: decoded.logical_bytes_written,
+        sst_bytes_written: decoded.sst_bytes_written,
+        memtable_flushes: decoded.memtable_flushes,
+        compactions: decoded.compactions,
+        tombstones_gc_dropped: decoded.tombstones_gc_dropped,
+        point_reads: 0u64,
+        memtable_hits: 0u64,
+        sst_hits: 0u64,
+        bloom_skips: 0u64,
+        range_skips: 0u64,
+        wal_bytes_on_disk: wal_bytes,
+        obsolete_files_unlinked: 0u64,
+    }
+    let next_s = store.next_seq()
+    let h = store.state_hash()
+    .Ok(RecoveredLsmDiskStore {
+        store: store,
+        loaded_from_manifest: true,
+        sstables_loaded: loaded_count,
+        total_sst_bytes_verified: total_sst_bytes,
+        wal_records_replayed: wal_replayed,
+        wal_records_skipped: wal_skipped,
+        next_seq: next_s,
+        state_hash: h,
+    })
+}
+
+/// Cold-start recovers an `LsmDiskStore` from `dir` using default file-size limits.
+pub fn recover_from_disk(dir: str) -> Result<RecoveredLsmDiskStore, LsmDiskError> needs { std.sys.Fs } {
+    recover_from_disk_with_limits(dir, LsmDiskLimits.defaults())
+}
+
+/// Reads `MANIFEST`, every referenced `.sst` file, and any `memtable.wal` directly from disk
+/// under `dir`, verifying every Castagnoli CRC32C checksum (catches even 1-bit corruption).
+pub fn verify_all_sstables_on_disk_with_limits(
+    dir: str,
+    limits: LsmDiskLimits,
+) -> Result<DiskVerifyReport, LsmDiskError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir)?
+    check_dir_not_symlink(valid_dir)?
+
+    let manifest_path = join_path(valid_dir, MANIFEST_FILE_NAME)
+    let wal_path = join_path(valid_dir, WAL_FILE_NAME)
+    let has_manifest = check_file_presence_safe(manifest_path)?
+    let has_wal = check_file_presence_safe(wal_path)?
+
+    let manifest_bytes = 0u64
+    let sstables_verified = 0u64
+    let total_sst_bytes = 0u64
+    let total_entries = 0u64
+    let total_tombstones = 0u64
+    let next_table_id = 1u64
+    let manifest_next_seq = 1u64
+
+    if has_manifest {
+        let raw_manifest = read_regular_file_bounded(manifest_path, limits.max_manifest_bytes)?
+        let decoded = decode_manifest(raw_manifest.view_of())?
+        manifest_bytes = decoded.manifest_bytes
+        next_table_id = decoded.next_table_id
+        manifest_next_seq = decoded.manifest_next_seq
+        for i in 0u64..decoded.tables.len() {
+            let entry = load_and_verify_sst_from_disk(
+                valid_dir,
+                decoded.tables[i],
+                limits.max_sst_bytes,
+            )?
+            sstables_verified += 1u64
+            total_sst_bytes += entry.byte_size
+            total_entries += entry.table.entry_count
+            total_tombstones += entry.table.tombstone_count
+        }
+    }
+
+    let wal_records = 0u64
+    let wal_bytes = 0u64
+    let final_next_seq = manifest_next_seq
+    if has_wal {
+        let raw_wal = read_regular_file_bounded(wal_path, limits.max_wal_bytes)?
+        let dummy_mt = bm_lsm_memtable.MemTable.new(
+            bm_lsm_memtable.DEFAULT_MEMTABLE_FLUSH_BYTES,
+            manifest_next_seq,
+        )
+        let wr = replay_wal_bytes(raw_wal.view_of(), manifest_next_seq, mut dummy_mt, true)?
+        wal_records = wr.total_frames
+        wal_bytes = wr.wal_bytes
+        final_next_seq = dummy_mt.next_seq()
+    }
+
+    .Ok(DiskVerifyReport {
+        verified: true,
+        has_manifest: has_manifest,
+        has_wal: has_wal,
+        sstables_verified: sstables_verified,
+        total_sst_bytes: total_sst_bytes,
+        total_entries: total_entries,
+        total_tombstones: total_tombstones,
+        wal_records_verified: wal_records,
+        wal_bytes: wal_bytes,
+        manifest_bytes: manifest_bytes,
+        next_table_id: next_table_id,
+        next_seq: final_next_seq,
+    })
+}
+
+/// Verifies `MANIFEST`, every `.sst` file, and any `memtable.wal` on disk under `dir`.
+pub fn verify_all_sstables_on_disk(
+    dir: str,
+) -> Result<DiskVerifyReport, LsmDiskError> needs { std.sys.Fs } {
+    verify_all_sstables_on_disk_with_limits(dir, LsmDiskLimits.defaults())
+}
+
+// ===========================================================================
+// LsmDiskStore Public Operations
+// ===========================================================================
+
+/// Opens or initializes a persistent on-disk LSM-Tree store at `dir` with `config`.
+pub fn LsmDiskStore.open_with_config(
+    dir: str,
+    config: LsmDiskConfig,
+) -> Result<LsmDiskStore, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_lsm_config(config.lsm)?
+    let valid_dir = ensure_dir_safe(dir)?
+    let manifest_path = join_path(valid_dir, MANIFEST_FILE_NAME)
+    let wal_path = join_path(valid_dir, WAL_FILE_NAME)
+    let has_manifest = check_file_presence_safe(manifest_path)?
+    let has_wal = check_file_presence_safe(wal_path)?
+
+    if has_manifest {
+        let rec = recover_from_disk_with_limits(valid_dir, config.limits)?
+        return .Ok(rec.store)
+    }
+
+    let mt = bm_lsm_memtable.MemTable.new(config.lsm.memtable_flush_bytes, 1u64)
+    let wal_bytes = 0u64
+    if has_wal {
+        let raw_wal = read_regular_file_bounded(wal_path, config.limits.max_wal_bytes)?
+        let wr = replay_wal_bytes(raw_wal.view_of(), 1u64, mut mt, true)?
+        wal_bytes = wr.wal_bytes
+    }
+
+    let levels = make_empty_levels(config.lsm.max_levels)
+    let manifest_bytes = encode_manifest(
+        config,
+        1u64,
+        1u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        levels.view_of(),
+    )
+    let (_mw, _mc) = write_file_atomic(
+        manifest_path,
+        manifest_bytes,
+        config.limits.max_manifest_bytes,
+    )?
+    if config.wal_enabled && !has_wal {
+        let empty: Vec<u8> = []
+        let (_ww, _wc) = write_file_atomic(wal_path, empty, config.limits.max_wal_bytes)?
+        wal_bytes = 0u64
+    }
+
+    .Ok(LsmDiskStore {
+        store_dir: valid_dir,
+        manifest_path: manifest_path,
+        wal_path: wal_path,
+        config: LsmDiskConfig {
+            lsm: config.lsm,
+            wal_enabled: config.wal_enabled,
+            limits: config.limits,
+        },
+        memtable: mt,
+        levels: move levels,
+        next_table_id: 1u64,
+        manifest_next_seq: 1u64,
+        logical_bytes_written: 0u64,
+        sst_bytes_written: 0u64,
+        memtable_flushes: 0u64,
+        compactions: 0u64,
+        tombstones_gc_dropped: 0u64,
+        point_reads: 0u64,
+        memtable_hits: 0u64,
+        sst_hits: 0u64,
+        bloom_skips: 0u64,
+        range_skips: 0u64,
+        wal_bytes_on_disk: wal_bytes,
+        obsolete_files_unlinked: 0u64,
+    })
+}
+
+/// Opens or initializes a persistent on-disk LSM-Tree store at `dir` with default configuration.
+pub fn LsmDiskStore.open(
+    dir: str,
+) -> Result<LsmDiskStore, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    LsmDiskStore.open_with_config(dir, LsmDiskConfig.default())
+}
+
+/// Inserts or updates `key` with `value`, durably appending to `memtable.wal` (when enabled)
+/// and triggering auto-flush / auto-compaction if configured.
+pub fn LsmDiskStore.put(
+    mut store: LsmDiskStore,
+    key: str,
+    value: str,
+) -> Result<u64, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_key_value(key, value, false)?
+    let seq = store.memtable.next_seq()
+    if store.config.wal_enabled {
+        let frame = encode_wal_frame(WAL_OP_PUT, seq, key, value)
+        let new_wal_len = append_wal_frame_durable(
+            store.store_dir,
+            store.wal_path,
+            frame,
+            store.config.limits.max_wal_bytes,
+        )?
+        store.wal_bytes_on_disk = new_wal_len
+    }
+    let assigned = match store.memtable.put(key, value) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Lsm { err: e }),
+    }
+    store.logical_bytes_written += key.len() + value.len()
+    if store.config.lsm.auto_flush && store.memtable.should_flush() {
+        let _ = store.flush_to_disk()?
+    }
+    .Ok(assigned)
+}
+
+/// Writes a deletion tombstone for `key`, durably appending to `memtable.wal` (when enabled)
+/// and triggering auto-flush / auto-compaction if configured.
+pub fn LsmDiskStore.delete(
+    mut store: LsmDiskStore,
+    key: str,
+) -> Result<u64, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_key_value(key, "", true)?
+    let seq = store.memtable.next_seq()
+    if store.config.wal_enabled {
+        let frame = encode_wal_frame(WAL_OP_DELETE, seq, key, "")
+        let new_wal_len = append_wal_frame_durable(
+            store.store_dir,
+            store.wal_path,
+            frame,
+            store.config.limits.max_wal_bytes,
+        )?
+        store.wal_bytes_on_disk = new_wal_len
+    }
+    let assigned = match store.memtable.delete(key) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Lsm { err: e }),
+    }
+    store.logical_bytes_written += key.len()
+    if store.config.lsm.auto_flush && store.memtable.should_flush() {
+        let _ = store.flush_to_disk()?
+    }
+    .Ok(assigned)
+}
+
+priv fn flush_to_disk_inner(
+    mut store: LsmDiskStore,
+    allow_auto_compact: bool,
+) -> Result<Option<FlushReceipt>, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    check_dir_not_symlink(store.store_dir)?
+    if store.memtable.entry_count() == 0u64 {
+        return .Ok(.None)
+    }
+
+    let recs = store.memtable.records()
+    let tid = store.next_table_id
+    let encoded = match bm_lsm_memtable.encode_sstable(
+        recs.view_of(),
+        tid,
+        0u64,
+        store.config.lsm.block_target_bytes,
+        store.config.lsm.restart_interval,
+    ) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Lsm { err: e }),
+    }
+    let table = match bm_lsm_memtable.decode_sstable(encoded.view_of()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.Lsm { err: e }),
+    }
+
+    let fname = sstable_filename(0u64, tid)
+    let sst_path = join_path(store.store_dir, fname)
+    let (written, file_crc) = write_file_atomic(
+        sst_path,
+        encoded,
+        store.config.limits.max_sst_bytes,
+    )?
+
+    let staged_levels = clone_levels(store.levels.view_of())
+    let new_entry = DiskSstEntry {
+        table_id: tid,
+        level: 0u64,
+        filename: fname.clone(),
+        byte_size: written,
+        file_crc32c: file_crc,
+        table: clone_sst_table(table),
+    }
+    staged_levels[0u64].push(new_entry)
+
+    let next_tid = tid + 1u64
+    let next_seq = store.memtable.next_seq()
+    let new_sst_bytes = store.sst_bytes_written + written
+    let new_flushes = store.memtable_flushes + 1u64
+
+    let manifest_bytes = encode_manifest(
+        store.config,
+        next_tid,
+        next_seq,
+        store.logical_bytes_written,
+        new_sst_bytes,
+        new_flushes,
+        store.compactions,
+        store.tombstones_gc_dropped,
+        staged_levels.view_of(),
+    )
+    match write_file_atomic(
+        store.manifest_path,
+        manifest_bytes,
+        store.config.limits.max_manifest_bytes,
+    ) {
+        .Ok(_) => {},
+        .Err(e) => {
+            remove_quiet(sst_path)
+            return .Err(e)
+        }
+    }
+
+    store.levels = move staged_levels
+    store.next_table_id = next_tid
+    store.manifest_next_seq = next_seq
+    store.sst_bytes_written = new_sst_bytes
+    store.memtable_flushes = new_flushes
+    store.memtable = bm_lsm_memtable.MemTable.new(
+        store.config.lsm.memtable_flush_bytes,
+        next_seq,
+    )
+
+    if store.config.wal_enabled {
+        let empty: Vec<u8> = []
+        let (_w, _c) = write_file_atomic(
+            store.wal_path,
+            empty,
+            store.config.limits.max_wal_bytes,
+        )?
+        store.wal_bytes_on_disk = 0u64
+    }
+
+    let receipt = FlushReceipt {
+        table_id: tid,
+        level: 0u64,
+        filename: fname,
+        entry_count: table.entry_count,
+        tombstone_count: table.tombstone_count,
+        byte_size: written,
+        file_crc32c: file_crc,
+        min_key: table.min_key.clone(),
+        max_key: table.max_key.clone(),
+        min_seq: table.min_seq,
+        max_seq: table.max_seq,
+    }
+
+    if allow_auto_compact && store.config.lsm.auto_compact {
+        let last_src = store.config.lsm.max_levels - 1u64
+        let lvl = 0u64
+        while lvl < last_src {
+            let trig = level_trigger_for(store.config.lsm, lvl)
+            if store.levels[lvl].len() >= trig {
+                let _ = store.compact_level_on_disk(lvl)?
+            }
+            lvl += 1u64
+        }
+    }
+
+    .Ok(.Some(receipt))
+}
+
+/// Flushes the active MemTable into an immutable `L0_<id>.sst` file atomically,
+/// updates `MANIFEST` atomically, resets `memtable.wal`, and triggers auto-compaction if enabled.
+pub fn LsmDiskStore.flush_to_disk(
+    mut store: LsmDiskStore,
+) -> Result<Option<FlushReceipt>, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    flush_to_disk_inner(mut store, true)
+}
+
+priv fn cleanup_written_files(store_dir: str, filenames: [str]) needs { std.sys.Fs } {
+    for i in 0u64..filenames.len() {
+        remove_quiet(join_path(store_dir, filenames[i]))
+    }
+}
+
+/// Compacts `src_level` into `src_level + 1` on disk: re-reads and CRC32C-verifies every
+/// input `.sst` file from disk, executes K-way merge with bottommost tombstone GC, writes new
+/// `.sst` files atomically, updates `MANIFEST` atomically, and unlinks obsolete `.sst` files.
+pub fn LsmDiskStore.compact_level_on_disk(
+    mut store: LsmDiskStore,
+    src_level: u64,
+) -> Result<DiskCompactionReceipt, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    check_dir_not_symlink(store.store_dir)?
+    let bottom_level = store.config.lsm.max_levels - 1u64
+    if src_level >= bottom_level {
+        return .Err(.Lsm { err: .InvalidConfig })
+    }
+    let dst_level = src_level + 1u64
+    let is_bottom = dst_level == bottom_level
+
+    if store.levels[src_level].is_empty() {
+        let empty_names: Vec<str> = []
+        return .Ok(DiskCompactionReceipt {
+            src_level: src_level,
+            dst_level: dst_level,
+            input_tables: 0u64,
+            output_tables: 0u64,
+            records_written: 0u64,
+            tombstones_dropped: 0u64,
+            bytes_written: 0u64,
+            is_bottom_level: is_bottom,
+            obsolete_files_removed: 0u64,
+            output_filenames: move empty_names,
+        })
+    }
+
+    // Re-read and verify every source-level SSTable directly from disk.
+    let runs: Vec<Vec<bm_lsm_memtable.LsmRecord>> = []
+    let obsolete_files: Vec<str> = []
+    let src_len = store.levels[src_level].len()
+    let src_min = store.levels[src_level][0u64].table.min_key.clone()
+    let src_max = store.levels[src_level][0u64].table.max_key.clone()
+    for i in 0u64..src_len {
+        let ent = store.levels[src_level][i]
+        let recs = load_entry_records_verified_from_disk(
+            store.store_dir,
+            ent,
+            store.config.limits.max_sst_bytes,
+        )?
+        if str_cmp(ent.table.min_key, src_min) < 0i64 {
+            src_min = ent.table.min_key.clone()
+        }
+        if str_cmp(ent.table.max_key, src_max) > 0i64 {
+            src_max = ent.table.max_key.clone()
+        }
+        runs.push(move recs)
+        obsolete_files.push(ent.filename.clone())
+    }
+
+    // Partition destination-level tables: verify overlapping from disk, preserve non-overlapping.
+    let kept_dst: Vec<DiskSstEntry> = []
+    let overlapping_dst = 0u64
+    for i in 0u64..store.levels[dst_level].len() {
+        let dent = store.levels[dst_level][i]
+        let src_range = KeyRange { min_key: src_min.clone(), max_key: src_max.clone() }
+        let dst_range = KeyRange {
+            min_key: dent.table.min_key.clone(),
+            max_key: dent.table.max_key.clone(),
+        }
+        if ranges_overlap(src_range, dst_range) {
+            let recs = load_entry_records_verified_from_disk(
+                store.store_dir,
+                dent,
+                store.config.limits.max_sst_bytes,
+            )?
+            runs.push(move recs)
+            obsolete_files.push(dent.filename.clone())
+            overlapping_dst += 1u64
+        } else {
+            kept_dst.push(clone_disk_entry(dent))
+        }
+    }
+
+    let input_tables = src_len + overlapping_dst
+    let merged = kway_merge_runs(runs, is_bottom)
+
+    let output_tables = 0u64
+    let bytes_written = 0u64
+    let written_filenames: Vec<str> = []
+    let target_table_bytes = store.config.lsm.memtable_flush_bytes
+    let total_merged = merged.records.len()
+    let staged_next_tid = store.next_table_id
+    let pos = 0u64
+
+    while pos < total_merged {
+        let chunk: Vec<bm_lsm_memtable.LsmRecord> = []
+        let chunk_bytes = 0u64
+        while pos < total_merged {
+            let r = merged.records[pos]
+            let r_bytes = record_approx_size(r.key, r.value)
+            if !chunk.is_empty() && chunk_bytes + r_bytes > target_table_bytes {
+                break
+            }
+            chunk.push(clone_record(r))
+            chunk_bytes += r_bytes
+            pos += 1u64
+        }
+        let tid = staged_next_tid
+        staged_next_tid += 1u64
+        let encoded = match bm_lsm_memtable.encode_sstable(
+            chunk.view_of(),
+            tid,
+            dst_level,
+            store.config.lsm.block_target_bytes,
+            store.config.lsm.restart_interval,
+        ) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cleanup_written_files(store.store_dir, written_filenames.view_of())
+                return .Err(.Lsm { err: e })
+            }
+        }
+        let tbl = match bm_lsm_memtable.decode_sstable(encoded.view_of()) {
+            .Ok(t) => t,
+            .Err(e) => {
+                cleanup_written_files(store.store_dir, written_filenames.view_of())
+                return .Err(.Lsm { err: e })
+            }
+        }
+        let fname = sstable_filename(dst_level, tid)
+        let fpath = join_path(store.store_dir, fname)
+        let (w_bytes, file_crc) = match write_file_atomic(
+            fpath,
+            encoded,
+            store.config.limits.max_sst_bytes,
+        ) {
+            .Ok(pair) => pair,
+            .Err(e) => {
+                cleanup_written_files(store.store_dir, written_filenames.view_of())
+                return .Err(e)
+            }
+        }
+        written_filenames.push(fname.clone())
+        bytes_written += w_bytes
+        output_tables += 1u64
+        kept_dst.push(DiskSstEntry {
+            table_id: tid,
+            level: dst_level,
+            filename: fname,
+            byte_size: w_bytes,
+            file_crc32c: file_crc,
+            table: tbl,
+        })
+    }
+
+    sort_disk_entries_by_min_key(mut kept_dst)
+    let staged_levels = clone_levels(store.levels.view_of())
+    let empty_src: Vec<DiskSstEntry> = []
+    staged_levels[src_level] = move empty_src
+    staged_levels[dst_level] = move kept_dst
+
+    let new_sst_bytes = store.sst_bytes_written + bytes_written
+    let new_compactions = store.compactions + 1u64
+    let new_tombstones_gc = store.tombstones_gc_dropped + merged.tombstones_dropped
+
+    let manifest_bytes = encode_manifest(
+        store.config,
+        staged_next_tid,
+        store.manifest_next_seq,
+        store.logical_bytes_written,
+        new_sst_bytes,
+        store.memtable_flushes,
+        new_compactions,
+        new_tombstones_gc,
+        staged_levels.view_of(),
+    )
+    match write_file_atomic(
+        store.manifest_path,
+        manifest_bytes,
+        store.config.limits.max_manifest_bytes,
+    ) {
+        .Ok(_) => {},
+        .Err(e) => {
+            cleanup_written_files(store.store_dir, written_filenames.view_of())
+            return .Err(e)
+        }
+    }
+
+    // Commit new state in memory, then unlink obsolete SSTable files on disk.
+    store.levels = move staged_levels
+    store.next_table_id = staged_next_tid
+    store.sst_bytes_written = new_sst_bytes
+    store.compactions = new_compactions
+    store.tombstones_gc_dropped = new_tombstones_gc
+
+    let removed = 0u64
+    for i in 0u64..obsolete_files.len() {
+        let obs_path = join_path(store.store_dir, obsolete_files[i])
+        remove_quiet(obs_path)
+        removed += 1u64
+    }
+    store.obsolete_files_unlinked += removed
+
+    .Ok(DiskCompactionReceipt {
+        src_level: src_level,
+        dst_level: dst_level,
+        input_tables: input_tables,
+        output_tables: output_tables,
+        records_written: total_merged,
+        tombstones_dropped: merged.tombstones_dropped,
+        bytes_written: bytes_written,
+        is_bottom_level: is_bottom,
+        obsolete_files_removed: removed,
+        output_filenames: move written_filenames,
+    })
+}
+
+/// Flushes any non-empty MemTable to disk and compacts every level down to the bottommost level,
+/// garbage-collecting tombstones at the bottommost level and unlinking all obsolete `.sst` files.
+pub fn LsmDiskStore.compact_on_disk(
+    mut store: LsmDiskStore,
+) -> Result<Vec<DiskCompactionReceipt>, LsmDiskError> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = flush_to_disk_inner(mut store, false)?
+    let receipts: Vec<DiskCompactionReceipt> = []
+    let last_src = store.config.lsm.max_levels - 1u64
+    for lvl in 0u64..last_src {
+        if !store.levels[lvl].is_empty() {
+            let rec = store.compact_level_on_disk(lvl)?
+            receipts.push(rec)
+        }
+    }
+    .Ok(move receipts)
+}
+
+/// Re-reads and verifies `MANIFEST`, every `.sst` file on disk, and any WAL for `store`,
+/// catching even a 1-bit disk corruption.
+pub fn LsmDiskStore.verify_all_sstables_on_disk(
+    store: LsmDiskStore,
+) -> Result<DiskVerifyReport, LsmDiskError> needs { std.sys.Fs } {
+    let rep = verify_all_sstables_on_disk_with_limits(store.store_dir, store.config.limits)?
+    let expected_tables = 0u64
+    for lvl in 0u64..store.config.lsm.max_levels {
+        expected_tables += store.levels[lvl].len()
+    }
+    if rep.sstables_verified != expected_tables || rep.next_table_id != store.next_table_id {
+        return .Err(.ManifestCorrupted { reason: "disk_memory_divergence" })
+    }
+    .Ok(rep)
+}
+
+/// Performs a point lookup (`MemTable -> L0 newest-to-oldest -> L1+ via key-range & Bloom skip`)
+/// and updates read/hit/skip telemetry.
+pub fn LsmDiskStore.get(mut store: LsmDiskStore, key: str) -> Option<str> {
+    store.point_reads += 1u64
+    match store.memtable.lookup(key) {
+        .Found { value, .. } => {
+            store.memtable_hits += 1u64
+            return .Some(value)
+        },
+        .Deleted { .. } => {
+            store.memtable_hits += 1u64
+            return .None
+        },
+        .NotFound => {},
+    }
+
+    let l0_len = store.levels[0u64].len()
+    let rev = l0_len
+    while rev > 0u64 {
+        rev -= 1u64
+        let det = sst_lookup_detail(store.levels[0u64][rev].table, key)
+        if det.range_skipped {
+            store.range_skips += 1u64
+        } else if det.bloom_skipped {
+            store.bloom_skips += 1u64
+        } else {
+            match det.result {
+                .Found { value, .. } => {
+                    store.sst_hits += 1u64
+                    return .Some(value)
+                },
+                .Deleted { .. } => {
+                    store.sst_hits += 1u64
+                    return .None
+                },
+                .NotFound => {},
+            }
+        }
+    }
+
+    for lvl in 1u64..store.config.lsm.max_levels {
+        let lvl_tbls = store.levels[lvl]
+        let n = lvl_tbls.len()
+        if n == 0u64 {
+            continue
+        }
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if str_cmp(lvl_tbls[mid].table.max_key, key) < 0i64 {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo >= n {
+            store.range_skips += 1u64
+            continue
+        }
+        let det = sst_lookup_detail(lvl_tbls[lo].table, key)
+        if det.range_skipped {
+            store.range_skips += 1u64
+        } else if det.bloom_skipped {
+            store.bloom_skips += 1u64
+        } else {
+            match det.result {
+                .Found { value, .. } => {
+                    store.sst_hits += 1u64
+                    return .Some(value)
+                },
+                .Deleted { .. } => {
+                    store.sst_hits += 1u64
+                    return .None
+                },
+                .NotFound => {},
+            }
+        }
+    }
+
+    .None
+}
+
+/// Performs a read-only point lookup without mutating read statistics.
+pub fn LsmDiskStore.peek(store: LsmDiskStore, key: str) -> Option<str> {
+    match store.memtable.lookup(key) {
+        .Found { value, .. } => return .Some(value),
+        .Deleted { .. } => return .None,
+        .NotFound => {},
+    }
+    let rev = store.levels[0u64].len()
+    while rev > 0u64 {
+        rev -= 1u64
+        match store.levels[0u64][rev].table.lookup(key) {
+            .Found { value, .. } => return .Some(value),
+            .Deleted { .. } => return .None,
+            .NotFound => {},
+        }
+    }
+    for lvl in 1u64..store.config.lsm.max_levels {
+        let lvl_tbls = store.levels[lvl]
+        let n = lvl_tbls.len()
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if str_cmp(lvl_tbls[mid].table.max_key, key) < 0i64 {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo < n {
+            match lvl_tbls[lo].table.lookup(key) {
+                .Found { value, .. } => return .Some(value),
+                .Deleted { .. } => return .None,
+                .NotFound => {},
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_all_live(store: LsmDiskStore) -> Vec<bm_lsm_memtable.KvPair> {
+    let runs: Vec<Vec<bm_lsm_memtable.LsmRecord>> = []
+    if store.memtable.entry_count() > 0u64 {
+        runs.push(store.memtable.records())
+    }
+    for lvl in 0u64..store.config.lsm.max_levels {
+        let lvl_tbls = store.levels[lvl]
+        for i in 0u64..lvl_tbls.len() {
+            runs.push(lvl_tbls[i].table.records())
+        }
+    }
+    let merged = kway_merge_runs(runs, true)
+    let out: Vec<bm_lsm_memtable.KvPair> = Vec.with_capacity(merged.records.len())
+    for i in 0u64..merged.records.len() {
+        let r = merged.records[i]
+        out.push(bm_lsm_memtable.KvPair {
+            key: r.key.clone(),
+            value: r.value.clone(),
+            seq: r.seq,
+        })
+    }
+    move out
+}
+
+/// Returns all live (non-tombstone) key-value pairs in inclusive sorted range `[start, end]`
+/// merged across the active MemTable and all persisted SSTable levels.
+pub fn LsmDiskStore.scan(
+    store: LsmDiskStore,
+    start: str,
+    end: str,
+) -> Vec<bm_lsm_memtable.KvPair> {
+    let out: Vec<bm_lsm_memtable.KvPair> = []
+    if str_cmp(start, end) > 0i64 {
+        return move out
+    }
+    let runs: Vec<Vec<bm_lsm_memtable.LsmRecord>> = []
+    if store.memtable.entry_count() > 0u64 {
+        runs.push(store.memtable.records())
+    }
+    for lvl in 0u64..store.config.lsm.max_levels {
+        let lvl_tbls = store.levels[lvl]
+        for i in 0u64..lvl_tbls.len() {
+            let t = lvl_tbls[i].table
+            let q_range = KeyRange { min_key: start.clone(), max_key: end.clone() }
+            let t_range = KeyRange { min_key: t.min_key.clone(), max_key: t.max_key.clone() }
+            if ranges_overlap(q_range, t_range) {
+                runs.push(t.records())
+            }
+        }
+    }
+    let merged = kway_merge_runs(runs, true)
+    for i in 0u64..merged.records.len() {
+        let r = merged.records[i]
+        if str_cmp(r.key, start) >= 0i64 && str_cmp(r.key, end) <= 0i64 {
+            out.push(bm_lsm_memtable.KvPair {
+                key: r.key.clone(),
+                value: r.value.clone(),
+                seq: r.seq,
+            })
+        }
+    }
+    move out
+}
+
+// ===========================================================================
+// Accessors, Telemetry & Redacted JSON Snapshots
+// ===========================================================================
+
+/// Returns the number of SSTables currently stored at `level`.
+pub fn LsmDiskStore.level_table_count(store: LsmDiskStore, level: u64) -> u64 {
+    if level >= store.config.lsm.max_levels {
+        0u64
+    } else {
+        store.levels[level].len()
+    }
+}
+
+/// Returns the total record count (live + tombstones) across all SSTables at `level`.
+pub fn LsmDiskStore.level_entry_count(store: LsmDiskStore, level: u64) -> u64 {
+    if level >= store.config.lsm.max_levels {
+        return 0u64
+    }
+    let total = 0u64
+    let tbls = store.levels[level]
+    for i in 0u64..tbls.len() {
+        total += tbls[i].table.entry_count
+    }
+    total
+}
+
+/// Returns the total tombstone count across all SSTables at `level`.
+pub fn LsmDiskStore.level_tombstone_count(store: LsmDiskStore, level: u64) -> u64 {
+    if level >= store.config.lsm.max_levels {
+        return 0u64
+    }
+    let total = 0u64
+    let tbls = store.levels[level]
+    for i in 0u64..tbls.len() {
+        total += tbls[i].table.tombstone_count
+    }
+    total
+}
+
+/// Returns the total encoded bytes across all SSTables at `level`.
+pub fn LsmDiskStore.level_bytes(store: LsmDiskStore, level: u64) -> u64 {
+    if level >= store.config.lsm.max_levels {
+        return 0u64
+    }
+    let total = 0u64
+    let tbls = store.levels[level]
+    for i in 0u64..tbls.len() {
+        total += tbls[i].byte_size
+    }
+    total
+}
+
+/// Returns the ordered list of `.sst` filenames currently resident at `level`.
+pub fn LsmDiskStore.level_table_filenames(store: LsmDiskStore, level: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if level >= store.config.lsm.max_levels {
+        return move out
+    }
+    let tbls = store.levels[level]
+    for i in 0u64..tbls.len() {
+        out.push(tbls[i].filename.clone())
+    }
+    move out
+}
+
+/// Returns the number of live keys in the active MemTable.
+pub fn LsmDiskStore.memtable_len(store: LsmDiskStore) -> u64 {
+    store.memtable.len()
+}
+
+/// Returns the total record count (live + tombstones) in the active MemTable.
+pub fn LsmDiskStore.memtable_entry_count(store: LsmDiskStore) -> u64 {
+    store.memtable.entry_count()
+}
+
+/// Returns the approximate byte footprint of the active MemTable.
+pub fn LsmDiskStore.memtable_bytes(store: LsmDiskStore) -> u64 {
+    store.memtable.approx_bytes()
+}
+
+/// Returns the next monotonic sequence number.
+pub fn LsmDiskStore.next_seq(store: LsmDiskStore) -> u64 {
+    store.memtable.next_seq()
+}
+
+/// Computes write amplification, space amplification, and read-path telemetry.
+pub fn LsmDiskStore.stats(store: LsmDiskStore) -> bm_lsm_memtable.LsmStats {
+    let total_sst_bytes = 0u64
+    for lvl in 0u64..store.config.lsm.max_levels {
+        total_sst_bytes += store.level_bytes(lvl)
+    }
+    let live = collect_all_live(store)
+    let live_bytes = 0u64
+    for i in 0u64..live.len() {
+        live_bytes += live[i].key.len() + live[i].value.len()
+    }
+    let wa = if store.logical_bytes_written == 0u64 {
+        0.0f64
+    } else {
+        store.sst_bytes_written.to_f64() / store.logical_bytes_written.to_f64()
+    }
+    let total_stored = store.memtable.approx_bytes() + total_sst_bytes
+    let sa = if live_bytes == 0u64 {
+        0.0f64
+    } else {
+        total_stored.to_f64() / live_bytes.to_f64()
+    }
+    bm_lsm_memtable.LsmStats {
+        logical_bytes_written: store.logical_bytes_written,
+        sst_bytes_written: store.sst_bytes_written,
+        live_bytes_estimate: live_bytes,
+        total_sst_bytes: total_sst_bytes,
+        memtable_flushes: store.memtable_flushes,
+        compactions: store.compactions,
+        tombstones_gc_dropped: store.tombstones_gc_dropped,
+        point_reads: store.point_reads,
+        memtable_hits: store.memtable_hits,
+        sst_hits: store.sst_hits,
+        bloom_skips: store.bloom_skips,
+        range_skips: store.range_skips,
+        write_amplification: wa,
+        space_amplification: sa,
+    }
+}
+
+/// Computes a deterministic 32-bit FNV-1a hash over all live visible sorted key-value pairs.
+pub fn LsmDiskStore.state_hash(store: LsmDiskStore) -> u32 {
+    let live = collect_all_live(store)
+    let h = FNV32_OFFSET
+    for i in 0u64..live.len() {
+        h = fnv32_mix_str(h, live[i].key)
+        h = fnv32_mix_str(h, live[i].value)
+        h = fnv32_mix_u64(h, live[i].seq)
+    }
+    (h & U32_MASK).to_u32()
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < B_SPACE {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_dir_field(mut out: std.bytes.Bytes, dir: str, opts: JsonExportOptions) {
+    out.push_str("\"store_dir\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str(mut out, "<redacted>")
+    } else {
+        push_json_str(mut out, dir)
+    }
+}
+
+priv fn push_json_path_field(
+    mut out: std.bytes.Bytes,
+    field: str,
+    path: str,
+    opts: JsonExportOptions,
+) {
+    push_json_str(mut out, field)
+    out.push_byte(B_COLON)
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str(mut out, path_basename(path))
+    } else {
+        push_json_str(mut out, path)
+    }
+}
+
+/// Serializes the on-disk LSM store state, level summaries, SSTable filenames, amplification
+/// telemetry, and deterministic state hash to canonical JSON honoring path redaction `opts`.
+pub fn LsmDiskStore.snapshot_json(
+    store: LsmDiskStore,
+    opts: JsonExportOptions,
+) -> Result<str, LsmDiskError> {
+    let st = store.stats()
+    let live = collect_all_live(store)
+    let h = FNV32_OFFSET
+    for i in 0u64..live.len() {
+        h = fnv32_mix_str(h, live[i].key)
+        h = fnv32_mix_str(h, live[i].value)
+        h = fnv32_mix_u64(h, live[i].seq)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":")
+    push_json_str(mut out, SNAPSHOT_SCHEMA)
+    out.push_str(",\"format_version\":")
+    out.push_u64(FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_dir_field(mut out, store.store_dir, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "manifest_path", store.manifest_path, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "wal_path", store.wal_path, opts)
+    out.push_str(",\"wal_enabled\":")
+    push_json_bool(mut out, store.config.wal_enabled)
+    out.push_str(",\"wal_bytes_on_disk\":")
+    out.push_u64(store.wal_bytes_on_disk)
+    out.push_str(",\"next_table_id\":")
+    out.push_u64(store.next_table_id)
+    out.push_str(",\"next_seq\":")
+    out.push_u64(store.memtable.next_seq())
+    out.push_str(",\"manifest_next_seq\":")
+    out.push_u64(store.manifest_next_seq)
+    out.push_str(",\"live_keys\":")
+    out.push_u64(live.len())
+    out.push_str(",\"obsolete_files_unlinked\":")
+    out.push_u64(store.obsolete_files_unlinked)
+    out.push_str(",\"memtable\":{\"live_keys\":")
+    out.push_u64(store.memtable.len())
+    out.push_str(",\"entry_count\":")
+    out.push_u64(store.memtable.entry_count())
+    out.push_str(",\"approx_bytes\":")
+    out.push_u64(store.memtable.approx_bytes())
+    out.push_str(",\"flush_threshold\":")
+    out.push_u64(store.memtable.flush_threshold())
+    out.push_str("},\"levels\":[")
+    for lvl in 0u64..store.config.lsm.max_levels {
+        if lvl > 0u64 {
+            out.push_str(",")
+        }
+        let lvl_tbls = store.levels[lvl]
+        out.push_str("{\"level\":")
+        out.push_u64(lvl)
+        out.push_str(",\"table_count\":")
+        out.push_u64(lvl_tbls.len())
+        out.push_str(",\"entry_count\":")
+        out.push_u64(store.level_entry_count(lvl))
+        out.push_str(",\"tombstone_count\":")
+        out.push_u64(store.level_tombstone_count(lvl))
+        out.push_str(",\"bytes\":")
+        out.push_u64(store.level_bytes(lvl))
+        out.push_str(",\"files\":[")
+        for i in 0u64..lvl_tbls.len() {
+            if i > 0u64 {
+                out.push_str(",")
+            }
+            push_json_str(mut out, lvl_tbls[i].filename)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"stats\":{\"logical_bytes_written\":")
+    out.push_u64(st.logical_bytes_written)
+    out.push_str(",\"sst_bytes_written\":")
+    out.push_u64(st.sst_bytes_written)
+    out.push_str(",\"live_bytes_estimate\":")
+    out.push_u64(st.live_bytes_estimate)
+    out.push_str(",\"total_sst_bytes\":")
+    out.push_u64(st.total_sst_bytes)
+    out.push_str(",\"memtable_flushes\":")
+    out.push_u64(st.memtable_flushes)
+    out.push_str(",\"compactions\":")
+    out.push_u64(st.compactions)
+    out.push_str(",\"tombstones_gc_dropped\":")
+    out.push_u64(st.tombstones_gc_dropped)
+    out.push_str(",\"point_reads\":")
+    out.push_u64(st.point_reads)
+    out.push_str(",\"memtable_hits\":")
+    out.push_u64(st.memtable_hits)
+    out.push_str(",\"sst_hits\":")
+    out.push_u64(st.sst_hits)
+    out.push_str(",\"bloom_skips\":")
+    out.push_u64(st.bloom_skips)
+    out.push_str(",\"range_skips\":")
+    out.push_u64(st.range_skips)
+    out.push_str(",\"write_amplification\":")
+    push_ratio_6dp(mut out, st.sst_bytes_written, st.logical_bytes_written)
+    out.push_str(",\"space_amplification\":")
+    push_ratio_6dp(
+        mut out,
+        store.memtable.approx_bytes() + st.total_sst_bytes,
+        st.live_bytes_estimate,
+    )
+    out.push_str("},\"state_hash\":\"")
+    push_u32_hex(mut out, h)
+    out.push_str("\"}")
+
+    let payload = out.into_str_lossy()
+    if payload.len() > store.config.limits.max_export_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    .Ok(payload)
+}
+
+/// Free-function alias for `LsmDiskStore.snapshot_json`.
+pub fn snapshot_json(
+    store: LsmDiskStore,
+    opts: JsonExportOptions,
+) -> Result<str, LsmDiskError> {
+    store.snapshot_json(opts)
+}

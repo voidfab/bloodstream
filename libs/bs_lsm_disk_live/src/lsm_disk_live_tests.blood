@@ -1,0 +1,1117 @@
+// Copyright (c) 2026 Voidfab. Licensed under the MIT License.
+namespace bs_lsm_disk_live
+
+priv fn temp_dir(tag: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_lsm_disk_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.into_str_lossy()
+}
+
+priv fn remove_quiet_t(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn cleanup_lsm_dir(dir: str) needs { std.sys.Fs } {
+    remove_quiet_t(join_path(dir, MANIFEST_FILE_NAME))
+    remove_quiet_t(join_path(dir, WAL_FILE_NAME))
+    for lvl in 0u64..4u64 {
+        for tid in 1u64..64u64 {
+            remove_quiet_t(join_path(dir, sstable_filename(lvl, tid)))
+        }
+    }
+    remove_quiet_t(dir)
+}
+
+priv fn file_exists_t(path: str) -> bool needs { std.sys.Fs } {
+    match check_file_presence_safe(path) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn flip_one_bit_on_disk(path: str, byte_offset: u64, bit_mask: u8) needs { std.sys.Fs } {
+    let data = match read_regular_file_bounded(path, DEFAULT_MAX_WAL_BYTES) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert byte_offset < data.len()
+    data[byte_offset] = data[byte_offset] ^ bit_mask
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        _ => { assert false }
+    }
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn padded_key(prefix: str, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + 8u64)
+    b.push_str(prefix)
+    b.push_byte((48u64 + ((n / 1000u64) % 10u64)).to_u8())
+    b.push_byte((48u64 + ((n / 100u64) % 10u64)).to_u8())
+    b.push_byte((48u64 + ((n / 10u64) % 10u64)).to_u8())
+    b.push_byte((48u64 + (n % 10u64)).to_u8())
+    b.into_str_lossy()
+}
+
+priv fn manual_config(flush_bytes: u64, wal_enabled: bool) -> LsmDiskConfig {
+    let lsm = bm_lsm_memtable.LsmConfig {
+        memtable_flush_bytes: flush_bytes,
+        block_target_bytes: 128u64,
+        restart_interval: 4u64,
+        l0_compaction_trigger: 4u64,
+        l1_compaction_trigger: 4u64,
+        max_levels: 3u64,
+        auto_flush: false,
+        auto_compact: false,
+    }
+    LsmDiskConfig {
+        lsm: lsm,
+        wal_enabled: wal_enabled,
+        limits: LsmDiskLimits.defaults(),
+    }
+}
+
+priv fn assert_get_eq(mut store: LsmDiskStore, key: str, expected: str) {
+    match store.get(key) {
+        .Some(v) => { assert v == expected }
+        .None => { assert false }
+    }
+}
+
+priv fn assert_get_none(mut store: LsmDiskStore, key: str) {
+    match store.get(key) {
+        .Some(_) => { assert false }
+        .None => {}
+    }
+}
+
+test "01 fresh store open creates MANIFEST and WAL on disk and passes verify_all_sstables_on_disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t01_fresh")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert file_exists_t(join_path(dir, MANIFEST_FILE_NAME))
+        assert file_exists_t(join_path(dir, WAL_FILE_NAME))
+        assert store.next_table_id == 1u64
+        assert store.next_seq() == 1u64
+        assert store.level_table_count(0u64) == 0u64
+
+        let rep = match store.verify_all_sstables_on_disk() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.verified
+        assert rep.has_manifest
+        assert rep.has_wal
+        assert rep.sstables_verified == 0u64
+        assert rep.manifest_bytes > 0u64
+        assert rep.wal_bytes == 0u64
+    }
+}
+
+test "02 put delete flush_to_disk writes real L0_000001.sst and survives cold-start reopen" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t02_flush_reopen")
+        defer cleanup_lsm_dir(dir)
+
+        let expected_hash = 0u32
+        {
+            let store = match LsmDiskStore.open_with_config(dir, manual_config(1024u64, true)) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            assert match store.put("alpha", "v1") { .Ok(seq) => seq == 1u64, .Err(_) => false }
+            assert match store.put("beta", "v2") { .Ok(seq) => seq == 2u64, .Err(_) => false }
+            assert match store.put("gamma", "v3") { .Ok(seq) => seq == 3u64, .Err(_) => false }
+            assert match store.delete("beta") { .Ok(seq) => seq == 4u64, .Err(_) => false }
+
+            let fl = match store.flush_to_disk() {
+                .Ok(.Some(r)) => r,
+                _ => { assert false; return }
+            }
+            assert fl.table_id == 1u64
+            assert fl.level == 0u64
+            assert fl.filename == "L0_000001.sst"
+            assert fl.entry_count == 3u64
+            assert fl.tombstone_count == 1u64
+            assert fl.byte_size > bm_lsm_memtable.SST_HEADER_SIZE + bm_lsm_memtable.SST_FOOTER_SIZE
+            assert file_exists_t(join_path(dir, "L0_000001.sst"))
+            expected_hash = store.state_hash()
+        }
+
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.level_table_count(0u64) == 1u64
+        assert reopened.memtable_entry_count() == 0u64
+        assert reopened.next_seq() == 5u64
+        assert reopened.state_hash() == expected_hash
+        assert_get_eq(mut reopened, "alpha", "v1")
+        assert_get_none(mut reopened, "beta")
+        assert_get_eq(mut reopened, "gamma", "v3")
+
+        let scanned = reopened.scan("a", "z")
+        assert scanned.len() == 2u64
+        assert scanned[0u64].key == "alpha" && scanned[0u64].value == "v1"
+        assert scanned[1u64].key == "gamma" && scanned[1u64].value == "v3"
+    }
+}
+
+test "03 memtable WAL durability recovers unflushed puts and deletes across cold-start restart" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t03_wal_recovery")
+        defer cleanup_lsm_dir(dir)
+
+        let expected_hash = 0u32
+        {
+            let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            assert match store.put("k1", "one") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("k2", "two") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("k3", "three") { .Ok(_) => true, .Err(_) => false }
+            assert match store.delete("k2") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("k1", "one_updated") { .Ok(_) => true, .Err(_) => false }
+            assert store.level_table_count(0u64) == 0u64
+            assert store.wal_bytes_on_disk > 0u64
+            expected_hash = store.state_hash()
+        }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.loaded_from_manifest
+        assert rec.sstables_loaded == 0u64
+        assert rec.wal_records_replayed == 5u64
+        assert rec.state_hash == expected_hash
+        assert rec.next_seq == 6u64
+
+        let st = rec.store
+        assert_get_eq(mut st, "k1", "one_updated")
+        assert_get_none(mut st, "k2")
+        assert_get_eq(mut st, "k3", "three")
+    }
+}
+
+test "04 flush_to_disk resets WAL and preserves subsequent unflushed WAL writes on reopen" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t04_flush_then_wal")
+        defer cleanup_lsm_dir(dir)
+
+        {
+            let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            assert match store.put("a", "sst_val") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("b", "sst_b") { .Ok(_) => true, .Err(_) => false }
+            assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+            assert store.wal_bytes_on_disk == 0u64
+
+            // Subsequent unflushed WAL mutations override and delete flushed SST keys.
+            assert match store.put("a", "wal_override") { .Ok(_) => true, .Err(_) => false }
+            assert match store.delete("b") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("c", "wal_only") { .Ok(_) => true, .Err(_) => false }
+            assert store.wal_bytes_on_disk > 0u64
+        }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.sstables_loaded == 1u64
+        assert rec.wal_records_replayed == 3u64
+        let st = rec.store
+        assert_get_eq(mut st, "a", "wal_override")
+        assert_get_none(mut st, "b")
+        assert_get_eq(mut st, "c", "wal_only")
+    }
+}
+
+test "05 crash window recovery skips stale WAL frames already flushed into MANIFEST" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t05_stale_wal_skip")
+        defer cleanup_lsm_dir(dir)
+
+        let saved_wal: Vec<u8> = []
+        {
+            let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            assert match store.put("k1", "v1") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("k2", "v2") { .Ok(_) => true, .Err(_) => false }
+            saved_wal = match read_regular_file_bounded(
+                join_path(dir, WAL_FILE_NAME),
+                DEFAULT_MAX_WAL_BYTES,
+            ) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return }
+            }
+            assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+            // Simulate crash right after MANIFEST rename before WAL truncation by restoring pre-flush WAL.
+            try {
+                std.sys.Fs.write(join_path(dir, WAL_FILE_NAME), saved_wal)?
+            } catch {
+                _ => { assert false; return }
+            }
+        }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.sstables_loaded == 1u64
+        assert rec.wal_records_skipped == 2u64
+        assert rec.wal_records_replayed == 0u64
+        let st = rec.store
+        assert_get_eq(mut st, "k1", "v1")
+        assert_get_eq(mut st, "k2", "v2")
+    }
+}
+
+test "06 multi-flush L0 overlays preserve newest sequence wins and tombstones across restart" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t06_multi_l0")
+        defer cleanup_lsm_dir(dir)
+
+        {
+            let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            assert match store.put("user:1", "alice_v1") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("user:2", "bob_v1") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("user:3", "carol_v1") { .Ok(_) => true, .Err(_) => false }
+            assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+            assert match store.put("user:1", "alice_v2") { .Ok(_) => true, .Err(_) => false }
+            assert match store.delete("user:2") { .Ok(_) => true, .Err(_) => false }
+            assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+            assert match store.put("user:1", "alice_v3") { .Ok(_) => true, .Err(_) => false }
+            assert match store.put("user:4", "dave_v1") { .Ok(_) => true, .Err(_) => false }
+            assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+            assert store.level_table_count(0u64) == 3u64
+            assert file_exists_t(join_path(dir, "L0_000001.sst"))
+            assert file_exists_t(join_path(dir, "L0_000002.sst"))
+            assert file_exists_t(join_path(dir, "L0_000003.sst"))
+        }
+
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.level_table_count(0u64) == 3u64
+        assert_get_eq(mut reopened, "user:1", "alice_v3")
+        assert_get_none(mut reopened, "user:2")
+        assert_get_eq(mut reopened, "user:3", "carol_v1")
+        assert_get_eq(mut reopened, "user:4", "dave_v1")
+    }
+}
+
+test "07 manual leveled compaction L0 to L1 preserves tombstones and unlinks obsolete L0 sst files" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t07_compact_l0_l1")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("k1", "v1") { .Ok(_) => true, .Err(_) => false }
+        assert match store.put("k2", "v2") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        assert match store.delete("k2") { .Ok(_) => true, .Err(_) => false }
+        assert match store.put("k3", "v3") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        assert file_exists_t(join_path(dir, "L0_000001.sst"))
+        assert file_exists_t(join_path(dir, "L0_000002.sst"))
+
+        let rep = match store.compact_level_on_disk(0u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.src_level == 0u64
+        assert rep.dst_level == 1u64
+        assert !rep.is_bottom_level
+        assert rep.input_tables == 2u64
+        assert rep.output_tables >= 1u64
+        assert rep.tombstones_dropped == 0u64
+        assert rep.obsolete_files_removed == 2u64
+
+        // Obsolete L0 files unlinked from disk; L1 file created on disk with tombstone preserved.
+        assert !file_exists_t(join_path(dir, "L0_000001.sst"))
+        assert !file_exists_t(join_path(dir, "L0_000002.sst"))
+        assert store.level_table_count(0u64) == 0u64
+        assert store.level_table_count(1u64) == rep.output_tables
+        assert store.level_tombstone_count(1u64) == 1u64
+        assert file_exists_t(join_path(dir, rep.output_filenames[0u64]))
+
+        assert match store.verify_all_sstables_on_disk() { .Ok(v) => v.verified, .Err(_) => false }
+    }
+}
+
+test "08 manual leveled compaction L1 to L2 bottommost GC drops tombstones and unlinks L1 files" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t08_compact_l1_l2_gc")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("a", "1") { .Ok(_) => true, .Err(_) => false }
+        assert match store.put("b", "2") { .Ok(_) => true, .Err(_) => false }
+        assert match store.put("c", "3") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        assert match store.delete("b") { .Ok(_) => true, .Err(_) => false }
+        assert match store.delete("c") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        let r01 = match store.compact_level_on_disk(0u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r01.tombstones_dropped == 0u64
+        assert store.level_tombstone_count(1u64) == 2u64
+        let l1_file = r01.output_filenames[0u64].clone()
+        assert file_exists_t(join_path(dir, l1_file))
+
+        let r12 = match store.compact_level_on_disk(1u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r12.src_level == 1u64
+        assert r12.dst_level == 2u64
+        assert r12.is_bottom_level
+        assert r12.tombstones_dropped == 2u64
+        assert r12.records_written == 1u64
+        assert r12.obsolete_files_removed == 1u64
+        assert !file_exists_t(join_path(dir, l1_file))
+        assert store.level_table_count(1u64) == 0u64
+        assert store.level_tombstone_count(2u64) == 0u64
+        assert store.level_entry_count(2u64) == 1u64
+        assert store.tombstones_gc_dropped == 2u64
+
+        // Reopen and confirm bottommost L2 table has 0 tombstones and exact live key.
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.level_tombstone_count(2u64) == 0u64
+        assert reopened.level_entry_count(2u64) == 1u64
+        assert_get_eq(mut reopened, "a", "1")
+        assert_get_none(mut reopened, "b")
+        assert_get_none(mut reopened, "c")
+    }
+}
+
+test "09 compact_on_disk full pipeline L0 to L1 to L2 cleans obsolete files and survives reopen" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t09_compact_all")
+        defer cleanup_lsm_dir(dir)
+
+        let expected_hash = 0u32
+        let l2_files: Vec<str> = []
+        {
+            let store = match LsmDiskStore.open_with_config(dir, manual_config(256u64, true)) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            for i in 0u64..20u64 {
+                assert match store.put(padded_key("rec_", i), padded_key("val_", i)) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if (i % 5u64) == 4u64 {
+                    assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+                }
+            }
+            // Overwrite and delete in active memtable (compact_on_disk flushes first).
+            assert match store.put("rec_0003", "updated_3") { .Ok(_) => true, .Err(_) => false }
+            assert match store.delete("rec_0007") { .Ok(_) => true, .Err(_) => false }
+            assert match store.delete("rec_0012") { .Ok(_) => true, .Err(_) => false }
+
+            let reports = match store.compact_on_disk() {
+                .Ok(rs) => rs,
+                .Err(_) => { assert false; return }
+            }
+            assert reports.len() == 2u64
+            assert store.level_table_count(0u64) == 0u64
+            assert store.level_table_count(1u64) == 0u64
+            assert store.level_table_count(2u64) >= 1u64
+            assert store.level_tombstone_count(2u64) == 0u64
+            assert store.tombstones_gc_dropped == 2u64
+            assert store.obsolete_files_unlinked >= 5u64
+            assert !file_exists_t(join_path(dir, "L0_000001.sst"))
+            expected_hash = store.state_hash()
+            l2_files = store.level_table_filenames(2u64)
+        }
+
+        for i in 0u64..l2_files.len() {
+            assert file_exists_t(join_path(dir, l2_files[i]))
+        }
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.state_hash() == expected_hash
+        assert reopened.level_table_count(2u64) == l2_files.len()
+        assert_get_eq(mut reopened, "rec_0003", "updated_3")
+        assert_get_none(mut reopened, "rec_0007")
+        assert_get_none(mut reopened, "rec_0012")
+        assert_get_eq(mut reopened, "rec_0019", "val_0019")
+    }
+}
+
+test "10 auto_flush and auto_compact drive multi-level on-disk compaction automatically" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t10_auto_flush_compact")
+        defer cleanup_lsm_dir(dir)
+
+        let cfg = LsmDiskConfig {
+            lsm: bm_lsm_memtable.LsmConfig {
+                memtable_flush_bytes: 160u64,
+                block_target_bytes: 96u64,
+                restart_interval: 4u64,
+                l0_compaction_trigger: 3u64,
+                l1_compaction_trigger: 3u64,
+                max_levels: 3u64,
+                auto_flush: true,
+                auto_compact: true,
+            },
+            wal_enabled: true,
+            limits: LsmDiskLimits.defaults(),
+        }
+        let store = match LsmDiskStore.open_with_config(dir, cfg) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        for i in 0u64..40u64 {
+            assert match store.put(padded_key("auto_", i), padded_key("payload_", i)) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        assert store.memtable_flushes >= 3u64
+        assert store.compactions >= 1u64
+        assert store.level_table_count(1u64) + store.level_table_count(2u64) >= 1u64
+        assert match store.verify_all_sstables_on_disk() { .Ok(r) => r.verified, .Err(_) => false }
+
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.state_hash() == store.state_hash()
+        for i in 0u64..40u64 {
+            assert_get_eq(mut reopened, padded_key("auto_", i), padded_key("payload_", i))
+        }
+    }
+}
+
+test "11 1-bit corruption in L0 sst data block detected by verify_all_sstables_on_disk and open" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t11_bitflip_data")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("alpha", "important_payload_001") { .Ok(_) => true, .Err(_) => false }
+        assert match store.put("omega", "important_payload_002") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        // Flip exactly 1 bit inside the data block region (offset 36, well past 24-byte header).
+        let sst_path = join_path(dir, "L0_000001.sst")
+        flip_one_bit_on_disk(sst_path, 36u64, 0x01u8)
+
+        assert match verify_all_sstables_on_disk(dir) {
+            .Err(e) => e.label() == "sst_crc_mismatch",
+            .Ok(_) => false,
+        }
+        assert match store.verify_all_sstables_on_disk() {
+            .Err(e) => e.label() == "sst_crc_mismatch",
+            .Ok(_) => false,
+        }
+        assert match LsmDiskStore.open(dir) {
+            .Err(e) => e.label() == "sst_crc_mismatch",
+            .Ok(_) => false,
+        }
+        assert match recover_from_disk(dir) {
+            .Err(e) => e.label() == "sst_crc_mismatch",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "12 1-bit corruption in sst header or footer detected fail-closed" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t12_bitflip_footer")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("key_a", "val_a") { .Ok(_) => true, .Err(_) => false }
+        let fl = match store.flush_to_disk() {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return }
+        }
+        let sst_path = join_path(dir, fl.filename)
+        // Flip 1 bit in the whole-table CRC32C at the very last byte of the SSTable footer.
+        flip_one_bit_on_disk(sst_path, fl.byte_size - 1u64, 0x80u8)
+
+        assert match verify_all_sstables_on_disk(dir) {
+            .Err(e) => e.label() == "sst_crc_mismatch",
+            .Ok(_) => false,
+        }
+        assert match LsmDiskStore.open(dir) {
+            .Err(e) => e.label() == "sst_crc_mismatch",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "13 1-bit corruption in sst during compact_on_disk fails closed without touching MANIFEST" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t13_bitflip_compact")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("a", "1") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+        assert match store.put("b", "2") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        // Corrupt L0_000001.sst on disk before compaction.
+        flip_one_bit_on_disk(join_path(dir, "L0_000001.sst"), 32u64, 0x04u8)
+
+        assert match store.compact_level_on_disk(0u64) {
+            .Err(e) => e.label() == "sst_crc_mismatch",
+            .Ok(_) => false,
+        }
+        // Fail-closed: no L1 table created, existing L0 files untouched, MANIFEST unchanged.
+        assert store.level_table_count(0u64) == 2u64
+        assert store.level_table_count(1u64) == 0u64
+        assert file_exists_t(join_path(dir, "L0_000001.sst"))
+        assert file_exists_t(join_path(dir, "L0_000002.sst"))
+        assert !file_exists_t(join_path(dir, "L1_000003.sst"))
+    }
+}
+
+test "14 1-bit corruption in MANIFEST detected fail-closed by open and verify" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t14_bitflip_manifest")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("k", "v") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        // Flip 1 bit inside MANIFEST counters (offset 64).
+        flip_one_bit_on_disk(join_path(dir, MANIFEST_FILE_NAME), 64u64, 0x01u8)
+
+        assert match verify_all_sstables_on_disk(dir) {
+            .Err(e) => e.label() == "manifest_crc_mismatch",
+            .Ok(_) => false,
+        }
+        assert match LsmDiskStore.open(dir) {
+            .Err(e) => e.label() == "manifest_crc_mismatch",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "15 1-bit corruption in memtable WAL detected fail-closed on recover_from_disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t15_bitflip_wal")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("wal_key", "wal_secret_value") { .Ok(_) => true, .Err(_) => false }
+
+        // Flip 1 bit inside WAL value payload.
+        flip_one_bit_on_disk(join_path(dir, WAL_FILE_NAME), 28u64, 0x02u8)
+
+        assert match recover_from_disk(dir) {
+            .Err(e) => e.label() == "wal_crc_mismatch",
+            .Ok(_) => false,
+        }
+        assert match verify_all_sstables_on_disk(dir) {
+            .Err(e) => e.label() == "wal_crc_mismatch",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "16 missing sst file referenced by MANIFEST fails closed with sst_missing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t16_missing_sst")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("alpha", "1") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        remove_quiet_t(join_path(dir, "L0_000001.sst"))
+
+        assert match verify_all_sstables_on_disk(dir) {
+            .Err(e) => e.label() == "sst_missing",
+            .Ok(_) => false,
+        }
+        assert match LsmDiskStore.open(dir) {
+            .Err(e) => e.label() == "sst_missing",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "17 path traversal empty path control bytes and drive prefixes rejected across entrypoints" {
+    provide { std.sys.Host } {
+        assert match validate_safe_path("") { .Err(e) => e.label() == "empty_path", .Ok(_) => false }
+        assert match validate_safe_path("/tmp/../etc/passwd") {
+            .Err(e) => e.label() == "path_traversal",
+            .Ok(_) => false,
+        }
+        assert match validate_safe_path("foo/../bar") {
+            .Err(e) => e.label() == "path_traversal",
+            .Ok(_) => false,
+        }
+        assert match validate_safe_path("/tmp/dir/") {
+            .Err(e) => e.label() == "invalid_path_byte",
+            .Ok(_) => false,
+        }
+        assert match validate_safe_path("C:/tmp/lsm") {
+            .Err(e) => e.label() == "invalid_path_byte",
+            .Ok(_) => false,
+        }
+        assert match validate_safe_path("/tmp/bad\npath") {
+            .Err(e) => e.label() == "invalid_path_byte",
+            .Ok(_) => false,
+        }
+
+        assert match LsmDiskStore.open("/tmp/a/../b") {
+            .Err(e) => e.label() == "path_traversal",
+            .Ok(_) => false,
+        }
+        assert match LsmDiskStore.open("") {
+            .Err(e) => e.label() == "empty_path",
+            .Ok(_) => false,
+        }
+        assert match recover_from_disk("/tmp/a/../b") {
+            .Err(e) => e.label() == "path_traversal",
+            .Ok(_) => false,
+        }
+        assert match verify_all_sstables_on_disk("/tmp/a/../b") {
+            .Err(e) => e.label() == "path_traversal",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "18 symlink store directory symlink MANIFEST symlink WAL and symlink sst rejected fail-closed" {
+    provide { std.sys.Host } {
+        let base = temp_dir("t18_symlink")
+        let real_dir = join_path(base, "real")
+        let sym_dir = join_path(base, "sym_dir")
+        let host_dir = join_path(base, "host")
+        let decoy = join_path(base, "decoy.bin")
+        let sym_manifest = join_path(host_dir, MANIFEST_FILE_NAME)
+        let sym_wal = join_path(host_dir, WAL_FILE_NAME)
+
+        defer {
+            remove_quiet_t(sym_manifest)
+            remove_quiet_t(sym_wal)
+            remove_quiet_t(join_path(host_dir, "L0_000001.sst"))
+            remove_quiet_t(sym_dir)
+            remove_quiet_t(decoy)
+            remove_quiet_t(host_dir)
+            remove_quiet_t(real_dir)
+            remove_quiet_t(base)
+        }
+
+        try {
+            std.sys.Fs.create_dir(base)?
+            std.sys.Fs.create_dir(real_dir)?
+            std.sys.Fs.create_dir(host_dir)?
+            std.sys.Fs.write(decoy, [1u8, 2u8, 3u8])?
+            std.sys.Fs.symlink(real_dir, sym_dir)?
+            std.sys.Fs.symlink(decoy, sym_manifest)?
+        } catch {
+            _ => { assert false; return }
+        }
+
+        assert match LsmDiskStore.open(sym_dir) {
+            .Err(e) => e.label() == "symlink_rejected",
+            .Ok(_) => false,
+        }
+        assert match LsmDiskStore.open(host_dir) {
+            .Err(e) => e.label() == "symlink_rejected",
+            .Ok(_) => false,
+        }
+        assert match verify_all_sstables_on_disk(host_dir) {
+            .Err(e) => e.label() == "symlink_rejected",
+            .Ok(_) => false,
+        }
+
+        remove_quiet_t(sym_manifest)
+        try {
+            std.sys.Fs.symlink(decoy, sym_wal)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert match LsmDiskStore.open(host_dir) {
+            .Err(e) => e.label() == "symlink_rejected",
+            .Ok(_) => false,
+        }
+
+        // Now initialize host_dir cleanly, flush an SSTable, and replace L0_000001.sst with a symlink.
+        remove_quiet_t(sym_wal)
+        let store = match LsmDiskStore.open_with_config(host_dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("k", "v") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+        let sst_path = join_path(host_dir, "L0_000001.sst")
+        remove_quiet_t(sst_path)
+        try {
+            std.sys.Fs.symlink(decoy, sst_path)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert match verify_all_sstables_on_disk(host_dir) {
+            .Err(e) => e.label() == "symlink_rejected",
+            .Ok(_) => false,
+        }
+        assert match recover_from_disk(host_dir) {
+            .Err(e) => e.label() == "symlink_rejected",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "19 large range scan equivalence across memtable L0 L1 L2 before and after restart" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t19_range_scan")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(256u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        // Seed 60 keys across L2, L1, L0, and active MemTable with overwrites and deletes.
+        for i in 0u64..60u64 {
+            assert match store.put(padded_key("item_", i), padded_key("v0_", i)) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+        assert match store.compact_level_on_disk(0u64) { .Ok(_) => true, .Err(_) => false }
+        assert match store.compact_level_on_disk(1u64) { .Ok(_) => true, .Err(_) => false }
+
+        // Overwrite every multiple of 3 into L1.
+        for i in 0u64..60u64 {
+            if (i % 3u64) == 0u64 {
+                assert match store.put(padded_key("item_", i), padded_key("v1_", i)) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            }
+        }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+        assert match store.compact_level_on_disk(0u64) { .Ok(_) => true, .Err(_) => false }
+
+        // Delete every multiple of 5 into L0.
+        for i in 0u64..60u64 {
+            if (i % 5u64) == 0u64 {
+                assert match store.delete(padded_key("item_", i)) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            }
+        }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        // Update 25..30 in active MemTable (resurrecting item_0025!).
+        for i in 25u64..30u64 {
+            assert match store.put(padded_key("item_", i), padded_key("v_mem_", i)) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+
+        let scan_before = store.scan("item_0010", "item_0045")
+        // Verify sorted order and exact expected values across [10, 45].
+        let expected_count = 0u64
+        for i in 10u64..46u64 {
+            let deleted = (i % 5u64) == 0u64 && !(i >= 25u64 && i < 30u64)
+            if !deleted {
+                let kv = scan_before[expected_count]
+                assert kv.key == padded_key("item_", i)
+                let exp_val = if i >= 25u64 && i < 30u64 {
+                    padded_key("v_mem_", i)
+                } else if (i % 3u64) == 0u64 {
+                    padded_key("v1_", i)
+                } else {
+                    padded_key("v0_", i)
+                }
+                assert kv.value == exp_val
+                expected_count += 1u64
+            }
+        }
+        assert scan_before.len() == expected_count
+
+        // Cold-start reopen must yield byte-identical range scan.
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let scan_after = reopened.scan("item_0010", "item_0045")
+        assert scan_after.len() == scan_before.len()
+        for i in 0u64..scan_before.len() {
+            assert scan_after[i].key == scan_before[i].key
+            assert scan_after[i].value == scan_before[i].value
+            assert scan_after[i].seq == scan_before[i].seq
+        }
+
+        // Empty reversed range returns empty Vec.
+        assert reopened.scan("item_0045", "item_0010").len() == 0u64
+    }
+}
+
+test "20 wal disabled mode persists flushed sstables without creating WAL file" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t20_no_wal")
+        defer cleanup_lsm_dir(dir)
+
+        {
+            let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, false)) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            assert !store.config.wal_enabled
+            assert !file_exists_t(join_path(dir, WAL_FILE_NAME))
+            assert match store.put("flushed_k", "flushed_v") { .Ok(_) => true, .Err(_) => false }
+            assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+            assert !file_exists_t(join_path(dir, WAL_FILE_NAME))
+            // Unflushed write without WAL is intentionally ephemeral.
+            assert match store.put("ephemeral_k", "ephemeral_v") { .Ok(_) => true, .Err(_) => false }
+        }
+
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert !reopened.config.wal_enabled
+        assert_get_eq(mut reopened, "flushed_k", "flushed_v")
+        assert_get_none(mut reopened, "ephemeral_k")
+    }
+}
+
+test "21 Bloom filter and key-range skips accelerate negative lookups across persisted levels" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t21_bloom_range_skips")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        for i in 0u64..20u64 {
+            assert match store.put(padded_key("m_", i * 2u64), "v") {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        // Out-of-range lookups trigger range_skips.
+        assert_get_none(mut reopened, "a_before_min")
+        assert_get_none(mut reopened, "z_after_max")
+        assert reopened.range_skips >= 2u64
+
+        // In-range absent keys trigger Bloom filter skips.
+        for i in 0u64..20u64 {
+            assert_get_none(mut reopened, padded_key("m_", i * 2u64 + 1u64))
+        }
+        assert reopened.bloom_skips > 0u64
+        assert reopened.point_reads == 22u64
+    }
+}
+
+test "22 snapshot_json honors sanitized basename_only and full_paths redaction modes" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t22_snapshot_json")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("k1", "v1") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        let sanitized = match snapshot_json(store, JsonExportOptions.sanitized()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(sanitized, "\"schema\":\"bs.lsm.disk.v1\"")
+        assert str_contains(sanitized, "\"store_dir\":null")
+        assert str_contains(sanitized, "\"manifest_path\":null")
+        assert str_contains(sanitized, "\"L0_000001.sst\"")
+        assert !str_contains(sanitized, "/tmp/")
+
+        let basename = match store.snapshot_json(JsonExportOptions.basename_only()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(basename, "\"store_dir\":\"<redacted>\"")
+        assert str_contains(basename, "\"manifest_path\":\"MANIFEST\"")
+        assert str_contains(basename, "\"wal_path\":\"memtable.wal\"")
+        assert !str_contains(basename, "/tmp/")
+
+        let full = match store.snapshot_json(JsonExportOptions.full_paths()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(full, dir)
+    }
+}
+
+test "23 invalid keys values and bounded file size limits fail closed before mutating disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t23_bounds")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(4096u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.put("", "v") { .Err(e) => e.label() == "lsm_error", .Ok(_) => false }
+        assert match store.delete("") { .Err(e) => e.label() == "lsm_error", .Ok(_) => false }
+        assert store.wal_bytes_on_disk == 0u64
+        assert store.next_seq() == 1u64
+
+        assert match store.put("ok", "value") { .Ok(_) => true, .Err(_) => false }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+
+        // Tiny SST limit rejects reading the flushed SSTable fail-closed.
+        let tiny_limits = LsmDiskLimits.custom(32u64, DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_WAL_BYTES, DEFAULT_MAX_EXPORT_BYTES)
+        assert match verify_all_sstables_on_disk_with_limits(dir, tiny_limits) {
+            .Err(e) => e.label() == "max_file_bytes_exceeded",
+            .Ok(_) => false,
+        }
+        assert match recover_from_disk_with_limits(dir, tiny_limits) {
+            .Err(e) => e.label() == "max_file_bytes_exceeded",
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "24 deterministic state_hash matches before restart after reopen and after full compaction" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t24_state_hash")
+        defer cleanup_lsm_dir(dir)
+
+        let store = match LsmDiskStore.open_with_config(dir, manual_config(512u64, true)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        for i in 0u64..16u64 {
+            assert match store.put(padded_key("k_", i), padded_key("v_", i)) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        assert match store.flush_to_disk() { .Ok(.Some(_)) => true, _ => false }
+        assert match store.delete("k_0004") { .Ok(_) => true, .Err(_) => false }
+        assert match store.put("k_0008", "updated_8") { .Ok(_) => true, .Err(_) => false }
+        let hash_before = store.state_hash()
+
+        let reopened = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.state_hash() == hash_before
+
+        assert match reopened.compact_on_disk() { .Ok(_) => true, .Err(_) => false }
+        assert reopened.state_hash() == hash_before
+
+        let reopened2 = match LsmDiskStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened2.state_hash() == hash_before
+        assert reopened2.peek("k_0008") == .Some("updated_8")
+        assert reopened2.peek("k_0004") == .None
+    }
+}
