@@ -95,6 +95,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_workflow_wal_live` | `[.Fs, .Clock]` | `bm_workflow_fsm` | Real on-disk CRC32C WAL & atomic checkpoint store (`O_NOFOLLOW`, atomic rename) with crash-recovery replay hash parity, checkpoint compaction & mid-crash LIFO Saga compensation |
 | `libs/bs_config_watch_live` | `[.Fs, .Clock]` | `bm_config_toml` | Real on-disk layered TOML/dotenv `ConfigStack` & hot-reloading `ConfigWatcher` (`O_NOFOLLOW`, fail-closed reload preserving last-known-good state, `[REDACTED]` secret masking) |
 | `libs/bs_template_gen_live` | `[.Fs, .Clock]` | `bm_template_ast` | Real on-disk two-phase fail-closed idempotent template directory generator (`O_NOFOLLOW`, atomic rename, auto HTML/JSON XSS escaping, fuel limits & CRC32C manifest) |
+| `libs/bs_modbus_tcp_live` | `[.Net, .Clock]` | `bm_modbus_wire` | Real OS loopback TCP (`MBAP`) & RTU-over-UDP (CRC-16/MODBUS) server/client serving FC01..16 + IEEE-754 float32 register pairs & read-only exceptions (`"framing_only":true`, redacted) |
+| `libs/bs_nmea_serial_live` | `[.Net, .Fs, .Clock]` | `bm_nmea_gnss` | Real OS loopback UDP NMEA-0183 (`GGA`/`RMC`/`GSA`/`GSV`/`VTG`) & u-blox UBX `NAV-PVT` receiver + atomic `.nmea`/`.ubx` cold-start replay & sky-plot (`"framing_only":true`, redacted coords) |
+| `libs/bs_otlp_cef_live` | `[.Net, .Fs, .Clock]` | `bm_syslog_cef` | Real OS loopback UDP/TCP ArcSight CEF/LEEF & W3C `traceparent` span waterfall collector with pre-storage `O(N)` 5-class PII/secret redaction & atomic SIEM export (`0` leaks on disk) |
+| `libs/bs_gcode_sim_live` | `[.Fs, .Clock]` | `bm_gcode_cnc` | Real on-disk `.gcode`/`.nc` loader/soft-limit/arc-bulge auditor (`O_NOFOLLOW`, atomic rename), `*XX` checksummed emitter, lookahead CSV/JSONL & PostIndustrial XY SVG toolpath plotter |
 
 ## Runnable CLI Examples
 
@@ -218,6 +222,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_mp4_cli`, `bs_mpeg_ts_cli`, `bs_abr_cli`, and `bs_osc_dmx_cli` exercise end-to-end CMAF init/fragment seek & tamper audits, 7x188B UDP MPEG-2 TS PTS-wrap & CC-drop streaming + `.ts` reload, loopback HTTP HLS/DASH BOLA+EWMA ABR sessions (`0` rebuffers), and UDP OSC `#bundle`/glob -> Art-Net 4 / sACN priority arbitration receipts (`"framing_only":true`, redacted).
 - Automated tests in `bs_build_runner_live`, `bs_workflow_wal_live`, `bs_config_watch_live`, and `bs_template_gen_live` use `/tmp/` dirs (`defer` cleaned) verifying direct-`argv` content-addressed wave builds & 0-spawn cache hits, crash-recovery CRC32C WAL + LIFO Saga rollbacks, fail-closed TOML/dotenv hot-reload preserving last-known-good state (`[REDACTED]` secrets), and idempotent two-phase auto-escaped template generation.
 - Automated tests in `bs_build_cli`, `bs_workflow_cli`, `bs_config_cli`, and `bs_template_cli` exercise end-to-end 100%-hit warm rebuilds & partial invalidation, mid-crash fork/join & LIFO Saga WAL recovery, live TOML/dotenv diff & duplicate-key rollback (`0` secret leaks), and idempotent XSS-safe batch template generation receipts.
+- Automated tests in `bs_modbus_tcp_live`, `bs_nmea_serial_live`, `bs_otlp_cef_live`, and `bs_gcode_sim_live` bind real `127.0.0.1:0` TCP/UDP sockets and `/tmp/` files (`defer` cleaned) verifying MBAP/RTU-CRC16 Modbus (`"framing_only":true`), redacted NMEA/UBX GNSS replay, 5-class pre-storage PII redaction + W3C trace waterfalls, and G-code soft-limit/arc-bulge + XY SVG plotting.
 
 ## License
 

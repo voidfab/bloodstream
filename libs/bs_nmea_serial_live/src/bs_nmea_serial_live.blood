@@ -1,0 +1,1503 @@
+namespace bs_nmea_serial_live
+
+/// Maximum IPv4 UDP datagram payload size in bytes.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 65507u64
+/// Maximum accepted GNSS UDP datagram size in bytes (8B UBX header/checksum + 4096B payload).
+pub const MAX_GNSS_DATAGRAM_BYTES: u64 = 4104u64
+/// Default UDP poll timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted UDP poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default maximum on-disk GNSS log file size in bytes (16 MiB).
+pub const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 16777216u64
+
+priv const CRC32C_POLY: u32 = 0x82F63B78u32
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const B_CR: u8 = 13u8
+priv const B_LF: u8 = 10u8
+priv const B_SPACE: u8 = 32u8
+priv const B_DOLLAR: u8 = 36u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_DEL: u8 = 127u8
+
+/// Errors returned by `bs_nmea_serial_live` live UDP streaming and atomic disk log operations.
+@derive(Copy, Eq)
+pub enum GnssLiveError {
+    EmptyInput,
+    InvalidParameter,
+    InvalidTimeout,
+    TimedOut,
+    SessionClosed,
+    RemoteNotSet,
+    NetworkError,
+    PacketTooLarge,
+    UnknownFrameFormat,
+    EmptyPath,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    SymlinkRejected,
+    NotRegularFile,
+    FileTooLarge,
+    NotFound,
+    Denied,
+    IoFailed { code: i32 },
+    GnssFailure(bm_nmea_gnss.GnssErrorKind),
+}
+
+/// Returns a stable snake_case label for `err`.
+pub fn GnssLiveError.label(err: GnssLiveError) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SessionClosed => "session_closed",
+        .RemoteNotSet => "remote_not_set",
+        .NetworkError => "network_error",
+        .PacketTooLarge => "packet_too_large",
+        .UnknownFrameFormat => "unknown_frame_format",
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .FileTooLarge => "file_too_large",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .IoFailed { code: _ } => "io_failed",
+        .GnssFailure(k) => bm_nmea_gnss.GnssErrorKind.label(k),
+    }
+}
+
+/// Framing classification for a validated GNSS datagram.
+@derive(Copy, Eq)
+pub enum GnssFrameKind {
+    Nmea,
+    Ubx,
+    Mixed,
+}
+
+/// Returns a stable snake_case label for `kind`.
+pub fn GnssFrameKind.label(kind: GnssFrameKind) -> str {
+    match kind {
+        .Nmea => "nmea",
+        .Ubx => "ubx",
+        .Mixed => "mixed",
+    }
+}
+
+/// Outcome returned when a live GNSS UDP datagram is received and applied.
+@derive(Copy, Eq)
+pub struct ReceivedGnssDatagram {
+    pub kind: GnssFrameKind,
+    pub wire_bytes: u64,
+    pub nmea_applied: u64,
+    pub ubx_applied: u64,
+    pub frames_applied: u64,
+}
+
+/// Summary returned after an atomic on-disk `.nmea`, `.ubx`, or mixed GNSS log write.
+@derive(Copy, Eq)
+pub struct GnssLogWriteReport {
+    pub nmea_frames: u64,
+    pub ubx_frames: u64,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+}
+
+/// Result returned after cold-start replay of an on-disk GNSS log file.
+pub struct GnssLogReplayReport {
+    pub bytes_read: u64,
+    pub crc32c: u32,
+    pub nmea_frames: u64,
+    pub ubx_frames: u64,
+    pub state: bm_nmea_gnss.GnssFixState,
+    pub sky_plot: Vec<bm_nmea_gnss.SkyPlotPoint>,
+}
+
+priv enum ParsedFrame {
+    Nmea { raw: str, msg: bm_nmea_gnss.NmeaMessage },
+    Ubx { raw: Vec<u8>, pvt: bm_nmea_gnss.UbxNavPvt },
+}
+
+/// Live non-blocking OS UDP GNSS emitter transmitting NMEA-0183 sentences and UBX binary frames.
+pub struct GnssUdpEmitter {
+    fd: i32,
+    port: u16,
+    closed: bool,
+    has_remote: bool,
+    remote_addr: std.sys.SocketAddr,
+    tx_datagrams: u64,
+    tx_nmea_frames: u64,
+    tx_ubx_frames: u64,
+    tx_bytes: u64,
+    max_datagram_bytes_sent: u64,
+}
+
+/// Live non-blocking OS UDP GNSS receiver feeding `bm_nmea_gnss.GnssFixState` and log recorder.
+pub struct GnssUdpReceiver {
+    fd: i32,
+    port: u16,
+    closed: bool,
+    state: bm_nmea_gnss.GnssFixState,
+    recorded_nmea: Vec<str>,
+    recorded_ubx: Vec<Vec<u8>>,
+    recorded_stream: Vec<u8>,
+    rx_datagrams: u64,
+    rx_bytes: u64,
+    rx_nmea_frames: u64,
+    rx_ubx_frames: u64,
+    rx_rejected_datagrams: u64,
+    rx_rejected_nmea_checksum: u64,
+    rx_rejected_ubx_checksum: u64,
+    rx_rejected_framing: u64,
+    max_datagram_bytes_seen: u64,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn clone_vec_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn vec_u8_to_bytes(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(src[i])
+    }
+    move out
+}
+
+priv fn bytes_to_vec_u8(src: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src.byte(i))
+    }
+    move out
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    move out
+}
+
+priv fn clone_fix_state(s: bm_nmea_gnss.GnssFixState) -> bm_nmea_gnss.GnssFixState {
+    let prns: Vec<u16> = Vec.with_capacity(s.used_prns.len())
+    for i in 0u64..s.used_prns.len() {
+        prns.push(s.used_prns[i])
+    }
+    let sats: Vec<bm_nmea_gnss.TrackedSatellite> = Vec.with_capacity(s.satellites.len())
+    for i in 0u64..s.satellites.len() {
+        sats.push(s.satellites[i])
+    }
+    bm_nmea_gnss.GnssFixState {
+        fix_valid: s.fix_valid,
+        fix_mode: s.fix_mode,
+        fix_quality: s.fix_quality,
+        has_position: s.has_position,
+        lat_deg: s.lat_deg,
+        lon_deg: s.lon_deg,
+        altitude_m: s.altitude_m,
+        geoid_sep_m: s.geoid_sep_m,
+        speed_knots: s.speed_knots,
+        speed_m_s: s.speed_m_s,
+        course_deg: s.course_deg,
+        pdop: s.pdop,
+        hdop: s.hdop,
+        vdop: s.vdop,
+        satellites_used: s.satellites_used,
+        satellites_in_view: s.satellites_in_view,
+        utc_time: s.utc_time.clone(),
+        date_ddmmyy: s.date_ddmmyy.clone(),
+        last_step_distance_m: s.last_step_distance_m,
+        last_step_bearing_deg: s.last_step_bearing_deg,
+        total_distance_m: s.total_distance_m,
+        nmea_messages_applied: s.nmea_messages_applied,
+        ubx_messages_applied: s.ubx_messages_applied,
+        used_prns: move prns,
+        satellites: move sats,
+    }
+}
+
+/// Returns true iff two `bm_nmea_gnss.GnssFixState` instances match across every field and tracked satellite.
+pub fn fix_states_bit_exact(a: bm_nmea_gnss.GnssFixState, b: bm_nmea_gnss.GnssFixState) -> bool {
+    if a.fix_valid != b.fix_valid
+        || a.fix_mode != b.fix_mode
+        || a.fix_quality != b.fix_quality
+        || a.has_position != b.has_position
+        || a.lat_deg != b.lat_deg
+        || a.lon_deg != b.lon_deg
+        || a.altitude_m != b.altitude_m
+        || a.geoid_sep_m != b.geoid_sep_m
+        || a.speed_knots != b.speed_knots
+        || a.speed_m_s != b.speed_m_s
+        || a.course_deg != b.course_deg
+        || a.pdop != b.pdop
+        || a.hdop != b.hdop
+        || a.vdop != b.vdop
+        || a.satellites_used != b.satellites_used
+        || a.satellites_in_view != b.satellites_in_view
+        || a.utc_time != b.utc_time
+        || a.date_ddmmyy != b.date_ddmmyy
+        || a.last_step_distance_m != b.last_step_distance_m
+        || a.last_step_bearing_deg != b.last_step_bearing_deg
+        || a.total_distance_m != b.total_distance_m
+        || a.nmea_messages_applied != b.nmea_messages_applied
+        || a.ubx_messages_applied != b.ubx_messages_applied
+        || a.used_prns.len() != b.used_prns.len()
+        || a.satellites.len() != b.satellites.len()
+    {
+        return false
+    }
+    for i in 0u64..a.used_prns.len() {
+        if a.used_prns[i] != b.used_prns[i] {
+            return false
+        }
+    }
+    for i in 0u64..a.satellites.len() {
+        if a.satellites[i] != b.satellites[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    let crc = 0xffffffffu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32C_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+/// Validates a filesystem path, rejecting empty paths, NUL/control bytes, Windows drives, and `..` traversal.
+pub fn validate_path(path: str) -> Result<str, GnssLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> GnssLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .IsDir => .NotRegularFile,
+        .Other { code } => .IoFailed { code: code },
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn reject_target_if_symlink_or_nonregular(path: str) -> Result<(), GnssLiveError> needs { std.sys.Fs } {
+    let check = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            _ => 2i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if check == 1i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if check == 2i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn make_tmp_path(target: str, now_ns: u64, nonce: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    out.push_str(target)
+    out.push_str(".bsgnss_tmp.")
+    out.push_u64(now_ns)
+    out.push_str(".")
+    out.push_u64(nonce.to_u64())
+    out.into_str_lossy()
+}
+
+priv fn write_bytes_atomic(
+    path: str,
+    bytes: [u8],
+    nonce: u32,
+) -> Result<(), GnssLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    reject_target_if_symlink_or_nonregular(valid_path)?
+    let tmp_path = make_tmp_path(valid_path, std.sys.Clock.now(), nonce)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), GnssLiveError> = try {
+        if bytes.len() > 0u64 {
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), GnssLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    reject_target_if_symlink_or_nonregular(valid_path)?
+    try {
+        std.sys.Fs.rename(tmp_path, valid_path)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_regular_file_safe(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<Vec<u8>, GnssLiveError> needs { std.sys.Fs } {
+    if max_file_bytes == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let valid_path = validate_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {}
+        .Symlink => return .Err(.SymlinkRejected),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {}
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_file_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(move out)
+}
+
+priv fn parse_gnss_stream_frames(
+    raw: [u8],
+    allow_nmea: bool,
+    allow_ubx: bool,
+) -> Result<Vec<ParsedFrame>, GnssLiveError> {
+    if raw.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    let frames: Vec<ParsedFrame> = []
+    let pos = 0u64
+    let total = raw.len()
+    while pos < total {
+        let b0 = raw[pos]
+        if b0 == B_DOLLAR {
+            if !allow_nmea {
+                return .Err(.UnknownFrameFormat)
+            }
+            let scan_limit = if total - pos > bm_nmea_gnss.MAX_NMEA_LEN {
+                pos + bm_nmea_gnss.MAX_NMEA_LEN
+            } else {
+                total
+            }
+            let end_opt: Option<u64> = .None
+            if scan_limit >= pos + 2u64 {
+                for i in pos..(scan_limit - 1u64) {
+                    if raw[i] == B_CR && raw[i + 1u64] == B_LF {
+                        end_opt = .Some(i + 2u64)
+                        break
+                    }
+                }
+            }
+            let end = match end_opt {
+                .Some(e) => e,
+                .None => {
+                    if total - pos > bm_nmea_gnss.MAX_NMEA_LEN {
+                        return .Err(.GnssFailure(.SentenceTooLong))
+                    }
+                    total
+                }
+            }
+            let buf = std.bytes.Bytes.with_capacity(end - pos)
+            for i in pos..end {
+                let b = raw[i]
+                if b > 127u8 {
+                    return .Err(.GnssFailure(.InvalidFraming))
+                }
+                buf.push_byte(b)
+            }
+            let sentence = buf.into_str_lossy()
+            let msg = match bm_nmea_gnss.parse_nmea_message(sentence) {
+                .Ok(m) => m,
+                .Err(e) => return .Err(.GnssFailure(e.kind)),
+            }
+            frames.push(.Nmea { raw: sentence, msg: move msg })
+            pos = end
+        } else if b0 == bm_nmea_gnss.UBX_SYNC_1 {
+            if !allow_ubx {
+                return .Err(.UnknownFrameFormat)
+            }
+            if pos + 8u64 > total {
+                return .Err(.GnssFailure(.TruncatedUbxFrame))
+            }
+            if raw[pos + 1u64] != bm_nmea_gnss.UBX_SYNC_2 {
+                return .Err(.GnssFailure(.InvalidUbxSync))
+            }
+            let plen = raw[pos + 4u64].to_u64() | (raw[pos + 5u64].to_u64() << 8u64)
+            if plen > bm_nmea_gnss.MAX_UBX_PAYLOAD {
+                return .Err(.GnssFailure(.UbxPayloadTooLarge))
+            }
+            let frame_len = 8u64 + plen
+            if pos + frame_len > total {
+                return .Err(.GnssFailure(.TruncatedUbxFrame))
+            }
+            let ubx_bytes = std.bytes.Bytes.with_capacity(frame_len)
+            let ubx_vec: Vec<u8> = Vec.with_capacity(frame_len)
+            for i in 0u64..frame_len {
+                let b = raw[pos + i]
+                ubx_bytes.push_byte(b)
+                ubx_vec.push(b)
+            }
+            let pvt = match bm_nmea_gnss.UbxNavPvt.decode(ubx_bytes) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(.GnssFailure(e.kind)),
+            }
+            frames.push(.Ubx { raw: move ubx_vec, pvt: pvt })
+            pos = pos + frame_len
+        } else {
+            if !allow_nmea && allow_ubx {
+                return .Err(.GnssFailure(.InvalidUbxSync))
+            }
+            if allow_nmea && !allow_ubx {
+                return .Err(.GnssFailure(.InvalidFraming))
+            }
+            return .Err(.UnknownFrameFormat)
+        }
+    }
+    .Ok(move frames)
+}
+
+priv fn apply_nmea_msg(mut state: bm_nmea_gnss.GnssFixState, msg: bm_nmea_gnss.NmeaMessage) {
+    match msg {
+        .Gga(g) => state.apply_gga(g),
+        .Rmc(r) => state.apply_rmc(r),
+        .Gsa(d) => state.apply_gsa(d),
+        .Gsv(v) => state.apply_gsv(v),
+        .Vtg(c) => state.apply_vtg(c),
+    }
+}
+
+/// Atomically writes validated NMEA-0183 sentences to `path` (`CreateNew` + `sync(.Stable)` + `rename`).
+pub fn write_nmea_log_atomic(
+    path: str,
+    sentences: Vec<str>,
+) -> Result<GnssLogWriteReport, GnssLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    if sentences.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    let stream: Vec<u8> = []
+    for i in 0u64..sentences.len() {
+        let s = sentences[i]
+        match bm_nmea_gnss.parse_nmea_message(s) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.GnssFailure(e.kind)),
+        }
+        for j in 0u64..s.len() {
+            stream.push(s.byte(j))
+        }
+    }
+    let checksum = crc32c(stream.view_of())
+    write_bytes_atomic(valid_path, stream.view_of(), checksum)?
+    .Ok(GnssLogWriteReport {
+        nmea_frames: sentences.len(),
+        ubx_frames: 0u64,
+        bytes_written: stream.len(),
+        crc32c: checksum,
+    })
+}
+
+/// Atomically writes validated u-blox UBX binary `NAV-PVT` frames to `path`.
+pub fn write_ubx_log_atomic(
+    path: str,
+    frames: Vec<Vec<u8>>,
+) -> Result<GnssLogWriteReport, GnssLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    if frames.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    let stream: Vec<u8> = []
+    for i in 0u64..frames.len() {
+        let f = frames[i].view_of()
+        match bm_nmea_gnss.UbxNavPvt.decode(vec_u8_to_bytes(f)) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(.GnssFailure(e.kind)),
+        }
+        for j in 0u64..f.len() {
+            stream.push(f[j])
+        }
+    }
+    let checksum = crc32c(stream.view_of())
+    write_bytes_atomic(valid_path, stream.view_of(), checksum)?
+    .Ok(GnssLogWriteReport {
+        nmea_frames: 0u64,
+        ubx_frames: frames.len(),
+        bytes_written: stream.len(),
+        crc32c: checksum,
+    })
+}
+
+/// Atomically writes a validated mixed chronological NMEA-0183 + UBX stream to `path`.
+pub fn write_mixed_log_atomic(
+    path: str,
+    raw_stream: [u8],
+) -> Result<GnssLogWriteReport, GnssLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    let parsed = parse_gnss_stream_frames(raw_stream, true, true)?
+    let nmea_cnt = 0u64
+    let ubx_cnt = 0u64
+    for i in 0u64..parsed.len() {
+        match parsed[i] {
+            .Nmea { raw: _, msg: _ } => { nmea_cnt += 1u64 }
+            .Ubx { raw: _, pvt: _ } => { ubx_cnt += 1u64 }
+        }
+    }
+    let checksum = crc32c(raw_stream)
+    write_bytes_atomic(valid_path, raw_stream, checksum)?
+    .Ok(GnssLogWriteReport {
+        nmea_frames: nmea_cnt,
+        ubx_frames: ubx_cnt,
+        bytes_written: raw_stream.len(),
+        crc32c: checksum,
+    })
+}
+
+priv fn replay_log_internal(
+    path: str,
+    max_file_bytes: u64,
+    allow_nmea: bool,
+    allow_ubx: bool,
+) -> Result<GnssLogReplayReport, GnssLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_safe(path, max_file_bytes)?
+    if raw.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    let checksum = crc32c(raw.view_of())
+    let parsed = parse_gnss_stream_frames(raw.view_of(), allow_nmea, allow_ubx)?
+    let state = bm_nmea_gnss.GnssFixState.new()
+    let nmea_cnt = 0u64
+    let ubx_cnt = 0u64
+    for frame in move parsed {
+        match frame {
+            .Nmea { raw: _, msg } => {
+                apply_nmea_msg(mut state, msg)
+                nmea_cnt += 1u64
+            }
+            .Ubx { raw: _, pvt } => {
+                state.apply_ubx_nav_pvt(pvt)
+                ubx_cnt += 1u64
+            }
+        }
+    }
+    let sky = state.sky_plot()
+    .Ok(GnssLogReplayReport {
+        bytes_read: raw.len(),
+        crc32c: checksum,
+        nmea_frames: nmea_cnt,
+        ubx_frames: ubx_cnt,
+        state: move state,
+        sky_plot: move sky,
+    })
+}
+
+/// Safely reloads an on-disk `.nmea` log via `lstat` + `O_NOFOLLOW` + `stat_fd` and replays into `GnssFixState`.
+pub fn replay_nmea_log_file(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<GnssLogReplayReport, GnssLiveError> needs { std.sys.Fs } {
+    replay_log_internal(path, max_file_bytes, true, false)
+}
+
+/// Safely reloads an on-disk `.ubx` log via `lstat` + `O_NOFOLLOW` + `stat_fd` and replays into `GnssFixState`.
+pub fn replay_ubx_log_file(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<GnssLogReplayReport, GnssLiveError> needs { std.sys.Fs } {
+    replay_log_internal(path, max_file_bytes, false, true)
+}
+
+/// Safely reloads a mixed chronological NMEA-0183 + UBX log via `lstat` + `O_NOFOLLOW` + `stat_fd`.
+pub fn replay_gnss_log_file(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<GnssLogReplayReport, GnssLiveError> needs { std.sys.Fs } {
+    replay_log_internal(path, max_file_bytes, true, true)
+}
+
+/// Emits a deterministic JSON snapshot of `GnssLogReplayReport` with configurable coordinate redaction (no paths).
+pub fn GnssLogReplayReport.snapshot_json_with_redaction(
+    rep: GnssLogReplayReport,
+    redact_coords: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"framing_only\":true,\"schema\":\"bs_nmea_serial_live.disk_replay.v1\",\"coords_redacted\":")
+    out.push_str(if redact_coords { "true" } else { "false" })
+    out.push_str(",\"bytes_read\":")
+    push_u64_dec(mut out, rep.bytes_read)
+    out.push_str(",\"crc32c\":")
+    push_u64_dec(mut out, rep.crc32c.to_u64())
+    out.push_str(",\"nmea_frames\":")
+    push_u64_dec(mut out, rep.nmea_frames)
+    out.push_str(",\"ubx_frames\":")
+    push_u64_dec(mut out, rep.ubx_frames)
+    out.push_str(",\"sky_plot_count\":")
+    push_u64_dec(mut out, rep.sky_plot.len())
+    out.push_str(",\"fix\":")
+    out.push_str(bm_nmea_gnss.snapshot_json(rep.state, redact_coords))
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Emits a deterministic redacted JSON snapshot of `GnssLogReplayReport` (`redact_coords = true`).
+pub fn GnssLogReplayReport.snapshot_json(rep: GnssLogReplayReport) -> str {
+    GnssLogReplayReport.snapshot_json_with_redaction(rep, true)
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, GnssLiveError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_nonblocking(
+    addr: std.sys.SocketAddr,
+) -> Result<(i32, u16), GnssLiveError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, GnssLiveError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, GnssLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        }
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, GnssLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, GnssLiveError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            }
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    move out
+}
+
+priv fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, GnssLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, GnssLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = if max_bytes < MAX_UDP_DATAGRAM_BYTES {
+        max_bytes.wrapping_add(1u64)
+    } else {
+        max_bytes
+    }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.PacketTooLarge)
+                }
+                return .Ok(copy_bytes_to_vec(buf, info.len))
+            }
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(raw, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            }
+        }
+    }
+}
+
+/// Binds a non-blocking loopback (`127.0.0.1:0`) `GnssUdpEmitter` without a configured remote peer.
+pub fn GnssUdpEmitter.bind_loopback_unbound() -> Result<GnssUdpEmitter, GnssLiveError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    .Ok(GnssUdpEmitter {
+        fd: fd,
+        port: port,
+        closed: false,
+        has_remote: false,
+        remote_addr: std.sys.SocketAddr.localhost(0u16),
+        tx_datagrams: 0u64,
+        tx_nmea_frames: 0u64,
+        tx_ubx_frames: 0u64,
+        tx_bytes: 0u64,
+        max_datagram_bytes_sent: 0u64,
+    })
+}
+
+/// Binds a non-blocking loopback (`127.0.0.1:0`) `GnssUdpEmitter` targeting `remote`.
+pub fn GnssUdpEmitter.bind_loopback(
+    remote: std.sys.SocketAddr,
+) -> Result<GnssUdpEmitter, GnssLiveError> needs { std.sys.Net } {
+    let tx = GnssUdpEmitter.bind_loopback_unbound()?
+    GnssUdpEmitter.set_remote(mut tx, remote)
+    .Ok(move tx)
+}
+
+/// Returns the emitter's local loopback socket address.
+pub fn GnssUdpEmitter.local_addr(tx: GnssUdpEmitter) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(tx.port)
+}
+
+/// Returns the emitter's local bound UDP port.
+pub fn GnssUdpEmitter.local_port(tx: GnssUdpEmitter) -> u16 {
+    tx.port
+}
+
+/// Configures the remote peer UDP address for transmitting GNSS datagrams.
+pub fn GnssUdpEmitter.set_remote(mut tx: GnssUdpEmitter, addr: std.sys.SocketAddr) {
+    tx.has_remote = true
+    tx.remote_addr = addr
+}
+
+/// Closes the underlying OS UDP socket.
+pub fn GnssUdpEmitter.close(mut tx: GnssUdpEmitter) needs { std.sys.Net } {
+    if !tx.closed {
+        close_raw_fd(tx.fd)
+        tx.fd = -1i32
+        tx.closed = true
+    }
+}
+
+priv fn GnssUdpEmitter.send_checked(
+    mut tx: GnssUdpEmitter,
+    payload: [u8],
+    nmea_inc: u64,
+    ubx_inc: u64,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    if tx.closed {
+        return .Err(.SessionClosed)
+    }
+    if !tx.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let sent = send_udp_bytes(tx.fd, tx.remote_addr, payload)?
+    tx.tx_datagrams += 1u64
+    tx.tx_nmea_frames += nmea_inc
+    tx.tx_ubx_frames += ubx_inc
+    tx.tx_bytes += sent
+    if sent > tx.max_datagram_bytes_sent {
+        tx.max_datagram_bytes_sent = sent
+    }
+    .Ok(sent)
+}
+
+/// Validates and transmits a single NMEA-0183 sentence over UDP.
+pub fn GnssUdpEmitter.send_nmea_sentence(
+    mut tx: GnssUdpEmitter,
+    raw_sentence: str,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    match bm_nmea_gnss.parse_nmea_message(raw_sentence) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(.GnssFailure(e.kind)),
+    }
+    let wire = str_to_vec_u8(raw_sentence)
+    GnssUdpEmitter.send_checked(mut tx, wire.view_of(), 1u64, 0u64)
+}
+
+/// Serializes and transmits a `GgaFix` sentence over UDP.
+pub fn GnssUdpEmitter.send_gga(
+    mut tx: GnssUdpEmitter,
+    gga: bm_nmea_gnss.GgaFix,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    let raw = match bm_nmea_gnss.GgaFix.serialize(gga) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.GnssFailure(e.kind)),
+    }
+    GnssUdpEmitter.send_nmea_sentence(mut tx, raw)
+}
+
+/// Serializes and transmits an `RmcFix` sentence over UDP.
+pub fn GnssUdpEmitter.send_rmc(
+    mut tx: GnssUdpEmitter,
+    rmc: bm_nmea_gnss.RmcFix,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    let raw = match bm_nmea_gnss.RmcFix.serialize(rmc) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.GnssFailure(e.kind)),
+    }
+    GnssUdpEmitter.send_nmea_sentence(mut tx, raw)
+}
+
+/// Serializes and transmits a `GsaDop` sentence over UDP.
+pub fn GnssUdpEmitter.send_gsa(
+    mut tx: GnssUdpEmitter,
+    gsa: bm_nmea_gnss.GsaDop,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    let raw = match bm_nmea_gnss.GsaDop.serialize(gsa) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.GnssFailure(e.kind)),
+    }
+    GnssUdpEmitter.send_nmea_sentence(mut tx, raw)
+}
+
+/// Serializes and transmits a `GsvMessage` sentence over UDP.
+pub fn GnssUdpEmitter.send_gsv(
+    mut tx: GnssUdpEmitter,
+    gsv: bm_nmea_gnss.GsvMessage,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    let raw = match bm_nmea_gnss.GsvMessage.serialize(gsv) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.GnssFailure(e.kind)),
+    }
+    GnssUdpEmitter.send_nmea_sentence(mut tx, raw)
+}
+
+/// Serializes and transmits a `VtgCourse` sentence over UDP.
+pub fn GnssUdpEmitter.send_vtg(
+    mut tx: GnssUdpEmitter,
+    vtg: bm_nmea_gnss.VtgCourse,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    let raw = match bm_nmea_gnss.VtgCourse.serialize(vtg) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.GnssFailure(e.kind)),
+    }
+    GnssUdpEmitter.send_nmea_sentence(mut tx, raw)
+}
+
+/// Encodes and transmits a u-blox `UbxNavPvt` binary frame (`0xB5 0x62` + Fletcher-8) over UDP.
+pub fn GnssUdpEmitter.send_ubx_nav_pvt(
+    mut tx: GnssUdpEmitter,
+    pvt: bm_nmea_gnss.UbxNavPvt,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    let encoded = match bm_nmea_gnss.UbxNavPvt.encode(pvt) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.GnssFailure(e.kind)),
+    }
+    let wire = bytes_to_vec_u8(encoded)
+    GnssUdpEmitter.send_checked(mut tx, wire.view_of(), 0u64, 1u64)
+}
+
+/// Sends raw bytes directly as one UDP datagram to the remote peer (for batching and negative-path testing).
+pub fn GnssUdpEmitter.send_raw_datagram(
+    mut tx: GnssUdpEmitter,
+    raw: [u8],
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    GnssUdpEmitter.send_checked(mut tx, raw, 0u64, 0u64)
+}
+
+/// Sends raw UTF-8/ASCII text directly as one UDP datagram to the remote peer (for negative-path testing).
+pub fn GnssUdpEmitter.send_raw_text(
+    mut tx: GnssUdpEmitter,
+    raw: str,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net } {
+    let wire = str_to_vec_u8(raw)
+    GnssUdpEmitter.send_checked(mut tx, wire.view_of(), 0u64, 0u64)
+}
+
+/// Returns total UDP datagrams transmitted by `tx`.
+pub fn GnssUdpEmitter.tx_datagrams(tx: GnssUdpEmitter) -> u64 { tx.tx_datagrams }
+/// Returns total typed NMEA-0183 sentences transmitted by `tx`.
+pub fn GnssUdpEmitter.tx_nmea_frames(tx: GnssUdpEmitter) -> u64 { tx.tx_nmea_frames }
+/// Returns total typed UBX frames transmitted by `tx`.
+pub fn GnssUdpEmitter.tx_ubx_frames(tx: GnssUdpEmitter) -> u64 { tx.tx_ubx_frames }
+/// Returns total UDP payload bytes transmitted by `tx`.
+pub fn GnssUdpEmitter.tx_bytes(tx: GnssUdpEmitter) -> u64 { tx.tx_bytes }
+/// Returns byte length of the largest UDP datagram transmitted by `tx`.
+pub fn GnssUdpEmitter.max_datagram_bytes_sent(tx: GnssUdpEmitter) -> u64 { tx.max_datagram_bytes_sent }
+
+/// Emits a deterministic, redacted JSON snapshot of `GnssUdpEmitter` (zero IP, port, coord, or path leakage).
+pub fn GnssUdpEmitter.snapshot_json(tx: GnssUdpEmitter) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"framing_only\":true,\"schema\":\"bs_nmea_serial_live.emitter.v1\",\"tx_datagrams\":")
+    push_u64_dec(mut out, tx.tx_datagrams)
+    out.push_str(",\"tx_nmea_frames\":")
+    push_u64_dec(mut out, tx.tx_nmea_frames)
+    out.push_str(",\"tx_ubx_frames\":")
+    push_u64_dec(mut out, tx.tx_ubx_frames)
+    out.push_str(",\"tx_bytes\":")
+    push_u64_dec(mut out, tx.tx_bytes)
+    out.push_str(",\"max_datagram_bytes_sent\":")
+    push_u64_dec(mut out, tx.max_datagram_bytes_sent)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Binds a non-blocking loopback (`127.0.0.1:0`) `GnssUdpReceiver`.
+pub fn GnssUdpReceiver.bind_loopback() -> Result<GnssUdpReceiver, GnssLiveError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    .Ok(GnssUdpReceiver {
+        fd: fd,
+        port: port,
+        closed: false,
+        state: bm_nmea_gnss.GnssFixState.new(),
+        recorded_nmea: [],
+        recorded_ubx: [],
+        recorded_stream: [],
+        rx_datagrams: 0u64,
+        rx_bytes: 0u64,
+        rx_nmea_frames: 0u64,
+        rx_ubx_frames: 0u64,
+        rx_rejected_datagrams: 0u64,
+        rx_rejected_nmea_checksum: 0u64,
+        rx_rejected_ubx_checksum: 0u64,
+        rx_rejected_framing: 0u64,
+        max_datagram_bytes_seen: 0u64,
+    })
+}
+
+/// Returns the receiver's local loopback socket address.
+pub fn GnssUdpReceiver.local_addr(rx: GnssUdpReceiver) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(rx.port)
+}
+
+/// Returns the receiver's local bound UDP port.
+pub fn GnssUdpReceiver.local_port(rx: GnssUdpReceiver) -> u16 {
+    rx.port
+}
+
+/// Closes the underlying OS UDP socket.
+pub fn GnssUdpReceiver.close(mut rx: GnssUdpReceiver) needs { std.sys.Net } {
+    if !rx.closed {
+        close_raw_fd(rx.fd)
+        rx.fd = -1i32
+        rx.closed = true
+    }
+}
+
+priv fn GnssUdpReceiver.record_rejection(mut rx: GnssUdpReceiver, err: GnssLiveError) {
+    rx.rx_rejected_datagrams += 1u64
+    match err {
+        .GnssFailure(.ChecksumMismatch) => { rx.rx_rejected_nmea_checksum += 1u64 }
+        .GnssFailure(.UbxChecksumMismatch) => { rx.rx_rejected_ubx_checksum += 1u64 }
+        _ => { rx.rx_rejected_framing += 1u64 }
+    }
+}
+
+/// Receives one UDP GNSS datagram (NMEA-0183, UBX `NAV-PVT`, or mixed), validating every frame fail-closed.
+pub fn GnssUdpReceiver.recv_datagram(
+    mut rx: GnssUdpReceiver,
+    timeout_ms: u64,
+) -> Result<ReceivedGnssDatagram, GnssLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if rx.closed {
+        return .Err(.SessionClosed)
+    }
+    let raw = match recv_udp_bytes(rx.fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms) {
+        .Ok(b) => b,
+        .Err(e) => {
+            match e {
+                .TimedOut => {}
+                .InvalidTimeout => {}
+                _ => { GnssUdpReceiver.record_rejection(mut rx, e) }
+            }
+            return .Err(e)
+        }
+    }
+    let wire_len = raw.len()
+    if wire_len > MAX_GNSS_DATAGRAM_BYTES {
+        GnssUdpReceiver.record_rejection(mut rx, .PacketTooLarge)
+        return .Err(.PacketTooLarge)
+    }
+    let parsed = match parse_gnss_stream_frames(raw.view_of(), true, true) {
+        .Ok(list) => list,
+        .Err(e) => {
+            GnssUdpReceiver.record_rejection(mut rx, e)
+            return .Err(e)
+        }
+    }
+    let nmea_cnt = 0u64
+    let ubx_cnt = 0u64
+    for frame in move parsed {
+        match frame {
+            .Nmea { raw: s, msg } => {
+                apply_nmea_msg(mut rx.state, msg)
+                for i in 0u64..s.len() {
+                    rx.recorded_stream.push(s.byte(i))
+                }
+                rx.recorded_nmea.push(s)
+                nmea_cnt += 1u64
+            }
+            .Ubx { raw: u, pvt } => {
+                rx.state.apply_ubx_nav_pvt(pvt)
+                for i in 0u64..u.len() {
+                    rx.recorded_stream.push(u[i])
+                }
+                rx.recorded_ubx.push(move u)
+                ubx_cnt += 1u64
+            }
+        }
+    }
+    rx.rx_datagrams += 1u64
+    rx.rx_bytes += wire_len
+    rx.rx_nmea_frames += nmea_cnt
+    rx.rx_ubx_frames += ubx_cnt
+    if wire_len > rx.max_datagram_bytes_seen {
+        rx.max_datagram_bytes_seen = wire_len
+    }
+    let kind = if nmea_cnt > 0u64 && ubx_cnt > 0u64 {
+        GnssFrameKind.Mixed
+    } else if ubx_cnt > 0u64 {
+        GnssFrameKind.Ubx
+    } else {
+        GnssFrameKind.Nmea
+    }
+    .Ok(ReceivedGnssDatagram {
+        kind: kind,
+        wire_bytes: wire_len,
+        nmea_applied: nmea_cnt,
+        ubx_applied: ubx_cnt,
+        frames_applied: nmea_cnt + ubx_cnt,
+    })
+}
+
+/// Receives UDP datagrams until at least `target_frames` valid GNSS frames have been applied or `max_datagrams` reached.
+pub fn GnssUdpReceiver.recv_until_frames(
+    mut rx: GnssUdpReceiver,
+    target_frames: u64,
+    max_datagrams: u64,
+    timeout_ms: u64,
+) -> Result<u64, GnssLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_datagrams == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let datagrams_read = 0u64
+    while (rx.rx_nmea_frames + rx.rx_ubx_frames) < target_frames && datagrams_read < max_datagrams {
+        let _ = GnssUdpReceiver.recv_datagram(mut rx, timeout_ms)?
+        datagrams_read += 1u64
+    }
+    if (rx.rx_nmea_frames + rx.rx_ubx_frames) < target_frames {
+        return .Err(.TimedOut)
+    }
+    .Ok(datagrams_read)
+}
+
+/// Returns a cloned snapshot of `rx`'s unified `bm_nmea_gnss.GnssFixState`.
+pub fn GnssUdpReceiver.fix_state(rx: GnssUdpReceiver) -> bm_nmea_gnss.GnssFixState {
+    clone_fix_state(rx.state)
+}
+
+/// Returns the projected unit-circle sky-plot points for all tracked satellites in `rx`.
+pub fn GnssUdpReceiver.sky_plot(rx: GnssUdpReceiver) -> Vec<bm_nmea_gnss.SkyPlotPoint> {
+    rx.state.sky_plot()
+}
+
+/// Returns accumulated Haversine trajectory distance in meters across consecutive fixes.
+pub fn GnssUdpReceiver.total_distance_m(rx: GnssUdpReceiver) -> f64 { rx.state.total_distance_m }
+/// Returns Haversine step distance in meters between the two most recent position fixes.
+pub fn GnssUdpReceiver.last_step_distance_m(rx: GnssUdpReceiver) -> f64 { rx.state.last_step_distance_m }
+/// Returns initial forward azimuth bearing in degrees between the two most recent position fixes.
+pub fn GnssUdpReceiver.last_step_bearing_deg(rx: GnssUdpReceiver) -> f64 { rx.state.last_step_bearing_deg }
+
+/// Returns a cloned list of all valid NMEA-0183 sentences received by `rx`.
+pub fn GnssUdpReceiver.recorded_nmea(rx: GnssUdpReceiver) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(rx.recorded_nmea.len())
+    for i in 0u64..rx.recorded_nmea.len() {
+        out.push(rx.recorded_nmea[i].clone())
+    }
+    move out
+}
+
+/// Returns a cloned list of all valid raw UBX frames received by `rx`.
+pub fn GnssUdpReceiver.recorded_ubx(rx: GnssUdpReceiver) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(rx.recorded_ubx.len())
+    for i in 0u64..rx.recorded_ubx.len() {
+        out.push(clone_vec_u8(rx.recorded_ubx[i].view_of()))
+    }
+    move out
+}
+
+/// Returns a cloned chronological byte buffer of all valid NMEA + UBX frames received by `rx`.
+pub fn GnssUdpReceiver.recorded_stream_bytes(rx: GnssUdpReceiver) -> Vec<u8> {
+    clone_vec_u8(rx.recorded_stream.view_of())
+}
+
+/// Atomically writes all recorded NMEA-0183 sentences from `rx` to `path`.
+pub fn GnssUdpReceiver.record_nmea_log_atomic(
+    rx: GnssUdpReceiver,
+    path: str,
+) -> Result<GnssLogWriteReport, GnssLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    write_nmea_log_atomic(path, GnssUdpReceiver.recorded_nmea(rx))
+}
+
+/// Atomically writes all recorded UBX binary frames from `rx` to `path`.
+pub fn GnssUdpReceiver.record_ubx_log_atomic(
+    rx: GnssUdpReceiver,
+    path: str,
+) -> Result<GnssLogWriteReport, GnssLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    write_ubx_log_atomic(path, GnssUdpReceiver.recorded_ubx(rx))
+}
+
+/// Atomically writes the chronological mixed NMEA + UBX stream from `rx` to `path`.
+pub fn GnssUdpReceiver.record_mixed_log_atomic(
+    rx: GnssUdpReceiver,
+    path: str,
+) -> Result<GnssLogWriteReport, GnssLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    write_mixed_log_atomic(path, rx.recorded_stream.view_of())
+}
+
+/// Returns total valid UDP datagrams received by `rx`.
+pub fn GnssUdpReceiver.rx_datagrams(rx: GnssUdpReceiver) -> u64 { rx.rx_datagrams }
+/// Returns total valid UDP payload bytes received by `rx`.
+pub fn GnssUdpReceiver.rx_bytes(rx: GnssUdpReceiver) -> u64 { rx.rx_bytes }
+/// Returns total valid NMEA-0183 sentences applied by `rx`.
+pub fn GnssUdpReceiver.rx_nmea_frames(rx: GnssUdpReceiver) -> u64 { rx.rx_nmea_frames }
+/// Returns total valid UBX frames applied by `rx`.
+pub fn GnssUdpReceiver.rx_ubx_frames(rx: GnssUdpReceiver) -> u64 { rx.rx_ubx_frames }
+/// Returns total rejected UDP datagrams on `rx`.
+pub fn GnssUdpReceiver.rx_rejected_datagrams(rx: GnssUdpReceiver) -> u64 { rx.rx_rejected_datagrams }
+/// Returns total datagrams rejected due to corrupted NMEA XOR checksums.
+pub fn GnssUdpReceiver.rx_rejected_nmea_checksum(rx: GnssUdpReceiver) -> u64 { rx.rx_rejected_nmea_checksum }
+/// Returns total datagrams rejected due to corrupted UBX Fletcher-8 checksums.
+pub fn GnssUdpReceiver.rx_rejected_ubx_checksum(rx: GnssUdpReceiver) -> u64 { rx.rx_rejected_ubx_checksum }
+/// Returns total datagrams rejected due to invalid framing, truncation, unknown sync, or oversized payload.
+pub fn GnssUdpReceiver.rx_rejected_framing(rx: GnssUdpReceiver) -> u64 { rx.rx_rejected_framing }
+/// Returns byte length of the largest valid UDP datagram received by `rx`.
+pub fn GnssUdpReceiver.max_datagram_bytes_seen(rx: GnssUdpReceiver) -> u64 { rx.max_datagram_bytes_seen }
+
+/// Emits a deterministic JSON snapshot of `GnssUdpReceiver` with configurable coordinate redaction.
+pub fn GnssUdpReceiver.snapshot_json_with_redaction(
+    rx: GnssUdpReceiver,
+    redact_coords: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"framing_only\":true,\"schema\":\"bs_nmea_serial_live.receiver.v1\",\"coords_redacted\":")
+    out.push_str(if redact_coords { "true" } else { "false" })
+    out.push_str(",\"rx_datagrams\":")
+    push_u64_dec(mut out, rx.rx_datagrams)
+    out.push_str(",\"rx_bytes\":")
+    push_u64_dec(mut out, rx.rx_bytes)
+    out.push_str(",\"rx_nmea_frames\":")
+    push_u64_dec(mut out, rx.rx_nmea_frames)
+    out.push_str(",\"rx_ubx_frames\":")
+    push_u64_dec(mut out, rx.rx_ubx_frames)
+    out.push_str(",\"rx_rejected_datagrams\":")
+    push_u64_dec(mut out, rx.rx_rejected_datagrams)
+    out.push_str(",\"rx_rejected_nmea_checksum\":")
+    push_u64_dec(mut out, rx.rx_rejected_nmea_checksum)
+    out.push_str(",\"rx_rejected_ubx_checksum\":")
+    push_u64_dec(mut out, rx.rx_rejected_ubx_checksum)
+    out.push_str(",\"rx_rejected_framing\":")
+    push_u64_dec(mut out, rx.rx_rejected_framing)
+    out.push_str(",\"max_datagram_bytes_seen\":")
+    push_u64_dec(mut out, rx.max_datagram_bytes_seen)
+    out.push_str(",\"fix\":")
+    out.push_str(bm_nmea_gnss.snapshot_json(rx.state, redact_coords))
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Emits a deterministic redacted JSON snapshot of `GnssUdpReceiver` (`redact_coords = true`).
+pub fn GnssUdpReceiver.snapshot_json(rx: GnssUdpReceiver) -> str {
+    GnssUdpReceiver.snapshot_json_with_redaction(rx, true)
+}
+
+/// Emits a combined deterministic JSON snapshot for a live emitter and receiver pair with configurable coordinate redaction.
+pub fn snapshot_json_with_redaction(
+    tx: GnssUdpEmitter,
+    rx: GnssUdpReceiver,
+    redact_coords: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(896u64)
+    out.push_str("{\"framing_only\":true,\"schema\":\"bs_nmea_serial_live.telemetry.v1\",\"coords_redacted\":")
+    out.push_str(if redact_coords { "true" } else { "false" })
+    out.push_str(",\"emitter\":")
+    out.push_str(GnssUdpEmitter.snapshot_json(tx))
+    out.push_str(",\"receiver\":")
+    out.push_str(GnssUdpReceiver.snapshot_json_with_redaction(rx, redact_coords))
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Emits a combined deterministic redacted JSON snapshot (`redact_coords = true`) for a live emitter and receiver pair.
+pub fn snapshot_json(tx: GnssUdpEmitter, rx: GnssUdpReceiver) -> str {
+    snapshot_json_with_redaction(tx, rx, true)
+}

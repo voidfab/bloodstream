@@ -1,0 +1,1663 @@
+/// `bs_modbus_tcp_live`: live OS loopback (`127.0.0.1:0`) Modbus TCP (MBAP) and
+/// Modbus RTU-over-UDP (CRC-16/MODBUS) server and client adapter wired to `bm_modbus_wire`.
+///
+/// Framing-only (`"framing_only":true`): callers supply network security.
+/// All JSON snapshots redact raw IP/port numbers and register values, exposing only
+/// bounded counters and deterministic CRC-32 register-bank checksums.
+namespace bs_modbus_tcp_live
+
+/// Canonical protocol identifier emitted in live Modbus adapter snapshots.
+pub const ADAPTER_PROTOCOL: str = "bs_modbus_tcp_live.v1"
+/// Explicit framing-only disclaimer emitted in every redacted JSON snapshot.
+pub const FRAMING_ONLY_DISCLAIMER: str = "Modbus TCP/RTU-over-UDP loopback framing & register-bank adapter only; caller supplies network security."
+/// Default live I/O timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted live I/O timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default Modbus TCP unit identifier (`0xFF`).
+pub const DEFAULT_TCP_UNIT_ID: u8 = bm_modbus_wire.TCP_DEFAULT_UNIT_ID
+/// Default Modbus RTU-over-UDP unit identifier (`1`).
+pub const DEFAULT_RTU_UNIT_ID: u8 = 1u8
+/// Maximum requests served per persistent TCP connection call.
+pub const MAX_SESSION_REQUESTS: u64 = 1024u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 64i32
+priv const B_QUOTE: u8 = 34u8
+
+/// Categorized errors returned by live loopback Modbus TCP and RTU-over-UDP operations.
+@derive(Copy, Eq)
+pub enum ModbusLiveError {
+    TimedOut,
+    InvalidTimeout,
+    InvalidInput,
+    SocketClosed,
+    PeerClosed,
+    ConnectionRefused,
+    TransactionIdMismatch,
+    UnexpectedResponseType,
+    NetworkError,
+    WireError(bm_modbus_wire.ModbusErrorKind),
+}
+
+/// Returns a stable lowercase snake_case diagnostic label for a `ModbusLiveError`.
+pub fn ModbusLiveError.label(err: ModbusLiveError) -> str {
+    match err {
+        .TimedOut => "timed_out",
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidInput => "invalid_input",
+        .SocketClosed => "socket_closed",
+        .PeerClosed => "peer_closed",
+        .ConnectionRefused => "connection_refused",
+        .TransactionIdMismatch => "transaction_id_mismatch",
+        .UnexpectedResponseType => "unexpected_response_type",
+        .NetworkError => "network_error",
+        .WireError(k) => k.label(),
+    }
+}
+
+/// Receipt returned after `ModbusTcpServer` serves a single MBAP-framed Modbus TCP request.
+@derive(Copy, Eq)
+pub struct TcpServeReceipt {
+    pub transaction_id: u16,
+    pub unit_id: u8,
+    pub function_code_raw: u8,
+    pub is_exception: bool,
+    pub exception_code: Option<bm_modbus_wire.ExceptionCode>,
+    pub request_bytes: u64,
+    pub response_bytes: u64,
+}
+
+/// Decoded Modbus TCP response envelope including echoed MBAP transaction and unit identifiers.
+pub struct TcpResponseEnvelope {
+    pub transaction_id: u16,
+    pub unit_id: u8,
+    pub response: bm_modbus_wire.ModbusResponse,
+}
+
+/// Receipt returned after `ModbusRtuUdpServer` serves a single CRC-16/MODBUS RTU-over-UDP request.
+@derive(Copy, Eq)
+pub struct RtuServeReceipt {
+    pub unit_id: u8,
+    pub function_code_raw: u8,
+    pub is_exception: bool,
+    pub exception_code: Option<bm_modbus_wire.ExceptionCode>,
+    pub request_crc16: u16,
+    pub response_crc16: u16,
+    pub request_bytes: u64,
+    pub response_bytes: u64,
+}
+
+/// Decoded Modbus RTU-over-UDP response envelope including unit identifier and verified CRC-16.
+pub struct RtuResponseEnvelope {
+    pub unit_id: u8,
+    pub crc16: u16,
+    pub response: bm_modbus_wire.ModbusResponse,
+}
+
+/// Live OS loopback TCP Modbus server serving MBAP-framed requests against a `bm_modbus_wire.RegisterBank`.
+pub struct ModbusTcpServer {
+    pub listener_fd: i32,
+    pub bound_port: u16,
+    pub bank: bm_modbus_wire.RegisterBank,
+    pub connections_accepted: u64,
+    pub frames_served: u64,
+    pub frames_rejected: u64,
+    pub responses_sent: u64,
+    pub exceptions_sent: u64,
+    pub bytes_rx: u64,
+    pub bytes_tx: u64,
+}
+
+/// Live OS loopback TCP Modbus client exchanging MBAP-framed requests and responses.
+pub struct ModbusTcpClient {
+    pub raw_fd: i32,
+    pub protocol: str,
+    pub unit_id: u8,
+    pub next_transaction_id: u16,
+    pub last_transaction_id: u16,
+    pub requests_sent: u64,
+    pub responses_received: u64,
+    pub exceptions_received: u64,
+    pub errors_total: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+}
+
+/// Live OS loopback UDP server serving CRC-16/MODBUS RTU frames against a `bm_modbus_wire.RegisterBank`.
+pub struct ModbusRtuUdpServer {
+    pub raw_fd: i32,
+    pub bound_port: u16,
+    pub bank: bm_modbus_wire.RegisterBank,
+    pub datagrams_received: u64,
+    pub frames_served: u64,
+    pub frames_rejected: u64,
+    pub crc_errors: u64,
+    pub unit_id_mismatches: u64,
+    pub responses_sent: u64,
+    pub exceptions_sent: u64,
+    pub bytes_rx: u64,
+    pub bytes_tx: u64,
+}
+
+/// Live OS loopback UDP client exchanging CRC-16/MODBUS RTU frames with a `ModbusRtuUdpServer`.
+pub struct ModbusRtuUdpClient {
+    pub raw_fd: i32,
+    pub protocol: str,
+    pub bound_port: u16,
+    pub unit_id: u8,
+    pub requests_sent: u64,
+    pub responses_received: u64,
+    pub exceptions_received: u64,
+    pub crc_errors: u64,
+    pub errors_total: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+}
+
+// ---------------------------------------------------------------------------
+// ModbusTcpServer
+// ---------------------------------------------------------------------------
+
+/// Binds a live `ModbusTcpServer` listening on `127.0.0.1:0` backed by `bank`.
+pub fn ModbusTcpServer.bind_loopback(
+    bank: bm_modbus_wire.RegisterBank,
+) -> Result<ModbusTcpServer, ModbusLiveError> needs { std.sys.Net } {
+    ModbusTcpServer.bind(std.sys.SocketAddr.localhost(0u16), bank)
+}
+
+/// Binds a live `ModbusTcpServer` listening on `addr` backed by `bank`.
+pub fn ModbusTcpServer.bind(
+    addr: std.sys.SocketAddr,
+    bank: bm_modbus_wire.RegisterBank,
+) -> Result<ModbusTcpServer, ModbusLiveError> needs { std.sys.Net } {
+    let (raw_fd, port) = listen_tcp_addr(addr)?
+    .Ok(ModbusTcpServer {
+        listener_fd: raw_fd,
+        bound_port: port,
+        bank: clone_bank(bank),
+        connections_accepted: 0u64,
+        frames_served: 0u64,
+        frames_rejected: 0u64,
+        responses_sent: 0u64,
+        exceptions_sent: 0u64,
+        bytes_rx: 0u64,
+        bytes_tx: 0u64,
+    })
+}
+
+/// Configures the server bank's unit identifier filter (`0..=247` or `255`).
+pub fn ModbusTcpServer.set_unit_id(
+    mut server: ModbusTcpServer,
+    unit_id: u8,
+) -> Result<(), ModbusLiveError> {
+    match server.bank.set_unit_id(unit_id) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.WireError(e.kind)),
+    }
+}
+
+/// Clears the server bank's unit identifier filter so any valid TCP unit ID is served.
+pub fn ModbusTcpServer.clear_unit_id(mut server: ModbusTcpServer) {
+    server.bank.clear_unit_id()
+}
+
+/// Accepts one live TCP connection, serves one MBAP-framed Modbus TCP request, writes the
+/// response frame (failing closed with no reply on invalid frames), and closes the peer socket.
+pub fn ModbusTcpServer.serve_once(
+    mut server: ModbusTcpServer,
+    timeout_ms: u64,
+) -> Result<TcpServeReceipt, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if server.listener_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let client_fd = accept_tcp_wait(server.listener_fd, timeout_ms)?
+    defer close_raw_fd(client_fd)
+    server.connections_accepted = sat_add_u64(server.connections_accepted, 1u64)
+    serve_tcp_frame_on_fd(mut server, client_fd, timeout_ms)
+}
+
+/// Accepts one live TCP connection and serves up to `max_requests` sequential MBAP-framed
+/// Modbus TCP requests on that connection, stopping cleanly on peer EOF or after `max_requests`.
+pub fn ModbusTcpServer.serve_connection(
+    mut server: ModbusTcpServer,
+    max_requests: u64,
+    timeout_ms: u64,
+) -> Result<Vec<TcpServeReceipt>, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if server.listener_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if max_requests == 0u64 || max_requests > MAX_SESSION_REQUESTS {
+        return .Err(.InvalidInput)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let client_fd = accept_tcp_wait(server.listener_fd, timeout_ms)?
+    defer close_raw_fd(client_fd)
+    server.connections_accepted = sat_add_u64(server.connections_accepted, 1u64)
+    let receipts: Vec<TcpServeReceipt> = Vec.with_capacity(max_requests)
+    for _i in 0u64..max_requests {
+        match serve_tcp_frame_on_fd(mut server, client_fd, timeout_ms) {
+            .Ok(r) => receipts.push(r),
+            .Err(.PeerClosed) => break,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(move receipts)
+}
+
+/// Closes the TCP server listening socket idempotently.
+pub fn ModbusTcpServer.close(mut server: ModbusTcpServer) needs { std.sys.Net } {
+    if server.listener_fd >= 0i32 {
+        close_raw_fd(server.listener_fd)
+        server.listener_fd = -1i32
+    }
+}
+
+/// Emits a deterministic, redacted JSON snapshot of `ModbusTcpServer` with `"framing_only":true`,
+/// explicit disclaimer, `"values_redacted":true`, register CRC-32 checksums, and zero IP/port/value leakage.
+pub fn ModbusTcpServer.snapshot_json(server: ModbusTcpServer) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"transport\":\"modbus_tcp\",\"values_redacted\":true,\"endpoints_redacted\":true,\"socket_open\":")
+    push_bool(mut out, server.listener_fd >= 0i32)
+    out.push_str(",\"unit_id_filter_set\":")
+    push_bool(mut out, server.bank.expected_unit_id is .Some(_))
+    out.push_str(",\"counters\":{\"connections_accepted\":")
+    out.push_u64(server.connections_accepted)
+    out.push_str(",\"frames_served\":")
+    out.push_u64(server.frames_served)
+    out.push_str(",\"frames_rejected\":")
+    out.push_u64(server.frames_rejected)
+    out.push_str(",\"responses_sent\":")
+    out.push_u64(server.responses_sent)
+    out.push_str(",\"exceptions_sent\":")
+    out.push_u64(server.exceptions_sent)
+    out.push_str(",\"bytes_rx\":")
+    out.push_u64(server.bytes_rx)
+    out.push_str(",\"bytes_tx\":")
+    out.push_u64(server.bytes_tx)
+    out.push_str("},\"checksums\":")
+    push_bank_checksums_json(mut out, server.bank)
+    out.push_str(",\"bank_core\":")
+    out.push_str(bm_modbus_wire.snapshot_json(server.bank))
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// ModbusTcpClient
+// ---------------------------------------------------------------------------
+
+/// Connects a live `ModbusTcpClient` to `127.0.0.1:<port>` over loopback TCP.
+pub fn ModbusTcpClient.connect_loopback(
+    port: u16,
+    timeout_ms: u64,
+) -> Result<ModbusTcpClient, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    ModbusTcpClient.connect(std.sys.SocketAddr.localhost(port), timeout_ms)
+}
+
+/// Connects a live `ModbusTcpClient` to `addr` over TCP.
+pub fn ModbusTcpClient.connect(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> Result<ModbusTcpClient, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let raw_fd = connect_tcp_addr(addr, timeout_ms)?
+    .Ok(ModbusTcpClient {
+        raw_fd: raw_fd,
+        protocol: ADAPTER_PROTOCOL,
+        unit_id: DEFAULT_TCP_UNIT_ID,
+        next_transaction_id: 1u16,
+        last_transaction_id: 0u16,
+        requests_sent: 0u64,
+        responses_received: 0u64,
+        exceptions_received: 0u64,
+        errors_total: 0u64,
+        bytes_tx: 0u64,
+        bytes_rx: 0u64,
+    })
+}
+
+/// Updates the TCP unit identifier (`0..=247` or `255`) stamped into outbound MBAP headers.
+pub fn ModbusTcpClient.set_unit_id(
+    mut client: ModbusTcpClient,
+    unit_id: u8,
+) -> Result<(), ModbusLiveError> {
+    if !bm_modbus_wire.is_valid_tcp_unit_id(unit_id) {
+        return .Err(.WireError(.InvalidUnitId))
+    }
+    client.unit_id = unit_id
+    .Ok(())
+}
+
+/// Encodes and transmits a `ModbusRequest` over TCP using the client's next auto-incrementing
+/// transaction ID, returning the transaction ID sent.
+pub fn ModbusTcpClient.send_request(
+    mut client: ModbusTcpClient,
+    req: bm_modbus_wire.ModbusRequest,
+    timeout_ms: u64,
+) -> Result<u16, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tid = client.next_transaction_id
+    client.next_transaction_id = next_tid(tid)
+    client.send_request_with_tid(tid, client.unit_id, req, timeout_ms)?;
+    .Ok(tid)
+}
+
+/// Encodes and transmits a `ModbusRequest` over TCP with explicit `transaction_id` and `unit_id`.
+pub fn ModbusTcpClient.send_request_with_tid(
+    mut client: ModbusTcpClient,
+    transaction_id: u16,
+    unit_id: u8,
+    req: bm_modbus_wire.ModbusRequest,
+    timeout_ms: u64,
+) -> Result<u64, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let pdu = match req.encode() {
+        .Ok(b) => b,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let frame = match bm_modbus_wire.ModbusTcpFrame.new(transaction_id, unit_id, pdu) {
+        .Ok(f) => f,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let wire = match frame.encode() {
+        .Ok(w) => w,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let n = wire.len()
+    match write_tcp_bytes(client.raw_fd, wire, timeout_ms) {
+        .Ok(()) => {
+            client.last_transaction_id = transaction_id
+            client.requests_sent = sat_add_u64(client.requests_sent, 1u64)
+            client.bytes_tx = sat_add_u64(client.bytes_tx, n)
+            .Ok(n)
+        },
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            .Err(e)
+        },
+    }
+}
+
+/// Sends a live FC16 request writing a big-endian IEEE-754 `f32` across holding registers
+/// `start_addr` and `start_addr + 1`, returning the transaction ID sent.
+pub fn ModbusTcpClient.send_write_holding_f32(
+    mut client: ModbusTcpClient,
+    start_addr: u16,
+    value: f32,
+    timeout_ms: u64,
+) -> Result<u16, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let regs = bm_modbus_wire.pack_f32_regs(value)
+    let vals: Vec<u16> = [regs[0u64], regs[1u64]]
+    client.send_request(.WriteMultipleRegisters { start_addr: start_addr, values: move vals }, timeout_ms)
+}
+
+/// Sends a live FC03 request reading a 2-register IEEE-754 `f32` pair from holding registers
+/// `start_addr..start_addr + 2`, returning the transaction ID sent.
+pub fn ModbusTcpClient.send_read_holding_f32(
+    mut client: ModbusTcpClient,
+    start_addr: u16,
+    timeout_ms: u64,
+) -> Result<u16, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    client.send_request(.ReadHoldingRegisters { start_addr: start_addr, quantity: 2u16 }, timeout_ms)
+}
+
+/// Sends a live FC04 request reading a 2-register IEEE-754 `f32` pair from input registers
+/// `start_addr..start_addr + 2`, returning the transaction ID sent.
+pub fn ModbusTcpClient.send_read_input_f32(
+    mut client: ModbusTcpClient,
+    start_addr: u16,
+    timeout_ms: u64,
+) -> Result<u16, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    client.send_request(.ReadInputRegisters { start_addr: start_addr, quantity: 2u16 }, timeout_ms)
+}
+
+/// Sends raw bytes directly over the client TCP socket (useful for negative wire-framing tests).
+pub fn ModbusTcpClient.send_raw_bytes(
+    mut client: ModbusTcpClient,
+    raw: [u8],
+    timeout_ms: u64,
+) -> Result<u64, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    if raw.len() == 0u64 || raw.len() > bm_modbus_wire.MAX_TCP_FRAME_BYTES {
+        return .Err(.InvalidInput)
+    }
+    let wire = slice_to_bytes(raw)
+    let n = wire.len()
+    write_tcp_bytes(client.raw_fd, wire, timeout_ms)?
+    client.bytes_tx = sat_add_u64(client.bytes_tx, n)
+    .Ok(n)
+}
+
+/// Receives and validates one MBAP-framed Modbus TCP response, verifying that the echoed
+/// transaction ID equals `expected_tid`.
+pub fn ModbusTcpClient.recv_response(
+    mut client: ModbusTcpClient,
+    expected_tid: u16,
+    timeout_ms: u64,
+) -> Result<TcpResponseEnvelope, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (frame, rx_len) = match read_tcp_modbus_frame(client.raw_fd, timeout_ms) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(e)
+        },
+    }
+    client.bytes_rx = sat_add_u64(client.bytes_rx, rx_len)
+    if frame.header.transaction_id != expected_tid {
+        client.errors_total = sat_add_u64(client.errors_total, 1u64)
+        return .Err(.TransactionIdMismatch)
+    }
+    let resp = match bm_modbus_wire.ModbusResponse.decode(frame.pdu) {
+        .Ok(r) => r,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    client.responses_received = sat_add_u64(client.responses_received, 1u64)
+    if resp.is_exception() {
+        client.exceptions_received = sat_add_u64(client.exceptions_received, 1u64)
+    }
+    .Ok(TcpResponseEnvelope {
+        transaction_id: frame.header.transaction_id,
+        unit_id: frame.header.unit_id,
+        response: move resp,
+    })
+}
+
+/// Receives a Modbus TCP response for `expected_tid` and unpacks a 2-register IEEE-754 `f32`
+/// from either `ReadHoldingRegisters` or `ReadInputRegisters`.
+pub fn ModbusTcpClient.recv_f32_response(
+    mut client: ModbusTcpClient,
+    expected_tid: u16,
+    timeout_ms: u64,
+) -> Result<f32, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let env = client.recv_response(expected_tid, timeout_ms)?
+    unpack_f32_from_response(env.response)
+}
+
+/// Closes the TCP client socket idempotently.
+pub fn ModbusTcpClient.close(mut client: ModbusTcpClient) needs { std.sys.Net } {
+    if client.raw_fd >= 0i32 {
+        close_raw_fd(client.raw_fd)
+        client.raw_fd = -1i32
+    }
+}
+
+/// Emits a deterministic, redacted JSON snapshot of `ModbusTcpClient` with `"framing_only":true`,
+/// explicit disclaimer, `"values_redacted":true`, and zero IP/port/value leakage.
+pub fn ModbusTcpClient.snapshot_json(client: ModbusTcpClient) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"transport\":\"modbus_tcp_client\",\"values_redacted\":true,\"endpoints_redacted\":true,\"socket_open\":")
+    push_bool(mut out, client.raw_fd >= 0i32)
+    out.push_str(",\"counters\":{\"requests_sent\":")
+    out.push_u64(client.requests_sent)
+    out.push_str(",\"responses_received\":")
+    out.push_u64(client.responses_received)
+    out.push_str(",\"exceptions_received\":")
+    out.push_u64(client.exceptions_received)
+    out.push_str(",\"errors_total\":")
+    out.push_u64(client.errors_total)
+    out.push_str(",\"bytes_tx\":")
+    out.push_u64(client.bytes_tx)
+    out.push_str(",\"bytes_rx\":")
+    out.push_u64(client.bytes_rx)
+    out.push_str("}}")
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// ModbusRtuUdpServer
+// ---------------------------------------------------------------------------
+
+/// Binds a live `ModbusRtuUdpServer` UDP socket on `127.0.0.1:0` backed by `bank`.
+pub fn ModbusRtuUdpServer.bind_loopback(
+    bank: bm_modbus_wire.RegisterBank,
+) -> Result<ModbusRtuUdpServer, ModbusLiveError> needs { std.sys.Net } {
+    ModbusRtuUdpServer.bind(std.sys.SocketAddr.localhost(0u16), bank)
+}
+
+/// Binds a live `ModbusRtuUdpServer` UDP socket on `addr` backed by `bank`.
+pub fn ModbusRtuUdpServer.bind(
+    addr: std.sys.SocketAddr,
+    bank: bm_modbus_wire.RegisterBank,
+) -> Result<ModbusRtuUdpServer, ModbusLiveError> needs { std.sys.Net } {
+    let (raw_fd, port) = bind_udp_addr(addr)?
+    .Ok(ModbusRtuUdpServer {
+        raw_fd: raw_fd,
+        bound_port: port,
+        bank: clone_bank(bank),
+        datagrams_received: 0u64,
+        frames_served: 0u64,
+        frames_rejected: 0u64,
+        crc_errors: 0u64,
+        unit_id_mismatches: 0u64,
+        responses_sent: 0u64,
+        exceptions_sent: 0u64,
+        bytes_rx: 0u64,
+        bytes_tx: 0u64,
+    })
+}
+
+/// Configures the RTU UDP server bank's expected unit ID filter (`0..=247`).
+pub fn ModbusRtuUdpServer.set_unit_id(
+    mut server: ModbusRtuUdpServer,
+    unit_id: u8,
+) -> Result<(), ModbusLiveError> {
+    if !bm_modbus_wire.is_valid_rtu_unit_id(unit_id) {
+        return .Err(.WireError(.InvalidUnitId))
+    }
+    match server.bank.set_unit_id(unit_id) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.WireError(e.kind)),
+    }
+}
+
+/// Clears the RTU UDP server bank's unit identifier filter.
+pub fn ModbusRtuUdpServer.clear_unit_id(mut server: ModbusRtuUdpServer) {
+    server.bank.clear_unit_id()
+}
+
+/// Receives one live UDP datagram, validates CRC-16/MODBUS and unit ID fail-closed,
+/// dispatches against `server.bank`, and transmits the CRC-16/MODBUS RTU response back to the peer.
+pub fn ModbusRtuUdpServer.serve_once(
+    mut server: ModbusRtuUdpServer,
+    timeout_ms: u64,
+) -> Result<RtuServeReceipt, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if server.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (peer, raw_bytes, oversized) = recv_udp_probe(
+        server.raw_fd,
+        bm_modbus_wire.MAX_RTU_FRAME_BYTES,
+        timeout_ms,
+    )?
+    server.datagrams_received = sat_add_u64(server.datagrams_received, 1u64)
+    if oversized {
+        server.bank.stats.frame_errors = sat_add_u64(server.bank.stats.frame_errors, 1u64)
+        server.frames_rejected = sat_add_u64(server.frames_rejected, 1u64)
+        return .Err(.WireError(.FrameTooLarge))
+    }
+    let rx_len = raw_bytes.len()
+    server.bytes_rx = sat_add_u64(server.bytes_rx, rx_len)
+    let req_frame = match bm_modbus_wire.ModbusRtuFrame.decode(clone_bytes(raw_bytes)) {
+        .Ok(f) => f,
+        .Err(e) => {
+            server.bank.stats.frame_errors = sat_add_u64(server.bank.stats.frame_errors, 1u64)
+            server.frames_rejected = sat_add_u64(server.frames_rejected, 1u64)
+            if e.kind == .BadCrc {
+                server.crc_errors = sat_add_u64(server.crc_errors, 1u64)
+            }
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let resp_wire = match bm_modbus_wire.dispatch_rtu_frame(mut server.bank, raw_bytes) {
+        .Ok(w) => w,
+        .Err(e) => {
+            server.frames_rejected = sat_add_u64(server.frames_rejected, 1u64)
+            if e.kind == .BadCrc {
+                server.crc_errors = sat_add_u64(server.crc_errors, 1u64)
+            } else if e.kind == .UnitIdMismatch {
+                server.unit_id_mismatches = sat_add_u64(server.unit_id_mismatches, 1u64)
+            }
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let resp_len = resp_wire.len()
+    let resp_crc = read_u16_le_bytes(resp_wire, resp_len - 2u64)
+    let resp_fc = resp_wire.byte(1u64)
+    let is_ex = (resp_fc & bm_modbus_wire.EXCEPTION_BIT) != 0u8
+    let ex_code: Option<bm_modbus_wire.ExceptionCode> = if is_ex && resp_len >= 5u64 {
+        match bm_modbus_wire.ExceptionCode.from_u8(resp_wire.byte(2u64)) {
+            .Ok(c) => .Some(c),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let payload_vec = bytes_to_vec(resp_wire)
+    let sent = send_udp_raw(server.raw_fd, peer, payload_vec)?
+    server.frames_served = sat_add_u64(server.frames_served, 1u64)
+    server.responses_sent = sat_add_u64(server.responses_sent, 1u64)
+    server.bytes_tx = sat_add_u64(server.bytes_tx, sent)
+    if is_ex {
+        server.exceptions_sent = sat_add_u64(server.exceptions_sent, 1u64)
+    }
+    .Ok(RtuServeReceipt {
+        unit_id: req_frame.unit_id,
+        function_code_raw: resp_fc,
+        is_exception: is_ex,
+        exception_code: ex_code,
+        request_crc16: req_frame.crc16,
+        response_crc16: resp_crc,
+        request_bytes: rx_len,
+        response_bytes: sent,
+    })
+}
+
+/// Closes the RTU UDP server socket idempotently.
+pub fn ModbusRtuUdpServer.close(mut server: ModbusRtuUdpServer) needs { std.sys.Net } {
+    if server.raw_fd >= 0i32 {
+        close_raw_fd(server.raw_fd)
+        server.raw_fd = -1i32
+    }
+}
+
+/// Emits a deterministic, redacted JSON snapshot of `ModbusRtuUdpServer` with `"framing_only":true`,
+/// explicit disclaimer, `"values_redacted":true`, register CRC-32 checksums, and zero IP/port/value leakage.
+pub fn ModbusRtuUdpServer.snapshot_json(server: ModbusRtuUdpServer) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"transport\":\"modbus_rtu_udp\",\"values_redacted\":true,\"endpoints_redacted\":true,\"socket_open\":")
+    push_bool(mut out, server.raw_fd >= 0i32)
+    out.push_str(",\"unit_id_filter_set\":")
+    push_bool(mut out, server.bank.expected_unit_id is .Some(_))
+    out.push_str(",\"counters\":{\"datagrams_received\":")
+    out.push_u64(server.datagrams_received)
+    out.push_str(",\"frames_served\":")
+    out.push_u64(server.frames_served)
+    out.push_str(",\"frames_rejected\":")
+    out.push_u64(server.frames_rejected)
+    out.push_str(",\"crc_errors\":")
+    out.push_u64(server.crc_errors)
+    out.push_str(",\"unit_id_mismatches\":")
+    out.push_u64(server.unit_id_mismatches)
+    out.push_str(",\"responses_sent\":")
+    out.push_u64(server.responses_sent)
+    out.push_str(",\"exceptions_sent\":")
+    out.push_u64(server.exceptions_sent)
+    out.push_str(",\"bytes_rx\":")
+    out.push_u64(server.bytes_rx)
+    out.push_str(",\"bytes_tx\":")
+    out.push_u64(server.bytes_tx)
+    out.push_str("},\"checksums\":")
+    push_bank_checksums_json(mut out, server.bank)
+    out.push_str(",\"bank_core\":")
+    out.push_str(bm_modbus_wire.snapshot_json(server.bank))
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// ModbusRtuUdpClient
+// ---------------------------------------------------------------------------
+
+/// Binds a live `ModbusRtuUdpClient` UDP socket on `127.0.0.1:0`.
+pub fn ModbusRtuUdpClient.bind_loopback() -> Result<ModbusRtuUdpClient, ModbusLiveError> needs { std.sys.Net } {
+    ModbusRtuUdpClient.bind(std.sys.SocketAddr.localhost(0u16))
+}
+
+/// Binds a live `ModbusRtuUdpClient` UDP socket on `addr`.
+pub fn ModbusRtuUdpClient.bind(
+    addr: std.sys.SocketAddr,
+) -> Result<ModbusRtuUdpClient, ModbusLiveError> needs { std.sys.Net } {
+    let (raw_fd, port) = bind_udp_addr(addr)?
+    .Ok(ModbusRtuUdpClient {
+        raw_fd: raw_fd,
+        protocol: ADAPTER_PROTOCOL,
+        bound_port: port,
+        unit_id: DEFAULT_RTU_UNIT_ID,
+        requests_sent: 0u64,
+        responses_received: 0u64,
+        exceptions_received: 0u64,
+        crc_errors: 0u64,
+        errors_total: 0u64,
+        bytes_tx: 0u64,
+        bytes_rx: 0u64,
+    })
+}
+
+/// Sets the RTU unit identifier (`0..=247`) used by outbound requests from `client`.
+pub fn ModbusRtuUdpClient.set_unit_id(
+    mut client: ModbusRtuUdpClient,
+    unit_id: u8,
+) -> Result<(), ModbusLiveError> {
+    if !bm_modbus_wire.is_valid_rtu_unit_id(unit_id) {
+        return .Err(.WireError(.InvalidUnitId))
+    }
+    client.unit_id = unit_id
+    .Ok(())
+}
+
+/// Encodes a `ModbusRequest` into a CRC-16/MODBUS RTU frame and transmits it over UDP to `127.0.0.1:<target_port>`.
+pub fn ModbusRtuUdpClient.send_request(
+    mut client: ModbusRtuUdpClient,
+    target_port: u16,
+    req: bm_modbus_wire.ModbusRequest,
+) -> Result<u64, ModbusLiveError> needs { std.sys.Net } {
+    client.send_request_with_unit(std.sys.SocketAddr.localhost(target_port), client.unit_id, req)
+}
+
+/// Encodes a `ModbusRequest` into a CRC-16/MODBUS RTU frame with explicit `unit_id` and sends it over UDP to `target`.
+pub fn ModbusRtuUdpClient.send_request_with_unit(
+    mut client: ModbusRtuUdpClient,
+    target: std.sys.SocketAddr,
+    unit_id: u8,
+    req: bm_modbus_wire.ModbusRequest,
+) -> Result<u64, ModbusLiveError> needs { std.sys.Net } {
+    if client.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let pdu = match req.encode() {
+        .Ok(b) => b,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let frame = match bm_modbus_wire.ModbusRtuFrame.new(unit_id, pdu) {
+        .Ok(f) => f,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let wire = match frame.encode() {
+        .Ok(w) => w,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let payload = bytes_to_vec(wire)
+    let sent = match send_udp_raw(client.raw_fd, target, payload) {
+        .Ok(n) => n,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(e)
+        },
+    }
+    client.requests_sent = sat_add_u64(client.requests_sent, 1u64)
+    client.bytes_tx = sat_add_u64(client.bytes_tx, sent)
+    .Ok(sent)
+}
+
+/// Sends a raw RTU-over-UDP datagram to `127.0.0.1:<target_port>` (for CRC/framing tamper tests).
+pub fn ModbusRtuUdpClient.send_raw_bytes(
+    mut client: ModbusRtuUdpClient,
+    target_port: u16,
+    raw: [u8],
+) -> Result<u64, ModbusLiveError> needs { std.sys.Net } {
+    if client.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if raw.len() == 0u64 || raw.len() > bm_modbus_wire.MAX_RTU_FRAME_BYTES + 64u64 {
+        return .Err(.InvalidInput)
+    }
+    let sent = send_udp_raw(client.raw_fd, std.sys.SocketAddr.localhost(target_port), raw)?
+    client.bytes_tx = sat_add_u64(client.bytes_tx, sent)
+    .Ok(sent)
+}
+
+/// Receives and validates one CRC-16/MODBUS RTU response over UDP, verifying that the unit ID
+/// matches `client.unit_id` fail-closed.
+pub fn ModbusRtuUdpClient.recv_response(
+    mut client: ModbusRtuUdpClient,
+    timeout_ms: u64,
+) -> Result<RtuResponseEnvelope, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    client.recv_response_for_unit(client.unit_id, timeout_ms)
+}
+
+/// Receives and validates one CRC-16/MODBUS RTU response over UDP, failing closed on bad CRC-16
+/// or mismatched `expected_unit_id`.
+pub fn ModbusRtuUdpClient.recv_response_for_unit(
+    mut client: ModbusRtuUdpClient,
+    expected_unit_id: u8,
+    timeout_ms: u64,
+) -> Result<RtuResponseEnvelope, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (_peer, raw_bytes, oversized) = match recv_udp_probe(
+        client.raw_fd,
+        bm_modbus_wire.MAX_RTU_FRAME_BYTES,
+        timeout_ms,
+    ) {
+        .Ok(t) => t,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(e)
+        },
+    }
+    if oversized {
+        client.errors_total = sat_add_u64(client.errors_total, 1u64)
+        return .Err(.WireError(.FrameTooLarge))
+    }
+    client.bytes_rx = sat_add_u64(client.bytes_rx, raw_bytes.len())
+    let frame = match bm_modbus_wire.ModbusRtuFrame.decode(raw_bytes) {
+        .Ok(f) => f,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            if e.kind == .BadCrc {
+                client.crc_errors = sat_add_u64(client.crc_errors, 1u64)
+            }
+            return .Err(.WireError(e.kind))
+        },
+    }
+    if frame.unit_id != expected_unit_id {
+        client.errors_total = sat_add_u64(client.errors_total, 1u64)
+        return .Err(.WireError(.UnitIdMismatch))
+    }
+    let resp = match bm_modbus_wire.ModbusResponse.decode(frame.pdu) {
+        .Ok(r) => r,
+        .Err(e) => {
+            client.errors_total = sat_add_u64(client.errors_total, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    client.responses_received = sat_add_u64(client.responses_received, 1u64)
+    if resp.is_exception() {
+        client.exceptions_received = sat_add_u64(client.exceptions_received, 1u64)
+    }
+    .Ok(RtuResponseEnvelope {
+        unit_id: frame.unit_id,
+        crc16: frame.crc16,
+        response: move resp,
+    })
+}
+
+/// Receives a Modbus RTU-over-UDP response and unpacks a 2-register IEEE-754 `f32`.
+pub fn ModbusRtuUdpClient.recv_f32_response(
+    mut client: ModbusRtuUdpClient,
+    timeout_ms: u64,
+) -> Result<f32, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let env = client.recv_response(timeout_ms)?
+    unpack_f32_from_response(env.response)
+}
+
+/// Closes the RTU UDP client socket idempotently.
+pub fn ModbusRtuUdpClient.close(mut client: ModbusRtuUdpClient) needs { std.sys.Net } {
+    if client.raw_fd >= 0i32 {
+        close_raw_fd(client.raw_fd)
+        client.raw_fd = -1i32
+    }
+}
+
+/// Emits a deterministic, redacted JSON snapshot of `ModbusRtuUdpClient` with `"framing_only":true`,
+/// explicit disclaimer, `"values_redacted":true`, and zero IP/port/value leakage.
+pub fn ModbusRtuUdpClient.snapshot_json(client: ModbusRtuUdpClient) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"transport\":\"modbus_rtu_udp_client\",\"values_redacted\":true,\"endpoints_redacted\":true,\"socket_open\":")
+    push_bool(mut out, client.raw_fd >= 0i32)
+    out.push_str(",\"counters\":{\"requests_sent\":")
+    out.push_u64(client.requests_sent)
+    out.push_str(",\"responses_received\":")
+    out.push_u64(client.responses_received)
+    out.push_str(",\"exceptions_received\":")
+    out.push_u64(client.exceptions_received)
+    out.push_str(",\"crc_errors\":")
+    out.push_u64(client.crc_errors)
+    out.push_str(",\"errors_total\":")
+    out.push_u64(client.errors_total)
+    out.push_str(",\"bytes_tx\":")
+    out.push_u64(client.bytes_tx)
+    out.push_str(",\"bytes_rx\":")
+    out.push_u64(client.bytes_rx)
+    out.push_str("}}")
+    bytes_to_str_lossy(out)
+}
+
+/// Emits a combined deterministic, redacted JSON snapshot covering both `ModbusTcpServer` and
+/// `ModbusRtuUdpServer` with `"framing_only":true`, explicit disclaimer, `"values_redacted":true`,
+/// register CRC-32 checksums, and zero IP/port or register-value leakage.
+pub fn snapshot_json(tcp_server: ModbusTcpServer, rtu_server: ModbusRtuUdpServer) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"values_redacted\":true,\"endpoints_redacted\":true,\"tcp_server\":")
+    out.push_str(tcp_server.snapshot_json())
+    out.push_str(",\"rtu_udp_server\":")
+    out.push_str(rtu_server.snapshot_json())
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// Internal TCP frame serving & decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn serve_tcp_frame_on_fd(
+    mut server: ModbusTcpServer,
+    client_fd: i32,
+    timeout_ms: u64,
+) -> Result<TcpServeReceipt, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (raw_frame, rx_len) = match read_tcp_modbus_raw(client_fd, timeout_ms) {
+        .Ok(pair) => pair,
+        .Err(.PeerClosed) => return .Err(.PeerClosed),
+        .Err(e) => {
+            server.bank.stats.frame_errors = sat_add_u64(server.bank.stats.frame_errors, 1u64)
+            server.frames_rejected = sat_add_u64(server.frames_rejected, 1u64)
+            return .Err(e)
+        },
+    }
+    server.bytes_rx = sat_add_u64(server.bytes_rx, rx_len)
+    let hdr = match bm_modbus_wire.MbapHeader.decode(clone_bytes(raw_frame)) {
+        .Ok(h) => h,
+        .Err(e) => {
+            server.bank.stats.frame_errors = sat_add_u64(server.bank.stats.frame_errors, 1u64)
+            server.frames_rejected = sat_add_u64(server.frames_rejected, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let resp_wire = match bm_modbus_wire.dispatch_tcp_frame(mut server.bank, raw_frame) {
+        .Ok(w) => w,
+        .Err(e) => {
+            server.frames_rejected = sat_add_u64(server.frames_rejected, 1u64)
+            return .Err(.WireError(e.kind))
+        },
+    }
+    let resp_len = resp_wire.len()
+    let resp_fc = resp_wire.byte(bm_modbus_wire.MBAP_HEADER_BYTES)
+    let is_ex = (resp_fc & bm_modbus_wire.EXCEPTION_BIT) != 0u8
+    let ex_code: Option<bm_modbus_wire.ExceptionCode> = if is_ex && resp_len >= bm_modbus_wire.MBAP_HEADER_BYTES + 2u64 {
+        match bm_modbus_wire.ExceptionCode.from_u8(resp_wire.byte(bm_modbus_wire.MBAP_HEADER_BYTES + 1u64)) {
+            .Ok(c) => .Some(c),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    write_tcp_bytes(client_fd, resp_wire, timeout_ms)?
+    server.frames_served = sat_add_u64(server.frames_served, 1u64)
+    server.responses_sent = sat_add_u64(server.responses_sent, 1u64)
+    server.bytes_tx = sat_add_u64(server.bytes_tx, resp_len)
+    if is_ex {
+        server.exceptions_sent = sat_add_u64(server.exceptions_sent, 1u64)
+    }
+    .Ok(TcpServeReceipt {
+        transaction_id: hdr.transaction_id,
+        unit_id: hdr.unit_id,
+        function_code_raw: resp_fc,
+        is_exception: is_ex,
+        exception_code: ex_code,
+        request_bytes: rx_len,
+        response_bytes: resp_len,
+    })
+}
+
+priv fn read_tcp_modbus_raw(
+    fd: i32,
+    timeout_ms: u64,
+) -> Result<(std.bytes.Bytes, u64), ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr_bytes = read_tcp_exact_or_eof(fd, bm_modbus_wire.MBAP_HEADER_BYTES, timeout_ms, true)?
+    let hdr = match bm_modbus_wire.MbapHeader.decode(clone_bytes(hdr_bytes)) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let pdu_len = hdr.length.to_u64() - 1u64
+    let pdu_bytes = read_tcp_exact_or_eof(fd, pdu_len, timeout_ms, false)?
+    let total = bm_modbus_wire.MBAP_HEADER_BYTES + pdu_len
+    let combined = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..hdr_bytes.len() {
+        combined.push_byte(hdr_bytes.byte(i))
+    }
+    for i in 0u64..pdu_bytes.len() {
+        combined.push_byte(pdu_bytes.byte(i))
+    }
+    .Ok((move combined, total))
+}
+
+priv fn read_tcp_modbus_frame(
+    fd: i32,
+    timeout_ms: u64,
+) -> Result<(bm_modbus_wire.ModbusTcpFrame, u64), ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (raw, total) = read_tcp_modbus_raw(fd, timeout_ms)?
+    let frame = match bm_modbus_wire.ModbusTcpFrame.decode(raw) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    .Ok((move frame, total))
+}
+
+priv fn unpack_f32_from_response(resp: bm_modbus_wire.ModbusResponse) -> Result<f32, ModbusLiveError> {
+    match resp {
+        .ReadHoldingRegisters { values } => {
+            if values.len() != 2u64 {
+                return .Err(.UnexpectedResponseType)
+            }
+            .Ok(bm_modbus_wire.unpack_f32_regs(values[0u64], values[1u64]))
+        },
+        .ReadInputRegisters { values } => {
+            if values.len() != 2u64 {
+                return .Err(.UnexpectedResponseType)
+            }
+            .Ok(bm_modbus_wire.unpack_f32_regs(values[0u64], values[1u64]))
+        },
+        _ => .Err(.UnexpectedResponseType),
+    }
+}
+
+priv fn next_tid(cur: u16) -> u16 {
+    let nxt = cur.wrapping_add(1u16)
+    if nxt == 0u16 { 1u16 } else { nxt }
+}
+
+// ---------------------------------------------------------------------------
+// OS loopback TCP/UDP socket & polling helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, ModbusLiveError> {
+    if timeout_ms == 0u64 || timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    sat_add_u64(now, delta)
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns - now_ns }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn is_peer_reset(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .BrokenPipe => true,
+        .UnexpectedEof => true,
+        .Other(code) => code == 54i32 || code == 104i32 || code == 32i32,
+        _ => false,
+    }
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other(code) => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_addr(addr: std.sys.SocketAddr) -> Result<(i32, u16), ModbusLiveError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, ModbusLiveError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, ModbusLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn listen_tcp_addr(addr: std.sys.SocketAddr) -> Result<(i32, u16), ModbusLiveError> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, ModbusLiveError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(port) => .Ok((std.os.into_raw(move listener), port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+priv fn poll_fd_ready(
+    raw: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<bool, ModbusLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, ModbusLiveError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_retryable(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let matched = for i in 0u64..events.len() {
+            if events[i].token.raw == POLL_TOKEN {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            break .Ok(true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Ok(false)
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn accept_tcp_wait(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<i32, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<Option<i32>, ModbusLiveError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move client)
+                .Err(.NetworkError)
+            } else {
+                .Ok(.Some(std.os.into_raw(move client)))
+            }
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .Ok(.None)
+                } else {
+                    .Err(.NetworkError)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(cfd)) => return .Ok(cfd),
+            .Ok(.None) => {
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(listener_fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn connect_tcp_addr(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> Result<i32, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError }),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<ModbusLiveError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(if is_refused(err) { .ConnectionRefused } else { .NetworkError }),
+            }
+            let raw_after = std.os.into_raw(move f)
+            match finish_err {
+                .Some(e) => {
+                    close_raw_fd(raw_after)
+                    .Err(e)
+                },
+                .None => .Ok(raw_after),
+            }
+        },
+    }
+}
+
+priv fn write_tcp_bytes(
+    fd: i32,
+    tx: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> Result<(), ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = tx.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.PeerClosed)
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    if is_peer_reset(err) {
+                        return .Err(.PeerClosed)
+                    }
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, true, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_tcp_exact_or_eof(
+    fd: i32,
+    exact_len: u64,
+    timeout_ms: u64,
+    clean_eof_at_zero: bool,
+) -> Result<std.bytes.Bytes, ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let out = std.bytes.Bytes.with_capacity(exact_len)
+    while out.len() < exact_len {
+        let need = exact_len - out.len()
+        let chunk = std.bytes.Bytes.with_capacity(need)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if clean_eof_at_zero && out.len() == 0u64 {
+                        return .Err(.PeerClosed)
+                    }
+                    return .Err(.WireError(.TruncatedFrame))
+                }
+                for i in 0u64..chunk.len() {
+                    out.push_byte(chunk.byte(i))
+                }
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    if is_peer_reset(err) {
+                        if clean_eof_at_zero && out.len() == 0u64 {
+                            return .Err(.PeerClosed)
+                        }
+                        return .Err(.WireError(.TruncatedFrame))
+                    }
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn send_udp_raw(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, ModbusLiveError> needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, ModbusLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        err => .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError }),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_probe(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, std.bytes.Bytes, bool), ModbusLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let probe_cap = max_bytes + 64u64
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Ok((info.addr, std.bytes.Bytes.new(), true))
+                }
+                return .Ok((info.addr, slice_bytes_prefix(buf, info.len), false))
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError })
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(raw, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte & JSON formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_bank(src: bm_modbus_wire.RegisterBank) -> bm_modbus_wire.RegisterBank {
+    let coils: Vec<bool> = Vec.with_capacity(src.coils.len())
+    for i in 0u64..src.coils.len() {
+        coils.push(src.coils[i])
+    }
+    let coil_ro: Vec<bool> = Vec.with_capacity(src.coil_readonly.len())
+    for i in 0u64..src.coil_readonly.len() {
+        coil_ro.push(src.coil_readonly[i])
+    }
+    let discrete: Vec<bool> = Vec.with_capacity(src.discrete_inputs.len())
+    for i in 0u64..src.discrete_inputs.len() {
+        discrete.push(src.discrete_inputs[i])
+    }
+    let holding: Vec<u16> = Vec.with_capacity(src.holding_registers.len())
+    for i in 0u64..src.holding_registers.len() {
+        holding.push(src.holding_registers[i])
+    }
+    let holding_ro: Vec<bool> = Vec.with_capacity(src.holding_readonly.len())
+    for i in 0u64..src.holding_readonly.len() {
+        holding_ro.push(src.holding_readonly[i])
+    }
+    let inputs: Vec<u16> = Vec.with_capacity(src.input_registers.len())
+    for i in 0u64..src.input_registers.len() {
+        inputs.push(src.input_registers[i])
+    }
+    bm_modbus_wire.RegisterBank {
+        coils: move coils,
+        coil_readonly: move coil_ro,
+        discrete_inputs: move discrete,
+        holding_registers: move holding,
+        holding_readonly: move holding_ro,
+        input_registers: move inputs,
+        expected_unit_id: src.expected_unit_id,
+        stats: bm_modbus_wire.BankStats {
+            requests_total: src.stats.requests_total,
+            requests_succeeded: src.stats.requests_succeeded,
+            read_requests: src.stats.read_requests,
+            write_requests: src.stats.write_requests,
+            exceptions_total: src.stats.exceptions_total,
+            frame_errors: src.stats.frame_errors,
+            exception_illegal_function: src.stats.exception_illegal_function,
+            exception_illegal_address: src.stats.exception_illegal_address,
+            exception_illegal_value: src.stats.exception_illegal_value,
+            exception_server_failure: src.stats.exception_server_failure,
+        },
+    }
+}
+
+priv fn clone_bytes(src: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(src.byte(i))
+    }
+    move out
+}
+
+priv fn slice_bytes_prefix(src: std.bytes.Bytes, count: u64) -> std.bytes.Bytes {
+    let n = if count < src.len() { count } else { src.len() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(src.byte(i))
+    }
+    move out
+}
+
+priv fn slice_to_bytes(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(src[i])
+    }
+    move out
+}
+
+priv fn bytes_to_vec(src: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src.byte(i))
+    }
+    move out
+}
+
+priv fn read_u16_le_bytes(src: std.bytes.Bytes, off: u64) -> u16 {
+    src.byte(off).to_u16() | (src.byte(off + 1u64).to_u16() << 8u16)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    for i in 0u64..8u64 {
+        let shift = ((7u64 - i) * 4u64).to_u32()
+        push_hex_digit(mut out, ((v >> shift) & 0x0fu32).to_u8())
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_bank_checksums_json(mut out: std.bytes.Bytes, bank: bm_modbus_wire.RegisterBank) {
+    out.push_str("{\"coils_crc32_hex\":\"")
+    push_u32_hex(mut out, bank.coils_checksum())
+    out.push_str("\",\"discrete_inputs_crc32_hex\":\"")
+    push_u32_hex(mut out, bank.discrete_inputs_checksum())
+    out.push_str("\",\"holding_registers_crc32_hex\":\"")
+    push_u32_hex(mut out, bank.holding_registers_checksum())
+    out.push_str("\",\"input_registers_crc32_hex\":\"")
+    push_u32_hex(mut out, bank.input_registers_checksum())
+    out.push_str("\",\"combined_crc32_hex\":\"")
+    push_u32_hex(mut out, bank.combined_checksum())
+    out.push_str("\"}")
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
