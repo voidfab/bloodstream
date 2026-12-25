@@ -71,6 +71,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_qr_code_live` | `[.Fs, .Clock]` | `bm_qr_barcode` | Real on-disk QR (V1–V4) & EAN-13/Code-128 Netpbm (`P1`/`P5`) + standalone SVG emitter/decoder (`O_NOFOLLOW`, atomic write) with BCH/RS disk error recovery & batch label sheets |
 | `libs/bs_pdf_export_live` | `[.Fs, .Clock]` | `bm_pdf_mini` | Real on-disk `%PDF-1.4` report writer, exact `xref`/EOF structural verifier, text extractor & batch PDF directory auditor (`O_NOFOLLOW`, atomic write, JSON/JSONL receipts) |
 | `libs/bs_color_lut_live` | `[.Fs, .Clock]` | `bm_color_profile` | Real on-disk Adobe `.cube` 3D LUT generator/parser/trilinear evaluator (P3/Rec.2020->sRGB OKLCH gamut map + HDR tone curves), PPM `P6` grading & WCAG/APCA/DeltaE2000 palette auditor |
+| `libs/bs_stats_csv_live` | `[.Fs, .Clock]` | `bm_stats_prob` | Real on-disk CSV numeric table loader (`O_NOFOLLOW`, atomic write) computing descriptive summary, Pearson/Spearman, Welch t-test, Mann-Whitney U, KS 2-sample, OLS & bootstrap CIs + JSON/MD reports |
+| `libs/bs_matrix_io_live` | `[.Fs, .Clock]` | `bm_linalg_dense` | Real on-disk Matrix Market (`.mtx` coordinate/array) & CSV dense matrix I/O (`O_NOFOLLOW`, atomic write) executing LU, Cholesky, QR lstsq, Jacobi eig, SVD, `pinv` & `cond2` |
+| `libs/bs_opt_job_live` | `[.Fs, .Clock]` | `bm_opt_solver` | Real on-disk declarative `.optjob` LP & nonlinear job runner (`O_NOFOLLOW`, atomic write) solving 2-phase Simplex LP, BFGS, Nelder-Mead, PGD box, Brent & Golden-section + JSON/JSONL receipts |
+| `libs/bs_ode_trace_live` | `[.Fs, .Clock]` | `bm_ode_sim` | Real on-disk `.odesim` config runner & CSV/JSONL trajectory recorder (`O_NOFOLLOW`, atomic write) with RK4, adaptive RK45, symplectic Velocity-Verlet, stiff implicit solvers & event detection |
 
 ## Runnable CLI Examples
 
@@ -158,6 +162,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_rf_cli`, `bs_fec_cli`, `bs_ble_cli`, and `bs_can_cli` exercise end-to-end `.cf32`/`.cu8` + `BRFQ` UDP RF pipelines, disk & UDP `RS(255,223)`/`SECDED`/`Viterbi` healing, framing-only BLE capture + UDP/TCP ATT receipts (`"framing_only":true`), and `candump`/CAN-FD + ISO-TP SN-wrap reassembly.
 - Automated tests in `bs_image_cv_live`, `bs_qr_code_live`, `bs_pdf_export_live`, and `bs_color_lut_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, Netpbm CV overlays, QR/barcode disk roundtrips & RS/BCH recovery, PDF `xref` verification/tamper rejection, `.cube` 3D LUT PPM grading, and WCAG/APCA/DeltaE2000 palette audits.
 - Automated tests in `bs_cv_cli`, `bs_qr_cli`, `bs_pdf_cli`, and `bs_color_cli` exercise end-to-end PGM/PPM CV overlay pipelines, V3-M QR + RS/BCH recovery + EAN-13/Code-128B label sheets, multi-page `%PDF-1.4` generation + tampered `xref` directory audits, and `.cube` 3D LUT grading + PostIndustrial WCAG/APCA/DeltaE2000 audits.
+- Automated tests in `bs_stats_csv_live`, `bs_matrix_io_live`, `bs_opt_job_live`, and `bs_ode_trace_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, CSV statistical inference, Matrix Market LU/Cholesky/QR/Eig/SVD solvers, `.optjob` LP/nonlinear batch runs, and `.odesim` RK45/Verlet/stiff CSV/JSONL trajectory reloads & invariant conservation.
 
 ## License
 
