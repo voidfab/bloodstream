@@ -125,6 +125,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_matrix_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_matrix_io_live`, `bm_linalg_dense` | `blood run bs_matrix_cli.main -- --self-test` (`--human`) |
 | `examples/bs_opt_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_opt_job_live`, `bm_opt_solver` | `blood run bs_opt_cli.main -- --self-test` (`--human`) |
 | `examples/bs_ode_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_ode_trace_live`, `bm_ode_sim` | `blood run bs_ode_cli.main -- --self-test` (`--human`) |
+| `examples/bs_reach_udp_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_udp_live`, `bm_reach_core`, `bm_reach_kit` | `blood run bs_reach_udp_cli.main -- --self-test` (`--human`; framing-only, no transport crypto) |
+| `examples/bs_reach_dnssd_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_dnssd_live`, `bm_reach_client` | `blood run bs_reach_dnssd_cli.main -- --self-test` (`--human`; redacted LAN discovery) |
+| `examples/bs_reach_relay_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_relay_live`, `bm_reach_core`, `bm_reach_client` | `blood run bs_reach_relay_cli.main -- --self-test` (`--human`; framing-only opaque relay) |
+| `examples/bs_reach_media_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_media_live`, `bm_reach_media` | `blood run bs_reach_media_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -173,6 +177,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_stats_csv_live`, `bs_matrix_io_live`, `bs_opt_job_live`, and `bs_ode_trace_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, CSV statistical inference, Matrix Market LU/Cholesky/QR/Eig/SVD solvers, `.optjob` LP/nonlinear batch runs, and `.odesim` RK45/Verlet/stiff CSV/JSONL trajectory reloads & invariant conservation.
 - Automated tests in `bs_stats_cli`, `bs_matrix_cli`, `bs_opt_cli`, and `bs_ode_cli` exercise end-to-end CSV stats/OLS/bootstrap JSON+MD reports, `.mtx` LU/Cholesky/QR/Eig/SVD decompositions, `.optjob` LP/BFGS/PGD/Brent batch runs, and `.odesim` Kepler Velocity-Verlet/Lorenz Hermite/stiff Dahlquist/event traces.
 - Automated tests in `bs_reach_udp_live`, `bs_reach_dnssd_live`, `bs_reach_relay_live`, and `bs_reach_media_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files cleaned via `defer` verifying fail-closed `AcceptGate` (`4001..4009`, `"framing_only":true`), redacted DNS-SD `_reach._udp.local` discovery, stand-alone `Door`/`Hop` opaque relay, and AES67 L24/L16 RTP + chunked video + `.sdp` I/O.
+- Automated tests in `bs_reach_udp_cli`, `bs_reach_dnssd_cli`, `bs_reach_relay_cli`, and `bs_reach_media_cli` exercise end-to-end Reach `AcceptGate` + kit conformance, redacted `_reach._udp.local` browse + `ConnectRace`/`RouteMemory`, stand-alone `DoorRelay`/`HopForwarder` opaque forwarding, and AES67 L24 wrap + out-of-order video + SDP receipts (`"framing_only":true`).
 
 ## License
 

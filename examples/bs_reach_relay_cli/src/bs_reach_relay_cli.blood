@@ -1,0 +1,874 @@
+//! `bs_reach_relay_cli`: runnable live Door Relay and Hop Forwarder CLI over
+//! `127.0.0.1:0` loopback UDP/TCP sockets, composing `bs_reach_relay_live` and
+//! `bm_reach_core`.
+//!
+//! Boundary notice: opaque sealed-packet Door Relay & Hop Forwarder framing
+//! over loopback UDP/TCP — caller supplies end-to-end crypto. Every JSON
+//! receipt explicitly emits `"framing_only":true` and redacts raw payloads and
+//! socket addresses.
+
+namespace bs_reach_relay_cli
+
+/// Exit code returned on success.
+pub const EXIT_OK: u8 = 0u8
+/// Exit code returned when self-test checks or I/O fail.
+pub const EXIT_FAIL: u8 = 1u8
+/// Exit code returned for invalid CLI arguments or unknown flags.
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Explicit framing-only disclaimer emitted in help, JSON, and human output.
+pub const FRAMING_DISCLAIMER: str = "opaque sealed-packet Door Relay & Hop Forwarder framing over loopback UDP/TCP — caller supplies end-to-end crypto"
+
+/// Opaque caller-sealed test payloads (never emitted in JSON or human output).
+pub const DOOR_UDP_PAYLOAD: str = "SEALED_DOOR_UDP_OPAQUE_MARKER_7193"
+/// Opaque caller-sealed TCP Door payload (never emitted in JSON or human output).
+pub const DOOR_TCP_PAYLOAD: str = "SEALED_DOOR_TCP_OPAQUE_MARKER_8241"
+/// Opaque caller-sealed UDP Hop payload (never emitted in JSON or human output).
+pub const HOP_UDP_PAYLOAD: str = "SEALED_HOP_UDP_OPAQUE_MARKER_6359"
+/// Opaque caller-sealed TCP Hop payload (never emitted in JSON or human output).
+pub const HOP_TCP_PAYLOAD: str = "SEALED_HOP_TCP_OPAQUE_MARKER_9417"
+/// Opaque payload sent to a disallowed Hop target (never emitted in output).
+pub const DISALLOWED_HOP_PAYLOAD: str = "SEALED_DISALLOWED_TARGET_MARKER_5502"
+
+priv const IO_TIMEOUT_MS: u64 = 500u64
+priv const BASE_NOW_MS: u64 = 10000u64
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+priv const B_LF: u8 = 10u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output rendering format selected on the command line.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Requested CLI execution mode.
+@derive(Copy, Eq, Show)
+pub enum CliMode {
+    SelfTest,
+    Help,
+}
+
+/// Parsed command-line options for `bs_reach_relay_cli`.
+@derive(Copy, Eq, Show)
+pub struct CliConfig {
+    pub mode: CliMode,
+    pub format: OutputFormat,
+}
+
+/// Error returned when parsing command-line arguments fails.
+@derive(Eq, Show)
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Verification summary for live loopback UDP/TCP `DoorRelay` checks.
+@derive(Copy)
+pub struct DoorRelayCheck {
+    pub ok: bool,
+    pub udp_frontend_port: u16,
+    pub udp_backend_port: u16,
+    pub tcp_frontend_port: u16,
+    pub tcp_backend_port: u16,
+    pub non_standalone_rejected: bool,
+    pub unattested_code: u16,
+    pub cap_rejected_code: u16,
+    pub udp_opaque_ok: bool,
+    pub udp_payload_bytes: u64,
+    pub tcp_opaque_ok: bool,
+    pub tcp_payload_bytes: u64,
+    pub forwarded_packets: u64,
+    pub snapshot_framing_only: bool,
+    pub snapshot_redacted: bool,
+}
+
+/// Verification summary for live loopback UDP/TCP `HopForwarder` checks.
+@derive(Copy)
+pub struct HopForwarderCheck {
+    pub ok: bool,
+    pub udp_frontend_port: u16,
+    pub udp_backend_port: u16,
+    pub tcp_frontend_port: u16,
+    pub tcp_backend_port: u16,
+    pub udp_opaque_ok: bool,
+    pub udp_payload_bytes: u64,
+    pub tcp_opaque_ok: bool,
+    pub tcp_payload_bytes: u64,
+    pub disallowed_target_code: u16,
+    pub revoked_code: u16,
+    pub forwarded_packets: u64,
+    pub snapshot_framing_only: bool,
+    pub snapshot_redacted: bool,
+}
+
+/// Deterministic self-test receipt produced by `--self-test`.
+/// Ephemeral socket ports are tracked internally for leakage tests and are never serialized.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub framing_only: bool,
+    pub end_to_end_crypto: bool,
+    pub max_datagram_bytes: u64,
+    pub door: DoorRelayCheck,
+    pub hop: HopForwarderCheck,
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn vec_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn u16_to_str(v: u16) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_str(mut out, val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn make_door_row(
+    label: str,
+    peer_id: bm_reach_core.PeerId,
+    attested: bool,
+) -> Result<bm_reach_core.PairedRow, str> {
+    match bm_reach_core.PairedRow.new(
+        label,
+        peer_id,
+        .Client,
+        bs_reach_relay_live.standalone_door_grants(),
+        attested,
+    ) {
+        .Ok(row) => .Ok(row),
+        .Err(_) => .Err("door_row_create_failed"),
+    }
+}
+
+priv fn make_hop_row(
+    label: str,
+    peer_id: bm_reach_core.PeerId,
+    targets: Vec<str>,
+    attested: bool,
+) -> Result<bm_reach_core.PairedRow, str> {
+    let grants = match bs_reach_relay_live.hop_grants(targets) {
+        .Ok(g) => g,
+        .Err(e) => return .Err("hop_grants_failed: ${e.as_str()}"),
+    }
+    match bm_reach_core.PairedRow.new(label, peer_id, .Client, move grants, attested) {
+        .Ok(row) => .Ok(row),
+        .Err(_) => .Err("hop_row_create_failed"),
+    }
+}
+
+/// Returns concise CLI usage text including the framing-only disclaimer.
+pub fn usage_text() -> str {
+    "Usage: bs_reach_relay_cli [--self-test] [--json|--human] [-h|--help]\n\nDisclaimer: ${FRAMING_DISCLAIMER}\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let mode = CliMode.SelfTest
+    let format = OutputFormat.Json
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            mode = CliMode.SelfTest
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            mode = CliMode.Help
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    .Ok(CliConfig {
+        mode: mode,
+        format: format,
+    })
+}
+
+/// Boots live loopback UDP and TCP `DoorRelay` instances enforcing stand-alone attested `Door`
+/// grants, unattested (`4004`) and >1200B (`4007`) rejections, and intact opaque forwarding.
+pub fn run_door_relay_check() -> Result<DoorRelayCheck, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let good_id = bm_reach_core.PeerId.from_filled(0x11u8)
+    let unattested_id = bm_reach_core.PeerId.from_filled(0x12u8)
+    let bad_combo_id = bm_reach_core.PeerId.from_filled(0x13u8)
+
+    let combined_grants = bm_reach_core.Grants {
+        alpn_mask: bm_reach_core.ALPN_BIT_DOOR | bm_reach_core.ALPN_BIT_WS,
+        tcp_services: [],
+        hop_peers: [],
+        may_delegate_mask: 0u32,
+    }
+    let core_rejected_combo = bm_reach_core.PairedRow.new(
+        "door-combo",
+        bad_combo_id,
+        .Client,
+        combined_grants.clone_grants(),
+        true,
+    ) is .Err(_)
+
+    let udp_reg = bm_reach_core.PairedRegistry.new()
+    let good_row = make_door_row("door-edge", good_id, true)?
+    let unattested_row = make_door_row("door-unattested", unattested_id, false)?
+    match udp_reg.register(move good_row) {
+        .Ok(()) => {},
+        .Err(_) => return .Err("door_register_good_failed"),
+    }
+    match udp_reg.register(move unattested_row) {
+        .Ok(()) => {},
+        .Err(_) => return .Err("door_register_unattested_failed"),
+    }
+    udp_reg.rows.push(bm_reach_core.PairedRow {
+        label: "door-injected-combo",
+        peer_id: bad_combo_id,
+        role: .Client,
+        grants: combined_grants,
+        attested: true,
+        revoked: false,
+    })
+
+    let udp_backend = match bs_reach_relay_live.LoopbackUdpSocket.bind() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("door_udp_backend_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.LoopbackUdpSocket.close(mut udp_backend)
+
+    let udp_client = match bs_reach_relay_live.LoopbackUdpSocket.bind() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("door_udp_client_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.LoopbackUdpSocket.close(mut udp_client)
+
+    let udp_relay = match bs_reach_relay_live.DoorRelay.bind_loopback(move udp_reg, .Udp, udp_backend.port) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("door_udp_relay_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.DoorRelay.close(mut udp_relay)
+
+    let combo_res = bs_reach_relay_live.DoorRelay.forward_once(mut udp_relay, bad_combo_id, BASE_NOW_MS, IO_TIMEOUT_MS)
+    let relay_rejected_combo = combo_res is .Err(.DoorMustStandAlone)
+    let non_standalone_rejected = core_rejected_combo && relay_rejected_combo
+
+    let unattested_res = bs_reach_relay_live.DoorRelay.forward_once(
+        mut udp_relay,
+        unattested_id,
+        BASE_NOW_MS + 1u64,
+        IO_TIMEOUT_MS,
+    )
+    let unattested_code = match unattested_res {
+        .Err(.AdmissionDenied(code)) => code.code(),
+        _ => 0u16,
+    }
+
+    let oversized_payload: Vec<u8> = Vec.with_capacity(bs_reach_relay_live.MAX_DATAGRAM_BYTES + 1u64)
+    for _i in 0u64..(bs_reach_relay_live.MAX_DATAGRAM_BYTES + 1u64) {
+        oversized_payload.push(0x5au8)
+    }
+    let encode_cap_rejected = bs_reach_relay_live.encode_door_frame(oversized_payload) is .Err(.DatagramCapExceeded)
+
+    let raw_big: Vec<u8> = Vec.with_capacity(bs_reach_relay_live.MAX_DOOR_WIRE_BYTES + 4u64)
+    raw_big.push(bs_reach_relay_live.DOOR_FRAME_MAGIC[0u64])
+    raw_big.push(bs_reach_relay_live.DOOR_FRAME_MAGIC[1u64])
+    raw_big.push(bs_reach_relay_live.DOOR_FRAME_MAGIC[2u64])
+    raw_big.push(bs_reach_relay_live.DOOR_FRAME_MAGIC[3u64])
+    raw_big.push(bs_reach_relay_live.DOOR_FRAME_VERSION)
+    raw_big.push(0x04u8)
+    raw_big.push(0xb1u8)
+    for _i in 0u64..(bs_reach_relay_live.MAX_DATAGRAM_BYTES + 5u64) {
+        raw_big.push(0x5au8)
+    }
+    match bs_reach_relay_live.LoopbackUdpSocket.send_to_port(udp_client, udp_relay.frontend_port, raw_big) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("door_udp_send_oversized_failed: ${e.as_str()}"),
+    }
+    let cap_res = bs_reach_relay_live.DoorRelay.forward_once(
+        mut udp_relay,
+        good_id,
+        BASE_NOW_MS + 2u64,
+        IO_TIMEOUT_MS,
+    )
+    let cap_rejected_code = match cap_res {
+        .Err(err) => {
+            if err == .DatagramCapExceeded && encode_cap_rejected {
+                err.close_code().code()
+            } else {
+                0u16
+            }
+        },
+        .Ok(_) => 0u16,
+    }
+
+    let udp_opaque = str_to_vec(DOOR_UDP_PAYLOAD)
+    let udp_framed = match bs_reach_relay_live.encode_door_frame(udp_opaque) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("door_udp_encode_failed: ${e.as_str()}"),
+    }
+    match bs_reach_relay_live.LoopbackUdpSocket.send_to_port(udp_client, udp_relay.frontend_port, udp_framed) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("door_udp_send_failed: ${e.as_str()}"),
+    }
+    let udp_rc = match bs_reach_relay_live.DoorRelay.forward_once(
+        mut udp_relay,
+        good_id,
+        BASE_NOW_MS + 3u64,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(rc) => rc,
+        .Err(e) => return .Err("door_udp_forward_failed: ${e.as_str()}"),
+    }
+    let udp_arrived = match bs_reach_relay_live.LoopbackUdpSocket.recv_once(
+        udp_backend,
+        bs_reach_relay_live.MAX_DATAGRAM_BYTES,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("door_udp_recv_failed: ${e.as_str()}"),
+    }
+    let udp_opaque_ok = vec_eq(udp_arrived, udp_opaque) && udp_rc.payload_len == udp_opaque.len()
+
+    let udp_snap = bs_reach_relay_live.DoorRelay.snapshot_json(udp_relay)
+    let udp_snap_framing = udp_snap.contains("\"framing_only\":true")
+    let udp_snap_redacted = !udp_snap.contains("127.0.0.1")
+        && !udp_snap.contains(u16_to_str(udp_backend.port))
+        && !udp_snap.contains(u16_to_str(udp_relay.frontend_port))
+        && !udp_snap.contains(DOOR_UDP_PAYLOAD)
+
+    let tcp_id = bm_reach_core.PeerId.from_filled(0x14u8)
+    let tcp_reg = bm_reach_core.PairedRegistry.new()
+    let tcp_row = make_door_row("door-tcp-edge", tcp_id, true)?
+    match tcp_reg.register(move tcp_row) {
+        .Ok(()) => {},
+        .Err(_) => return .Err("door_tcp_register_failed"),
+    }
+
+    let tcp_backend = match bs_reach_relay_live.LoopbackTcpServer.bind() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("door_tcp_backend_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.LoopbackTcpServer.close(mut tcp_backend)
+
+    let tcp_relay = match bs_reach_relay_live.DoorRelay.bind_loopback(move tcp_reg, .Tcp, tcp_backend.port) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("door_tcp_relay_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.DoorRelay.close(mut tcp_relay)
+
+    let tcp_opaque = str_to_vec(DOOR_TCP_PAYLOAD)
+    let tcp_framed = match bs_reach_relay_live.encode_door_frame(tcp_opaque) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("door_tcp_encode_failed: ${e.as_str()}"),
+    }
+    match bs_reach_relay_live.tcp_send_loopback_once(tcp_relay.frontend_port, tcp_framed, IO_TIMEOUT_MS) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("door_tcp_send_failed: ${e.as_str()}"),
+    }
+    let tcp_rc = match bs_reach_relay_live.DoorRelay.forward_once(
+        mut tcp_relay,
+        tcp_id,
+        BASE_NOW_MS + 4u64,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(rc) => rc,
+        .Err(e) => return .Err("door_tcp_forward_failed: ${e.as_str()}"),
+    }
+    let tcp_arrived = match bs_reach_relay_live.LoopbackTcpServer.accept_read_all(
+        tcp_backend,
+        bs_reach_relay_live.MAX_DATAGRAM_BYTES,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("door_tcp_recv_failed: ${e.as_str()}"),
+    }
+    let tcp_opaque_ok = vec_eq(tcp_arrived, tcp_opaque) && tcp_rc.payload_len == tcp_opaque.len()
+
+    let tcp_snap = bs_reach_relay_live.DoorRelay.snapshot_json(tcp_relay)
+    let tcp_snap_framing = tcp_snap.contains("\"framing_only\":true")
+    let tcp_snap_redacted = !tcp_snap.contains("127.0.0.1")
+        && !tcp_snap.contains(u16_to_str(tcp_backend.port))
+        && !tcp_snap.contains(u16_to_str(tcp_relay.frontend_port))
+        && !tcp_snap.contains(DOOR_TCP_PAYLOAD)
+
+    let forwarded_packets = udp_relay.forwarded_packets + tcp_relay.forwarded_packets
+    let snapshot_framing_only = udp_snap_framing && tcp_snap_framing
+    let snapshot_redacted = udp_snap_redacted && tcp_snap_redacted
+    let ok = non_standalone_rejected
+        && unattested_code == 4004u16
+        && cap_rejected_code == 4007u16
+        && udp_opaque_ok
+        && tcp_opaque_ok
+        && forwarded_packets == 2u64
+        && snapshot_framing_only
+        && snapshot_redacted
+
+    .Ok(DoorRelayCheck {
+        ok: ok,
+        udp_frontend_port: udp_relay.frontend_port,
+        udp_backend_port: udp_backend.port,
+        tcp_frontend_port: tcp_relay.frontend_port,
+        tcp_backend_port: tcp_backend.port,
+        non_standalone_rejected: non_standalone_rejected,
+        unattested_code: unattested_code,
+        cap_rejected_code: cap_rejected_code,
+        udp_opaque_ok: udp_opaque_ok,
+        udp_payload_bytes: udp_opaque.len(),
+        tcp_opaque_ok: tcp_opaque_ok,
+        tcp_payload_bytes: tcp_opaque.len(),
+        forwarded_packets: forwarded_packets,
+        snapshot_framing_only: snapshot_framing_only,
+        snapshot_redacted: snapshot_redacted,
+    })
+}
+
+/// Boots live loopback UDP and TCP `HopForwarder` instances verifying `hop:home-gw` byte-for-byte
+/// opaque relay, disallowed target rejection (`4006`), and live mid-session revocation (`4003`).
+pub fn run_hop_forwarder_check() -> Result<HopForwarderCheck, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let udp_peer_id = bm_reach_core.PeerId.from_filled(0x21u8)
+    let udp_reg = bm_reach_core.PairedRegistry.new()
+    let udp_row = make_hop_row("hop-client-udp", udp_peer_id, ["hop:home-gw"], true)?
+    match udp_reg.register(move udp_row) {
+        .Ok(()) => {},
+        .Err(_) => return .Err("hop_udp_register_failed"),
+    }
+
+    let home_gw_udp = match bs_reach_relay_live.LoopbackUdpSocket.bind() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("hop_home_gw_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.LoopbackUdpSocket.close(mut home_gw_udp)
+
+    let lab_box_udp = match bs_reach_relay_live.LoopbackUdpSocket.bind() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("hop_lab_box_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.LoopbackUdpSocket.close(mut lab_box_udp)
+
+    let udp_sender = match bs_reach_relay_live.LoopbackUdpSocket.bind() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("hop_sender_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.LoopbackUdpSocket.close(mut udp_sender)
+
+    let udp_fwd = match bs_reach_relay_live.HopForwarder.bind_loopback(
+        move udp_reg,
+        .Udp,
+        bs_reach_relay_live.DEFAULT_MAX_ROUTES,
+    ) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("hop_udp_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.HopForwarder.close(mut udp_fwd)
+
+    match bs_reach_relay_live.HopForwarder.register_loopback_route(mut udp_fwd, "home-gw", .Udp, home_gw_udp.port) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("hop_register_home_gw_failed: ${e.as_str()}"),
+    }
+    match bs_reach_relay_live.HopForwarder.register_loopback_route(mut udp_fwd, "lab-box", .Udp, lab_box_udp.port) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("hop_register_lab_box_failed: ${e.as_str()}"),
+    }
+
+    let udp_opaque = str_to_vec(HOP_UDP_PAYLOAD)
+    let udp_wire = match bs_reach_relay_live.encode_hop_envelope_wire("home-gw", udp_opaque) {
+        .Ok(w) => w,
+        .Err(e) => return .Err("hop_udp_encode_failed: ${e.as_str()}"),
+    }
+    match bs_reach_relay_live.LoopbackUdpSocket.send_to_port(udp_sender, udp_fwd.frontend_port, udp_wire) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("hop_udp_send_failed: ${e.as_str()}"),
+    }
+    let udp_rc = match bs_reach_relay_live.HopForwarder.forward_once(
+        mut udp_fwd,
+        udp_peer_id,
+        BASE_NOW_MS + 10u64,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(rc) => rc,
+        .Err(e) => return .Err("hop_udp_forward_failed: ${e.as_str()}"),
+    }
+    let udp_arrived = match bs_reach_relay_live.LoopbackUdpSocket.recv_once(
+        home_gw_udp,
+        bs_reach_relay_live.MAX_DATAGRAM_BYTES,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("hop_udp_recv_failed: ${e.as_str()}"),
+    }
+    let udp_opaque_ok = vec_eq(udp_arrived, udp_opaque)
+        && udp_rc.payload_len == udp_opaque.len()
+        && udp_rc.target_label == "home-gw"
+
+    let denied_wire = match bs_reach_relay_live.encode_hop_envelope_wire("lab-box", str_to_vec(DISALLOWED_HOP_PAYLOAD)) {
+        .Ok(w) => w,
+        .Err(e) => return .Err("hop_denied_encode_failed: ${e.as_str()}"),
+    }
+    match bs_reach_relay_live.LoopbackUdpSocket.send_to_port(udp_sender, udp_fwd.frontend_port, denied_wire) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("hop_denied_send_failed: ${e.as_str()}"),
+    }
+    let denied_res = bs_reach_relay_live.HopForwarder.forward_once(
+        mut udp_fwd,
+        udp_peer_id,
+        BASE_NOW_MS + 11u64,
+        IO_TIMEOUT_MS,
+    )
+    let disallowed_target_code = match denied_res {
+        .Err(.AdmissionDenied(code)) => code.code(),
+        _ => 0u16,
+    }
+
+    let revoked_ok = bs_reach_relay_live.HopForwarder.revoke_peer(mut udp_fwd, udp_peer_id)
+    let revoke_res = bs_reach_relay_live.HopForwarder.forward_once(
+        mut udp_fwd,
+        udp_peer_id,
+        BASE_NOW_MS + 12u64,
+        IO_TIMEOUT_MS,
+    )
+    let revoked_code = match revoke_res {
+        .Err(.AdmissionDenied(code)) => if revoked_ok { code.code() } else { 0u16 },
+        _ => 0u16,
+    }
+
+    let udp_snap = bs_reach_relay_live.HopForwarder.snapshot_json(udp_fwd)
+    let udp_snap_framing = udp_snap.contains("\"framing_only\":true")
+    let udp_snap_redacted = !udp_snap.contains("127.0.0.1")
+        && !udp_snap.contains(u16_to_str(home_gw_udp.port))
+        && !udp_snap.contains(u16_to_str(lab_box_udp.port))
+        && !udp_snap.contains(u16_to_str(udp_fwd.frontend_port))
+        && !udp_snap.contains(HOP_UDP_PAYLOAD)
+        && !udp_snap.contains(DISALLOWED_HOP_PAYLOAD)
+
+    let tcp_peer_id = bm_reach_core.PeerId.from_filled(0x22u8)
+    let tcp_reg = bm_reach_core.PairedRegistry.new()
+    let tcp_row = make_hop_row("hop-client-tcp", tcp_peer_id, ["hop:home-gw"], true)?
+    match tcp_reg.register(move tcp_row) {
+        .Ok(()) => {},
+        .Err(_) => return .Err("hop_tcp_register_failed"),
+    }
+
+    let home_gw_tcp = match bs_reach_relay_live.LoopbackTcpServer.bind() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("hop_tcp_backend_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.LoopbackTcpServer.close(mut home_gw_tcp)
+
+    let tcp_fwd = match bs_reach_relay_live.HopForwarder.bind_loopback(
+        move tcp_reg,
+        .Tcp,
+        bs_reach_relay_live.DEFAULT_MAX_ROUTES,
+    ) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("hop_tcp_bind_failed: ${e.as_str()}"),
+    }
+    defer bs_reach_relay_live.HopForwarder.close(mut tcp_fwd)
+
+    match bs_reach_relay_live.HopForwarder.register_loopback_route(mut tcp_fwd, "home-gw", .Tcp, home_gw_tcp.port) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("hop_tcp_register_route_failed: ${e.as_str()}"),
+    }
+
+    let tcp_opaque = str_to_vec(HOP_TCP_PAYLOAD)
+    let tcp_wire = match bs_reach_relay_live.encode_hop_envelope_wire("home-gw", tcp_opaque) {
+        .Ok(w) => w,
+        .Err(e) => return .Err("hop_tcp_encode_failed: ${e.as_str()}"),
+    }
+    match bs_reach_relay_live.tcp_send_loopback_once(tcp_fwd.frontend_port, tcp_wire, IO_TIMEOUT_MS) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("hop_tcp_send_failed: ${e.as_str()}"),
+    }
+    let tcp_rc = match bs_reach_relay_live.HopForwarder.forward_once(
+        mut tcp_fwd,
+        tcp_peer_id,
+        BASE_NOW_MS + 13u64,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(rc) => rc,
+        .Err(e) => return .Err("hop_tcp_forward_failed: ${e.as_str()}"),
+    }
+    let tcp_arrived = match bs_reach_relay_live.LoopbackTcpServer.accept_read_all(
+        home_gw_tcp,
+        bs_reach_relay_live.MAX_DATAGRAM_BYTES,
+        IO_TIMEOUT_MS,
+    ) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("hop_tcp_recv_failed: ${e.as_str()}"),
+    }
+    let tcp_opaque_ok = vec_eq(tcp_arrived, tcp_opaque)
+        && tcp_rc.payload_len == tcp_opaque.len()
+        && tcp_rc.target_label == "home-gw"
+
+    let tcp_snap = bs_reach_relay_live.HopForwarder.snapshot_json(tcp_fwd)
+    let tcp_snap_framing = tcp_snap.contains("\"framing_only\":true")
+    let tcp_snap_redacted = !tcp_snap.contains("127.0.0.1")
+        && !tcp_snap.contains(u16_to_str(home_gw_tcp.port))
+        && !tcp_snap.contains(u16_to_str(tcp_fwd.frontend_port))
+        && !tcp_snap.contains(HOP_TCP_PAYLOAD)
+
+    let forwarded_packets = udp_fwd.forwarded_packets + tcp_fwd.forwarded_packets
+    let snapshot_framing_only = udp_snap_framing && tcp_snap_framing
+    let snapshot_redacted = udp_snap_redacted && tcp_snap_redacted
+    let ok = udp_opaque_ok
+        && tcp_opaque_ok
+        && disallowed_target_code == 4006u16
+        && revoked_code == 4003u16
+        && forwarded_packets == 2u64
+        && snapshot_framing_only
+        && snapshot_redacted
+
+    .Ok(HopForwarderCheck {
+        ok: ok,
+        udp_frontend_port: udp_fwd.frontend_port,
+        udp_backend_port: home_gw_udp.port,
+        tcp_frontend_port: tcp_fwd.frontend_port,
+        tcp_backend_port: home_gw_tcp.port,
+        udp_opaque_ok: udp_opaque_ok,
+        udp_payload_bytes: udp_opaque.len(),
+        tcp_opaque_ok: tcp_opaque_ok,
+        tcp_payload_bytes: tcp_opaque.len(),
+        disallowed_target_code: disallowed_target_code,
+        revoked_code: revoked_code,
+        forwarded_packets: forwarded_packets,
+        snapshot_framing_only: snapshot_framing_only,
+        snapshot_redacted: snapshot_redacted,
+    })
+}
+
+/// Executes the full live loopback UDP/TCP Door Relay and Hop Forwarder self-test.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let door = run_door_relay_check()?
+    let hop = run_hop_forwarder_check()?
+    .Ok(SelfTestReceipt {
+        ok: door.ok && hop.ok,
+        framing_only: true,
+        end_to_end_crypto: false,
+        max_datagram_bytes: bs_reach_relay_live.MAX_DATAGRAM_BYTES,
+        door: door,
+        hop: hop,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON receipt (`bs_reach_relay_cli.v1`).
+/// Never emits raw payloads, IP addresses, or ephemeral port numbers.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(B_LBRACE)
+    push_json_kv_str(mut out, "schema", "bs_reach_relay_cli.v1")
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "ok", r.ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "framing_only", r.framing_only)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "end_to_end_crypto", r.end_to_end_crypto)
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "disclaimer", FRAMING_DISCLAIMER)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "max_datagram_bytes", r.max_datagram_bytes)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "door_loopback_bound", r.door.udp_frontend_port > 0u16 && r.door.tcp_frontend_port > 0u16)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "door_non_standalone_rejected", r.door.non_standalone_rejected)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "door_unattested_code", r.door.unattested_code.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "door_cap_rejected_code", r.door.cap_rejected_code.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "door_udp_opaque_ok", r.door.udp_opaque_ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "door_udp_payload_bytes", r.door.udp_payload_bytes)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "door_tcp_opaque_ok", r.door.tcp_opaque_ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "door_tcp_payload_bytes", r.door.tcp_payload_bytes)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "door_forwarded_packets", r.door.forwarded_packets)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "door_snapshot_framing_only", r.door.snapshot_framing_only)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "door_snapshot_redacted", r.door.snapshot_redacted)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "door_ok", r.door.ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "hop_loopback_bound", r.hop.udp_frontend_port > 0u16 && r.hop.tcp_frontend_port > 0u16)
+    out.push_byte(B_COMMA)
+    push_json_kv_str(mut out, "hop_allowed_target", "home-gw")
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "hop_udp_opaque_ok", r.hop.udp_opaque_ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "hop_udp_payload_bytes", r.hop.udp_payload_bytes)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "hop_tcp_opaque_ok", r.hop.tcp_opaque_ok)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "hop_tcp_payload_bytes", r.hop.tcp_payload_bytes)
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "hop_disallowed_target_code", r.hop.disallowed_target_code.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "hop_revoked_code", r.hop.revoked_code.to_u64())
+    out.push_byte(B_COMMA)
+    push_json_kv_u64(mut out, "hop_forwarded_packets", r.hop.forwarded_packets)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "hop_snapshot_framing_only", r.hop.snapshot_framing_only)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "hop_snapshot_redacted", r.hop.snapshot_redacted)
+    out.push_byte(B_COMMA)
+    push_json_kv_bool(mut out, "hop_ok", r.hop.ok)
+    out.push_byte(B_RBRACE)
+    out.push_byte(B_LF)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as concise human-readable lines with the framing-only disclaimer.
+/// Never emits raw payloads, IP addresses, or ephemeral port numbers.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_reach_relay_cli self-test ok=")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str(" framing_only=")
+    out.push_str(if r.framing_only { "true" } else { "false" })
+    out.push_str(" end_to_end_crypto=")
+    out.push_str(if r.end_to_end_crypto { "true" } else { "false" })
+    out.push_str(" max_datagram_bytes=")
+    out.push_u64(r.max_datagram_bytes)
+    out.push_str("\ndisclaimer: ")
+    out.push_str(FRAMING_DISCLAIMER)
+    out.push_str("\ndoor_relay: ok=")
+    out.push_str(if r.door.ok { "true" } else { "false" })
+    out.push_str(" standalone_rejected=")
+    out.push_str(if r.door.non_standalone_rejected { "true" } else { "false" })
+    out.push_str(" unattested_code=")
+    out.push_u64(r.door.unattested_code.to_u64())
+    out.push_str(" cap_code=")
+    out.push_u64(r.door.cap_rejected_code.to_u64())
+    out.push_str(" udp_opaque=")
+    out.push_str(if r.door.udp_opaque_ok { "true" } else { "false" })
+    out.push_str(" tcp_opaque=")
+    out.push_str(if r.door.tcp_opaque_ok { "true" } else { "false" })
+    out.push_str(" forwarded=")
+    out.push_u64(r.door.forwarded_packets)
+    out.push_str(" redacted=")
+    out.push_str(if r.door.snapshot_redacted { "true" } else { "false" })
+    out.push_str("\nhop_forwarder: ok=")
+    out.push_str(if r.hop.ok { "true" } else { "false" })
+    out.push_str(" target=home-gw udp_opaque=")
+    out.push_str(if r.hop.udp_opaque_ok { "true" } else { "false" })
+    out.push_str(" tcp_opaque=")
+    out.push_str(if r.hop.tcp_opaque_ok { "true" } else { "false" })
+    out.push_str(" disallowed_code=")
+    out.push_u64(r.hop.disallowed_target_code.to_u64())
+    out.push_str(" revoked_code=")
+    out.push_u64(r.hop.revoked_code.to_u64())
+    out.push_str(" forwarded=")
+    out.push_u64(r.hop.forwarded_packets)
+    out.push_str(" redacted=")
+    out.push_str(if r.hop.snapshot_redacted { "true" } else { "false" })
+    out.push_byte(B_LF)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` according to `format`.
+pub fn render_receipt(r: SelfTestReceipt, format: OutputFormat) -> str {
+    match format {
+        .Json => render_json(r),
+        .Human => render_human(r),
+    }
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bs_reach_relay_cli: failed to write stdout")
+            false
+        },
+    }
+}
+
+/// Executes the CLI against `args` (excluding `argv[0]`) and returns the process exit status.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bs_reach_relay_cli: ${err.message}")
+            return err.code
+        },
+    }
+    match cfg.mode {
+        .Help => if write_stdout(usage_text()) { EXIT_OK } else { EXIT_FAIL },
+        .SelfTest => {
+            let rec = match run_self_test() {
+                .Ok(r) => r,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("bs_reach_relay_cli: self-test failed: ${msg}")
+                    return EXIT_FAIL
+                },
+            }
+            let rendered = render_receipt(rec, cfg.format)
+            if !write_stdout(rendered) {
+                EXIT_FAIL
+            } else if rec.ok {
+                EXIT_OK
+            } else {
+                EXIT_FAIL
+            }
+        },
+    }
+}
+
+/// Program entry point wired to host networking, clock, env, and stdio.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
