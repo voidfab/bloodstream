@@ -59,6 +59,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_token_audit_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_token_claims` | Real OS loopback HTTP/file JWS token framing & claims auditor (explicitly non-cryptographic framing/claims inspection only, caller supplies signature verification; redacts raw tokens & signatures) |
 | `libs/bs_rate_proxy_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_rate_governor` | Real OS loopback HTTP rate-limiting reverse proxy (`TokenBucket`/`LeakyBucket`/`SlidingWindow`/`GCRA`, `429 Retry-After`, AIMD adaptive shedding, per-tenant eviction) |
 | `libs/bs_mesh_router_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_circuit_mesh` | Real OS loopback TCP L4 mesh router (`RoundRobin`/`Weighted`/`LeastInflight`/`EWMA`, circuit breaker, bulkhead, retry budget, active health prober & fallback tier) |
+| `libs/bs_peg_file_live` | `[.Fs, .Clock]` | `bm_peg_parser` | Real on-disk PEG grammar/input parser, batch corpus processor & atomic JSON/JSONL AST/error exporter (`O_NOFOLLOW`, traversal/fuel/left-recursion guards) |
+| `libs/bs_graph_dot_live` | `[.Fs, .Clock]` | `bm_graph_algos` | Real on-disk Graphviz DOT & edge-list loader/writer (`O_NOFOLLOW`, atomic write) running Tarjan SCC, Kahn topo, Dijkstra/Bellman-Ford, Kruskal MST & Dinic max-flow |
+| `libs/bs_cron_daemon_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_cron_sched` | Real on-disk crontab loader/reloader (`O_NOFOLLOW`, atomic swap), real-clock tick/next-fire scheduler & loopback HTTP API (`/healthz`, `/v1/jobs`, `/v1/next`, `/v1/reload`, `/v1/snapshot`) |
+| `libs/bs_schema_http_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_schema_valid` | Real on-disk JSON Schema loader/reloader (`O_NOFOLLOW`, atomic swap) & loopback HTTP validation gateway (`200`/`422`/`400`/`413`, RFC 6901 errors, JSONL audit) |
 
 ## Runnable CLI Examples
 
@@ -128,6 +132,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_spatial_cli`, `bs_master_cli`, `bs_pitch_cli`, and `bs_granular_cli` exercise end-to-end binaural/FOA/IR WAV renders, 4x true-peak mastering receipts (`<= -1.0 dBTP`), `+12` st / `1.5x` PV & WSOLA renders, and granular cloud/shimmer stereo renders.
 - Automated tests in `bs_policy_gate_live`, `bs_token_audit_live`, `bs_rate_proxy_live`, and `bs_mesh_router_live` bind real OS loopback sockets (`127.0.0.1:0`) and use `/tmp/` files cleaned up via `defer`; `bs_token_audit_live` performs non-cryptographic framing/claims inspection only and redacts raw tokens and signatures.
 - Automated tests in `bs_policy_cli`, `bs_token_audit_cli`, `bs_rate_cli`, and `bs_mesh_cli` exercise end-to-end loopback HTTP policy gating + atomic reload, framing-only redacted JWS audit receipts (`"framing_only":true`), loopback rate limiting + AIMD shedding, and L4 mesh routing + circuit-breaker fallback.
+- Automated tests in `bs_peg_file_live`, `bs_graph_dot_live`, `bs_cron_daemon_live`, and `bs_schema_http_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback sockets verifying `O_NOFOLLOW`, traversal guards, atomic reloads preserving active state, left-recursion/fuel limits, DOT/JSON analysis exports, cron scheduling/HTTP control, and RFC 6901 HTTP schema validation (`200`/`422`/`400`/`413`).
 
 ## License
 

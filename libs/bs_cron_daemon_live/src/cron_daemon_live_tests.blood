@@ -1,0 +1,461 @@
+namespace bs_cron_daemon_live
+
+priv const BASE_EPOCH_S: i64 = 1735689600i64 // 2025-01-01T00:00:00Z (Wednesday)
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_cron_daemon_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let path = out.into_str_lossy()
+    let _pre = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => true,
+            _ => false,
+        },
+    }
+    let made = try {
+        std.sys.Fs.create_dir(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => kind.message(),
+    }
+    assert made == ""
+    path
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(dir)
+    b.push_str("/")
+    b.push_str(name)
+    b.into_str_lossy()
+}
+
+priv fn test_limits() -> DaemonLimits {
+    let lim = DaemonLimits.defaults()
+    lim.poll_timeout_ms = 1000u64
+    lim
+}
+
+priv fn sample_crontab_text() -> str {
+    "# Sample daemon schedule\n\nbackup | 0 2 * * * | jitter=30 | seed=99 | window=01:00-04:00@* | cmd=run-backup\nheartbeat | */15 * * * * * | cmd=ping\nreport | @daily | cmd=send-report\nroll | @hourly | jitter=10:77 | cmd=rotate-logs\nweekly | @weekly | window=00:00-06:00@sun | cmd=gc\n"
+}
+
+priv fn unwrap_daemon(move r: Result<CronDaemon, DaemonError>, fallback_dir: str) -> CronDaemon {
+    match r {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            CronDaemon {
+                crontab_path: join_path(fallback_dir, "missing.cron"),
+                audit_path: "",
+                jobs: [],
+                history: [],
+                source_hash: 0u64,
+                source_bytes: 0u64,
+                loaded_at_ms: 0u64,
+                last_tick_s: 0i64,
+                limits: test_limits(),
+                stats: DaemonStats.empty(),
+            }
+        },
+    }
+}
+
+priv fn unwrap_resp(move r: Result<HttpResponseData, DaemonError>) -> HttpResponseData {
+    match r {
+        .Ok(resp) => resp,
+        .Err(_) => {
+            assert false
+            HttpResponseData { status_code: 0u16, reason: "", content_type: "", body: "" }
+        },
+    }
+}
+
+test "crontab parsing supports 5-field, 6-field, macros, comments, and options" {
+    let jobs = match parse_crontab_text(sample_crontab_text(), BASE_EPOCH_S, test_limits()) {
+        .Ok(js) => js,
+        .Err(_) => { assert false; return },
+    }
+    assert jobs.len() == 5u64
+    assert jobs[0u64].name == "backup"
+    assert !jobs[0u64].cron.has_seconds
+    assert jobs[0u64].command == "run-backup"
+    assert jobs[0u64].window is .Some(_)
+    assert jobs[1u64].name == "heartbeat"
+    assert jobs[1u64].cron.has_seconds
+    assert jobs[2u64].name == "report"
+    assert jobs[3u64].name == "roll"
+    assert jobs[4u64].name == "weekly"
+    assert jobs[4u64].next_fire_epoch_s > BASE_EPOCH_S
+}
+
+test "crontab parsing rejects invalid cron, unknown option, duplicate job, and bad window" {
+    let lim = test_limits()
+    assert parse_crontab_text("bad | 99 0 * * *\n", BASE_EPOCH_S, lim) is .Err(.CronErr { kind: _ })
+    assert parse_crontab_text("bad | @daily | nope=1\n", BASE_EPOCH_S, lim) is .Err(.InvalidOption)
+    assert parse_crontab_text("dup | @daily\ndup | @hourly\n", BASE_EPOCH_S, lim) is .Err(.DuplicateJob)
+    assert parse_crontab_text("badwin | @daily | window=25:00-26:00\n", BASE_EPOCH_S, lim) is .Err(.InvalidWindow)
+    assert parse_crontab_text("badjit | @daily | jitter=abc\n", BASE_EPOCH_S, lim) is .Err(.InvalidJitter)
+    assert parse_crontab_text("nopipe @daily\n", BASE_EPOCH_S, lim) is .Err(.InvalidCrontabLine)
+}
+
+test "load_crontab_file reads valid on-disk crontab and hashes contents" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("load")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, sample_crontab_text(), lim) is .Ok(_)
+        let (jobs, hash, size) = match load_crontab_file(path, BASE_EPOCH_S, lim) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        assert jobs.len() == 5u64
+        assert hash != 0u64
+        assert size == sample_crontab_text().len()
+    }
+}
+
+test "reload preserves active schedule on invalid crontab edit" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("reload_bad")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "alpha | @hourly | cmd=a\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let orig_hash = d.source_hash
+        assert d.jobs.len() == 1u64
+        assert d.jobs[0u64].name == "alpha"
+
+        assert save_crontab_atomic(path, "broken | not-a-cron\n", lim) is .Ok(_)
+        assert CronDaemon.reload_at(mut d, BASE_EPOCH_S + 10i64) is .Err(_)
+        assert d.jobs.len() == 1u64
+        assert d.jobs[0u64].name == "alpha"
+        assert d.source_hash == orig_hash
+        assert d.stats.reload_count == 0u64
+        assert d.stats.reload_failures == 1u64
+    }
+}
+
+test "valid atomic reload replaces active schedule and updates metadata" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("reload_ok")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "alpha | @hourly\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let old_hash = d.source_hash
+
+        assert save_crontab_atomic(path, "beta | @daily | cmd=b\ngamma | @weekly | cmd=g\n", lim) is .Ok(_)
+        let meta = match CronDaemon.reload_at(mut d, BASE_EPOCH_S + 5i64) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert meta.job_count == 2u64
+        assert meta.source_hash != old_hash
+        assert d.jobs.len() == 2u64
+        assert d.jobs[0u64].name == "beta"
+        assert d.jobs[1u64].name == "gamma"
+        assert d.stats.reload_count == 1u64
+    }
+}
+
+test "path validation rejects empty traversal windows drive and control bytes" {
+    assert validate_path("") is .Err(.EmptyPath)
+    assert validate_path("../evil.cron") is .Err(.PathTraversal)
+    assert validate_path("/tmp/a/../b.cron") is .Err(.PathTraversal)
+    assert validate_path("a\\..\\b.cron") is .Err(.PathTraversal)
+    assert validate_path("C:\\jobs.cron") is .Err(.WindowsDrivePath)
+    assert validate_path("bad\0name.cron") is .Err(.InvalidPathByte)
+    assert validate_path("bad\nname.cron") is .Err(.InvalidPathByte)
+    assert validate_path("/tmp/good.cron") is .Ok(_)
+}
+
+test "symlink and directory inputs rejected by O_NOFOLLOW crontab reader" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("nofollow")
+        defer remove_dir_quiet(dir)
+        let real_path = join_path(dir, "real.cron")
+        let link_path = join_path(dir, "link.cron")
+        let lim = test_limits()
+        try {
+            save_crontab_atomic(real_path, "job | @daily\n", lim)?
+            std.sys.Fs.symlink(real_path, link_path)?
+        } catch {
+            _ => { assert false; return },
+        }
+        assert load_crontab_file(link_path, BASE_EPOCH_S, lim) is .Err(.NotRegularFile)
+        assert load_crontab_file(dir, BASE_EPOCH_S, lim) is .Err(.IsDir)
+    }
+}
+
+test "oversized crontab rejected by max_crontab_bytes" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("oversize")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "big.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, sample_crontab_text(), lim) is .Ok(_)
+        lim.max_crontab_bytes = 24u64
+        assert load_crontab_file(path, BASE_EPOCH_S, lim) is .Err(.CrontabTooLarge)
+    }
+}
+
+test "tick_at fires due job and enforces bounded history ring" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tick_due")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        lim.max_history = 2u64
+        assert save_crontab_atomic(path, "fast | * * * * * * | cmd=tick\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let r1 = match CronDaemon.tick_at(mut d, BASE_EPOCH_S) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert r1.len() == 1u64
+        assert r1[0u64].dispatched
+        assert r1[0u64].job_name == "fast"
+        assert CronDaemon.tick_at(mut d, BASE_EPOCH_S + 1i64) is .Ok(_)
+        assert CronDaemon.tick_at(mut d, BASE_EPOCH_S + 2i64) is .Ok(_)
+        assert d.stats.total_dispatched == 3u64
+        assert d.history.len() == 2u64
+        assert d.stats.history_evicted == 1u64
+        assert d.history[0u64].evaluated_epoch_s == BASE_EPOCH_S + 1i64
+        assert d.history[1u64].evaluated_epoch_s == BASE_EPOCH_S + 2i64
+    }
+}
+
+test "tick_at skips non-due job without firing or growing history" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tick_skip")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "noon | 0 12 * * * | cmd=noon\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let r = match CronDaemon.tick_at(mut d, BASE_EPOCH_S + 60i64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert r.len() == 0u64
+        assert d.stats.total_ticks == 1u64
+        assert d.stats.total_dispatched == 0u64
+        assert d.history.len() == 0u64
+    }
+}
+
+test "real-clock tick fires immediately-due job using host wall clock" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("real_clock")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "live.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "every_sec | * * * * * * | cmd=pulse\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load(path, "", lim), dir)
+        let fired = match CronDaemon.tick(mut d) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert fired.len() == 1u64
+        assert fired[0u64].dispatched
+        assert d.last_tick_s > 1600000000i64
+        assert d.stats.total_dispatched == 1u64
+    }
+}
+
+test "jitter determinism matches bm_cron_sched seed and stays within bounds" {
+    let text = "j | 0 * * * * | jitter=120 | seed=4242\n"
+    let a = match parse_crontab_text(text, BASE_EPOCH_S, test_limits()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let b = match parse_crontab_text(text, BASE_EPOCH_S, test_limits()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert a[0u64].next_fire_epoch_s == b[0u64].next_fire_epoch_s
+    assert a[0u64].next_jitter_s == b[0u64].next_jitter_s
+    assert a[0u64].next_jitter_s <= 120u64
+    assert a[0u64].next_jittered_epoch_s == a[0u64].next_fire_epoch_s + a[0u64].next_jitter_s.to_i64()
+
+    let exp = match bm_cron_sched.jittered_fire_spec(BASE_EPOCH_S, bm_cron_sched.JitterSpec.new(120u64, 4242u64)) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert a[0u64].next_jitter_s == exp.jitter_s
+}
+
+test "maintenance window holds outside window and dispatches inside window" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("window")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "win.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "maint | 0 * * * * | window=02:00-04:00@*\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let r_hold = match CronDaemon.tick_at(mut d, BASE_EPOCH_S) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert r_hold.len() == 1u64
+        assert !r_hold[0u64].dispatched
+        assert r_hold[0u64].reason == "outside_maintenance_window"
+        assert d.stats.total_held == 1u64
+        assert d.stats.total_dispatched == 0u64
+
+        let in_win_s = BASE_EPOCH_S + 2i64 * 3600i64
+        let r_ok = match CronDaemon.tick_at(mut d, in_win_s) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert r_ok.len() == 1u64
+        assert r_ok[0u64].dispatched
+        assert d.stats.total_dispatched == 1u64
+    }
+}
+
+test "audit log writes JSONL dispatch records and reads back cleanly" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("audit")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let aud = join_path(dir, "audit.jsonl")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "maint | 0 * * * * | window=02:00-04:00@* | cmd=clean\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, aud, BASE_EPOCH_S, lim), dir)
+        assert CronDaemon.tick_at(mut d, BASE_EPOCH_S) is .Ok(_)
+        assert CronDaemon.tick_at(mut d, BASE_EPOCH_S + 2i64 * 3600i64) is .Ok(_)
+        let lines = match read_audit_log(aud, lim) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert lines.len() == 2u64
+        assert str_contains(lines[0u64], "\"dispatched\":false")
+        assert str_contains(lines[0u64], "outside_maintenance_window")
+        assert str_contains(lines[1u64], "\"dispatched\":true")
+        assert str_contains(lines[1u64], "\"command\":\"clean\"")
+        assert d.stats.audit_written == 2u64
+        assert d.stats.audit_failures == 0u64
+    }
+}
+
+test "live TCP GET /healthz returns 200 with job count and source hash" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("http_hz")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, sample_crontab_text(), lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let srv = match CronDaemonServer.bind_loopback(0u16, move d) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer CronDaemonServer.close(move srv)
+        assert CronDaemonServer.local_port(srv) > 0u16
+        let resp = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/healthz", "")))
+        assert resp.status_code == 200u16
+        assert str_contains(resp.body, "\"status\":\"ok\"")
+        assert str_contains(resp.body, "\"job_count\":5")
+    }
+}
+
+test "live TCP GET /v1/jobs and GET /v1/next return active jobs with jitter and window status" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("http_next")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "backup | 0 2 * * * | jitter=30 | seed=99 | window=01:00-04:00@* | cmd=bk\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let srv = match CronDaemonServer.bind_loopback(0u16, move d) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer CronDaemonServer.close(move srv)
+        let jobs_r = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/v1/jobs", "")))
+        assert jobs_r.status_code == 200u16
+        assert str_contains(jobs_r.body, "\"name\":\"backup\"")
+        assert str_contains(jobs_r.body, "\"has_window\":true")
+        assert str_contains(jobs_r.body, "\"jitter_max_s\":30")
+
+        let next_r = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/v1/next", "")))
+        assert next_r.status_code == 200u16
+        assert str_contains(next_r.body, "\"job_name\":\"backup\"")
+        assert str_contains(next_r.body, "\"window_configured\":true")
+        assert str_contains(next_r.body, "\"in_window\":true")
+    }
+}
+
+test "live TCP POST /v1/reload updates jobs on valid crontab and returns 400 preserving jobs on bad edit" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("http_reload")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "first | @daily\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let srv = match CronDaemonServer.bind_loopback(0u16, move d) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer CronDaemonServer.close(move srv)
+
+        assert save_crontab_atomic(path, "second | @hourly\nthird | @weekly\n", lim) is .Ok(_)
+        let ok_r = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/reload", "")))
+        assert ok_r.status_code == 200u16
+        assert str_contains(ok_r.body, "\"job_count\":2")
+
+        assert save_crontab_atomic(path, "corrupt | 99 99 99 * *\n", lim) is .Ok(_)
+        let bad_r = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/reload", "")))
+        assert bad_r.status_code == 400u16
+        assert str_contains(bad_r.body, "\"error\"")
+
+        let jobs_r = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/v1/jobs", "")))
+        assert jobs_r.status_code == 200u16
+        assert str_contains(jobs_r.body, "\"name\":\"second\"")
+        assert str_contains(jobs_r.body, "\"name\":\"third\"")
+    }
+}
+
+test "live TCP rejects malformed HTTP and unknown routes and snapshot_json reports stats" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("http_bad")
+        defer remove_dir_quiet(dir)
+        let path = join_path(dir, "jobs.cron")
+        let lim = test_limits()
+        assert save_crontab_atomic(path, "one | @hourly\n", lim) is .Ok(_)
+        let d = unwrap_daemon(CronDaemon.load_at(path, "", BASE_EPOCH_S, lim), dir)
+        let local_snap = snapshot_json(d)
+        assert str_contains(local_snap, "\"job_count\":1")
+        assert str_contains(local_snap, "\"total_ticks\":0")
+
+        let srv = match CronDaemonServer.bind_loopback(0u16, move d) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer CronDaemonServer.close(move srv)
+        let te_req = "GET /v1/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        assert unwrap_resp(send_raw_http_loopback(mut srv, te_req)).status_code == 400u16
+        let bad_req = "NOTHTTP /healthz\r\nHost: 127.0.0.1\r\n\r\n"
+        assert unwrap_resp(send_raw_http_loopback(mut srv, bad_req)).status_code == 400u16
+        assert unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/nope", ""))).status_code == 404u16
+        assert unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/jobs", ""))).status_code == 405u16
+
+        let snap_r = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/v1/snapshot", "")))
+        assert snap_r.status_code == 200u16
+        assert str_contains(snap_r.body, "\"bad_request_count\":2")
+    }
+}

@@ -1,0 +1,790 @@
+namespace bs_peg_file_live
+
+/// Adapter report schema version.
+pub const FORMAT_VERSION: u16 = 1u16
+/// Default maximum input file size in bytes (1 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 1048576u64
+/// Default maximum serialized JSON/JSONL export size in bytes (64 MiB).
+pub const DEFAULT_MAX_EXPORT_BYTES: u64 = 67108864u64
+/// Default maximum number of files processed in a single batch call.
+pub const DEFAULT_MAX_BATCH_FILES: u64 = 4096u64
+/// Maximum host filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+
+priv const B_NUL: u8 = 0u8
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+
+/// File I/O and PEG safety bounds enforced across single-file and batch parses.
+pub struct PegFileLimits {
+    pub max_file_bytes: u64,
+    pub max_batch_files: u64,
+    pub require_eof: bool,
+    pub peg: bm_peg_parser.PegLimits,
+}
+
+/// Returns default deterministic limits matching `bm_peg_parser.PegLimits.defaults()`.
+pub fn PegFileLimits.defaults() -> PegFileLimits {
+    PegFileLimits {
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        max_batch_files: DEFAULT_MAX_BATCH_FILES,
+        require_eof: true,
+        peg: bm_peg_parser.PegLimits.defaults(),
+    }
+}
+
+/// Constructs custom file and batch bounds wrapping an explicit `bm_peg_parser.PegLimits`.
+pub fn PegFileLimits.with_peg_limits(
+    peg: bm_peg_parser.PegLimits,
+    max_file_bytes: u64,
+    max_batch_files: u64,
+    require_eof: bool,
+) -> PegFileLimits {
+    PegFileLimits {
+        max_file_bytes: max_file_bytes,
+        max_batch_files: max_batch_files,
+        require_eof: require_eof,
+        peg: peg,
+    }
+}
+
+/// Error returned by path validation, bounded file I/O, symlink checks, and report exports.
+@derive(Copy, Eq, Show)
+pub enum PegFileError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    MaxFileBytesExceeded,
+    MaxBatchFilesExceeded,
+    InvalidUtf8,
+    NotRegularFile,
+    SymlinkRejected,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+}
+
+/// Returns a stable lowercase label describing `err`.
+pub fn PegFileError.label(err: PegFileError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .MaxFileBytesExceeded => "max_file_bytes_exceeded",
+        .MaxBatchFilesExceeded => "max_batch_files_exceeded",
+        .InvalidUtf8 => "invalid_utf8",
+        .NotRegularFile => "not_regular_file",
+        .SymlinkRejected => "symlink_rejected",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+    }
+}
+
+/// Outcome of parsing a single on-disk file, preserving I/O or PEG diagnostic details.
+pub struct FileParseRecord {
+    pub path: str,
+    pub file_bytes: u64,
+    pub io_ok: bool,
+    pub io_error: Option<PegFileError>,
+    pub parse_ok: bool,
+    pub result: Option<bm_peg_parser.ParseResult>,
+    pub peg_error: Option<bm_peg_parser.PegError>,
+}
+
+/// Aggregated report produced by `parse_batch` or `parse_batch_dir`.
+pub struct BatchParseReport {
+    pub grammar_name: str,
+    pub start_rule: str,
+    pub total_files: u64,
+    pub passed_files: u64,
+    pub parse_failed_files: u64,
+    pub io_failed_files: u64,
+    pub total_bytes: u64,
+    pub total_steps: u64,
+    pub total_memo_hits: u64,
+    pub total_memo_misses: u64,
+    pub total_nodes: u64,
+    pub records: Vec<FileParseRecord>,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn str_ends_with(hay: str, suffix: str) -> bool {
+    if suffix.len() == 0u64 {
+        return true
+    }
+    if suffix.len() > hay.len() {
+        return false
+    }
+    let off = hay.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if hay.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_lt(key, xs[j - 1u64]) {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> PegFileError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn clone_peg_error(e: bm_peg_parser.PegError) -> bm_peg_parser.PegError {
+    bm_peg_parser.PegError.new(
+        e.kind,
+        e.message,
+        e.rule_id,
+        e.rule_name,
+        e.pos,
+        e.line,
+        e.col,
+        e.expected,
+    )
+}
+
+priv fn clone_opt_peg_error(opt: Option<bm_peg_parser.PegError>) -> Option<bm_peg_parser.PegError> {
+    match opt {
+        .Some(e) => .Some(clone_peg_error(e)),
+        .None => .None,
+    }
+}
+
+/// Validates a host filesystem path against empty input, oversized length, control bytes,
+/// drive prefixes, trailing separators, and `..` traversal segments.
+pub fn validate_path(path: str) -> Result<str, PegFileError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(n - 1u64) == B_SLASH || path.byte(n - 1u64) == B_BSLASH {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.InvalidPathByte)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn read_regular_file_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, PegFileError> needs { std.sys.Fs } {
+    let valid_path = validate_path(path)?
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+/// Safely reads a UTF-8 regular file (`O_NOFOLLOW`, path-traversal guard, size cap).
+pub fn read_text_file_bounded(path: str, max_bytes: u64) -> Result<str, PegFileError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, max_bytes)?
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        buf.push_byte(raw[i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".peg_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn write_file_atomic(path: str, bytes: Vec<u8>, max_bytes: u64) -> Result<u64, PegFileError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    let len = bytes.len()
+    if len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let crc = std.hash.crc32c(bytes[0u64..len])
+    let tmp_path = make_tmp_path(valid_path, std.sys.Clock.now(), crc)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), PegFileError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), PegFileError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, valid_path)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok(len)
+}
+
+priv fn parse_file_inner(
+    grammar: bm_peg_parser.Grammar,
+    start_rule: str,
+    path: str,
+    limits: PegFileLimits,
+    checked: bool,
+) -> Result<FileParseRecord, PegFileError> needs { std.sys.Fs } {
+    let valid_path = validate_path(path)?
+    let text = read_text_file_bounded(valid_path, limits.max_file_bytes)?
+    let file_bytes = text.len()
+    let parsed = if !checked {
+        bm_peg_parser.parse_unchecked(grammar, start_rule, text, limits.peg)
+    } else if limits.require_eof {
+        bm_peg_parser.parse_full(grammar, start_rule, text, limits.peg)
+    } else {
+        bm_peg_parser.parse(grammar, start_rule, text, limits.peg)
+    }
+    match parsed {
+        .Err(pe) => .Ok(FileParseRecord {
+            path: valid_path,
+            file_bytes: file_bytes,
+            io_ok: true,
+            io_error: .None,
+            parse_ok: false,
+            result: .None,
+            peg_error: .Some(clone_peg_error(pe)),
+        }),
+        .Ok(res) => {
+            let ok = res.ok
+            let pe = clone_opt_peg_error(res.error)
+            .Ok(FileParseRecord {
+                path: valid_path,
+                file_bytes: file_bytes,
+                io_ok: true,
+                io_error: .None,
+                parse_ok: ok,
+                result: .Some(res),
+                peg_error: pe,
+            })
+        }
+    }
+}
+
+/// Safely reads `path` and parses it with `bm_peg_parser` enforcing all file and PEG limits.
+pub fn parse_file(
+    grammar: bm_peg_parser.Grammar,
+    start_rule: str,
+    path: str,
+    limits: PegFileLimits,
+) -> Result<FileParseRecord, PegFileError> needs { std.sys.Fs } {
+    parse_file_inner(grammar, start_rule, path, limits, true)
+}
+
+/// Safely reads and parses `path` using `PegFileLimits.defaults()`.
+pub fn parse_file_default(
+    grammar: bm_peg_parser.Grammar,
+    start_rule: str,
+    path: str,
+) -> Result<FileParseRecord, PegFileError> needs { std.sys.Fs } {
+    parse_file_inner(grammar, start_rule, path, PegFileLimits.defaults(), true)
+}
+
+/// Parses `path` without static validation so runtime left-recursion and fuel guards can be exercised.
+pub fn parse_file_unchecked(
+    grammar: bm_peg_parser.Grammar,
+    start_rule: str,
+    path: str,
+    limits: PegFileLimits,
+) -> Result<FileParseRecord, PegFileError> needs { std.sys.Fs } {
+    parse_file_inner(grammar, start_rule, path, limits, false)
+}
+
+priv fn make_io_error_record(path: str, err: PegFileError) -> FileParseRecord {
+    FileParseRecord {
+        path: path.clone(),
+        file_bytes: 0u64,
+        io_ok: false,
+        io_error: .Some(err),
+        parse_ok: false,
+        result: .None,
+        peg_error: .None,
+    }
+}
+
+/// Parses an explicit list of files, continuing past per-file I/O or parse failures.
+pub fn parse_batch(
+    grammar: bm_peg_parser.Grammar,
+    start_rule: str,
+    paths: Vec<str>,
+    limits: PegFileLimits,
+) -> Result<BatchParseReport, PegFileError> needs { std.sys.Fs } {
+    if paths.len() > limits.max_batch_files {
+        return .Err(.MaxBatchFilesExceeded)
+    }
+    let records: Vec<FileParseRecord> = Vec.with_capacity(paths.len())
+    let passed = 0u64
+    let parse_failed = 0u64
+    let io_failed = 0u64
+    let total_bytes = 0u64
+    let total_steps = 0u64
+    let total_memo_hits = 0u64
+    let total_memo_misses = 0u64
+    let total_nodes = 0u64
+
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        let rec = match parse_file(grammar, start_rule, p, limits) {
+            .Ok(r) => r,
+            .Err(e) => make_io_error_record(p, e),
+        }
+        if !rec.io_ok {
+            io_failed += 1u64
+        } else if rec.parse_ok {
+            passed += 1u64
+        } else {
+            parse_failed += 1u64
+        }
+        total_bytes += rec.file_bytes
+        match rec.result {
+            .Some(res) => {
+                total_steps += res.steps_used
+                total_memo_hits += res.memo_hits
+                total_memo_misses += res.memo_misses
+                total_nodes += res.arena.len()
+            }
+            .None => {}
+        }
+        records.push(rec)
+    }
+
+    .Ok(BatchParseReport {
+        grammar_name: grammar.name.clone(),
+        start_rule: start_rule.clone(),
+        total_files: records.len(),
+        passed_files: passed,
+        parse_failed_files: parse_failed,
+        io_failed_files: io_failed,
+        total_bytes: total_bytes,
+        total_steps: total_steps,
+        total_memo_hits: total_memo_hits,
+        total_memo_misses: total_memo_misses,
+        total_nodes: total_nodes,
+        records: records,
+    })
+}
+
+/// Scans `dir`, sorts matching non-directory entries lexicographically, and runs `parse_batch`.
+pub fn parse_batch_dir(
+    grammar: bm_peg_parser.Grammar,
+    start_rule: str,
+    dir: str,
+    extension_filter: str,
+    limits: PegFileLimits,
+) -> Result<BatchParseReport, PegFileError> needs { std.sys.Fs } {
+    let valid_dir = validate_path(dir)?
+    let listing = try {
+        std.sys.Fs.list(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let names: Vec<str> = []
+    for i in 0u64..listing.len() {
+        let entry = listing[i]
+        if entry.name == "." || entry.name == ".." {
+            continue
+        }
+        match entry.kind {
+            .Dir => continue,
+            _ => {
+                if str_ends_with(entry.name, extension_filter) {
+                    names.push(entry.name.clone())
+                }
+            }
+        }
+    }
+    sort_strings(mut names)
+    if names.len() > limits.max_batch_files {
+        return .Err(.MaxBatchFilesExceeded)
+    }
+    let paths: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        paths.push(join_path(valid_dir, names[i]))
+    }
+    parse_batch(grammar, start_rule, paths, limits)
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_json_str_val(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_digit(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_str_val(mut out, val)
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn write_record_json_into(mut out: std.bytes.Bytes, rec: FileParseRecord) {
+    out.push_str("{")
+    push_json_kv_u64(mut out, "version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_kv_str(mut out, "path", rec.path)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "file_bytes", rec.file_bytes)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "io_ok", rec.io_ok)
+    out.push_str(",\"io_error\":")
+    match rec.io_error {
+        .Some(e) => push_json_str_val(mut out, PegFileError.label(e)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",")
+    push_json_kv_bool(mut out, "parse_ok", rec.parse_ok)
+    out.push_str(",\"peg_error\":")
+    match rec.peg_error {
+        .Some(e) => out.push_str(bm_peg_parser.error_json(e)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"parse\":")
+    match rec.result {
+        .Some(res) => out.push_str(bm_peg_parser.snapshot_json(res)),
+        .None => out.push_str("null"),
+    }
+    out.push_str("}")
+}
+
+/// Serializes `limits` to deterministic single-line JSON.
+pub fn PegFileLimits.snapshot_json(limits: PegFileLimits) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{")
+    push_json_kv_u64(mut out, "max_file_bytes", limits.max_file_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_batch_files", limits.max_batch_files)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "require_eof", limits.require_eof)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_depth", limits.peg.max_depth)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_steps", limits.peg.max_steps)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_nodes", limits.peg.max_nodes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_memo_entries", limits.peg.max_memo_entries)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_input_bytes", limits.peg.max_input_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_rules", limits.peg.max_rules)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_exprs", limits.peg.max_exprs)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serializes a single `FileParseRecord` to deterministic single-line JSON.
+pub fn FileParseRecord.snapshot_json(rec: FileParseRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    write_record_json_into(mut out, rec)
+    out.into_str_lossy()
+}
+
+/// Serializes a `BatchParseReport` (totals and per-file records) to deterministic single-line JSON.
+pub fn BatchParseReport.snapshot_json(report: BatchParseReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{")
+    push_json_kv_u64(mut out, "version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_kv_str(mut out, "grammar_name", report.grammar_name)
+    out.push_str(",")
+    push_json_kv_str(mut out, "start_rule", report.start_rule)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_files", report.total_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "passed_files", report.passed_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "parse_failed_files", report.parse_failed_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "io_failed_files", report.io_failed_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_bytes", report.total_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_steps", report.total_steps)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_memo_hits", report.total_memo_hits)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_memo_misses", report.total_memo_misses)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_nodes", report.total_nodes)
+    out.push_str(",\"records\":[")
+    for i in 0u64..report.records.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        write_record_json_into(mut out, report.records[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Free-function alias returning deterministic canonical JSON for `report`.
+pub fn snapshot_json(report: BatchParseReport) -> str {
+    report.snapshot_json()
+}
+
+/// Atomically exports a single `FileParseRecord` JSON report to `path`.
+pub fn write_report_json(path: str, record: FileParseRecord) -> Result<u64, PegFileError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = record.snapshot_json()
+    write_file_atomic(path, str_to_vec_u8(payload), DEFAULT_MAX_EXPORT_BYTES)
+}
+
+/// Atomically exports a `BatchParseReport` JSON report to `path`.
+pub fn write_batch_report_json(path: str, report: BatchParseReport) -> Result<u64, PegFileError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = report.snapshot_json()
+    write_file_atomic(path, str_to_vec_u8(payload), DEFAULT_MAX_EXPORT_BYTES)
+}
+
+/// Atomically exports streaming JSONL receipts (one JSON record per line) to `path`.
+pub fn write_batch_jsonl(path: str, report: BatchParseReport) -> Result<u64, PegFileError> needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for i in 0u64..report.records.len() {
+        write_record_json_into(mut out, report.records[i])
+        out.push_byte(B_LF)
+    }
+    let text = out.into_str_lossy()
+    write_file_atomic(path, str_to_vec_u8(text), DEFAULT_MAX_EXPORT_BYTES)
+}
