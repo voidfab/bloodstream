@@ -93,6 +93,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_token_audit_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_token_audit_live`, `bm_token_claims` | `blood run bs_token_audit_cli.main -- --self-test` (`--human`; framing-only/redacted, not crypto) |
 | `examples/bs_rate_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_rate_proxy_live`, `bm_rate_governor` | `blood run bs_rate_cli.main -- --self-test` (`--human`) |
 | `examples/bs_mesh_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_mesh_router_live`, `bm_circuit_mesh` | `blood run bs_mesh_cli.main -- --self-test` (`--human`) |
+| `examples/bs_peg_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_peg_file_live`, `bm_peg_parser` | `blood run bs_peg_cli.main -- --self-test` (`--human`) |
+| `examples/bs_graph_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_graph_dot_live`, `bm_graph_algos` | `blood run bs_graph_cli.main -- --self-test` (`--human`) |
+| `examples/bs_cron_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_cron_daemon_live`, `bm_cron_sched` | `blood run bs_cron_cli.main -- --self-test` (`--human`) |
+| `examples/bs_schema_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_schema_http_live`, `bm_schema_valid` | `blood run bs_schema_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -133,6 +137,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_policy_gate_live`, `bs_token_audit_live`, `bs_rate_proxy_live`, and `bs_mesh_router_live` bind real OS loopback sockets (`127.0.0.1:0`) and use `/tmp/` files cleaned up via `defer`; `bs_token_audit_live` performs non-cryptographic framing/claims inspection only and redacts raw tokens and signatures.
 - Automated tests in `bs_policy_cli`, `bs_token_audit_cli`, `bs_rate_cli`, and `bs_mesh_cli` exercise end-to-end loopback HTTP policy gating + atomic reload, framing-only redacted JWS audit receipts (`"framing_only":true`), loopback rate limiting + AIMD shedding, and L4 mesh routing + circuit-breaker fallback.
 - Automated tests in `bs_peg_file_live`, `bs_graph_dot_live`, `bs_cron_daemon_live`, and `bs_schema_http_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback sockets verifying `O_NOFOLLOW`, traversal guards, atomic reloads preserving active state, left-recursion/fuel limits, DOT/JSON analysis exports, cron scheduling/HTTP control, and RFC 6901 HTTP schema validation (`200`/`422`/`400`/`413`).
+- Automated tests in `bs_peg_cli`, `bs_graph_cli`, `bs_cron_cli`, and `bs_schema_cli` exercise end-to-end batch PEG parsing + JSON/JSONL export, DOT/edge-list graph analysis roundtrips, loopback HTTP cron scheduling + atomic reload, and loopback HTTP JSON Schema validation (`200`/`422`/`400`/`413`) + `$ref` cycle guards.
 
 ## License
 
