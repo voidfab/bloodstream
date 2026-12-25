@@ -1,0 +1,1064 @@
+namespace bs_pitch_shift_live
+
+/// Default maximum input WAV file size in bytes (64 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 67108864u64
+/// Default maximum decoded audio frame count per file (matches `bm_pitch_time.MAX_SAMPLES`).
+pub const DEFAULT_MAX_FRAMES: u64 = 4194304u64
+/// Minimum accepted WAV sample rate in Hz.
+pub const MIN_SAMPLE_RATE: u32 = 1000u32
+/// Maximum accepted WAV sample rate in Hz.
+pub const MAX_SAMPLE_RATE: u32 = 384000u32
+/// Maximum accepted WAV channel count.
+pub const MAX_CHANNELS: u16 = 8u16
+/// Minimum allowed time-stretch ratio (4x faster).
+pub const MIN_STRETCH_RATIO: f64 = 0.25f64
+/// Maximum allowed time-stretch ratio (4x slower).
+pub const MAX_STRETCH_RATIO: f64 = 4.0f64
+/// Minimum allowed pitch shift in semitones.
+pub const MIN_PITCH_SEMITONES: f64 = -24.0f64
+/// Maximum allowed pitch shift in semitones.
+pub const MAX_PITCH_SEMITONES: f64 = 24.0f64
+
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const NS_PER_MS: u64 = 1000000u64
+priv const WAV_FMT_PCM: u16 = 1u16
+priv const WAV_FMT_IEEE_FLOAT: u16 = 3u16
+priv const WAV_FMT_EXTENSIBLE: u16 = 65534u16
+priv const B_NUL: u8 = 0u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+
+/// Errors returned by path validation, WAV I/O, pitch/time DSP, and atomic receipt output.
+pub enum PitchShiftLiveError {
+    EmptyPath,
+    InvalidPathByte,
+    WindowsDrivePath,
+    PathTraversal,
+    FileTooLarge,
+    MaxFramesExceeded,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    NotRegularFile,
+    BadWavMagic,
+    TruncatedWav,
+    UnsupportedWavFormat,
+    InvalidSampleRate { sample_rate: u32 },
+    InvalidChannels { channels: u16 },
+    EmptyAudio,
+    InvalidSemitones,
+    InvalidStretchRatio,
+    InvalidConfig { detail: str },
+    DspFailed { detail: str },
+    EncodeFailed { detail: str },
+    IoFailed { code: i32 },
+}
+
+/// Returns a stable lowercase identifier for `err`.
+pub fn PitchShiftLiveError.label(err: PitchShiftLiveError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .WindowsDrivePath => "windows_drive_path",
+        .PathTraversal => "path_traversal",
+        .FileTooLarge => "file_too_large",
+        .MaxFramesExceeded => "max_frames_exceeded",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .NotRegularFile => "not_regular_file",
+        .BadWavMagic => "bad_wav_magic",
+        .TruncatedWav => "truncated_wav",
+        .UnsupportedWavFormat => "unsupported_wav_format",
+        .InvalidSampleRate { sample_rate: _ } => "invalid_sample_rate",
+        .InvalidChannels { channels: _ } => "invalid_channels",
+        .EmptyAudio => "empty_audio",
+        .InvalidSemitones => "invalid_semitones",
+        .InvalidStretchRatio => "invalid_stretch_ratio",
+        .InvalidConfig { detail: _ } => "invalid_config",
+        .DspFailed { detail: _ } => "dsp_failed",
+        .EncodeFailed { detail: _ } => "encode_failed",
+        .IoFailed { code: _ } => "io_failed",
+    }
+}
+
+/// Processing mode recorded in receipts.
+@derive(Copy, Eq)
+pub enum StretchMode {
+    PhaseVocoder,
+    Wsola,
+    PitchShift,
+}
+
+/// Returns a stable lowercase label for `mode`.
+pub fn StretchMode.label(mode: StretchMode) -> str {
+    match mode {
+        .PhaseVocoder => "phase_vocoder",
+        .Wsola => "wsola",
+        .PitchShift => "pitch_shift",
+    }
+}
+
+/// Sample encoding used when writing output WAV files.
+@derive(Copy, Eq)
+pub enum WavEncoding {
+    Pcm16,
+    Float32,
+}
+
+/// Returns a stable lowercase label for `enc`.
+pub fn WavEncoding.label(enc: WavEncoding) -> str {
+    match enc {
+        .Pcm16 => "pcm16",
+        .Float32 => "float32",
+    }
+}
+
+/// Decoded interleaved WAV buffer normalized to `[-1.0, 1.0]` `f64` samples.
+pub struct WavData {
+    /// Sample rate in Hz.
+    pub sample_rate: u32,
+    /// Interleaved channel count.
+    pub channels: u16,
+    /// Source or target bit depth per sample.
+    pub bits_per_sample: u16,
+    /// Total frame count (samples per channel).
+    pub frames: u64,
+    /// Interleaved sample lane of length `frames * channels`.
+    pub samples: Vec<f64>,
+}
+
+/// Metadata recorded when loading a WAV file from disk.
+pub struct WavMeta {
+    /// Validated input filesystem path.
+    pub path: str,
+    /// Sample rate in Hz.
+    pub sample_rate: u32,
+    /// Channel count.
+    pub channels: u16,
+    /// Bits per sample in source file.
+    pub bits_per_sample: u16,
+    /// Decoded frame count.
+    pub frames: u64,
+    /// Raw file size in bytes read from disk.
+    pub bytes_read: u64,
+}
+
+/// Configuration for on-disk phase-vocoder, WSOLA, and pitch-shift runs.
+pub struct PitchShiftConfig {
+    /// Maximum allowed input file size in bytes.
+    pub max_file_bytes: u64,
+    /// Maximum allowed decoded frame count.
+    pub max_frames: u64,
+    /// Output WAV sample encoding (`Pcm16` or `Float32`).
+    pub output_encoding: WavEncoding,
+    /// Phase-vocoder FFT/hop/phase-lock configuration.
+    pub vocoder: bm_pitch_time.PhaseVocoderConfig,
+    /// Optional WSOLA window size (`0` picks `WsolaConfig.default_for_rate`).
+    pub wsola_window_size: u64,
+    /// Optional WSOLA hop size (used when `wsola_window_size > 0`).
+    pub wsola_hop_size: u64,
+    /// Optional WSOLA search tolerance (used when `wsola_window_size > 0`).
+    pub wsola_tolerance: u64,
+}
+
+/// Returns default configuration suitable for wideband speech and tonal audio.
+pub fn PitchShiftConfig.default() -> PitchShiftConfig {
+    PitchShiftConfig {
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        max_frames: DEFAULT_MAX_FRAMES,
+        output_encoding: WavEncoding.Pcm16,
+        vocoder: bm_pitch_time.PhaseVocoderConfig.default(),
+        wsola_window_size: 0u64,
+        wsola_hop_size: 0u64,
+        wsola_tolerance: 0u64,
+    }
+}
+
+/// Deterministic receipt describing an executed time-stretch or pitch-shift run.
+pub struct PitchShiftReceipt {
+    /// Wall-clock Unix timestamp in milliseconds when the run finished.
+    pub timestamp_ms: u64,
+    /// Processing mode label (`phase_vocoder`, `wsola`, or `pitch_shift`).
+    pub mode: str,
+    /// Validated input WAV path.
+    pub input_path: str,
+    /// Validated output WAV path.
+    pub output_path: str,
+    /// Sample rate in Hz.
+    pub sample_rate: u32,
+    /// Channel count.
+    pub channels: u16,
+    /// Input frame count.
+    pub input_frames: u64,
+    /// Output frame count.
+    pub output_frames: u64,
+    /// Target stretch ratio or pitch shift in semitones.
+    pub target_param: f64,
+    /// Measured output-to-input frame ratio.
+    pub measured_ratio: f64,
+    /// Estimated dominant input frequency in Hz (channel 0).
+    pub dominant_freq_in: f64,
+    /// Estimated dominant output frequency in Hz (channel 0).
+    pub dominant_freq_out: f64,
+    /// Peak output amplitude in dBFS (channel 0).
+    pub peak_db: f64,
+    /// Byte length written to the output WAV file.
+    pub output_bytes: u64,
+}
+
+/// Completed in-memory result and receipt from a live file run.
+pub struct PitchShiftRunResult {
+    /// Processed output WAV data.
+    pub wav: WavData,
+    /// Input file metadata.
+    pub meta: WavMeta,
+    /// Summary receipt including dominant frequencies, ratio, and peak dB.
+    pub receipt: PitchShiftReceipt,
+}
+
+/// File paths and byte sizes written atomically to disk.
+pub struct PitchShiftOutputPaths {
+    /// Output WAV path.
+    pub wav_path: str,
+    /// Output JSON receipt path.
+    pub json_path: str,
+    /// Bytes written to `wav_path`.
+    pub wav_bytes: u64,
+    /// Bytes written to `json_path`.
+    pub json_bytes: u64,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> PitchShiftLiveError {
+    match err.kind {
+        .NotFound => PitchShiftLiveError.NotFound,
+        .Denied => PitchShiftLiveError.Denied,
+        .NotDir => PitchShiftLiveError.NotDir,
+        .IsDir => PitchShiftLiveError.IsDir,
+        .Other { code } => PitchShiftLiveError.IoFailed { code: code },
+        _ => PitchShiftLiveError.IoFailed { code: -1i32 },
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 {
+        ts.ns.to_u64() / NS_PER_MS
+    } else {
+        0u64
+    }
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let safe = if std.f64.is_finite(v) { v } else { 0.0f64 }
+    let neg = safe < 0.0f64
+    let mag = if neg { -safe } else { safe }
+    let scaled_f = mag * 10000.0f64 + 0.5f64
+    let clamped = if scaled_f > 9000000000000000.0f64 { 9000000000000000.0f64 } else { scaled_f }
+    let scaled = clamped.to_u64()
+    if neg && scaled > 0u64 {
+        out.push_byte(B_MINUS)
+    }
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    out.push_u64(whole)
+    out.push_byte(B_DOT)
+    if frac < 1000u64 { out.push_byte(B_ZERO) }
+    if frac < 100u64 { out.push_byte(B_ZERO) }
+    if frac < 10u64 { out.push_byte(B_ZERO) }
+    out.push_u64(frac)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _rm = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce: u64, byte_len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".pitch_tmp.")
+    b.push_u64(nonce)
+    b.push_str(".")
+    b.push_u64(byte_len)
+    b.into_str_lossy()
+}
+
+/// Strictly validates a filesystem path, rejecting empty strings, NUL/CR/LF bytes,
+/// Windows drive prefixes, and `..` traversal segments.
+pub fn validate_file_path(path: str) -> Result<str, PitchShiftLiveError> {
+    if path.len() == 0u64 {
+        return .Err(PitchShiftLiveError.EmptyPath)
+    }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(PitchShiftLiveError.InvalidPathByte)
+        }
+    }
+    if path.len() >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(PitchShiftLiveError.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(path.len() + 1u64) {
+        let at_end = i == path.len()
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(PitchShiftLiveError.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn read_range_fd(fd: std.os.Fd, start: u64, want: u64) -> Result<Vec<u8>, PitchShiftLiveError> needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(want)
+    if want == 0u64 {
+        return .Ok(out)
+    }
+    let pos = start
+    let rem = want
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+priv fn read_regular_file_bounded(path: str, max_bytes: u64) -> Result<(Vec<u8>, str), PitchShiftLiveError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err(PitchShiftLiveError.InvalidConfig { detail: "max_file_bytes_zero" })
+    }
+    let clean = validate_file_path(path)?
+    let fd = try {
+        std.sys.Fs.open(clean, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(PitchShiftLiveError.IsDir),
+        _ => return .Err(PitchShiftLiveError.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(PitchShiftLiveError.FileTooLarge)
+    }
+    let bytes = read_range_fd(fd, 0u64, st.len)?
+    .Ok((bytes, clean))
+}
+
+priv fn write_bytes_atomic(out_path: str, bytes: Vec<u8>) -> Result<u64, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = validate_file_path(out_path)?
+    let written = bytes.len()
+    let tmp_path = make_tmp_path(clean, std.sys.Clock.now(), written)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), PitchShiftLiveError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), PitchShiftLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, clean)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok(written)
+}
+
+priv fn read_u16_le(data: [u8], pos: u64) -> u16 {
+    let lo = data[pos].to_u16()
+    let hi = data[pos + 1u64].to_u16()
+    lo | (hi << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1u64].to_u32()
+    let b2 = data[pos + 2u64].to_u32()
+    let b3 = data[pos + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_fourcc(mut out: Vec<u8>, b0: u8, b1: u8, b2: u8, b3: u8) {
+    out.push(b0)
+    out.push(b1)
+    out.push(b2)
+    out.push(b3)
+}
+
+priv fn match_fourcc(data: [u8], pos: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    pos + 4u64 <= data.len()
+        && data[pos] == b0
+        && data[pos + 1u64] == b1
+        && data[pos + 2u64] == b2
+        && data[pos + 3u64] == b3
+}
+
+priv fn validate_wav_header_params(
+    sample_rate: u32,
+    channels: u16
+) -> Result<(), PitchShiftLiveError> {
+    if channels == 0u16 || channels > MAX_CHANNELS {
+        return .Err(PitchShiftLiveError.InvalidChannels { channels: channels })
+    }
+    if sample_rate < MIN_SAMPLE_RATE || sample_rate > MAX_SAMPLE_RATE {
+        return .Err(PitchShiftLiveError.InvalidSampleRate { sample_rate: sample_rate })
+    }
+    .Ok(())
+}
+
+priv fn decode_pcm_sample(data: [u8], pos: u64, audio_fmt: u16, bits: u16) -> Result<f64, PitchShiftLiveError> {
+    if audio_fmt == WAV_FMT_PCM {
+        if bits == 8u16 {
+            let v = data[pos].to_i64() - 128i64
+            return .Ok(v.to_f64() / 128.0f64)
+        }
+        if bits == 16u16 {
+            let u = read_u16_le(data, pos)
+            let s = if u >= 32768u16 { u.to_i64() - 65536i64 } else { u.to_i64() }
+            return .Ok(s.to_f64() / 32768.0f64)
+        }
+        if bits == 24u16 {
+            let b0 = data[pos].to_u32()
+            let b1 = data[pos + 1u64].to_u32()
+            let b2 = data[pos + 2u64].to_u32()
+            let u = b0 | (b1 << 8u32) | (b2 << 16u32)
+            let s = if u >= 8388608u32 { u.to_i64() - 16777216i64 } else { u.to_i64() }
+            return .Ok(s.to_f64() / 8388608.0f64)
+        }
+        if bits == 32u16 {
+            let u = read_u32_le(data, pos).to_u64()
+            let s = if u >= 2147483648u64 { u.to_i64() - 4294967296i64 } else { u.to_i64() }
+            return .Ok(s.to_f64() / 2147483648.0f64)
+        }
+        return .Err(PitchShiftLiveError.UnsupportedWavFormat)
+    }
+    if audio_fmt == WAV_FMT_IEEE_FLOAT && bits == 32u16 {
+        let bits_u32 = read_u32_le(data, pos)
+        let f = std.f32.from_bits(bits_u32)
+        if !std.f32.is_finite(f) {
+            return .Err(PitchShiftLiveError.DspFailed { detail: "non_finite_input" })
+        }
+        return .Ok(f.to_f64())
+    }
+    .Err(PitchShiftLiveError.UnsupportedWavFormat)
+}
+
+/// Decodes a RIFF/WAVE byte buffer (PCM 8/16/24/32-bit or IEEE Float32) with strict bounds,
+/// sample-rate, channel-count, truncation, and frame-cap guards.
+pub fn decode_wav_bytes(data: Vec<u8>, max_frames: u64) -> Result<WavData, PitchShiftLiveError> {
+    if max_frames == 0u64 {
+        return .Err(PitchShiftLiveError.InvalidConfig { detail: "max_frames_zero" })
+    }
+    let len = data.len()
+    if len < 12u64 {
+        return .Err(PitchShiftLiveError.TruncatedWav)
+    }
+    // "RIFF" and "WAVE"
+    if !match_fourcc(data, 0u64, 82u8, 73u8, 70u8, 70u8)
+        || !match_fourcc(data, 8u64, 87u8, 65u8, 86u8, 69u8)
+    {
+        return .Err(PitchShiftLiveError.BadWavMagic)
+    }
+    let riff_size = read_u32_le(data, 4u64).to_u64()
+    if riff_size < 4u64 || riff_size > len - 8u64 {
+        return .Err(PitchShiftLiveError.TruncatedWav)
+    }
+    let riff_end = 8u64 + riff_size
+
+    let has_fmt = false
+    let has_data = false
+    let audio_fmt = 0u16
+    let channels = 0u16
+    let sample_rate = 0u32
+    let block_align = 0u16
+    let bits_per_sample = 0u16
+    let data_start = 0u64
+    let data_size = 0u64
+
+    let pos = 12u64
+    while pos < riff_end {
+        if pos + 8u64 > riff_end {
+            return .Err(PitchShiftLiveError.TruncatedWav)
+        }
+        let chunk_size = read_u32_le(data, pos + 4u64).to_u64()
+        let payload = pos + 8u64
+        if chunk_size > riff_end - payload {
+            return .Err(PitchShiftLiveError.TruncatedWav)
+        }
+        // "fmt "
+        if match_fourcc(data, pos, 102u8, 109u8, 116u8, 32u8) {
+            if chunk_size < 16u64 {
+                return .Err(PitchShiftLiveError.TruncatedWav)
+            }
+            let raw_fmt = read_u16_le(data, payload)
+            channels = read_u16_le(data, payload + 2u64)
+            sample_rate = read_u32_le(data, payload + 4u64)
+            block_align = read_u16_le(data, payload + 12u64)
+            bits_per_sample = read_u16_le(data, payload + 14u64)
+            if raw_fmt == WAV_FMT_EXTENSIBLE {
+                if chunk_size < 40u64 {
+                    return .Err(PitchShiftLiveError.TruncatedWav)
+                }
+                audio_fmt = read_u16_le(data, payload + 24u64)
+            } else {
+                audio_fmt = raw_fmt
+            }
+            has_fmt = true
+        } else if match_fourcc(data, pos, 100u8, 97u8, 116u8, 97u8) {
+            // "data"
+            data_start = payload
+            data_size = chunk_size
+            has_data = true
+        }
+        let pad = chunk_size & 1u64
+        if payload + chunk_size > riff_end - pad {
+            break
+        }
+        pos = payload + chunk_size + pad
+    }
+
+    if !has_fmt || !has_data {
+        return .Err(PitchShiftLiveError.TruncatedWav)
+    }
+    validate_wav_header_params(sample_rate, channels)?
+    if audio_fmt != WAV_FMT_PCM && audio_fmt != WAV_FMT_IEEE_FLOAT {
+        return .Err(PitchShiftLiveError.UnsupportedWavFormat)
+    }
+    if (audio_fmt == WAV_FMT_PCM && bits_per_sample != 8u16 && bits_per_sample != 16u16 && bits_per_sample != 24u16 && bits_per_sample != 32u16)
+        || (audio_fmt == WAV_FMT_IEEE_FLOAT && bits_per_sample != 32u16)
+    {
+        return .Err(PitchShiftLiveError.UnsupportedWavFormat)
+    }
+    let bytes_per_sample = (bits_per_sample / 8u16).to_u64()
+    let expected_align = channels.to_u64() * bytes_per_sample
+    if block_align == 0u16 || block_align.to_u64() != expected_align {
+        return .Err(PitchShiftLiveError.UnsupportedWavFormat)
+    }
+    if data_size == 0u64 {
+        return .Err(PitchShiftLiveError.EmptyAudio)
+    }
+    if (data_size % expected_align) != 0u64 {
+        return .Err(PitchShiftLiveError.TruncatedWav)
+    }
+    let frames = data_size / expected_align
+    if frames > max_frames {
+        return .Err(PitchShiftLiveError.MaxFramesExceeded)
+    }
+    let total_samples = frames * channels.to_u64()
+    let samples: Vec<f64> = Vec.with_capacity<f64>(total_samples)
+    let cursor = data_start
+    for _i in 0u64..total_samples {
+        let s = decode_pcm_sample(data, cursor, audio_fmt, bits_per_sample)?
+        samples.push(s)
+        cursor = cursor + bytes_per_sample
+    }
+    .Ok(WavData {
+        sample_rate: sample_rate,
+        channels: channels,
+        bits_per_sample: bits_per_sample,
+        frames: frames,
+        samples: samples,
+    })
+}
+
+/// Encodes `wav` as a standard RIFF/WAVE byte buffer using `encoding` (`Pcm16` or `Float32`).
+pub fn encode_wav_bytes(wav: WavData, encoding: WavEncoding) -> Result<Vec<u8>, PitchShiftLiveError> {
+    validate_wav_header_params(wav.sample_rate, wav.channels)?
+    let chs = wav.channels.to_u64()
+    let total = wav.frames * chs
+    if wav.frames == 0u64 || wav.samples.len() != total {
+        return .Err(PitchShiftLiveError.EncodeFailed { detail: "frame_sample_mismatch" })
+    }
+    let (fmt_code, bits): (u16, u16) = match encoding {
+        .Pcm16 => (WAV_FMT_PCM, 16u16),
+        .Float32 => (WAV_FMT_IEEE_FLOAT, 32u16),
+    }
+    let bps = (bits / 8u16).to_u64()
+    let block_align = (wav.channels * (bits / 8u16))
+    let byte_rate = wav.sample_rate * block_align.to_u32()
+    let data_bytes = total * bps
+    if data_bytes > 4294967251u64 {
+        return .Err(PitchShiftLiveError.EncodeFailed { detail: "wav_too_large" })
+    }
+    let riff_size = (36u64 + data_bytes).to_u32()
+    let out: Vec<u8> = Vec.with_capacity<u8>(44u64 + data_bytes)
+    push_fourcc(mut out, 82u8, 73u8, 70u8, 70u8)
+    push_u32_le(mut out, riff_size)
+    push_fourcc(mut out, 87u8, 65u8, 86u8, 69u8)
+    push_fourcc(mut out, 102u8, 109u8, 116u8, 32u8)
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, fmt_code)
+    push_u16_le(mut out, wav.channels)
+    push_u32_le(mut out, wav.sample_rate)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, bits)
+    push_fourcc(mut out, 100u8, 97u8, 116u8, 97u8)
+    push_u32_le(mut out, data_bytes.to_u32())
+
+    match encoding {
+        .Pcm16 => {
+            for i in 0u64..total {
+                let s = wav.samples[i]
+                let clamped = if !std.f64.is_finite(s) {
+                    0.0f64
+                } else if s > 1.0f64 {
+                    1.0f64
+                } else if s < -1.0f64 {
+                    -1.0f64
+                } else {
+                    s
+                }
+                let q = std.f64.round(clamped * 32767.0f64).to_i64()
+                let qi = if q > 32767i64 { 32767i64 } else if q < -32768i64 { -32768i64 } else { q }
+                let u = if qi < 0i64 { (qi + 65536i64).to_u16() } else { qi.to_u16() }
+                push_u16_le(mut out, u)
+            }
+        }
+        .Float32 => {
+            for i in 0u64..total {
+                let s = wav.samples[i]
+                let f = if std.f64.is_finite(s) { s.to_f32() } else { 0.0f32 }
+                push_u32_le(mut out, f.to_bits())
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Safely reads and decodes a WAV file from disk (`O_NOFOLLOW`, `stat_fd` regular-file check,
+/// size cap, and frame cap).
+pub fn read_wav_file(
+    path: str,
+    max_file_bytes: u64,
+    max_frames: u64
+) -> Result<(WavData, WavMeta), PitchShiftLiveError> needs { std.sys.Fs } {
+    let (raw, clean) = read_regular_file_bounded(path, max_file_bytes)?
+    let wav = decode_wav_bytes(raw, max_frames)?
+    let meta = WavMeta {
+        path: clean,
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        bits_per_sample: wav.bits_per_sample,
+        frames: wav.frames,
+        bytes_read: raw.len(),
+    }
+    .Ok((wav, meta))
+}
+
+/// Atomically writes `wav` using `CreateNew` + `sync(Stable)` + `rename`.
+pub fn write_wav_atomic(
+    path: str,
+    wav: WavData,
+    encoding: WavEncoding
+) -> Result<u64, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = encode_wav_bytes(wav, encoding)?
+    write_bytes_atomic(path, bytes)
+}
+
+/// Serializes `r` as a deterministic JSON spectrum/timing receipt.
+pub fn PitchShiftReceipt.snapshot_json(r: PitchShiftReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"timestamp_ms\":")
+    out.push_u64(r.timestamp_ms)
+    out.push_str(",\"mode\":")
+    push_json_str(mut out, r.mode)
+    out.push_str(",\"input_path\":")
+    push_json_str(mut out, r.input_path)
+    out.push_str(",\"output_path\":")
+    push_json_str(mut out, r.output_path)
+    out.push_str(",\"sample_rate\":")
+    out.push_u64(r.sample_rate.to_u64())
+    out.push_str(",\"channels\":")
+    out.push_u64(r.channels.to_u64())
+    out.push_str(",\"input_frames\":")
+    out.push_u64(r.input_frames)
+    out.push_str(",\"output_frames\":")
+    out.push_u64(r.output_frames)
+    out.push_str(",\"target_param\":")
+    push_f64_fixed4(mut out, r.target_param)
+    out.push_str(",\"measured_ratio\":")
+    push_f64_fixed4(mut out, r.measured_ratio)
+    out.push_str(",\"dominant_freq_in\":")
+    push_f64_fixed4(mut out, r.dominant_freq_in)
+    out.push_str(",\"dominant_freq_out\":")
+    push_f64_fixed4(mut out, r.dominant_freq_out)
+    out.push_str(",\"peak_db\":")
+    push_f64_fixed4(mut out, r.peak_db)
+    out.push_str(",\"output_bytes\":")
+    out.push_u64(r.output_bytes)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serializes `r.receipt` as a deterministic JSON string.
+pub fn PitchShiftRunResult.snapshot_json(r: PitchShiftRunResult) -> str {
+    r.receipt.snapshot_json()
+}
+
+/// Atomically writes a JSON receipt file using `CreateNew` + `sync(Stable)` + `rename`.
+pub fn write_receipt_atomic(
+    path: str,
+    receipt: PitchShiftReceipt
+) -> Result<u64, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    write_bytes_atomic(path, str_to_vec(receipt.snapshot_json()))
+}
+
+/// Safely reads a JSON receipt file from disk (`O_NOFOLLOW`, regular-file check, size cap).
+pub fn read_receipt_file(path: str, max_file_bytes: u64) -> Result<str, PitchShiftLiveError> needs { std.sys.Fs } {
+    let (raw, _clean) = read_regular_file_bounded(path, max_file_bytes)?
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(raw[i])
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn extract_channel(wav: WavData, ch: u16) -> Vec<f64> {
+    let chs = wav.channels.to_u64()
+    let c = ch.to_u64()
+    let out: Vec<f64> = Vec.with_capacity<f64>(wav.frames)
+    for f in 0u64..wav.frames {
+        out.push(wav.samples[f * chs + c])
+    }
+    out
+}
+
+priv fn interleave_channels(
+    channels_data: Vec<Vec<f64>>,
+    out_frames: u64,
+    num_channels: u16
+) -> Vec<f64> {
+    let chs = num_channels.to_u64()
+    let out: Vec<f64> = Vec.with_capacity<f64>(out_frames * chs)
+    for f in 0u64..out_frames {
+        for c in 0u64..chs {
+            out.push(channels_data[c][f])
+        }
+    }
+    out
+}
+
+priv fn validate_ratio(ratio: f64) -> Result<f64, PitchShiftLiveError> {
+    if !std.f64.is_finite(ratio) || ratio < MIN_STRETCH_RATIO || ratio > MAX_STRETCH_RATIO {
+        return .Err(PitchShiftLiveError.InvalidStretchRatio)
+    }
+    .Ok(ratio)
+}
+
+priv fn validate_semitones(semitones: f64) -> Result<f64, PitchShiftLiveError> {
+    if !std.f64.is_finite(semitones) || semitones < MIN_PITCH_SEMITONES || semitones > MAX_PITCH_SEMITONES {
+        return .Err(PitchShiftLiveError.InvalidSemitones)
+    }
+    .Ok(semitones)
+}
+
+priv fn resolve_wsola_cfg(
+    sample_rate: u32,
+    cfg: PitchShiftConfig
+) -> Result<bm_pitch_time.WsolaConfig, PitchShiftLiveError> {
+    if cfg.wsola_window_size == 0u64 {
+        match bm_pitch_time.WsolaConfig.default_for_rate(sample_rate.to_f64()) {
+            .Ok(w) => .Ok(w),
+            .Err(e) => .Err(PitchShiftLiveError.DspFailed { detail: e.as_str() }),
+        }
+    } else {
+        match bm_pitch_time.WsolaConfig.new(cfg.wsola_window_size, cfg.wsola_hop_size, cfg.wsola_tolerance) {
+            .Ok(w) => .Ok(w),
+            .Err(e) => .Err(PitchShiftLiveError.DspFailed { detail: e.as_str() }),
+        }
+    }
+}
+
+priv fn map_dsp_err(err: bm_pitch_time.PitchTimeError) -> PitchShiftLiveError {
+    match err {
+        .InvalidStretchRatio => PitchShiftLiveError.InvalidStretchRatio,
+        .InvalidSemitones => PitchShiftLiveError.InvalidSemitones,
+        .MaxSamplesExceeded => PitchShiftLiveError.MaxFramesExceeded,
+        _ => PitchShiftLiveError.DspFailed { detail: err.as_str() },
+    }
+}
+
+priv fn validate_config(cfg: PitchShiftConfig) -> Result<(), PitchShiftLiveError> {
+    if cfg.max_file_bytes == 0u64 {
+        return .Err(PitchShiftLiveError.InvalidConfig { detail: "max_file_bytes_zero" })
+    }
+    if cfg.max_frames == 0u64 {
+        return .Err(PitchShiftLiveError.InvalidConfig { detail: "max_frames_zero" })
+    }
+    match cfg.vocoder.validate() {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(PitchShiftLiveError.InvalidConfig { detail: e.as_str() }),
+    }
+}
+
+priv fn run_file_pipeline(
+    in_path: str,
+    out_wav: str,
+    out_json: str,
+    mode: StretchMode,
+    param: f64,
+    cfg: PitchShiftConfig
+) -> Result<PitchShiftRunResult, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_config(cfg)?
+    let clean_in = validate_file_path(in_path)?
+    let clean_wav = validate_file_path(out_wav)?
+    let clean_json = validate_file_path(out_json)?
+    match mode {
+        .PhaseVocoder | .Wsola => {
+            let _ = validate_ratio(param)?
+        }
+        .PitchShift => {
+            let _ = validate_semitones(param)?
+        }
+    }
+    let (wav, meta) = read_wav_file(clean_in, cfg.max_file_bytes, cfg.max_frames)?
+    let sr_f = wav.sample_rate.to_f64()
+    let ch_outputs: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(wav.channels.to_u64())
+    let out_frames = 0u64
+    let ch0_in: Vec<f64> = Vec.new<f64>()
+    let ch0_out: Vec<f64> = Vec.new<f64>()
+    let wsola_cfg_opt: Option<bm_pitch_time.WsolaConfig> = match mode {
+        .Wsola => .Some(resolve_wsola_cfg(wav.sample_rate, cfg)?),
+        _ => .None,
+    }
+
+    for c in 0u16..wav.channels {
+        let lane = extract_channel(wav, c)
+        let proc: Vec<f64> = match mode {
+            .PhaseVocoder => match bm_pitch_time.stretch_phase_vocoder(lane, sr_f, param, cfg.vocoder) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(map_dsp_err(e)),
+            },
+            .Wsola => {
+                let wcfg = match wsola_cfg_opt {
+                    .Some(w) => w,
+                    .None => return .Err(PitchShiftLiveError.InvalidConfig { detail: "missing_wsola_cfg" }),
+                }
+                match bm_pitch_time.stretch_wsola(lane, sr_f, param, wcfg) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(map_dsp_err(e)),
+                }
+            },
+            .PitchShift => match bm_pitch_time.shift_pitch_semitones(lane, sr_f, param, cfg.vocoder) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(map_dsp_err(e)),
+            },
+        }
+        if c == 0u16 {
+            out_frames = proc.len()
+            ch0_in = lane.clone()
+            ch0_out = proc.clone()
+        } else if proc.len() != out_frames {
+            return .Err(PitchShiftLiveError.DspFailed { detail: "channel_length_mismatch" })
+        }
+        ch_outputs.push(proc)
+    }
+
+    let stats = match bm_pitch_time.ProcessStats.compute(ch0_in, ch0_out, sr_f, cfg.vocoder.fft_size) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(map_dsp_err(e)),
+    }
+    let out_bits: u16 = match cfg.output_encoding {
+        .Pcm16 => 16u16,
+        .Float32 => 32u16,
+    }
+    let out_wav_data = WavData {
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        bits_per_sample: out_bits,
+        frames: out_frames,
+        samples: interleave_channels(ch_outputs, out_frames, wav.channels),
+    }
+    let wav_bytes = write_wav_atomic(clean_wav, out_wav_data, cfg.output_encoding)?
+    let receipt = PitchShiftReceipt {
+        timestamp_ms: now_ms(),
+        mode: mode.label(),
+        input_path: meta.path.clone(),
+        output_path: clean_wav,
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        input_frames: wav.frames,
+        output_frames: out_frames,
+        target_param: param,
+        measured_ratio: stats.measured_ratio,
+        dominant_freq_in: stats.dominant_freq_in,
+        dominant_freq_out: stats.dominant_freq_out,
+        peak_db: stats.peak_db,
+        output_bytes: wav_bytes,
+    }
+    let _json_bytes = write_receipt_atomic(clean_json, receipt)?
+    .Ok(PitchShiftRunResult {
+        wav: out_wav_data,
+        meta: meta,
+        receipt: receipt,
+    })
+}
+
+/// Time-stretches an on-disk WAV file via the phase vocoder and atomically writes
+/// output WAV and JSON spectrum receipt.
+pub fn stretch_wav_phase_vocoder_file(
+    in_path: str,
+    out_wav: str,
+    out_json: str,
+    ratio: f64,
+    cfg: PitchShiftConfig
+) -> Result<PitchShiftRunResult, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    run_file_pipeline(in_path, out_wav, out_json, StretchMode.PhaseVocoder, ratio, cfg)
+}
+
+/// Time-stretches an on-disk WAV file via WSOLA (preserving pitch) and atomically writes
+/// output WAV and JSON spectrum receipt.
+pub fn stretch_wav_wsola_file(
+    in_path: str,
+    out_wav: str,
+    out_json: str,
+    ratio: f64,
+    cfg: PitchShiftConfig
+) -> Result<PitchShiftRunResult, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    run_file_pipeline(in_path, out_wav, out_json, StretchMode.Wsola, ratio, cfg)
+}
+
+/// Pitch-shifts an on-disk WAV file by `semitones` (`-24..+24`) preserving exact duration,
+/// and atomically writes output WAV and JSON spectrum receipt.
+pub fn shift_wav_pitch_file(
+    in_path: str,
+    out_wav: str,
+    out_json: str,
+    semitones: f64,
+    cfg: PitchShiftConfig
+) -> Result<PitchShiftRunResult, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    run_file_pipeline(in_path, out_wav, out_json, StretchMode.PitchShift, semitones, cfg)
+}
+
+/// Atomically writes an existing `PitchShiftRunResult`'s WAV and JSON receipt to new paths.
+pub fn write_outputs_atomic(
+    res: PitchShiftRunResult,
+    wav_path: str,
+    json_path: str,
+    encoding: WavEncoding
+) -> Result<PitchShiftOutputPaths, PitchShiftLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean_wav = validate_file_path(wav_path)?
+    let clean_json = validate_file_path(json_path)?
+    let wav_bytes = write_wav_atomic(clean_wav, res.wav, encoding)?
+    let json_bytes = write_receipt_atomic(clean_json, res.receipt)?
+    .Ok(PitchShiftOutputPaths {
+        wav_path: clean_wav,
+        json_path: clean_json,
+        wav_bytes: wav_bytes,
+        json_bytes: json_bytes,
+    })
+}

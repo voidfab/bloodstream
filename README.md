@@ -51,6 +51,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_nav_planner_live` | `[.Fs, .Clock]` | `bm_astar_grid` | Real on-disk PGM (`P2`/`P5`) occupancy map loader/exporter, obstacle inflation, A*/Dijkstra/Theta* LOS planner, flow field & atomic JSON receipts |
 | `libs/bs_arm_servo_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_kinematics_6dof` | Real OS UDP 6-DOF joint command & FK/IK telemetry servo (`BSAR` v1 CRC32C) with joint-limit/slew watchdog, cubic trajectories & E-Stop |
 | `libs/bs_lidar_udp_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_lidar_slam` | Real OS UDP 2D `LaserScan` streamer (`BLDR` v1 CRC32C) + live ICP/LogOddsMap/PoseGraph loop-closure SLAM & atomic PGM (`P5`) export |
+| `libs/bs_spatial_audio_live` | `[.Fs, .Clock]` | `bm_spatial_hrtf` | Real on-disk mono/stereo WAV binaural HRTF panner, FOA ACN/SN3D rotator/decoder, Doppler & shoebox early-reflection renderer (`O_NOFOLLOW` + atomic write) |
+| `libs/bs_master_chain_live` | `[.Fs, .Clock]` | `bm_dynamics_master`, `bm_audio_io` | Real on-disk stereo WAV mastering chain (3-band LR4 multiband comp -> M/S width -> soft clipper -> 4x true-peak limiter) + atomic WAV & JSON receipts |
+| `libs/bs_pitch_shift_live` | `[.Fs, .Clock]` | `bm_pitch_time` | Real on-disk WAV phase-vocoder stretcher, WSOLA stretcher & duration-preserving pitch shifter (`-24..+24` st) + atomic WAV & spectrum JSON receipts |
+| `libs/bs_granular_render_live` | `[.Fs, .Clock]` | `bm_granular_synth`, `bm_audio_io` | Real on-disk WAV granular cloud, freeze-scrub, shimmer diffuser & comb resonator offline renderer + atomic stereo WAV & JSON receipts |
 
 ## Runnable CLI Examples
 
@@ -108,6 +112,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_ai_bench_cli`, `bs_vector_cli`, `bs_sandbox_cli`, and `bs_syslog_cli` exercise end-to-end `BTNS`+`BPE`, `BANN` recall@5 & vacuum, `BXVM` fuel/host-call/CRC receipts, and live UDP RFC 5424 syslog->BM25 search receipts.
 - Automated tests in `bs_control_loop_live`, `bs_nav_planner_live`, `bs_arm_servo_live`, and `bs_lidar_udp_live` verify real UDP closed-loop PID/Kalman/MPC, on-disk PGM (`P2`/`P5`) A*/LOS planning, UDP 6-DOF FK/IK/E-Stop servo safety, and UDP 2D SLAM loop-closure + atomic PGM export.
 - Automated tests in `bs_ctrl_cli`, `bs_nav_cli`, `bs_arm_cli`, and `bs_slam_cli` exercise end-to-end UDP closed-loop control, PGM A*/Dijkstra/Theta* LOS planning receipts, UDP 6-DOF FK/IK/E-Stop telemetry, and UDP 2D SLAM drift relaxation + atomic PGM roundtrips.
+- Automated tests in `bs_spatial_audio_live`, `bs_master_chain_live`, `bs_pitch_shift_live`, and `bs_granular_render_live` process real on-disk `/tmp/` WAV files (cleaned via `defer`) verifying HRTF ITD/ILD/FOA/IR, 4x true-peak ceilings, pitch-shift dominant frequencies, granular stereo width, `O_NOFOLLOW`, and atomic receipt writes.
 
 ## License
 
