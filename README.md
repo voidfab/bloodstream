@@ -165,6 +165,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_workflow_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_workflow_wal_live`, `bm_workflow_fsm` | `blood run bs_workflow_cli.main -- --self-test` (`--human`) |
 | `examples/bs_config_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_config_watch_live`, `bm_config_toml` | `blood run bs_config_cli.main -- --self-test` (`--human`; redacted secrets) |
 | `examples/bs_template_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_template_gen_live`, `bm_template_ast` | `blood run bs_template_cli.main -- --self-test` (`--human`) |
+| `examples/bs_modbus_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_modbus_tcp_live`, `bm_modbus_wire` | `blood run bs_modbus_cli.main -- --self-test` (`--human`; framing-only, redacted) |
+| `examples/bs_nmea_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_nmea_serial_live`, `bm_nmea_gnss` | `blood run bs_nmea_cli.main -- --self-test` (`--human`; framing-only, redacted coords) |
+| `examples/bs_otlp_cef_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_otlp_cef_live`, `bm_syslog_cef` | `blood run bs_otlp_cef_cli.main -- --self-test` (`--human`; 5-class PII redacted) |
+| `examples/bs_gcode_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_gcode_sim_live`, `bm_gcode_cnc` | `blood run bs_gcode_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -223,6 +227,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_build_runner_live`, `bs_workflow_wal_live`, `bs_config_watch_live`, and `bs_template_gen_live` use `/tmp/` dirs (`defer` cleaned) verifying direct-`argv` content-addressed wave builds & 0-spawn cache hits, crash-recovery CRC32C WAL + LIFO Saga rollbacks, fail-closed TOML/dotenv hot-reload preserving last-known-good state (`[REDACTED]` secrets), and idempotent two-phase auto-escaped template generation.
 - Automated tests in `bs_build_cli`, `bs_workflow_cli`, `bs_config_cli`, and `bs_template_cli` exercise end-to-end 100%-hit warm rebuilds & partial invalidation, mid-crash fork/join & LIFO Saga WAL recovery, live TOML/dotenv diff & duplicate-key rollback (`0` secret leaks), and idempotent XSS-safe batch template generation receipts.
 - Automated tests in `bs_modbus_tcp_live`, `bs_nmea_serial_live`, `bs_otlp_cef_live`, and `bs_gcode_sim_live` bind real `127.0.0.1:0` TCP/UDP sockets and `/tmp/` files (`defer` cleaned) verifying MBAP/RTU-CRC16 Modbus (`"framing_only":true`), redacted NMEA/UBX GNSS replay, 5-class pre-storage PII redaction + W3C trace waterfalls, and G-code soft-limit/arc-bulge + XY SVG plotting.
+- Automated tests in `bs_modbus_cli`, `bs_nmea_cli`, `bs_otlp_cef_cli`, and `bs_gcode_cli` exercise end-to-end TCP MBAP/UDP RTU Modbus (`0` value leaks), UDP NMEA/UBX GNSS replay (`[REDACTED]` coords), UDP/TCP SIEM 5-class PII redaction + W3C waterfalls (`0` disk leaks), and CNC G-code lookahead CSV/SVG/checksum receipts.
 
 ## License
 

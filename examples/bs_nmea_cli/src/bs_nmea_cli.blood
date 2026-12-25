@@ -1,0 +1,1002 @@
+/// `bs_nmea_cli`: runnable live NMEA-0183 & u-blox UBX `NAV-PVT` loopback UDP and atomic
+/// `.nmea`/`.ubx` disk self-test CLI composing `bs_nmea_serial_live` and `bm_nmea_gnss`.
+///
+/// Boundary notice: loopback UDP GNSS wire framing and atomic disk log replay only —
+/// no serial hardware I/O or navigation safety certification; coordinates, IPs, ports, and
+/// filesystem paths are strictly redacted (`"framing_only":true`, `"coords_redacted":true`).
+namespace bs_nmea_cli
+
+/// Exit code returned on success.
+pub const EXIT_OK: u8 = 0u8
+/// Exit code returned on runtime or self-test failure.
+pub const EXIT_FAIL: u8 = 1u8
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Explicit framing-only and redaction disclaimer emitted in help, JSON, and human output.
+pub const FRAMING_DISCLAIMER: str = "GNSS NMEA-0183/UBX loopback UDP framing and atomic disk replay only — not for safety-of-life navigation; coordinates, IPs, ports, and paths are redacted"
+
+priv const B_LF: u8 = 10u8
+priv const B_RBRACE: u8 = 125u8
+priv const UBX_NAV_PVT_PAYLOAD_BYTES: u64 = 92u64
+priv const UBX_NAV_PVT_WIRE_BYTES: u64 = 100u64
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_nmea_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured deterministic telemetry emitted by the live GNSS self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub framing_only: bool,
+    pub coords_redacted: bool,
+    pub loopback_bound: bool,
+    pub tx_datagrams: u64,
+    pub rx_datagrams: u64,
+    pub nmea_frames_applied: u64,
+    pub ubx_frames_applied: u64,
+    pub ubx_payload_bytes: u64,
+    pub ubx_wire_bytes: u64,
+    pub fix_3d_verified: bool,
+    pub sky_plot_sats: u64,
+    pub sky_plot_used_sats: u64,
+    pub sky_plot_12sat_verified: bool,
+    pub haversine_step_mm: u64,
+    pub haversine_total_mm: u64,
+    pub haversine_step_verified: bool,
+    pub nmea_xor_corrupt_rejected: u64,
+    pub ubx_fletcher8_corrupt_rejected: u64,
+    pub checksum_rejection_verified: bool,
+    pub nmea_log_bytes: u64,
+    pub ubx_log_bytes: u64,
+    pub mixed_log_bytes: u64,
+    pub nmea_replay_bit_exact: bool,
+    pub ubx_replay_bit_exact: bool,
+    pub mixed_replay_bit_exact: bool,
+    pub cold_start_replay_verified: bool,
+    pub traversal_guard_rejected: bool,
+    pub redacted_zero_leak_verified: bool,
+    pub clean_socket_close_verified: bool,
+}
+
+/// Returns concise CLI usage text including the framing-only and redaction disclaimer.
+pub fn usage_text() -> str {
+    "Usage: bs_nmea_cli [--self-test] [--human] [-h|--help]\nNote: ${FRAMING_DISCLAIMER}\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn meters_to_mm_rounded(m: f64) -> u64 {
+    if m <= 0.0f64 {
+        return 0u64
+    }
+    (m * 1000.0f64 + 0.5f64).to_u64()
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_nmea_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    buf.push_u64(std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn u16_to_dec(v: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64(v.to_u64())
+    out.into_str_lossy()
+}
+
+priv fn contains_no_raw_coords(text: str) -> bool {
+    !text.contains("37.7749")
+        && !text.contains("37.7759")
+        && !text.contains("37.7769")
+        && !text.contains("37.7779")
+        && !text.contains("122.4194")
+        && !text.contains("122.4184")
+        && !text.contains("122.4174")
+        && !text.contains("122.4164")
+        && !text.contains("52.3")
+        && !text.contains("54.5")
+        && !text.contains("56.2")
+}
+
+priv fn check_redacted_markers(text: str) -> bool {
+    text.contains("\"framing_only\":true")
+        && text.contains("\"coords_redacted\":true")
+        && text.contains("\"lat\":\"[REDACTED]\"")
+        && text.contains("\"lon\":\"[REDACTED]\"")
+        && text.contains("\"alt_m\":\"[REDACTED]\"")
+}
+
+priv fn check_live_snapshot_no_leak(text: str, tx_port: u16, rx_port: u16, dir_tag: str) -> bool {
+    let tp = u16_to_dec(tx_port)
+    let rp = u16_to_dec(rx_port)
+    check_redacted_markers(text)
+        && contains_no_raw_coords(text)
+        && !text.contains("127.0.0.1")
+        && !text.contains("localhost")
+        && !text.contains("::1")
+        && !text.contains("/tmp/")
+        && !text.contains("\"port\"")
+        && !text.contains("\"path\"")
+        && !text.contains(dir_tag)
+        && !text.contains(tp)
+        && !text.contains(rp)
+}
+
+priv fn check_disk_snapshot_no_leak(text: str, dir_tag: str) -> bool {
+    check_redacted_markers(text)
+        && contains_no_raw_coords(text)
+        && !text.contains("127.0.0.1")
+        && !text.contains("localhost")
+        && !text.contains("::1")
+        && !text.contains("/tmp/")
+        && !text.contains("\"port\"")
+        && !text.contains("\"path\"")
+        && !text.contains(dir_tag)
+}
+
+priv fn check_output_no_leak(text: str, dir_tag: str) -> bool {
+    contains_no_raw_coords(text)
+        && !text.contains("127.0.0.1")
+        && !text.contains("localhost")
+        && !text.contains("::1")
+        && !text.contains("/tmp/")
+        && !text.contains(dir_tag)
+}
+
+priv fn make_gga(utc: str, lat: f64, lon: f64, alt: f64, sats: u8, hdop: f64) -> bm_nmea_gnss.GgaFix {
+    bm_nmea_gnss.GgaFix {
+        talker: .GN,
+        utc_time: utc.clone(),
+        has_position: true,
+        lat_deg: lat,
+        lon_deg: lon,
+        fix_quality: 1u8,
+        satellites_used: sats,
+        hdop: hdop,
+        altitude_m: alt,
+        has_geoid_sep: true,
+        geoid_sep_m: -32.4f64,
+        has_dgps_age: false,
+        dgps_age_s: 0.0f64,
+        dgps_station_id: "",
+    }
+}
+
+priv fn make_rmc(utc: str, lat: f64, lon: f64, speed_knots: f64, course_deg: f64, date: str) -> bm_nmea_gnss.RmcFix {
+    bm_nmea_gnss.RmcFix {
+        talker: .GN,
+        utc_time: utc.clone(),
+        active: true,
+        has_position: true,
+        lat_deg: lat,
+        lon_deg: lon,
+        speed_knots: speed_knots,
+        has_course: true,
+        course_deg: course_deg,
+        date_ddmmyy: date.clone(),
+        has_mag_var: true,
+        mag_var_deg: 13.2f64,
+        mode_indicator: "A",
+    }
+}
+
+priv fn make_gsa(move prns: Vec<u16>, pdop: f64, hdop: f64, vdop: f64) -> bm_nmea_gnss.GsaDop {
+    bm_nmea_gnss.GsaDop {
+        talker: .GN,
+        auto_mode: true,
+        fix_mode: 3u8,
+        used_prns: move prns,
+        has_dop: true,
+        pdop: pdop,
+        hdop: hdop,
+        vdop: vdop,
+    }
+}
+
+priv fn make_vtg(true_track: f64, speed_knots: f64, speed_kmh: f64) -> bm_nmea_gnss.VtgCourse {
+    bm_nmea_gnss.VtgCourse {
+        talker: .GN,
+        has_true_track: true,
+        true_track_deg: true_track,
+        has_mag_track: true,
+        mag_track_deg: true_track,
+        speed_knots: speed_knots,
+        speed_kmh: speed_kmh,
+        mode_indicator: "A",
+    }
+}
+
+priv fn make_nav_pvt(
+    i_tow: u32,
+    hour: u8,
+    min: u8,
+    sec: u8,
+    lat_1e7: i32,
+    lon_1e7: i32,
+    h_msl_mm: i32,
+    g_speed_mm_s: i32,
+    head_mot_1e5: i32,
+    num_sv: u8,
+) -> bm_nmea_gnss.UbxNavPvt {
+    bm_nmea_gnss.UbxNavPvt {
+        i_tow: i_tow,
+        year: 2026u16,
+        month: 12u8,
+        day: 25u8,
+        hour: hour,
+        min: min,
+        sec: sec,
+        valid_flags: 0x07u8,
+        t_acc_ns: 25u32,
+        nano: 0i32,
+        fix_type: 3u8,
+        flags: 0x01u8,
+        flags2: 0u8,
+        num_sv: num_sv,
+        lon_1e7: lon_1e7,
+        lat_1e7: lat_1e7,
+        height_mm: h_msl_mm - 32000i32,
+        h_msl_mm: h_msl_mm,
+        h_acc_mm: 1200u32,
+        v_acc_mm: 1800u32,
+        vel_n_mm_s: g_speed_mm_s,
+        vel_e_mm_s: 0i32,
+        vel_d_mm_s: 0i32,
+        g_speed_mm_s: g_speed_mm_s,
+        head_mot_1e5: head_mot_1e5,
+        s_acc_mm_s: 250u32,
+        head_acc_1e5: 50000u32,
+        p_dop_1e2: 145u16,
+        flags3: 0u16,
+        head_veh_1e5: head_mot_1e5,
+        mag_dec_1e2: 1320i16,
+        mag_acc_1e2: 40u16,
+    }
+}
+
+priv fn build_12sat_gsv_batch() -> Result<Vec<bm_nmea_gnss.GsvMessage>, str> {
+    let s1 = match bm_nmea_gnss.GsvSat.new(3u16, 90u8, 0u16, true, 48u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s2 = match bm_nmea_gnss.GsvSat.new(7u16, 65u8, 45u16, true, 44u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s3 = match bm_nmea_gnss.GsvSat.new(11u16, 45u8, 90u16, true, 41u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s4 = match bm_nmea_gnss.GsvSat.new(14u16, 30u8, 135u16, true, 37u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+
+    let s5 = match bm_nmea_gnss.GsvSat.new(17u16, 20u8, 180u16, true, 34u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s6 = match bm_nmea_gnss.GsvSat.new(19u16, 55u8, 225u16, true, 42u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s7 = match bm_nmea_gnss.GsvSat.new(21u16, 75u8, 270u16, true, 46u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s8 = match bm_nmea_gnss.GsvSat.new(24u16, 15u8, 315u16, true, 31u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+
+    let s9 = match bm_nmea_gnss.GsvSat.new(26u16, 40u8, 30u16, true, 39u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s10 = match bm_nmea_gnss.GsvSat.new(28u16, 60u8, 150u16, true, 43u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s11 = match bm_nmea_gnss.GsvSat.new(30u16, 25u8, 240u16, true, 35u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+    let s12 = match bm_nmea_gnss.GsvSat.new(32u16, 0u8, 90u16, true, 24u8) { .Ok(v) => v, .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)) }
+
+    let gsv1 = bm_nmea_gnss.GsvMessage {
+        talker: .GP,
+        total_messages: 3u8,
+        message_number: 1u8,
+        satellites_in_view: 12u8,
+        satellites: [s1, s2, s3, s4],
+    }
+    let gsv2 = bm_nmea_gnss.GsvMessage {
+        talker: .GP,
+        total_messages: 3u8,
+        message_number: 2u8,
+        satellites_in_view: 12u8,
+        satellites: [s5, s6, s7, s8],
+    }
+    let gsv3 = bm_nmea_gnss.GsvMessage {
+        talker: .GP,
+        total_messages: 3u8,
+        message_number: 3u8,
+        satellites_in_view: 12u8,
+        satellites: [s9, s10, s11, s12],
+    }
+    .Ok([move gsv1, move gsv2, move gsv3])
+}
+
+priv fn verify_12sat_sky_plot(sky: Vec<bm_nmea_gnss.SkyPlotPoint>) -> (bool, u64) {
+    if sky.len() != 12u64 {
+        return (false, 0u64)
+    }
+    let used_count = 0u64
+    let zenith_ok = false
+    let east_horizon_ok = false
+    let bounds_ok = true
+    for i in 0u64..sky.len() {
+        let p = sky[i]
+        if p.used_in_fix {
+            used_count += 1u64
+        }
+        let r2 = p.x * p.x + p.y * p.y
+        if r2 > 1.00001f64 {
+            bounds_ok = false
+        }
+        if p.prn == 3u16
+            && p.used_in_fix
+            && approx_eq(p.x, 0.0f64, 1.0e-6f64)
+            && approx_eq(p.y, 0.0f64, 1.0e-6f64)
+        {
+            zenith_ok = true
+        }
+        if p.prn == 32u16
+            && !p.used_in_fix
+            && approx_eq(p.x, 1.0f64, 1.0e-6f64)
+            && approx_eq(p.y, 0.0f64, 1.0e-6f64)
+        {
+            east_horizon_ok = true
+        }
+    }
+    (bounds_ok && zenith_ok && east_horizon_ok && used_count == 9u64, used_count)
+}
+
+priv fn corrupt_nmea_xor(valid_sentence: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(valid_sentence.len())
+    let cs_idx = valid_sentence.len() - 3u64
+    for i in 0u64..valid_sentence.len() {
+        let b = valid_sentence.byte(i)
+        if i == cs_idx {
+            out.push_byte(if b == 48u8 { 49u8 } else { 48u8 })
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn corrupt_ubx_fletcher(encoded: std.bytes.Bytes, byte_idx: u64, mask: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(encoded.len())
+    for i in 0u64..encoded.len() {
+        let b = encoded.byte(i)
+        out.push(if i == byte_idx { b ^ mask } else { b })
+    }
+    move out
+}
+
+priv fn check_traversal_and_symlink_guards(tmp_dir: str, existing_log: str) -> bool needs { std.sys.Fs } {
+    let r1 = bs_nmea_serial_live.validate_path("") is .Err(.EmptyPath)
+    let r2 = bs_nmea_serial_live.validate_path("../escape.nmea") is .Err(.PathTraversal)
+    let r3 = bs_nmea_serial_live.validate_path("/tmp/../etc/passwd") is .Err(.PathTraversal)
+    let r4 = bs_nmea_serial_live.validate_path("a\\..\\b.ubx") is .Err(.PathTraversal)
+    let r5 = bs_nmea_serial_live.validate_path("C:/logs/gnss.ubx") is .Err(.WindowsDrivePath)
+    let nul = std.bytes.Bytes.with_capacity(16u64)
+    nul.push_str("/tmp/gnss")
+    nul.push_byte(0u8)
+    nul.push_str(".nmea")
+    let r6 = bs_nmea_serial_live.validate_path(nul.into_str_lossy()) is .Err(.InvalidPathByte)
+    let r7 = bs_nmea_serial_live.replay_gnss_log_file(
+        "/tmp/../etc/passwd",
+        bs_nmea_serial_live.DEFAULT_MAX_LOG_FILE_BYTES,
+    ) is .Err(.PathTraversal)
+
+    let link_path = join_path(tmp_dir, "escape_link.nmea")
+    let link_created = try {
+        std.sys.Fs.symlink(existing_log, link_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let r8 = link_created
+        && bs_nmea_serial_live.replay_nmea_log_file(
+            link_path,
+            bs_nmea_serial_live.DEFAULT_MAX_LOG_FILE_BYTES,
+        ) is .Err(.SymlinkRejected)
+
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8
+}
+
+/// Runs the live end-to-end loopback UDP + atomic `.nmea`/`.ubx` disk GNSS self-test
+/// with guaranteed `/tmp/` directory cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+    let nmea_path = join_path(tmp_dir, "capture.nmea")
+    let ubx_path = join_path(tmp_dir, "capture.ubx")
+    let mixed_path = join_path(tmp_dir, "capture.gnss")
+
+    // 1. Bind live loopback UDP GNSS receiver and emitter with guaranteed cleanup.
+    let rx = match bs_nmea_serial_live.GnssUdpReceiver.bind_loopback() {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    defer bs_nmea_serial_live.GnssUdpReceiver.close(mut rx)
+
+    let tx = match bs_nmea_serial_live.GnssUdpEmitter.bind_loopback(
+        bs_nmea_serial_live.GnssUdpReceiver.local_addr(rx),
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    defer bs_nmea_serial_live.GnssUdpEmitter.close(mut tx)
+
+    let tx_port = bs_nmea_serial_live.GnssUdpEmitter.local_port(tx)
+    let rx_port = bs_nmea_serial_live.GnssUdpReceiver.local_port(rx)
+    let loopback_bound = tx_port > 0u16 && rx_port > 0u16
+
+    // 2. Stream NMEA-0183 sentences (GGA, RMC, GSA, 3x GSV for 12-sat sky-plot, VTG).
+    let gga1 = make_gga("120001.00", 37.7749f64, -122.4194f64, 52.3f64, 9u8, 0.9f64)
+    let rmc2 = make_rmc("120002.00", 37.7759f64, -122.4184f64, 12.5f64, 38.4f64, "251226")
+    let used_prns: Vec<u16> = [3u16, 7u16, 11u16, 14u16, 19u16, 21u16, 26u16, 28u16, 30u16]
+    let gsa = make_gsa(move used_prns, 1.45f64, 0.85f64, 1.15f64)
+    let gsvs = build_12sat_gsv_batch()?
+    let vtg = make_vtg(38.4f64, 12.5f64, 23.15f64)
+
+    match bs_nmea_serial_live.GnssUdpEmitter.send_gga(mut tx, gga1) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    match bs_nmea_serial_live.GnssUdpEmitter.send_rmc(mut tx, rmc2) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    match bs_nmea_serial_live.GnssUdpEmitter.send_gsa(mut tx, gsa) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    for gsv in move gsvs {
+        match bs_nmea_serial_live.GnssUdpEmitter.send_gsv(mut tx, gsv) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+        }
+    }
+    match bs_nmea_serial_live.GnssUdpEmitter.send_vtg(mut tx, vtg) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+
+    match bs_nmea_serial_live.GnssUdpReceiver.recv_until_frames(
+        mut rx,
+        7u64,
+        12u64,
+        bs_nmea_serial_live.DEFAULT_TIMEOUT_MS,
+    ) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+
+    // Snapshot NMEA-only state before UBX frames for bit-exact .nmea replay parity verification.
+    let nmea_phase_state = bs_nmea_serial_live.GnssUdpReceiver.fix_state(rx)
+
+    // 3. Stream two u-blox UBX 92B NAV-PVT binary frames (100B wire each) over live UDP.
+    let pvt1 = make_nav_pvt(
+        120003000u32,
+        12u8,
+        0u8,
+        3u8,
+        377769000i32,
+        -1224174000i32,
+        54500i32,
+        6430i32,
+        3840000i32,
+        12u8,
+    )
+    let pvt2 = make_nav_pvt(
+        120004000u32,
+        12u8,
+        0u8,
+        4u8,
+        377779000i32,
+        -1224164000i32,
+        56200i32,
+        6430i32,
+        3840000i32,
+        12u8,
+    )
+    let ubx1_wire = match bs_nmea_serial_live.GnssUdpEmitter.send_ubx_nav_pvt(mut tx, pvt1) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let ubx2_wire = match bs_nmea_serial_live.GnssUdpEmitter.send_ubx_nav_pvt(mut tx, pvt2) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let d_ubx1 = match bs_nmea_serial_live.GnssUdpReceiver.recv_datagram(
+        mut rx,
+        bs_nmea_serial_live.DEFAULT_TIMEOUT_MS,
+    ) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let d_ubx2 = match bs_nmea_serial_live.GnssUdpReceiver.recv_datagram(
+        mut rx,
+        bs_nmea_serial_live.DEFAULT_TIMEOUT_MS,
+    ) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let ubx_wire_ok = ubx1_wire == UBX_NAV_PVT_WIRE_BYTES
+        && ubx2_wire == UBX_NAV_PVT_WIRE_BYTES
+        && d_ubx1.kind == bs_nmea_serial_live.GnssFrameKind.Ubx
+        && d_ubx1.wire_bytes == UBX_NAV_PVT_WIRE_BYTES
+        && d_ubx2.kind == bs_nmea_serial_live.GnssFrameKind.Ubx
+        && d_ubx2.wire_bytes == UBX_NAV_PVT_WIRE_BYTES
+
+    // 4. Inject corrupted NMEA XOR checksum and corrupted UBX Fletcher-8 checksums (CK_A & CK_B).
+    let state_before_corrupt = bs_nmea_serial_live.GnssUdpReceiver.fix_state(rx)
+    let valid_gga_str = match bm_nmea_gnss.GgaFix.serialize(
+        make_gga("120005.00", 37.7749f64, -122.4194f64, 52.3f64, 9u8, 0.9f64),
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)),
+    }
+    let bad_nmea = corrupt_nmea_xor(valid_gga_str)
+    match bs_nmea_serial_live.GnssUdpEmitter.send_raw_text(mut tx, bad_nmea) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let nmea_xor_rejected = bs_nmea_serial_live.GnssUdpReceiver.recv_datagram(
+        mut rx,
+        bs_nmea_serial_live.DEFAULT_TIMEOUT_MS,
+    ) is .Err(.GnssFailure(.ChecksumMismatch))
+
+    let ubx_enc = match bm_nmea_gnss.UbxNavPvt.encode(pvt2) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(bm_nmea_gnss.GnssErrorKind.label(e.kind)),
+    }
+    let bad_ubx_cka = corrupt_ubx_fletcher(ubx_enc, 98u64, 0x01u8)
+    match bs_nmea_serial_live.GnssUdpEmitter.send_raw_datagram(mut tx, bad_ubx_cka.view_of()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let ubx_cka_rejected = bs_nmea_serial_live.GnssUdpReceiver.recv_datagram(
+        mut rx,
+        bs_nmea_serial_live.DEFAULT_TIMEOUT_MS,
+    ) is .Err(.GnssFailure(.UbxChecksumMismatch))
+
+    let bad_ubx_ckb = corrupt_ubx_fletcher(ubx_enc, 99u64, 0x80u8)
+    match bs_nmea_serial_live.GnssUdpEmitter.send_raw_datagram(mut tx, bad_ubx_ckb.view_of()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let ubx_ckb_rejected = bs_nmea_serial_live.GnssUdpReceiver.recv_datagram(
+        mut rx,
+        bs_nmea_serial_live.DEFAULT_TIMEOUT_MS,
+    ) is .Err(.GnssFailure(.UbxChecksumMismatch))
+
+    let live_state = bs_nmea_serial_live.GnssUdpReceiver.fix_state(rx)
+    let state_unmutated = bs_nmea_serial_live.fix_states_bit_exact(state_before_corrupt, live_state)
+    let nmea_xor_corrupt_rejected = bs_nmea_serial_live.GnssUdpReceiver.rx_rejected_nmea_checksum(rx)
+    let ubx_fletcher8_corrupt_rejected = bs_nmea_serial_live.GnssUdpReceiver.rx_rejected_ubx_checksum(rx)
+    let checksum_rejection_verified = nmea_xor_rejected
+        && ubx_cka_rejected
+        && ubx_ckb_rejected
+        && state_unmutated
+        && nmea_xor_corrupt_rejected == 1u64
+        && ubx_fletcher8_corrupt_rejected == 2u64
+        && bs_nmea_serial_live.GnssUdpReceiver.rx_rejected_datagrams(rx) == 3u64
+
+    // 5. Verify 3D fix, 12-sat sky-plot, and Haversine step/total trajectory distance.
+    let fix_3d_verified = live_state.fix_valid
+        && live_state.is_3d_fix()
+        && live_state.has_position
+        && live_state.satellites_used == 12u8
+        && live_state.nmea_messages_applied == 7u64
+        && live_state.ubx_messages_applied == 2u64
+        && ubx_wire_ok
+
+    let sky = bs_nmea_serial_live.GnssUdpReceiver.sky_plot(rx)
+    let sky_plot_sats = sky.len()
+    let (sky_plot_12sat_verified, sky_plot_used_sats) = verify_12sat_sky_plot(sky)
+
+    // Compute exact expected Haversine legs from the 4 chronological position fixes.
+    let exp_leg1 = bm_nmea_gnss.haversine_distance_m(37.7749f64, -122.4194f64, 37.7759f64, -122.4184f64)
+    let exp_leg2 = bm_nmea_gnss.haversine_distance_m(37.7759f64, -122.4184f64, 37.7769f64, -122.4174f64)
+    let exp_leg3 = bm_nmea_gnss.haversine_distance_m(37.7769f64, -122.4174f64, 37.7779f64, -122.4164f64)
+    let exp_bearing = bm_nmea_gnss.initial_bearing_deg(37.7769f64, -122.4174f64, 37.7779f64, -122.4164f64)
+    let got_step_m = bs_nmea_serial_live.GnssUdpReceiver.last_step_distance_m(rx)
+    let got_total_m = bs_nmea_serial_live.GnssUdpReceiver.total_distance_m(rx)
+    let got_bearing = bs_nmea_serial_live.GnssUdpReceiver.last_step_bearing_deg(rx)
+    let haversine_step_verified = approx_eq(got_step_m, exp_leg3, 0.05f64)
+        && approx_eq(got_total_m, exp_leg1 + exp_leg2 + exp_leg3, 0.25f64)
+        && approx_eq(got_bearing, exp_bearing, 0.1f64)
+        && got_step_m > 100.0f64
+        && got_total_m > 400.0f64
+    let haversine_step_mm = meters_to_mm_rounded(got_step_m)
+    let haversine_total_mm = meters_to_mm_rounded(got_total_m)
+
+    // 6. Atomically record .nmea, .ubx, and mixed .gnss logs to disk and verify cold-start bit-exact replay.
+    let w_nmea = match bs_nmea_serial_live.GnssUdpReceiver.record_nmea_log_atomic(rx, nmea_path) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let w_ubx = match bs_nmea_serial_live.GnssUdpReceiver.record_ubx_log_atomic(rx, ubx_path) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let w_mixed = match bs_nmea_serial_live.GnssUdpReceiver.record_mixed_log_atomic(rx, mixed_path) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+
+    let rep_nmea = match bs_nmea_serial_live.replay_nmea_log_file(
+        nmea_path,
+        bs_nmea_serial_live.DEFAULT_MAX_LOG_FILE_BYTES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let rep_ubx = match bs_nmea_serial_live.replay_ubx_log_file(
+        ubx_path,
+        bs_nmea_serial_live.DEFAULT_MAX_LOG_FILE_BYTES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+    let rep_mixed = match bs_nmea_serial_live.replay_gnss_log_file(
+        mixed_path,
+        bs_nmea_serial_live.DEFAULT_MAX_LOG_FILE_BYTES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_nmea_serial_live.GnssLiveError.label(e)),
+    }
+
+    // Build pure UBX reference state to prove bit-exact .ubx cold-start parity.
+    let expected_ubx_state = bm_nmea_gnss.GnssFixState.new()
+    expected_ubx_state.apply_ubx_nav_pvt(pvt1)
+    expected_ubx_state.apply_ubx_nav_pvt(pvt2)
+
+    let nmea_replay_bit_exact = w_nmea.nmea_frames == 7u64
+        && rep_nmea.bytes_read == w_nmea.bytes_written
+        && rep_nmea.crc32c == w_nmea.crc32c
+        && rep_nmea.nmea_frames == 7u64
+        && rep_nmea.ubx_frames == 0u64
+        && rep_nmea.sky_plot.len() == 12u64
+        && bs_nmea_serial_live.fix_states_bit_exact(nmea_phase_state, rep_nmea.state)
+
+    let ubx_replay_bit_exact = w_ubx.ubx_frames == 2u64
+        && w_ubx.bytes_written == 2u64 * UBX_NAV_PVT_WIRE_BYTES
+        && rep_ubx.bytes_read == w_ubx.bytes_written
+        && rep_ubx.crc32c == w_ubx.crc32c
+        && rep_ubx.ubx_frames == 2u64
+        && rep_ubx.nmea_frames == 0u64
+        && bs_nmea_serial_live.fix_states_bit_exact(expected_ubx_state, rep_ubx.state)
+
+    let mixed_replay_bit_exact = w_mixed.nmea_frames == 7u64
+        && w_mixed.ubx_frames == 2u64
+        && rep_mixed.bytes_read == w_mixed.bytes_written
+        && rep_mixed.crc32c == w_mixed.crc32c
+        && rep_mixed.nmea_frames == 7u64
+        && rep_mixed.ubx_frames == 2u64
+        && rep_mixed.sky_plot.len() == 12u64
+        && bs_nmea_serial_live.fix_states_bit_exact(live_state, rep_mixed.state)
+
+    let cold_start_replay_verified = nmea_replay_bit_exact
+        && ubx_replay_bit_exact
+        && mixed_replay_bit_exact
+
+    // 7. Verify strict [REDACTED] coordinate/IP/port/path zero-leak across live and disk snapshots.
+    let live_snap = bs_nmea_serial_live.snapshot_json(tx, rx)
+    let nmea_disk_snap = bs_nmea_serial_live.GnssLogReplayReport.snapshot_json(rep_nmea)
+    let ubx_disk_snap = bs_nmea_serial_live.GnssLogReplayReport.snapshot_json(rep_ubx)
+    let mixed_disk_snap = bs_nmea_serial_live.GnssLogReplayReport.snapshot_json(rep_mixed)
+    let redacted_zero_leak_verified = check_live_snapshot_no_leak(live_snap, tx_port, rx_port, "bs_nmea_cli_selftest")
+        && check_disk_snapshot_no_leak(nmea_disk_snap, "bs_nmea_cli_selftest")
+        && check_disk_snapshot_no_leak(ubx_disk_snap, "bs_nmea_cli_selftest")
+        && check_disk_snapshot_no_leak(mixed_disk_snap, "bs_nmea_cli_selftest")
+
+    // 8. Verify path-traversal and O_NOFOLLOW symlink guards.
+    let traversal_guard_rejected = check_traversal_and_symlink_guards(tmp_dir, nmea_path)
+
+    // 9. Capture deterministic counters and verify clean socket shutdown fails closed with SessionClosed.
+    let tx_datagrams = bs_nmea_serial_live.GnssUdpEmitter.tx_datagrams(tx)
+    let rx_datagrams = bs_nmea_serial_live.GnssUdpReceiver.rx_datagrams(rx)
+    let nmea_frames_applied = bs_nmea_serial_live.GnssUdpReceiver.rx_nmea_frames(rx)
+    let ubx_frames_applied = bs_nmea_serial_live.GnssUdpReceiver.rx_ubx_frames(rx)
+
+    bs_nmea_serial_live.GnssUdpEmitter.close(mut tx)
+    bs_nmea_serial_live.GnssUdpReceiver.close(mut rx)
+    let probe: Vec<u8> = [0x24u8]
+    let tx_closed_ok = bs_nmea_serial_live.GnssUdpEmitter.send_raw_datagram(mut tx, probe.view_of()) is .Err(.SessionClosed)
+    let rx_closed_ok = bs_nmea_serial_live.GnssUdpReceiver.recv_datagram(mut rx, 20u64) is .Err(.SessionClosed)
+    let clean_socket_close_verified = tx_closed_ok && rx_closed_ok
+
+    let ok = loopback_bound
+        && fix_3d_verified
+        && sky_plot_12sat_verified
+        && haversine_step_verified
+        && checksum_rejection_verified
+        && cold_start_replay_verified
+        && traversal_guard_rejected
+        && redacted_zero_leak_verified
+        && clean_socket_close_verified
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        framing_only: true,
+        coords_redacted: true,
+        loopback_bound: loopback_bound,
+        tx_datagrams: tx_datagrams,
+        rx_datagrams: rx_datagrams,
+        nmea_frames_applied: nmea_frames_applied,
+        ubx_frames_applied: ubx_frames_applied,
+        ubx_payload_bytes: UBX_NAV_PVT_PAYLOAD_BYTES,
+        ubx_wire_bytes: UBX_NAV_PVT_WIRE_BYTES,
+        fix_3d_verified: fix_3d_verified,
+        sky_plot_sats: sky_plot_sats,
+        sky_plot_used_sats: sky_plot_used_sats,
+        sky_plot_12sat_verified: sky_plot_12sat_verified,
+        haversine_step_mm: haversine_step_mm,
+        haversine_total_mm: haversine_total_mm,
+        haversine_step_verified: haversine_step_verified,
+        nmea_xor_corrupt_rejected: nmea_xor_corrupt_rejected,
+        ubx_fletcher8_corrupt_rejected: ubx_fletcher8_corrupt_rejected,
+        checksum_rejection_verified: checksum_rejection_verified,
+        nmea_log_bytes: w_nmea.bytes_written,
+        ubx_log_bytes: w_ubx.bytes_written,
+        mixed_log_bytes: w_mixed.bytes_written,
+        nmea_replay_bit_exact: nmea_replay_bit_exact,
+        ubx_replay_bit_exact: ubx_replay_bit_exact,
+        mixed_replay_bit_exact: mixed_replay_bit_exact,
+        cold_start_replay_verified: cold_start_replay_verified,
+        traversal_guard_rejected: traversal_guard_rejected,
+        redacted_zero_leak_verified: redacted_zero_leak_verified,
+        clean_socket_close_verified: clean_socket_close_verified,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object (`bs_nmea_cli.v1`)
+/// with `"framing_only":true`, `"coords_redacted":true`, explicit disclaimer, and zero leaks.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1280u64)
+    out.push_str("{\"schema\":\"bs_nmea_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"framing_only\":")
+    push_json_bool(mut out, r.framing_only)
+    out.push_str(",\"coords_redacted\":")
+    push_json_bool(mut out, r.coords_redacted)
+    out.push_str(",\"disclaimer\":\"")
+    out.push_str(FRAMING_DISCLAIMER)
+    out.push_str("\",\"loopback_bound\":")
+    push_json_bool(mut out, r.loopback_bound)
+    out.push_str(",\"tx_datagrams\":")
+    out.push_u64(r.tx_datagrams)
+    out.push_str(",\"rx_datagrams\":")
+    out.push_u64(r.rx_datagrams)
+    out.push_str(",\"nmea_frames_applied\":")
+    out.push_u64(r.nmea_frames_applied)
+    out.push_str(",\"ubx_frames_applied\":")
+    out.push_u64(r.ubx_frames_applied)
+    out.push_str(",\"ubx_payload_bytes\":")
+    out.push_u64(r.ubx_payload_bytes)
+    out.push_str(",\"ubx_wire_bytes\":")
+    out.push_u64(r.ubx_wire_bytes)
+    out.push_str(",\"fix_3d_verified\":")
+    push_json_bool(mut out, r.fix_3d_verified)
+    out.push_str(",\"sky_plot_sats\":")
+    out.push_u64(r.sky_plot_sats)
+    out.push_str(",\"sky_plot_used_sats\":")
+    out.push_u64(r.sky_plot_used_sats)
+    out.push_str(",\"sky_plot_12sat_verified\":")
+    push_json_bool(mut out, r.sky_plot_12sat_verified)
+    out.push_str(",\"haversine_step_mm\":")
+    out.push_u64(r.haversine_step_mm)
+    out.push_str(",\"haversine_total_mm\":")
+    out.push_u64(r.haversine_total_mm)
+    out.push_str(",\"haversine_step_verified\":")
+    push_json_bool(mut out, r.haversine_step_verified)
+    out.push_str(",\"nmea_xor_corrupt_rejected\":")
+    out.push_u64(r.nmea_xor_corrupt_rejected)
+    out.push_str(",\"ubx_fletcher8_corrupt_rejected\":")
+    out.push_u64(r.ubx_fletcher8_corrupt_rejected)
+    out.push_str(",\"checksum_rejection_verified\":")
+    push_json_bool(mut out, r.checksum_rejection_verified)
+    out.push_str(",\"nmea_log_bytes\":")
+    out.push_u64(r.nmea_log_bytes)
+    out.push_str(",\"ubx_log_bytes\":")
+    out.push_u64(r.ubx_log_bytes)
+    out.push_str(",\"mixed_log_bytes\":")
+    out.push_u64(r.mixed_log_bytes)
+    out.push_str(",\"nmea_replay_bit_exact\":")
+    push_json_bool(mut out, r.nmea_replay_bit_exact)
+    out.push_str(",\"ubx_replay_bit_exact\":")
+    push_json_bool(mut out, r.ubx_replay_bit_exact)
+    out.push_str(",\"mixed_replay_bit_exact\":")
+    push_json_bool(mut out, r.mixed_replay_bit_exact)
+    out.push_str(",\"cold_start_replay_verified\":")
+    push_json_bool(mut out, r.cold_start_replay_verified)
+    out.push_str(",\"traversal_guard_rejected\":")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_str(",\"redacted_zero_leak_verified\":")
+    push_json_bool(mut out, r.redacted_zero_leak_verified)
+    out.push_str(",\"clean_socket_close_verified\":")
+    push_json_bool(mut out, r.clean_socket_close_verified)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary with disclaimer and zero leaks.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("bs_nmea_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str(" framing_only=")
+    push_json_bool(mut out, r.framing_only)
+    out.push_str(" coords_redacted=")
+    push_json_bool(mut out, r.coords_redacted)
+    out.push_str(" loopback_bound=")
+    push_json_bool(mut out, r.loopback_bound)
+    out.push_str("\ndisclaimer: ")
+    out.push_str(FRAMING_DISCLAIMER)
+    out.push_str("\nudp: tx_datagrams=")
+    out.push_u64(r.tx_datagrams)
+    out.push_str(" rx_datagrams=")
+    out.push_u64(r.rx_datagrams)
+    out.push_str(" nmea_frames=")
+    out.push_u64(r.nmea_frames_applied)
+    out.push_str(" ubx_frames=")
+    out.push_u64(r.ubx_frames_applied)
+    out.push_str(" ubx_payload_bytes=")
+    out.push_u64(r.ubx_payload_bytes)
+    out.push_str("\ngnss: fix_3d=")
+    push_json_bool(mut out, r.fix_3d_verified)
+    out.push_str(" sky_sats=")
+    out.push_u64(r.sky_plot_sats)
+    out.push_str(" sky_used=")
+    out.push_u64(r.sky_plot_used_sats)
+    out.push_str(" sky_12sat=")
+    push_json_bool(mut out, r.sky_plot_12sat_verified)
+    out.push_str(" step_mm=")
+    out.push_u64(r.haversine_step_mm)
+    out.push_str(" total_mm=")
+    out.push_u64(r.haversine_total_mm)
+    out.push_str(" haversine_ok=")
+    push_json_bool(mut out, r.haversine_step_verified)
+    out.push_str("\nchecksums: nmea_xor_rejected=")
+    out.push_u64(r.nmea_xor_corrupt_rejected)
+    out.push_str(" ubx_fletcher8_rejected=")
+    out.push_u64(r.ubx_fletcher8_corrupt_rejected)
+    out.push_str(" checksum_ok=")
+    push_json_bool(mut out, r.checksum_rejection_verified)
+    out.push_str("\ndisk: nmea_bytes=")
+    out.push_u64(r.nmea_log_bytes)
+    out.push_str(" ubx_bytes=")
+    out.push_u64(r.ubx_log_bytes)
+    out.push_str(" mixed_bytes=")
+    out.push_u64(r.mixed_log_bytes)
+    out.push_str(" cold_replay=")
+    push_json_bool(mut out, r.cold_start_replay_verified)
+    out.push_str(" traversal_rejected=")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_str(" redacted_zero_leak=")
+    push_json_bool(mut out, r.redacted_zero_leak_verified)
+    out.push_str(" close_ok=")
+    push_json_bool(mut out, r.clean_socket_close_verified)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { EXIT_OK } else { EXIT_FAIL }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return EXIT_FAIL
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !check_output_no_leak(body, "bs_nmea_cli_selftest") {
+        write_stderr_line("redaction guard triggered")
+        return EXIT_FAIL
+    }
+    if !write_stdout_line(body) {
+        return EXIT_FAIL
+    }
+    if receipt.ok { EXIT_OK } else { EXIT_FAIL }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
