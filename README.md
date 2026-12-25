@@ -149,6 +149,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_motion_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_motion_export_live`, `bm_motion_spring` | `blood run bs_motion_cli.main -- --self-test` (`--human`) |
 | `examples/bs_frame_pipe_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_frame_pipe_live`, `bm_frame_render` | `blood run bs_frame_pipe_cli.main -- --self-test` (`--human`) |
 | `examples/bs_caption_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_caption_burn_live`, `bm_subtitle_caption` | `blood run bs_caption_cli.main -- --self-test` (`--human`) |
+| `examples/bs_mp4_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_mp4_mux_live`, `bm_mp4_isobmff` | `blood run bs_mp4_cli.main -- --self-test` (`--human`) |
+| `examples/bs_mpeg_ts_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_mpeg_ts_live`, `bm_mpeg_ts` | `blood run bs_mpeg_ts_cli.main -- --self-test` (`--human`) |
+| `examples/bs_abr_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_abr_http_live`, `bm_dash_hls` | `blood run bs_abr_cli.main -- --self-test` (`--human`) |
+| `examples/bs_osc_dmx_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_osc_dmx_live`, `bm_osc_dmx` | `blood run bs_osc_dmx_cli.main -- --self-test` (`--human`; framing-only, redacted) |
 
 ## Requirements
 
@@ -203,6 +207,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_film_ffmpeg_live`, `bs_motion_export_live`, `bs_frame_pipe_live`, and `bs_caption_burn_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`/traversal guards, atomic EDL/OTIO/JSONL/`.motion`/SVG/PPM/SRT/VTT/ASS roundtrips, `FNV-1a` 1-px tamper detection, and live `ffmpeg` H.264 `.mp4` -> `ffprobe` verification.
 - Automated tests in `bs_film_cli`, `bs_motion_cli`, `bs_frame_pipe_cli`, and `bs_caption_cli` exercise end-to-end 29.97 DF/60fps EDL/OTIO/`ffmpeg` renders, `.motion`/CSV/SVG/shake exports, 12-frame PostIndustrial PPM `FNV-1a` tamper-lock + H.264 `.mp4` pipelines, and VTT/SRT/ASS conform + CPS/collision QC receipts.
 - Automated tests in `bs_mp4_mux_live`, `bs_mpeg_ts_live`, `bs_abr_http_live`, and `bs_osc_dmx_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying CMAF `.mp4`/`.m4s` box/seek/tamper audits, 7x188B UDP MPEG-2 TS PAT/PMT/PES/CC streaming, loopback HTTP HLS/DASH ABR (`<!DOCTYPE` XXE guard), and UDP OSC -> Art-Net 4 / sACN E1.31 arbitration (`"framing_only":true`, redacted).
+- Automated tests in `bs_mp4_cli`, `bs_mpeg_ts_cli`, `bs_abr_cli`, and `bs_osc_dmx_cli` exercise end-to-end CMAF init/fragment seek & tamper audits, 7x188B UDP MPEG-2 TS PTS-wrap & CC-drop streaming + `.ts` reload, loopback HTTP HLS/DASH BOLA+EWMA ABR sessions (`0` rebuffers), and UDP OSC `#bundle`/glob -> Art-Net 4 / sACN priority arbitration receipts (`"framing_only":true`, redacted).
 
 ## License
 
