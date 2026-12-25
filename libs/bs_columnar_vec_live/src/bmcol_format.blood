@@ -1,0 +1,733 @@
+// SPDX-License-Identifier: MIT
+namespace bs_columnar_vec_live
+
+priv const BMCOL_MAGIC_0: u8 = 0x42u8 // 'B'
+priv const BMCOL_MAGIC_1: u8 = 0x4du8 // 'M'
+priv const BMCOL_MAGIC_2: u8 = 0x43u8 // 'C'
+priv const BMCOL_MAGIC_3: u8 = 0x4fu8 // 'O'
+priv const BMCOL_MAGIC_4: u8 = 0x4cu8 // 'L'
+priv const BMCOL_MAGIC_5: u8 = 0x31u8 // '1'
+priv const BMCOL_HEADER_BYTES: u64 = 30u64
+priv const BMCOL_TRAILER_BYTES: u64 = 8u64
+priv const RAW_FLAG_HAS_NULLS: u8 = 1u8
+
+pub struct BmcolWriteReceipt {
+    pub output_name: str,
+    pub bytes_written: u64,
+    pub raw_columnar_bytes: u64,
+    pub raw_source_bytes: u64,
+    pub compression_ratio: f64,
+    pub source_compression_ratio: f64,
+    pub total_rows: u64,
+    pub batch_count: u64,
+    pub codec_raw_blocks: u64,
+    pub codec_rle_blocks: u64,
+    pub codec_dict_blocks: u64,
+    pub codec_delta_blocks: u64,
+    pub fnv1a64: u64,
+    pub crc32c: u32,
+    pub elapsed_ns: u64,
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u16_le(data: [u8], pos: u64) -> Result<u16, ColumnarLiveError> {
+    if pos + 2u64 > data.len() {
+        return .Err(.TruncatedPayload)
+    }
+    let lo = data[pos].to_u16()
+    let hi = data[pos + 1u64].to_u16()
+    .Ok(lo | (hi << 8u16))
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> Result<u32, ColumnarLiveError> {
+    if pos + 4u64 > data.len() {
+        return .Err(.TruncatedPayload)
+    }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1u64].to_u32()
+    let b2 = data[pos + 2u64].to_u32()
+    let b3 = data[pos + 3u64].to_u32()
+    .Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn read_u64_le(data: [u8], pos: u64) -> Result<u64, ColumnarLiveError> {
+    if pos + 8u64 > data.len() {
+        return .Err(.TruncatedPayload)
+    }
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (data[pos + i].to_u64() << (i * 8u64))
+    }
+    .Ok(acc)
+}
+
+priv fn push_null_bitmap(mut out: Vec<u8>, bm: bm_columnar_vec.NullBitmap, rows: u64) {
+    let nbytes = (rows + 7u64) >> 3u64
+    for bi in 0u64..nbytes {
+        let w = bi >> 3u64
+        let shift = (bi & 7u64) * 8u64
+        out.push(((bm.words[w] >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_null_bitmap(
+    data: [u8],
+    pos: u64,
+    rows: u64,
+    mut bm: bm_columnar_vec.NullBitmap,
+) -> Result<u64, ColumnarLiveError> {
+    let nbytes = (rows + 7u64) >> 3u64
+    if pos + nbytes > data.len() {
+        return .Err(.TruncatedPayload)
+    }
+    bm.reset_all_null(rows)
+    for bi in 0u64..nbytes {
+        let w = bi >> 3u64
+        let shift = (bi & 7u64) * 8u64
+        bm.words[w] = bm.words[w] | (data[pos + bi].to_u64() << shift)
+    }
+    let full_words = rows >> 6u64
+    let rem_bits = rows & 63u64
+    if rem_bits > 0u64 && full_words < bm_columnar_vec.BITMAP_WORDS {
+        bm.words[full_words] = bm.words[full_words] & ((1u64 << rem_bits) - 1u64)
+    }
+    .Ok(pos + nbytes)
+}
+
+priv fn encode_raw_i64(col: bm_columnar_vec.Int64Col) -> Vec<u8> {
+    let rows = col.len
+    let nulls = col.null_count()
+    let has_nulls = nulls > 0u64
+    let bm_bytes = if has_nulls { (rows + 7u64) >> 3u64 } else { 0u64 }
+    let out: Vec<u8> = Vec.with_capacity(1u64 + bm_bytes + rows * 8u64)
+    out.push(if has_nulls { RAW_FLAG_HAS_NULLS } else { 0u8 })
+    if has_nulls {
+        push_null_bitmap(mut out, col.validity, rows)
+    }
+    for r in 0u64..rows {
+        let v = if col.validity.is_valid(r) { col.values[r].to_u64() } else { 0u64 }
+        push_u64_le(mut out, v)
+    }
+    move out
+}
+
+priv fn decode_raw_i64(
+    data: [u8],
+    rows: u64,
+    mut out: bm_columnar_vec.Int64Col,
+) -> Result<(), ColumnarLiveError> {
+    if data.len() < 1u64 {
+        return .Err(.TruncatedPayload)
+    }
+    let flags = data[0u64]
+    let pos = 1u64
+    out.clear()
+    out.len = rows
+    if (flags & RAW_FLAG_HAS_NULLS) != 0u8 {
+        pos = read_null_bitmap(data, pos, rows, mut out.validity)?
+    } else {
+        out.validity.reset_all_valid(rows)
+    }
+    if pos + rows * 8u64 != data.len() {
+        return .Err(.CorruptPayload)
+    }
+    for r in 0u64..rows {
+        let bits = read_u64_le(data, pos)?
+        pos += 8u64
+        out.values[r] = if out.validity.is_valid(r) { bits.to_i64() } else { 0i64 }
+    }
+    .Ok(())
+}
+
+priv fn encode_raw_tag(col: bm_columnar_vec.TagCol) -> Vec<u8> {
+    let rows = col.len
+    let nulls = col.null_count()
+    let has_nulls = nulls > 0u64
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    out.push(if has_nulls { RAW_FLAG_HAS_NULLS } else { 0u8 })
+    if has_nulls {
+        push_null_bitmap(mut out, col.validity, rows)
+    }
+    for r in 0u64..rows {
+        if col.validity.is_valid(r) {
+            let code = col.codes[r].to_u64()
+            let s = col.dict[code]
+            push_u16_le(mut out, s.len().to_u16())
+            for bi in 0u64..s.len() {
+                out.push(s.byte(bi))
+            }
+        }
+    }
+    move out
+}
+
+priv fn decode_raw_tag(
+    data: [u8],
+    rows: u64,
+    mut out: bm_columnar_vec.TagCol,
+) -> Result<(), ColumnarLiveError> {
+    if data.len() < 1u64 {
+        return .Err(.TruncatedPayload)
+    }
+    let flags = data[0u64]
+    let pos = 1u64
+    let bm = bm_columnar_vec.NullBitmap.new_all_valid(rows)
+    if (flags & RAW_FLAG_HAS_NULLS) != 0u8 {
+        pos = read_null_bitmap(data, pos, rows, mut bm)?
+    }
+    out.clear_all()
+    for r in 0u64..rows {
+        if bm.is_valid(r) {
+            let slen = read_u16_le(data, pos)?.to_u64()
+            pos += 2u64
+            if pos + slen > data.len() {
+                return .Err(.TruncatedPayload)
+            }
+            let sb = std.bytes.Bytes.with_capacity(slen)
+            for bi in 0u64..slen {
+                sb.push_byte(data[pos + bi])
+            }
+            pos += slen
+            let s = try { sb.to_str()? } catch {
+                std.Malformed { .. } => return .Err(.CorruptPayload),
+            }
+            let _ = out.push_tag(s)
+        } else {
+            let _ = out.push_null()
+        }
+    }
+    if pos != data.len() {
+        return .Err(.CorruptPayload)
+    }
+    .Ok(())
+}
+
+priv fn f64_col_to_i64_bits(col: bm_columnar_vec.Float64Col) -> bm_columnar_vec.Int64Col {
+    let dst = bm_columnar_vec.Int64Col.new()
+    for r in 0u64..col.len {
+        if col.validity.is_valid(r) {
+            let _ = dst.push_value(col.values[r].to_bits().to_i64())
+        } else {
+            let _ = dst.push_null()
+        }
+    }
+    move dst
+}
+
+priv fn i64_bits_to_f64_col(src: bm_columnar_vec.Int64Col, mut dst: bm_columnar_vec.Float64Col) {
+    dst.clear()
+    for r in 0u64..src.len {
+        if src.validity.is_valid(r) {
+            let _ = dst.push_value(std.f64.from_bits(src.values[r].to_u64()))
+        } else {
+            let _ = dst.push_null()
+        }
+    }
+}
+
+priv struct EncodedColBlock {
+    codec: WireCodec,
+    bytes: Vec<u8>,
+    raw_bytes: u64,
+}
+
+priv fn encode_i64_column(col: bm_columnar_vec.Int64Col, choice: CodecChoice) -> EncodedColBlock {
+    let rows = col.len
+    let nulls = col.null_count()
+    let raw_bytes = rows * 8u64 + if nulls > 0u64 { (rows + 7u64) >> 3u64 } else { 0u64 }
+    match choice {
+        .Raw => EncodedColBlock {
+            codec: .Raw,
+            bytes: encode_raw_i64(col),
+            raw_bytes: raw_bytes,
+        },
+        .Rle => {
+            let blk = bm_columnar_vec.RleCodec.encode_i64(col)
+            EncodedColBlock {
+                codec: .Rle,
+                bytes: move blk.bytes,
+                raw_bytes: raw_bytes,
+            }
+        }
+        .Dict => {
+            let blk = bm_columnar_vec.DictCodec.encode_i64(col)
+            EncodedColBlock {
+                codec: .Dict,
+                bytes: move blk.bytes,
+                raw_bytes: raw_bytes,
+            }
+        }
+        .DeltaBitPack => {
+            let blk = bm_columnar_vec.DeltaBitPackCodec.encode_i64(col)
+            EncodedColBlock {
+                codec: .DeltaBitPack,
+                bytes: move blk.bytes,
+                raw_bytes: raw_bytes,
+            }
+        }
+        .Auto => {
+            let rle_blk = bm_columnar_vec.RleCodec.encode_i64(col)
+            let dict_blk = bm_columnar_vec.DictCodec.encode_i64(col)
+            let delta_blk = bm_columnar_vec.DeltaBitPackCodec.encode_i64(col)
+            let raw_est = 1u64 + raw_bytes
+
+            let best_codec = WireCodec.Rle
+            let best_len = rle_blk.bytes.len()
+            if dict_blk.bytes.len() < best_len {
+                best_codec = WireCodec.Dict
+                best_len = dict_blk.bytes.len()
+            }
+            if delta_blk.bytes.len() < best_len {
+                best_codec = WireCodec.DeltaBitPack
+                best_len = delta_blk.bytes.len()
+            }
+            if raw_est < best_len {
+                return EncodedColBlock {
+                    codec: .Raw,
+                    bytes: encode_raw_i64(col),
+                    raw_bytes: raw_bytes,
+                }
+            }
+            match best_codec {
+                .Rle => EncodedColBlock { codec: .Rle, bytes: move rle_blk.bytes, raw_bytes: raw_bytes },
+                .Dict => EncodedColBlock { codec: .Dict, bytes: move dict_blk.bytes, raw_bytes: raw_bytes },
+                .DeltaBitPack => EncodedColBlock { codec: .DeltaBitPack, bytes: move delta_blk.bytes, raw_bytes: raw_bytes },
+                .Raw => EncodedColBlock { codec: .Raw, bytes: encode_raw_i64(col), raw_bytes: raw_bytes },
+            }
+        }
+    }
+}
+
+priv fn encode_tag_column(col: bm_columnar_vec.TagCol, choice: CodecChoice) -> EncodedColBlock {
+    let dict_blk = bm_columnar_vec.DictCodec.encode_tag(col)
+    let raw_bytes = dict_blk.stats.raw_bytes
+    match choice {
+        .Raw => EncodedColBlock {
+            codec: .Raw,
+            bytes: encode_raw_tag(col),
+            raw_bytes: raw_bytes,
+        },
+        _ => EncodedColBlock {
+            codec: .Dict,
+            bytes: move dict_blk.bytes,
+            raw_bytes: raw_bytes,
+        },
+    }
+}
+
+priv fn decode_i64_column(
+    codec: WireCodec,
+    payload: [u8],
+    rows: u64,
+    mut out: bm_columnar_vec.Int64Col,
+) -> Result<(), ColumnarLiveError> {
+    match codec {
+        .Raw => decode_raw_i64(payload, rows, mut out),
+        .Rle => {
+            let n = match bm_columnar_vec.RleCodec.decode_i64_bytes(payload, mut out) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(.CodecFailed { err: e }),
+            }
+            if n != rows { return .Err(.CorruptPayload) }
+            .Ok(())
+        }
+        .Dict => {
+            let n = match bm_columnar_vec.DictCodec.decode_i64_bytes(payload, mut out) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(.CodecFailed { err: e }),
+            }
+            if n != rows { return .Err(.CorruptPayload) }
+            .Ok(())
+        }
+        .DeltaBitPack => {
+            let n = match bm_columnar_vec.DeltaBitPackCodec.decode_i64_bytes(payload, mut out) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(.CodecFailed { err: e }),
+            }
+            if n != rows { return .Err(.CorruptPayload) }
+            .Ok(())
+        }
+    }
+}
+
+priv struct EncodedBmcol {
+    bytes: Vec<u8>,
+    raw_columnar_bytes: u64,
+    codec_raw_blocks: u64,
+    codec_rle_blocks: u64,
+    codec_dict_blocks: u64,
+    codec_delta_blocks: u64,
+    fnv1a64: u64,
+}
+
+pub fn encode_bmcol_table(table: ColumnarTable) -> Result<Vec<u8>, ColumnarLiveError> {
+    let enc = encode_bmcol_inner(table)?
+    .Ok(move enc.bytes)
+}
+
+priv fn encode_bmcol_inner(table: ColumnarTable) -> Result<EncodedBmcol, ColumnarLiveError> {
+    TableSchema.validate(table.schema)?
+    let num_cols = table.schema.columns.len()
+    let num_batches = table.batches.len()
+
+    let out: Vec<u8> = Vec.with_capacity(4096u64)
+    out.push(BMCOL_MAGIC_0)
+    out.push(BMCOL_MAGIC_1)
+    out.push(BMCOL_MAGIC_2)
+    out.push(BMCOL_MAGIC_3)
+    out.push(BMCOL_MAGIC_4)
+    out.push(BMCOL_MAGIC_5)
+    push_u16_le(mut out, FORMAT_VERSION)
+    push_u16_le(mut out, num_cols.to_u16())
+    push_u32_le(mut out, num_batches.to_u32())
+    push_u64_le(mut out, table.total_rows)
+    // Reserve bytes 22..30 for raw_columnar_bytes (backfilled before checksum)
+    push_u64_le(mut out, 0u64)
+
+    for c in 0u64..num_cols {
+        let col_def = table.schema.columns[c]
+        out.push(ColType.to_tag(col_def.col_type))
+        out.push(CodecChoice.to_tag(col_def.codec))
+        push_u16_le(mut out, col_def.name.len().to_u16())
+        for bi in 0u64..col_def.name.len() {
+            out.push(col_def.name.byte(bi))
+        }
+    }
+
+    let total_raw = 0u64
+    let cnt_raw = 0u64
+    let cnt_rle = 0u64
+    let cnt_dict = 0u64
+    let cnt_delta = 0u64
+
+    for b_idx in 0u64..num_batches {
+        let batch = table.batches[b_idx]
+        if batch.row_count > bm_columnar_vec.BATCH_CAPACITY {
+            return .Err(.CorruptPayload)
+        }
+        push_u16_le(mut out, batch.row_count.to_u16())
+
+        let i_idx = 0u64
+        let f_idx = 0u64
+        let t_idx = 0u64
+        for c in 0u64..num_cols {
+            let col_def = table.schema.columns[c]
+            let blk = match col_def.col_type {
+                .Int64 => {
+                    let res = encode_i64_column(batch.i64_cols[i_idx], col_def.codec)
+                    i_idx += 1u64
+                    move res
+                }
+                .Float64 => {
+                    let as_i64 = f64_col_to_i64_bits(batch.f64_cols[f_idx])
+                    let res = encode_i64_column(as_i64, col_def.codec)
+                    f_idx += 1u64
+                    move res
+                }
+                .Tag => {
+                    let res = encode_tag_column(batch.tag_cols[t_idx], col_def.codec)
+                    t_idx += 1u64
+                    move res
+                }
+            }
+            total_raw += blk.raw_bytes
+            match blk.codec {
+                .Raw => { cnt_raw += 1u64 }
+                .Rle => { cnt_rle += 1u64 }
+                .Dict => { cnt_dict += 1u64 }
+                .DeltaBitPack => { cnt_delta += 1u64 }
+            }
+            out.push(WireCodec.to_tag(blk.codec))
+            push_u32_le(mut out, blk.bytes.len().to_u32())
+            for bi in 0u64..blk.bytes.len() {
+                out.push(blk.bytes[bi])
+            }
+        }
+    }
+
+    // Backfill total_raw at offset 22..30
+    for i in 0u64..8u64 {
+        out[22u64 + i] = ((total_raw >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+
+    let body_len = out.len()
+    let csum = fnv64_bytes(out[0u64..body_len])
+    push_u64_le(mut out, csum)
+
+    .Ok(EncodedBmcol {
+        bytes: move out,
+        raw_columnar_bytes: total_raw,
+        codec_raw_blocks: cnt_raw,
+        codec_rle_blocks: cnt_rle,
+        codec_dict_blocks: cnt_dict,
+        codec_delta_blocks: cnt_delta,
+        fnv1a64: csum,
+    })
+}
+
+pub fn decode_bmcol_bytes(
+    source_name: str,
+    data: [u8],
+) -> Result<ColumnarTable, ColumnarLiveError> {
+    if data.len() < BMCOL_HEADER_BYTES + BMCOL_TRAILER_BYTES {
+        return .Err(.TruncatedPayload)
+    }
+    if data[0u64] != BMCOL_MAGIC_0
+        || data[1u64] != BMCOL_MAGIC_1
+        || data[2u64] != BMCOL_MAGIC_2
+        || data[3u64] != BMCOL_MAGIC_3
+        || data[4u64] != BMCOL_MAGIC_4
+        || data[5u64] != BMCOL_MAGIC_5
+    {
+        return .Err(.BadMagic)
+    }
+    let body_end = data.len() - BMCOL_TRAILER_BYTES
+    let stored_csum = read_u64_le(data, body_end)?
+    let actual_csum = fnv64_bytes(data[0u64..body_end])
+    if stored_csum != actual_csum {
+        return .Err(.ChecksumMismatch)
+    }
+
+    let version = read_u16_le(data, 6u64)?
+    if version != FORMAT_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let num_cols = read_u16_le(data, 8u64)?.to_u64()
+    if num_cols == 0u64 || num_cols > MAX_COLUMNS {
+        return .Err(.InvalidSchema)
+    }
+    let num_batches = read_u32_le(data, 10u64)?.to_u64()
+    let expected_rows = read_u64_le(data, 14u64)?
+    let _raw_col_bytes = read_u64_le(data, 22u64)?
+
+    let pos = BMCOL_HEADER_BYTES
+    let cols: Vec<ColumnDef> = Vec.with_capacity(num_cols)
+    for _c in 0u64..num_cols {
+        if pos + 4u64 > body_end {
+            return .Err(.TruncatedPayload)
+        }
+        let ct = ColType.from_tag(data[pos])?
+        let codec_pref = CodecChoice.from_tag(data[pos + 1u64])?
+        let name_len = read_u16_le(data, pos + 2u64)?.to_u64()
+        pos += 4u64
+        if name_len == 0u64 || name_len > MAX_COL_NAME_BYTES || pos + name_len > body_end {
+            return .Err(.CorruptPayload)
+        }
+        let nb = std.bytes.Bytes.with_capacity(name_len)
+        for bi in 0u64..name_len {
+            nb.push_byte(data[pos + bi])
+        }
+        pos += name_len
+        let name = try { nb.to_str()? } catch {
+            std.Malformed { .. } => return .Err(.CorruptPayload),
+        }
+        cols.push(ColumnDef { name: move name, col_type: ct, codec: codec_pref })
+    }
+    let schema = TableSchema.new(move cols)
+    TableSchema.validate(schema)?
+
+    let num_i64 = TableSchema.count_type(schema, .Int64)
+    let num_f64 = TableSchema.count_type(schema, .Float64)
+    let num_tag = TableSchema.count_type(schema, .Tag)
+
+    let batches: Vec<bm_columnar_vec.VectorBatch> = Vec.with_capacity(num_batches)
+    let total_rows = 0u64
+    let tmp_i64 = bm_columnar_vec.Int64Col.new()
+
+    for _b in 0u64..num_batches {
+        if pos + 2u64 > body_end {
+            return .Err(.TruncatedPayload)
+        }
+        let rows = read_u16_le(data, pos)?.to_u64()
+        pos += 2u64
+        if rows > bm_columnar_vec.BATCH_CAPACITY {
+            return .Err(.CorruptPayload)
+        }
+        let batch = bm_columnar_vec.VectorBatch.new(num_i64, num_f64, num_tag)
+        let i_idx = 0u64
+        let f_idx = 0u64
+        let t_idx = 0u64
+        for c in 0u64..num_cols {
+            if pos + 5u64 > body_end {
+                return .Err(.TruncatedPayload)
+            }
+            let wcodec = WireCodec.from_tag(data[pos])?
+            let plen = read_u32_le(data, pos + 1u64)?.to_u64()
+            pos += 5u64
+            if pos + plen > body_end {
+                return .Err(.TruncatedPayload)
+            }
+            let payload = data[pos..(pos + plen)]
+            pos += plen
+
+            match schema.columns[c].col_type {
+                .Int64 => {
+                    decode_i64_column(wcodec, payload, rows, mut batch.i64_cols[i_idx])?
+                    i_idx += 1u64
+                }
+                .Float64 => {
+                    decode_i64_column(wcodec, payload, rows, mut tmp_i64)?
+                    i64_bits_to_f64_col(tmp_i64, mut batch.f64_cols[f_idx])
+                    f_idx += 1u64
+                }
+                .Tag => {
+                    match wcodec {
+                        .Raw => decode_raw_tag(payload, rows, mut batch.tag_cols[t_idx])?,
+                        .Dict => {
+                            let n = match bm_columnar_vec.DictCodec.decode_tag_bytes(payload, mut batch.tag_cols[t_idx]) {
+                                .Ok(v) => v,
+                                .Err(e) => return .Err(.CodecFailed { err: e }),
+                            }
+                            if n != rows { return .Err(.CorruptPayload) }
+                        }
+                        _ => return .Err(.InvalidCodecTag),
+                    }
+                    t_idx += 1u64
+                }
+            }
+        }
+        batch.set_row_count(rows)
+        batches.push(move batch)
+        total_rows += rows
+    }
+
+    if pos != body_end || total_rows != expected_rows {
+        return .Err(.CorruptPayload)
+    }
+
+    .Ok(ColumnarTable {
+        source_name: sanitize_source_name(source_name),
+        schema: move schema,
+        batches: move batches,
+        total_rows: total_rows,
+        raw_input_bytes: data.len(),
+        elapsed_ns: 0u64,
+    })
+}
+
+pub fn write_bmcol_file(
+    path: str,
+    table: ColumnarTable,
+) -> Result<BmcolWriteReceipt, ColumnarLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    write_bmcol_file_bounded(path, table, DEFAULT_MAX_EXPORT_BYTES)
+}
+
+pub fn write_bmcol_file_bounded(
+    path: str,
+    table: ColumnarTable,
+    max_export_bytes: u64,
+) -> Result<BmcolWriteReceipt, ColumnarLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let enc = encode_bmcol_inner(table)?
+    let rcpt = write_file_atomic(path, enc.bytes, max_export_bytes)?
+    let elapsed = timer.elapsed_ns()
+
+    let comp_ratio = if rcpt.bytes_written > 0u64 {
+        enc.raw_columnar_bytes.to_f64() / rcpt.bytes_written.to_f64()
+    } else {
+        0.0f64
+    }
+    let src_ratio = if table.raw_input_bytes > 0u64 && rcpt.bytes_written > 0u64 {
+        table.raw_input_bytes.to_f64() / rcpt.bytes_written.to_f64()
+    } else {
+        comp_ratio
+    }
+
+    .Ok(BmcolWriteReceipt {
+        output_name: rcpt.output_name,
+        bytes_written: rcpt.bytes_written,
+        raw_columnar_bytes: enc.raw_columnar_bytes,
+        raw_source_bytes: table.raw_input_bytes,
+        compression_ratio: comp_ratio,
+        source_compression_ratio: src_ratio,
+        total_rows: table.total_rows,
+        batch_count: table.batches.len(),
+        codec_raw_blocks: enc.codec_raw_blocks,
+        codec_rle_blocks: enc.codec_rle_blocks,
+        codec_dict_blocks: enc.codec_dict_blocks,
+        codec_delta_blocks: enc.codec_delta_blocks,
+        fnv1a64: enc.fnv1a64,
+        crc32c: rcpt.crc32c,
+        elapsed_ns: elapsed,
+    })
+}
+
+pub fn read_bmcol_file(
+    path: str,
+    max_bytes: u64,
+) -> Result<ColumnarTable, ColumnarLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let raw = read_regular_file_safe(path, max_bytes)?
+    let decoded = decode_bmcol_bytes(path, raw.view_of())?
+    let elapsed = timer.elapsed_ns()
+    .Ok(ColumnarTable {
+        source_name: decoded.source_name,
+        schema: move decoded.schema,
+        batches: move decoded.batches,
+        total_rows: decoded.total_rows,
+        raw_input_bytes: decoded.raw_input_bytes,
+        elapsed_ns: elapsed,
+    })
+}
+
+pub fn render_bmcol_receipt_json(r: BmcolWriteReceipt) -> str {
+    let body = std.bytes.Bytes.with_capacity(512u64)
+    body.push_str("{\"format_version\":")
+    body.push_u64(FORMAT_VERSION.to_u64())
+    body.push_str(",\"engine\":\"bs_columnar_vec_live\",\"output_name\":")
+    push_json_str(mut body, sanitize_source_name(r.output_name))
+    body.push_str(",\"bytes_written\":")
+    body.push_u64(r.bytes_written)
+    body.push_str(",\"raw_columnar_bytes\":")
+    body.push_u64(r.raw_columnar_bytes)
+    body.push_str(",\"raw_source_bytes\":")
+    body.push_u64(r.raw_source_bytes)
+    body.push_str(",\"compression_ratio\":")
+    push_f64_dp(mut body, r.compression_ratio, 4u64)
+    body.push_str(",\"source_compression_ratio\":")
+    push_f64_dp(mut body, r.source_compression_ratio, 4u64)
+    body.push_str(",\"total_rows\":")
+    body.push_u64(r.total_rows)
+    body.push_str(",\"batch_count\":")
+    body.push_u64(r.batch_count)
+    body.push_str(",\"codecs\":{\"raw\":")
+    body.push_u64(r.codec_raw_blocks)
+    body.push_str(",\"rle\":")
+    body.push_u64(r.codec_rle_blocks)
+    body.push_str(",\"dict\":")
+    body.push_u64(r.codec_dict_blocks)
+    body.push_str(",\"delta_bitpack\":")
+    body.push_u64(r.codec_delta_blocks)
+    body.push_str("},\"elapsed_ns\":")
+    body.push_u64(r.elapsed_ns)
+    body.push_str(",\"crc32c\":")
+    body.push_u64(r.crc32c.to_u64())
+    body.push_str(",\"file_fnv1a64\":\"")
+    push_u64_hex(mut body, r.fnv1a64)
+    body.push_str("\"}")
+    body.into_str_lossy()
+}
+
+pub fn write_bmcol_receipt_json(
+    path: str,
+    receipt: BmcolWriteReceipt,
+) -> Result<ExportReceipt, ColumnarLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    write_file_atomic(path, str_to_vec_u8(render_bmcol_receipt_json(receipt)), DEFAULT_MAX_EXPORT_BYTES)
+}
