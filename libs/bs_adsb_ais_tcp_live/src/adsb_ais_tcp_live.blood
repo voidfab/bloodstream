@@ -1,0 +1,1906 @@
+// SPDX-License-Identifier: MIT
+/// `bs_adsb_ais_tcp_live`: live OS loopback (`127.0.0.1:0`) ADS-B Mode-S AVR (`*8D...;`)
+/// and Maritime AIS (`!AIVDM` / `!AIVDO`) TCP feed server, client, track ingestor, and
+/// disk capture replayer backed by `bm_adsb_ais`.
+///
+/// Framing-only (`"framing_only":true`): TCP line framing, Mode-S/AIS decoding, and track
+/// aggregation only; no RF receiver hardware IO. Every snapshot JSON and persisted track
+/// file emits `"framing_only":true` and defaults to strict privacy redaction (`redact: true`),
+/// masking ICAO24, callsign, MMSI, IMO, vessel name, destination, lat/lon, and TCP host/port
+/// endpoints as `[REDACTED]`.
+namespace bs_adsb_ais_tcp_live
+
+/// Canonical protocol identifier emitted in live ADS-B/AIS feed snapshots and receipts.
+pub const ADAPTER_PROTOCOL: str = "bs_adsb_ais_tcp_live.v1"
+/// Explicit framing-only disclaimer emitted in every snapshot JSON and persisted track file.
+pub const FRAMING_ONLY_DISCLAIMER: str = "Loopback TCP ADS-B Mode-S AVR & AIS NMEA feed framing and track aggregation only; no RF receiver hardware IO."
+/// Replacement token emitted in place of redacted identifiers, coordinates, and TCP endpoints.
+pub const REDACTED_VALUE: str = bm_adsb_ais.REDACTED_VALUE
+/// Maximum accepted newline-delimited feed line length in bytes (covers 30B AVR and 128B AIS).
+pub const MAX_FEED_LINE_BYTES: u64 = 256u64
+/// Default live TCP I/O timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 1000u64
+/// Maximum permitted live TCP I/O timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Maximum accepted on-disk capture file size in bytes (4 MiB).
+pub const MAX_CAPTURE_FILE_BYTES: u64 = 4194304u64
+/// Maximum accepted on-disk redacted track snapshot file size in bytes (4 MiB).
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4194304u64
+/// Maximum number of lines stored in a capture file or ingestor capture buffer.
+pub const MAX_CAPTURE_LINES: u64 = 16384u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 64i32
+priv const RX_CHUNK_BYTES: u64 = 4096u64
+priv const MAX_OVERFLOW_DISCARD_BYTES: u64 = 16384u64
+priv const FILE_IO_CHUNK_BYTES: u64 = 16384u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+
+priv const B_NUL: u8 = 0u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_BANG: u8 = 33u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_STAR: u8 = 42u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DEL: u8 = 127u8
+
+/// Categorized errors returned by live TCP ADS-B/AIS feed and disk capture operations.
+@derive(Copy, Eq)
+pub enum SigintLiveError {
+    EmptyInput,
+    InvalidParameter,
+    InvalidTimeout,
+    TimedOut,
+    SocketClosed,
+    PeerClosed,
+    ConnectionRefused,
+    NetworkError,
+    LineTooLong,
+    TruncatedLine,
+    UnknownLineFormat,
+    CodecError(bm_adsb_ais.AdsbAisErrorKind),
+    EmptyPath,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    SymlinkRejected,
+    NotRegularFile,
+    IsDir,
+    NotFound,
+    Denied,
+    FileTooLarge,
+    InvalidUtf8,
+    RedactionViolation,
+    IoFailed { code: i32 },
+}
+
+/// Returns a stable snake_case diagnostic label for `err`.
+pub fn SigintLiveError.label(err: SigintLiveError) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SocketClosed => "socket_closed",
+        .PeerClosed => "peer_closed",
+        .ConnectionRefused => "connection_refused",
+        .NetworkError => "network_error",
+        .LineTooLong => "line_too_long",
+        .TruncatedLine => "truncated_line",
+        .UnknownLineFormat => "unknown_line_format",
+        .CodecError(k) => bm_adsb_ais.AdsbAisErrorKind.label(k),
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .IsDir => "is_dir",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .FileTooLarge => "file_too_large",
+        .InvalidUtf8 => "invalid_utf8",
+        .RedactionViolation => "redaction_violation",
+        .IoFailed { .. } => "io_failed",
+    }
+}
+
+/// Wire protocol family of an ingested feed line.
+@derive(Copy, Eq)
+pub enum FeedLineKind {
+    ModeSAvr,
+    AisNmea,
+}
+
+/// Returns a stable snake_case label for `kind`.
+pub fn FeedLineKind.label(kind: FeedLineKind) -> str {
+    match kind {
+        .ModeSAvr => "modes_avr",
+        .AisNmea => "ais_nmea",
+    }
+}
+
+/// Disposition taken by `SigintFeedIngestor` when applying a validated feed line.
+@derive(Copy, Eq)
+pub enum IngestAction {
+    AdsbApplied,
+    AdsbRepairedAndApplied,
+    AisFragmentBuffered,
+    AisMessageApplied,
+}
+
+/// Returns a stable snake_case label for `action`.
+pub fn IngestAction.label(action: IngestAction) -> str {
+    match action {
+        .AdsbApplied => "adsb_applied",
+        .AdsbRepairedAndApplied => "adsb_repaired_and_applied",
+        .AisFragmentBuffered => "ais_fragment_buffered",
+        .AisMessageApplied => "ais_message_applied",
+    }
+}
+
+/// Result returned when `SigintFeedIngestor` processes a single AVR or AIS feed line.
+@derive(Copy, Eq)
+pub struct IngestLineOutcome {
+    pub line_kind: FeedLineKind,
+    pub action: IngestAction,
+    pub crc_repaired: bool,
+    pub flipped_bit: u8,
+    pub wire_bytes: u64,
+}
+
+/// Cumulative counters tracked by `SigintFeedIngestor`.
+@derive(Eq)
+pub struct IngestStats {
+    pub lines_received: u64,
+    pub frames_accepted: u64,
+    pub adsb_frames_accepted: u64,
+    pub crc_repaired: u64,
+    pub crc_rejected: u64,
+    pub ais_sentences_accepted: u64,
+    pub ais_fragments_reassembled: u64,
+    pub ais_messages_applied: u64,
+    pub lines_rejected: u64,
+    pub bytes_received: u64,
+}
+
+/// Configuration controlling single-bit Mode-S CRC repair, snapshot privacy redaction, and line limits.
+@derive(Copy, Eq)
+pub struct IngestConfig {
+    pub enable_single_bit_correction: bool,
+    pub redact: bool,
+    pub max_line_bytes: u64,
+}
+
+/// Returns the default `IngestConfig` (`enable_single_bit_correction: true`, `redact: true`, `max_line_bytes: MAX_FEED_LINE_BYTES`).
+pub fn IngestConfig.default() -> IngestConfig {
+    IngestConfig {
+        enable_single_bit_correction: true,
+        redact: true,
+        max_line_bytes: MAX_FEED_LINE_BYTES,
+    }
+}
+
+/// Returns a copy of `cfg` with `enable_single_bit_correction` updated.
+pub fn IngestConfig.with_single_bit_correction(
+    cfg: IngestConfig,
+    enabled: bool,
+) -> IngestConfig {
+    IngestConfig {
+        enable_single_bit_correction: enabled,
+        redact: cfg.redact,
+        max_line_bytes: cfg.max_line_bytes,
+    }
+}
+
+/// Returns a copy of `cfg` with `redact` updated.
+pub fn IngestConfig.with_redaction(
+    cfg: IngestConfig,
+    redact: bool,
+) -> IngestConfig {
+    IngestConfig {
+        enable_single_bit_correction: cfg.enable_single_bit_correction,
+        redact: redact,
+        max_line_bytes: cfg.max_line_bytes,
+    }
+}
+
+/// Returns a validated copy of `cfg` with `max_line_bytes` updated, rejecting zero or oversized ceilings.
+pub fn IngestConfig.with_max_line_bytes(
+    cfg: IngestConfig,
+    max_line_bytes: u64,
+) -> Result<IngestConfig, SigintLiveError> {
+    if max_line_bytes == 0u64 || max_line_bytes > MAX_FEED_LINE_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(IngestConfig {
+        enable_single_bit_correction: cfg.enable_single_bit_correction,
+        redact: cfg.redact,
+        max_line_bytes: max_line_bytes,
+    })
+}
+
+/// Live ADS-B Mode-S AVR & AIS NMEA decoder and deduplicated track aggregator backed by `bm_adsb_ais`.
+pub struct SigintFeedIngestor {
+    pub config: IngestConfig,
+    pub table: bm_adsb_ais.SigintTrackTable,
+    pub stats: IngestStats,
+    pub captured_lines: Vec<str>,
+}
+
+/// Live OS loopback TCP feed server streaming newline-delimited Mode-S AVR (`*8D...;`) and `!AIVDM` sentences.
+pub struct SigintFeedServer {
+    pub listener_fd: i32,
+    pub peer_fd: i32,
+    pub bound_port: u16,
+    pub connections_accepted: u64,
+    pub lines_sent: u64,
+    pub avr_lines_sent: u64,
+    pub ais_lines_sent: u64,
+    pub bytes_sent: u64,
+    role: str,
+}
+
+/// Live OS loopback TCP feed client reading bounded newline-delimited AVR and AIS lines.
+pub struct SigintFeedClient {
+    pub raw_fd: i32,
+    pub peer_port: u16,
+    pub max_line_bytes: u64,
+    pub lines_read: u64,
+    pub bytes_read: u64,
+    rx_buf: Vec<u8>,
+    rx_pos: u64,
+    eof_reached: bool,
+}
+
+/// Receipt returned after atomically writing a newline-delimited feed capture file to disk.
+@derive(Copy, Eq)
+pub struct CaptureWriteReport {
+    pub lines_written: u64,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+    pub framing_only: bool,
+}
+
+/// Result returned after cold-start replay of an on-disk ADS-B/AIS capture file.
+pub struct CaptureReplayReport {
+    pub bytes_read: u64,
+    pub crc32c: u32,
+    pub lines_total: u64,
+    pub lines_accepted: u64,
+    pub lines_rejected: u64,
+    pub crc_repaired: u64,
+    pub crc_rejected: u64,
+    pub ais_fragments_reassembled: u64,
+    pub ingestor: SigintFeedIngestor,
+}
+
+/// Receipt returned after atomically writing a redacted track snapshot JSON file to disk.
+@derive(Copy, Eq)
+pub struct RedactedSnapshotReceipt {
+    pub bytes_written: u64,
+    pub crc32c: u32,
+    pub aircraft_count: u64,
+    pub vessel_count: u64,
+    pub framing_only: bool,
+    pub redacted: bool,
+}
+
+// ============================================================================
+// SigintFeedIngestor (Mode-S CRC Repair, CPR, AIS Reassembly & Track Table)
+// ============================================================================
+
+/// Creates a new `SigintFeedIngestor` with `IngestConfig.default()` (`redact: true`, 1-bit CRC repair enabled).
+pub fn SigintFeedIngestor.new() -> SigintFeedIngestor {
+    SigintFeedIngestor {
+        config: IngestConfig.default(),
+        table: bm_adsb_ais.SigintTrackTable.new(),
+        stats: empty_stats(),
+        captured_lines: [],
+    }
+}
+
+/// Creates a new `SigintFeedIngestor` with validated `config`.
+pub fn SigintFeedIngestor.with_config(config: IngestConfig) -> Result<SigintFeedIngestor, SigintLiveError> {
+    if config.max_line_bytes == 0u64 || config.max_line_bytes > MAX_FEED_LINE_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SigintFeedIngestor {
+        config: config,
+        table: bm_adsb_ais.SigintTrackTable.new(),
+        stats: empty_stats(),
+        captured_lines: [],
+    })
+}
+
+/// Returns the number of deduplicated aircraft tracks in the ingestor's track table.
+pub fn SigintFeedIngestor.aircraft_count(ing: SigintFeedIngestor) -> u64 {
+    ing.table.aircraft_count()
+}
+
+/// Returns the number of deduplicated maritime vessel tracks in the ingestor's track table.
+pub fn SigintFeedIngestor.vessel_count(ing: SigintFeedIngestor) -> u64 {
+    ing.table.vessel_count()
+}
+
+/// Returns the combined count of aircraft and vessel tracks in the ingestor's track table.
+pub fn SigintFeedIngestor.total_track_count(ing: SigintFeedIngestor) -> u64 {
+    ing.table.total_track_count()
+}
+
+/// Looks up a deduplicated aircraft track by 24-bit ICAO address.
+pub fn SigintFeedIngestor.find_aircraft(
+    ing: SigintFeedIngestor,
+    icao24: u32,
+) -> Option<bm_adsb_ais.AircraftTrack> {
+    for i in 0u64..ing.table.aircraft.len() {
+        if ing.table.aircraft[i].icao24 == icao24 {
+            return .Some(clone_aircraft_track(ing.table.aircraft[i]))
+        }
+    }
+    .None
+}
+
+/// Looks up a deduplicated maritime vessel track by MMSI.
+pub fn SigintFeedIngestor.find_vessel(
+    ing: SigintFeedIngestor,
+    mmsi: u32,
+) -> Option<bm_adsb_ais.VesselTrack> {
+    for i in 0u64..ing.table.vessels.len() {
+        if ing.table.vessels[i].mmsi == mmsi {
+            return .Some(clone_vessel_track(ing.table.vessels[i]))
+        }
+    }
+    .None
+}
+
+/// Decodes and applies one Mode-S AVR (`*8D...;`) or AIS NMEA (`!AIVDM`/`!AIVDO`) line into `ing`.
+/// Applies Mode-S 24-bit CRC verification with optional single-bit syndrome repair, global CPR
+/// position resolution, velocity/callsign tracking, and multi-fragment AIS reassembly.
+pub fn SigintFeedIngestor.ingest_line(
+    mut ing: SigintFeedIngestor,
+    raw_line: str,
+) -> Result<IngestLineOutcome, SigintLiveError> {
+    let wire_len = raw_line.len()
+    let end = trim_crlf_end(raw_line)
+    if end == 0u64 {
+        ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+        return .Err(.EmptyInput)
+    }
+    if end > ing.config.max_line_bytes {
+        ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+        return .Err(.LineTooLong)
+    }
+    for i in 0u64..end {
+        let b = raw_line.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+            return .Err(.UnknownLineFormat)
+        }
+    }
+    let line = slice_str(raw_line, 0u64, end)
+    let first = line.byte(0u64)
+    if first == B_STAR {
+        let raw_bytes = match bm_adsb_ais.parse_avr_hex(line) {
+            .Ok(b) => b,
+            .Err(e) => {
+                ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+                return .Err(.CodecError(e.kind))
+            },
+        }
+        let repaired = false
+        let flipped_bit = 0u8
+        let checked_bytes = if bm_adsb_ais.verify_modes_crc(raw_bytes) {
+            move raw_bytes
+        } else if ing.config.enable_single_bit_correction {
+            match bm_adsb_ais.correct_single_bit_error(raw_bytes) {
+                .Ok(corr) => {
+                    repaired = corr.corrected
+                    flipped_bit = corr.flipped_bit
+                    move corr.frame
+                },
+                .Err(e) => {
+                    ing.stats.crc_rejected = sat_add_u64(ing.stats.crc_rejected, 1u64)
+                    ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+                    return .Err(.CodecError(e.kind))
+                },
+            }
+        } else {
+            ing.stats.crc_rejected = sat_add_u64(ing.stats.crc_rejected, 1u64)
+            ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+            return .Err(.CodecError(.CrcMismatch))
+        }
+        let frame = match bm_adsb_ais.ModeSFrame.decode(checked_bytes) {
+            .Ok(f) => f,
+            .Err(e) => {
+                ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+                return .Err(.CodecError(e.kind))
+            },
+        }
+        match ing.table.apply_modes_frame(frame) {
+            .Ok(()) => {},
+            .Err(e) => {
+                ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+                return .Err(.CodecError(e.kind))
+            },
+        }
+        ing.stats.lines_received = sat_add_u64(ing.stats.lines_received, 1u64)
+        ing.stats.frames_accepted = sat_add_u64(ing.stats.frames_accepted, 1u64)
+        ing.stats.adsb_frames_accepted = sat_add_u64(ing.stats.adsb_frames_accepted, 1u64)
+        if repaired {
+            ing.stats.crc_repaired = sat_add_u64(ing.stats.crc_repaired, 1u64)
+        }
+        ing.stats.bytes_received = sat_add_u64(ing.stats.bytes_received, wire_len)
+        if ing.captured_lines.len() < MAX_CAPTURE_LINES {
+            ing.captured_lines.push(line.clone())
+        }
+        return .Ok(IngestLineOutcome {
+            line_kind: .ModeSAvr,
+            action: if repaired { .AdsbRepairedAndApplied } else { .AdsbApplied },
+            crc_repaired: repaired,
+            flipped_bit: flipped_bit,
+            wire_bytes: wire_len,
+        })
+    }
+    if first == B_BANG {
+        let sentence = match bm_adsb_ais.AisSentence.parse(line) {
+            .Ok(s) => s,
+            .Err(e) => {
+                ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+                return .Err(.CodecError(e.kind))
+            },
+        }
+        let frag_count = sentence.fragment_count
+        let applied = match ing.table.apply_ais_sentence(line) {
+            .Ok(done) => done,
+            .Err(e) => {
+                ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+                return .Err(.CodecError(e.kind))
+            },
+        }
+        ing.stats.lines_received = sat_add_u64(ing.stats.lines_received, 1u64)
+        ing.stats.frames_accepted = sat_add_u64(ing.stats.frames_accepted, 1u64)
+        ing.stats.ais_sentences_accepted = sat_add_u64(ing.stats.ais_sentences_accepted, 1u64)
+        if applied {
+            ing.stats.ais_messages_applied = sat_add_u64(ing.stats.ais_messages_applied, 1u64)
+            if frag_count > 1u8 {
+                ing.stats.ais_fragments_reassembled = sat_add_u64(
+                    ing.stats.ais_fragments_reassembled,
+                    frag_count.to_u64(),
+                )
+            }
+        }
+        ing.stats.bytes_received = sat_add_u64(ing.stats.bytes_received, wire_len)
+        if ing.captured_lines.len() < MAX_CAPTURE_LINES {
+            ing.captured_lines.push(line.clone())
+        }
+        return .Ok(IngestLineOutcome {
+            line_kind: .AisNmea,
+            action: if applied { .AisMessageApplied } else { .AisFragmentBuffered },
+            crc_repaired: false,
+            flipped_bit: 0u8,
+            wire_bytes: wire_len,
+        })
+    }
+    ing.stats.lines_rejected = sat_add_u64(ing.stats.lines_rejected, 1u64)
+    .Err(.UnknownLineFormat)
+}
+
+/// Emits a canonical JSON snapshot of `ing` using `ing.config.redact` (which defaults to `true`),
+/// always emitting `"framing_only":true` and `"endpoint":"[REDACTED]"`.
+pub fn SigintFeedIngestor.snapshot_json(ing: SigintFeedIngestor) -> str {
+    ing.snapshot_json_with_redaction(ing.config.redact)
+}
+
+/// Emits a canonical JSON snapshot of `ing` with explicit `redact` flag, always emitting
+/// `"framing_only":true` and `"endpoint":"[REDACTED]"`.
+pub fn SigintFeedIngestor.snapshot_json_with_redaction(
+    ing: SigintFeedIngestor,
+    redact: bool,
+) -> str {
+    let table_json = bm_adsb_ais.snapshot_json(ing.table, redact)
+    let out = std.bytes.Bytes.with_capacity(512u64 + table_json.len())
+    out.push_str("{\"framing_only\":true,\"redacted\":")
+    push_bool(mut out, redact)
+    out.push_str(",\"endpoints_redacted\":true,\"endpoint\":\"[REDACTED]\",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"single_bit_correction\":")
+    push_bool(mut out, ing.config.enable_single_bit_correction)
+    out.push_str(",\"stats\":{\"lines_received\":")
+    out.push_u64(ing.stats.lines_received)
+    out.push_str(",\"frames_accepted\":")
+    out.push_u64(ing.stats.frames_accepted)
+    out.push_str(",\"adsb_frames_accepted\":")
+    out.push_u64(ing.stats.adsb_frames_accepted)
+    out.push_str(",\"crc_repaired\":")
+    out.push_u64(ing.stats.crc_repaired)
+    out.push_str(",\"crc_rejected\":")
+    out.push_u64(ing.stats.crc_rejected)
+    out.push_str(",\"ais_sentences_accepted\":")
+    out.push_u64(ing.stats.ais_sentences_accepted)
+    out.push_str(",\"ais_fragments_reassembled\":")
+    out.push_u64(ing.stats.ais_fragments_reassembled)
+    out.push_str(",\"ais_messages_applied\":")
+    out.push_u64(ing.stats.ais_messages_applied)
+    out.push_str(",\"lines_rejected\":")
+    out.push_u64(ing.stats.lines_rejected)
+    out.push_str(",\"bytes_received\":")
+    out.push_u64(ing.stats.bytes_received)
+    out.push_str(",\"aircraft_tracks\":")
+    out.push_u64(ing.table.aircraft_count())
+    out.push_str(",\"vessel_tracks\":")
+    out.push_u64(ing.table.vessel_count())
+    out.push_str("},\"track_table\":")
+    out.push_str(table_json)
+    out.push_str("}")
+    bytes_to_str_lossy(out)
+}
+
+// ============================================================================
+// SigintFeedServer (Live Loopback TCP AVR & AIS Streamer)
+// ============================================================================
+
+/// Binds a live `SigintFeedServer` listening on `127.0.0.1:0` (ephemeral loopback port).
+pub fn SigintFeedServer.bind_loopback() -> Result<SigintFeedServer, SigintLiveError> needs { std.sys.Net } {
+    SigintFeedServer.bind(std.sys.SocketAddr.localhost(0u16))
+}
+
+/// Binds a live `SigintFeedServer` listening on `addr`.
+pub fn SigintFeedServer.bind(addr: std.sys.SocketAddr) -> Result<SigintFeedServer, SigintLiveError> needs { std.sys.Net } {
+    let (raw_fd, port) = listen_tcp_addr(addr)?
+    .Ok(SigintFeedServer {
+        listener_fd: raw_fd,
+        peer_fd: -1i32,
+        bound_port: port,
+        connections_accepted: 0u64,
+        lines_sent: 0u64,
+        avr_lines_sent: 0u64,
+        ais_lines_sent: 0u64,
+        bytes_sent: 0u64,
+        role: "server",
+    })
+}
+
+/// Accepts one inbound TCP client connection within `timeout_ms`, closing any previous peer socket.
+pub fn SigintFeedServer.accept_client(
+    mut s: SigintFeedServer,
+    timeout_ms: u64,
+) -> Result<(), SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.listener_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let cfd = accept_tcp_wait(s.listener_fd, timeout_ms)?
+    if s.peer_fd >= 0i32 {
+        close_raw_fd(s.peer_fd)
+    }
+    s.peer_fd = cfd
+    s.connections_accepted = sat_add_u64(s.connections_accepted, 1u64)
+    .Ok(())
+}
+
+/// Validates and transmits a Mode-S AVR line (`*<28 hex>;\n`) to the connected TCP client.
+pub fn SigintFeedServer.send_avr_line(
+    mut s: SigintFeedServer,
+    avr_line: str,
+    timeout_ms: u64,
+) -> Result<u64, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = match bm_adsb_ais.parse_avr_hex(avr_line) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CodecError(e.kind)),
+    }
+    let trimmed = slice_str(avr_line, 0u64, trim_crlf_end(avr_line))
+    let n = s.send_raw_line(trimmed, timeout_ms)?
+    s.avr_lines_sent = sat_add_u64(s.avr_lines_sent, 1u64)
+    .Ok(n)
+}
+
+/// Encodes a `bm_adsb_ais.ModeSFrame` as AVR hex and transmits it over live TCP.
+pub fn SigintFeedServer.send_modes_frame(
+    mut s: SigintFeedServer,
+    frame: bm_adsb_ais.ModeSFrame,
+    timeout_ms: u64,
+) -> Result<u64, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let avr = match frame.encode_avr() {
+        .Ok(a) => a,
+        .Err(e) => return .Err(.CodecError(e.kind)),
+    }
+    s.send_avr_line(avr, timeout_ms)
+}
+
+/// Validates and transmits an AIS NMEA sentence (`!AIVDM...*XX\n`) to the connected TCP client.
+pub fn SigintFeedServer.send_ais_line(
+    mut s: SigintFeedServer,
+    ais_sentence: str,
+    timeout_ms: u64,
+) -> Result<u64, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = match bm_adsb_ais.AisSentence.parse(ais_sentence) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.CodecError(e.kind)),
+    }
+    let trimmed = slice_str(ais_sentence, 0u64, trim_crlf_end(ais_sentence))
+    let n = s.send_raw_line(trimmed, timeout_ms)?
+    s.ais_lines_sent = sat_add_u64(s.ais_lines_sent, 1u64)
+    .Ok(n)
+}
+
+/// Transmits a raw line followed by `\n` over live TCP (also supports fault-injection frames).
+pub fn SigintFeedServer.send_raw_line(
+    mut s: SigintFeedServer,
+    line: str,
+    timeout_ms: u64,
+) -> Result<u64, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.peer_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let end = trim_crlf_end(line)
+    let buf = std.bytes.Bytes.with_capacity(end + 1u64)
+    for i in 0u64..end {
+        buf.push_byte(line.byte(i))
+    }
+    buf.push_byte(B_LF)
+    let total = buf.len()
+    write_tcp_bytes(s.peer_fd, buf, timeout_ms)?
+    s.lines_sent = sat_add_u64(s.lines_sent, 1u64)
+    s.bytes_sent = sat_add_u64(s.bytes_sent, total)
+    .Ok(total)
+}
+
+/// Transmits raw bytes directly over the connected peer TCP socket without appending `\n`.
+pub fn SigintFeedServer.send_raw_bytes(
+    mut s: SigintFeedServer,
+    data: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> Result<u64, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.peer_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let total = data.len()
+    write_tcp_bytes(s.peer_fd, data, timeout_ms)?
+    s.bytes_sent = sat_add_u64(s.bytes_sent, total)
+    .Ok(total)
+}
+
+/// Transmits a batch of newline-delimited AVR and/or AIS lines over live TCP.
+pub fn SigintFeedServer.send_batch(
+    mut s: SigintFeedServer,
+    lines: Vec<str>,
+    timeout_ms: u64,
+) -> Result<u64, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = 0u64
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let n = s.send_raw_line(line, timeout_ms)?
+        if line.len() > 0u64 && line.byte(0u64) == B_STAR {
+            s.avr_lines_sent = sat_add_u64(s.avr_lines_sent, 1u64)
+        } else if line.len() > 0u64 && line.byte(0u64) == B_BANG {
+            s.ais_lines_sent = sat_add_u64(s.ais_lines_sent, 1u64)
+        }
+        total = sat_add_u64(total, n)
+    }
+    .Ok(total)
+}
+
+/// Closes the active client connection (sending clean TCP EOF) while keeping the listener open.
+pub fn SigintFeedServer.close_peer(mut s: SigintFeedServer) needs { std.sys.Net } {
+    if s.peer_fd >= 0i32 {
+        close_raw_fd(s.peer_fd)
+        s.peer_fd = -1i32
+    }
+}
+
+/// Closes both the active client socket and the TCP listener socket.
+pub fn SigintFeedServer.close(mut s: SigintFeedServer) needs { std.sys.Net } {
+    s.close_peer()
+    if s.listener_fd >= 0i32 {
+        close_raw_fd(s.listener_fd)
+        s.listener_fd = -1i32
+    }
+}
+
+/// Emits a redacted JSON status snapshot for `SigintFeedServer` with `"framing_only":true` and masked endpoints.
+pub fn SigintFeedServer.snapshot_json(s: SigintFeedServer) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"framing_only\":true,\"redacted\":true,\"endpoints_redacted\":true,\"role\":")
+    push_json_str(mut out, s.role)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"listen_endpoint\":\"[REDACTED]\",\"peer_endpoint\":\"[REDACTED]\",\"listener_open\":")
+    push_bool(mut out, s.listener_fd >= 0i32)
+    out.push_str(",\"peer_connected\":")
+    push_bool(mut out, s.peer_fd >= 0i32)
+    out.push_str(",\"connections_accepted\":")
+    out.push_u64(s.connections_accepted)
+    out.push_str(",\"lines_sent\":")
+    out.push_u64(s.lines_sent)
+    out.push_str(",\"avr_lines_sent\":")
+    out.push_u64(s.avr_lines_sent)
+    out.push_str(",\"ais_lines_sent\":")
+    out.push_u64(s.ais_lines_sent)
+    out.push_str(",\"bytes_sent\":")
+    out.push_u64(s.bytes_sent)
+    out.push_str("}")
+    bytes_to_str_lossy(out)
+}
+
+// ============================================================================
+// SigintFeedClient (Live Loopback TCP Reader)
+// ============================================================================
+
+/// Connects a live `SigintFeedClient` to `127.0.0.1:<port>` with default line limit `MAX_FEED_LINE_BYTES`.
+pub fn SigintFeedClient.connect_loopback(
+    port: u16,
+    timeout_ms: u64,
+) -> Result<SigintFeedClient, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    SigintFeedClient.connect_loopback_with_limit(port, MAX_FEED_LINE_BYTES, timeout_ms)
+}
+
+/// Connects a live `SigintFeedClient` to `127.0.0.1:<port>` with an explicit `max_line_bytes` ceiling.
+pub fn SigintFeedClient.connect_loopback_with_limit(
+    port: u16,
+    max_line_bytes: u64,
+    timeout_ms: u64,
+) -> Result<SigintFeedClient, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if port == 0u16 || max_line_bytes == 0u64 || max_line_bytes > MAX_FEED_LINE_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let fd = connect_tcp_addr(std.sys.SocketAddr.localhost(port), timeout_ms)?
+    .Ok(SigintFeedClient {
+        raw_fd: fd,
+        peer_port: port,
+        max_line_bytes: max_line_bytes,
+        lines_read: 0u64,
+        bytes_read: 0u64,
+        rx_buf: [],
+        rx_pos: 0u64,
+        eof_reached: false,
+    })
+}
+
+/// Reads one bounded newline-delimited line from the live TCP stream, stripping trailing CR/LF.
+/// Rejects oversized lines fail-closed with `LineTooLong` without unbounded buffering.
+pub fn SigintFeedClient.read_line(
+    mut c: SigintFeedClient,
+    timeout_ms: u64,
+) -> Result<str, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.raw_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let line = std.bytes.Bytes.with_capacity(c.max_line_bytes + 2u64)
+    let overflow = false
+    let discarded = 0u64
+    loop {
+        while c.rx_pos < c.rx_buf.len() {
+            let b = c.rx_buf[c.rx_pos]
+            c.rx_pos += 1u64
+            c.bytes_read = sat_add_u64(c.bytes_read, 1u64)
+            if b == B_LF {
+                if c.rx_pos >= c.rx_buf.len() {
+                    c.rx_buf.clear()
+                    c.rx_pos = 0u64
+                }
+                if overflow {
+                    return .Err(.LineTooLong)
+                }
+                let end = line.len()
+                if end > 0u64 && line.byte(end - 1u64) == B_CR {
+                    end -= 1u64
+                }
+                if end > c.max_line_bytes {
+                    return .Err(.LineTooLong)
+                }
+                let trimmed = std.bytes.Bytes.with_capacity(end)
+                for i in 0u64..end {
+                    trimmed.push_byte(line.byte(i))
+                }
+                let s = bytes_to_str_strict_buf(trimmed)?
+                c.lines_read = sat_add_u64(c.lines_read, 1u64)
+                return .Ok(s)
+            }
+            if overflow {
+                discarded = sat_add_u64(discarded, 1u64)
+                if discarded >= MAX_OVERFLOW_DISCARD_BYTES {
+                    return .Err(.LineTooLong)
+                }
+            } else if line.len() <= c.max_line_bytes {
+                line.push_byte(b)
+            } else {
+                overflow = true
+                discarded = sat_add_u64(discarded, 1u64)
+            }
+        }
+        if c.rx_pos >= c.rx_buf.len() {
+            c.rx_buf.clear()
+            c.rx_pos = 0u64
+        }
+        if c.eof_reached {
+            if overflow {
+                return .Err(.LineTooLong)
+            }
+            if line.len() == 0u64 {
+                return .Err(.PeerClosed)
+            }
+            return .Err(.TruncatedLine)
+        }
+        let chunk = std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES)
+        let f = std.os.from_raw(c.raw_fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, RX_CHUNK_BYTES)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    c.eof_reached = true
+                } else {
+                    for i in 0u64..chunk.len() {
+                        c.rx_buf.push(chunk.byte(i))
+                    }
+                }
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    if is_peer_reset(err) {
+                        c.eof_reached = true
+                    } else {
+                        return .Err(.NetworkError)
+                    }
+                } else {
+                    let rem_ms = remaining_ms_from_deadline(deadline_ns)?
+                    if !poll_fd_ready(c.raw_fd, false, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Reads one line from live TCP and feeds it into `ingestor`, accounting for oversized-line rejections.
+pub fn SigintFeedClient.recv_into(
+    mut c: SigintFeedClient,
+    mut ingestor: SigintFeedIngestor,
+    timeout_ms: u64,
+) -> Result<IngestLineOutcome, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let line = match c.read_line(timeout_ms) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e == .LineTooLong || e == .InvalidUtf8 {
+                ingestor.stats.lines_rejected = sat_add_u64(ingestor.stats.lines_rejected, 1u64)
+            }
+            return .Err(e)
+        },
+    }
+    ingestor.ingest_line(line)
+}
+
+/// Drains up to `max_lines` from the live TCP stream into `ingestor` until clean EOF (`PeerClosed`)
+/// or `max_lines` processed, returning the count of accepted frames while tallying per-line rejections.
+pub fn SigintFeedClient.drain_into(
+    mut c: SigintFeedClient,
+    mut ingestor: SigintFeedIngestor,
+    max_lines: u64,
+    timeout_ms: u64,
+) -> Result<u64, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_lines == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let accepted = 0u64
+    let processed = 0u64
+    while processed < max_lines {
+        match c.read_line(timeout_ms) {
+            .Ok(line) => {
+                processed += 1u64
+                match ingestor.ingest_line(line) {
+                    .Ok(_) => {
+                        accepted += 1u64
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .Err(.PeerClosed) => break,
+            .Err(.LineTooLong) => {
+                processed += 1u64
+                ingestor.stats.lines_rejected = sat_add_u64(ingestor.stats.lines_rejected, 1u64)
+            },
+            .Err(.InvalidUtf8) => {
+                processed += 1u64
+                ingestor.stats.lines_rejected = sat_add_u64(ingestor.stats.lines_rejected, 1u64)
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(accepted)
+}
+
+/// Closes the live TCP client socket.
+pub fn SigintFeedClient.close(mut c: SigintFeedClient) needs { std.sys.Net } {
+    if c.raw_fd >= 0i32 {
+        close_raw_fd(c.raw_fd)
+        c.raw_fd = -1i32
+    }
+}
+
+/// Emits a redacted JSON status snapshot for `SigintFeedClient` with `"framing_only":true` and masked endpoint.
+pub fn SigintFeedClient.snapshot_json(c: SigintFeedClient) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"framing_only\":true,\"redacted\":true,\"endpoints_redacted\":true,\"role\":\"client\",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"endpoint\":\"[REDACTED]\",\"connected\":")
+    push_bool(mut out, c.raw_fd >= 0i32)
+    out.push_str(",\"max_line_bytes\":")
+    out.push_u64(c.max_line_bytes)
+    out.push_str(",\"lines_read\":")
+    out.push_u64(c.lines_read)
+    out.push_str(",\"bytes_read\":")
+    out.push_u64(c.bytes_read)
+    out.push_str("}")
+    bytes_to_str_lossy(out)
+}
+
+// ============================================================================
+// Disk Log Capture, Replay & Atomic Redacted Track Snapshot Persistence
+// ============================================================================
+
+/// Validates a host filesystem path, rejecting empty paths, NUL/control bytes,
+/// Windows drive prefixes, and `..` traversal segments across both `/` and `\`.
+pub fn validate_safe_path(path: str) -> Result<str, SigintLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+/// Atomically writes newline-delimited AVR/AIS feed lines to `path` with path-traversal and symlink guards.
+pub fn write_feed_capture_file(
+    path: str,
+    lines: Vec<str>,
+) -> Result<CaptureWriteReport, SigintLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    if lines.len() > MAX_CAPTURE_LINES {
+        return .Err(.FileTooLarge)
+    }
+    let out = std.bytes.Bytes.with_capacity(lines.len() * 48u64 + 64u64)
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let end = trim_crlf_end(line)
+        for j in 0u64..end {
+            let b = line.byte(j)
+            if b == B_NUL || b == B_LF || b == B_CR {
+                return .Err(.InvalidParameter)
+            }
+            out.push_byte(b)
+        }
+        out.push_byte(B_LF)
+        if out.len() > MAX_CAPTURE_FILE_BYTES {
+            return .Err(.FileTooLarge)
+        }
+    }
+    let raw = bytes_to_vec(out)
+    let (written, crc) = write_bytes_atomic(path, raw, MAX_CAPTURE_FILE_BYTES)?
+    .Ok(CaptureWriteReport {
+        lines_written: lines.len(),
+        bytes_written: written,
+        crc32c: crc,
+        framing_only: true,
+    })
+}
+
+/// Safely reads and replays an on-disk AVR/AIS feed capture file (`O_NOFOLLOW`, bounded size)
+/// into a fresh `SigintFeedIngestor` configured with `config`.
+pub fn replay_feed_capture_file(
+    path: str,
+    config: IngestConfig,
+) -> Result<CaptureReplayReport, SigintLiveError> needs { std.sys.Fs } {
+    let ingestor = SigintFeedIngestor.with_config(config)?
+    let raw = read_regular_file_bounded(path, MAX_CAPTURE_FILE_BYTES)?
+    let bytes_read = raw.len()
+    let crc = compute_crc32c(raw)
+    let text = bytes_to_str_strict(raw)?
+
+    let lines_total = 0u64
+    let start = 0u64
+    for i in 0u64..(text.len() + 1u64) {
+        let at_end = i == text.len()
+        if at_end || text.byte(i) == B_LF {
+            let end = i
+            if end > start && text.byte(end - 1u64) == B_CR {
+                end -= 1u64
+            }
+            if end > start {
+                if lines_total >= MAX_CAPTURE_LINES {
+                    return .Err(.FileTooLarge)
+                }
+                lines_total += 1u64
+                let line = slice_str(text, start, end)
+                let _ = ingestor.ingest_line(line)
+            }
+            start = i + 1u64
+        }
+    }
+
+    let accepted = ingestor.stats.frames_accepted
+    let rejected = ingestor.stats.lines_rejected
+    let repaired = ingestor.stats.crc_repaired
+    let crc_rej = ingestor.stats.crc_rejected
+    let ais_reasm = ingestor.stats.ais_fragments_reassembled
+    .Ok(CaptureReplayReport {
+        bytes_read: bytes_read,
+        crc32c: crc,
+        lines_total: lines_total,
+        lines_accepted: accepted,
+        lines_rejected: rejected,
+        crc_repaired: repaired,
+        crc_rejected: crc_rej,
+        ais_fragments_reassembled: ais_reasm,
+        ingestor: move ingestor,
+    })
+}
+
+/// Atomically writes a strictly redacted track snapshot JSON file to `path`.
+/// Always enforces `"framing_only":true` and `redact: true` regardless of `ingestor.config.redact`,
+/// and verifies fail-closed that zero raw ICAO24, callsign, MMSI, IMO, vessel name, destination,
+/// lat/lon, or endpoint values appear in the output bytes before writing to disk.
+pub fn write_redacted_tracks_json(
+    path: str,
+    ingestor: SigintFeedIngestor,
+) -> Result<RedactedSnapshotReceipt, SigintLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let json = ingestor.snapshot_json_with_redaction(true)
+    verify_redacted_snapshot_no_leaks(json, ingestor.table)?
+    let raw = str_to_vec(json)
+    let (written, crc) = write_bytes_atomic(path, raw, MAX_SNAPSHOT_FILE_BYTES)?
+    .Ok(RedactedSnapshotReceipt {
+        bytes_written: written,
+        crc32c: crc,
+        aircraft_count: ingestor.table.aircraft_count(),
+        vessel_count: ingestor.table.vessel_count(),
+        framing_only: true,
+        redacted: true,
+    })
+}
+
+/// Safely reads back a bounded redacted track snapshot JSON file from disk (`O_NOFOLLOW`, path-traversal guarded).
+pub fn read_redacted_tracks_json(path: str) -> Result<str, SigintLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, MAX_SNAPSHOT_FILE_BYTES)?
+    bytes_to_str_strict(raw)
+}
+
+// ============================================================================
+// Privacy Redaction Self-Verification (Fail-Closed)
+// ============================================================================
+
+priv fn verify_redacted_snapshot_no_leaks(
+    json: str,
+    table: bm_adsb_ais.SigintTrackTable,
+) -> Result<(), SigintLiveError> {
+    if !str_contains(json, "\"framing_only\":true")
+        || !str_contains(json, "\"redacted\":true")
+        || !str_contains(json, "\"endpoints_redacted\":true")
+        || !str_contains(json, "\"endpoint\":\"[REDACTED]\"")
+        || str_contains(json, "127.0.0.1")
+    {
+        return .Err(.RedactionViolation)
+    }
+    let ac_count = table.aircraft.len()
+    let vs_count = table.vessels.len()
+    if count_occurrences(json, "\"icao24\":\"[REDACTED]\"") != ac_count {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"mmsi\":\"[REDACTED]\"") != vs_count {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"imo\":\"[REDACTED]\"") != vs_count {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"vessel_name\":\"[REDACTED]\"") != vs_count {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"destination\":\"[REDACTED]\"") != vs_count {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"callsign\":\"[REDACTED]\"") != ac_count + vs_count {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"lat\":\"[REDACTED]\",\"lon\":\"[REDACTED]\"") != ac_count + vs_count {
+        return .Err(.RedactionViolation)
+    }
+    for i in 0u64..ac_count {
+        let a = table.aircraft[i]
+        let icao_hex = bm_adsb_ais.format_icao24(a.icao24)
+        if str_contains(json, icao_hex) {
+            return .Err(.RedactionViolation)
+        }
+        if a.callsign.len() >= 4u64 && str_contains(json, a.callsign) {
+            return .Err(.RedactionViolation)
+        }
+    }
+    for i in 0u64..vs_count {
+        let v = table.vessels[i]
+        if v.mmsi >= 100000u32 && str_contains(json, u64_to_dec(v.mmsi.to_u64())) {
+            return .Err(.RedactionViolation)
+        }
+        if v.imo >= 100000u32 && str_contains(json, u64_to_dec(v.imo.to_u64())) {
+            return .Err(.RedactionViolation)
+        }
+        if v.callsign.len() >= 4u64 && str_contains(json, v.callsign) {
+            return .Err(.RedactionViolation)
+        }
+        if v.vessel_name.len() >= 4u64 && str_contains(json, v.vessel_name) {
+            return .Err(.RedactionViolation)
+        }
+        if v.destination.len() >= 4u64 && str_contains(json, v.destination) {
+            return .Err(.RedactionViolation)
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// OS Loopback TCP Socket & Polling Helpers
+// ============================================================================
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, SigintLiveError> {
+    if timeout_ms == 0u64 || timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    sat_add_u64(now, delta)
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_val: u64) -> u64 {
+    if now_val >= deadline_ns { 0u64 } else { deadline_ns - now_val }
+}
+
+priv fn remaining_ms_from_deadline(deadline_ns: u64) -> Result<u64, SigintLiveError> needs { std.sys.Clock } {
+    let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+    if rem_ns == 0u64 {
+        return .Err(.TimedOut)
+    }
+    let ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+    .Ok(if ms == 0u64 { 1u64 } else { ms })
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn is_peer_reset(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .BrokenPipe => true,
+        .UnexpectedEof => true,
+        .Other(code) => code == 54i32 || code == 104i32 || code == 32i32,
+        _ => false,
+    }
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other(code) => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn listen_tcp_addr(addr: std.sys.SocketAddr) -> Result<(i32, u16), SigintLiveError> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, SigintLiveError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(port) => .Ok((std.os.into_raw(move listener), port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+priv fn poll_fd_ready(
+    raw: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<bool, SigintLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, SigintLiveError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_retryable(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let matched = for i in 0u64..events.len() {
+            if events[i].token.raw == POLL_TOKEN {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            break .Ok(true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Ok(false)
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn accept_tcp_wait(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<i32, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<Option<i32>, SigintLiveError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move client)
+                .Err(.NetworkError)
+            } else {
+                .Ok(.Some(std.os.into_raw(move client)))
+            }
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .Ok(.None)
+                } else {
+                    .Err(.NetworkError)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(cfd)) => return .Ok(cfd),
+            .Ok(.None) => {
+                let rem_ms = remaining_ms_from_deadline(deadline_ns)?
+                if !poll_fd_ready(listener_fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn connect_tcp_addr(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> Result<i32, SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError }),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<SigintLiveError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => .Some(if is_refused(err) { .ConnectionRefused } else { .NetworkError }),
+            }
+            let raw_after = std.os.into_raw(move f)
+            match finish_err {
+                .Some(e) => {
+                    close_raw_fd(raw_after)
+                    .Err(e)
+                },
+                .None => .Ok(raw_after),
+            }
+        },
+    }
+}
+
+priv fn write_tcp_bytes(
+    fd: i32,
+    tx: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> Result<(), SigintLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = tx.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.PeerClosed)
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    if is_peer_reset(err) {
+                        return .Err(.PeerClosed)
+                    }
+                    return .Err(.NetworkError)
+                }
+                let rem_ms = remaining_ms_from_deadline(deadline_ns)?
+                if !poll_fd_ready(fd, true, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Safe Filesystem Helpers (Symlink-Safe Atomic Write & O_NOFOLLOW Bounded Read)
+// ============================================================================
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other(code) => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => -2i32,
+        .BrokenPipe => -3i32,
+        .UnexpectedEof => -4i32,
+        .Denied => -5i32,
+        .NotFound => -6i32,
+        _ => -1i32,
+    }
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> SigintLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .IsDir => .IsDir,
+        .Other(code) => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        },
+        _ => .IoFailed { code: io_error_code(err) },
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".bs_adsb_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn check_write_target_not_symlink(valid_path: str) -> Result<(), SigintLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            .Dir => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 3i32 {
+        return .Err(.IsDir)
+    }
+    if status == 4i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn compute_crc32c(data: Vec<u8>) -> u32 {
+    if data.len() == 0u64 {
+        return 0u32
+    }
+    std.hash.crc32c(data[0u64..data.len()])
+}
+
+priv fn write_bytes_atomic(
+    path: str,
+    data: Vec<u8>,
+    max_bytes: u64,
+) -> Result<(u64, u32), SigintLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = validate_safe_path(path)?
+    check_write_target_not_symlink(clean)?
+    let len = data.len()
+    if len > max_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let crc = compute_crc32c(data)
+    let tmp_path = make_tmp_path(clean, std.sys.Clock.now(), crc)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), SigintLiveError> = try {
+        if len > 0u64 {
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), SigintLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    check_write_target_not_symlink(clean)?
+    try {
+        std.sys.Fs.rename(tmp_path, clean)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        },
+    }
+    .Ok((len, crc))
+}
+
+priv fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SigintLiveError> needs { std.sys.Fs } {
+    let clean = validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(clean)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(clean, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(FILE_IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > FILE_IO_CHUNK_BYTES { FILE_IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.FileTooLarge)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Pure Cloning, Byte & String Helpers
+// ============================================================================
+
+priv fn empty_stats() -> IngestStats {
+    IngestStats {
+        lines_received: 0u64,
+        frames_accepted: 0u64,
+        adsb_frames_accepted: 0u64,
+        crc_repaired: 0u64,
+        crc_rejected: 0u64,
+        ais_sentences_accepted: 0u64,
+        ais_fragments_reassembled: 0u64,
+        ais_messages_applied: 0u64,
+        lines_rejected: 0u64,
+        bytes_received: 0u64,
+    }
+}
+
+priv fn clone_aircraft_track(a: bm_adsb_ais.AircraftTrack) -> bm_adsb_ais.AircraftTrack {
+    bm_adsb_ais.AircraftTrack {
+        icao24: a.icao24,
+        callsign: a.callsign.clone(),
+        emitter_category: a.emitter_category,
+        has_altitude: a.has_altitude,
+        altitude_ft: a.altitude_ft,
+        has_position: a.has_position,
+        lat_deg: a.lat_deg,
+        lon_deg: a.lon_deg,
+        has_velocity: a.has_velocity,
+        ground_speed_knots: a.ground_speed_knots,
+        heading_deg: a.heading_deg,
+        vertical_rate_fpm: a.vertical_rate_fpm,
+        has_even_cpr: a.has_even_cpr,
+        even_cpr_lat: a.even_cpr_lat,
+        even_cpr_lon: a.even_cpr_lon,
+        even_cpr_seq: a.even_cpr_seq,
+        has_odd_cpr: a.has_odd_cpr,
+        odd_cpr_lat: a.odd_cpr_lat,
+        odd_cpr_lon: a.odd_cpr_lon,
+        odd_cpr_seq: a.odd_cpr_seq,
+        frames_seen: a.frames_seen,
+    }
+}
+
+priv fn clone_vessel_track(v: bm_adsb_ais.VesselTrack) -> bm_adsb_ais.VesselTrack {
+    bm_adsb_ais.VesselTrack {
+        mmsi: v.mmsi,
+        imo: v.imo,
+        callsign: v.callsign.clone(),
+        vessel_name: v.vessel_name.clone(),
+        ship_type: v.ship_type,
+        nav_status: v.nav_status,
+        has_position: v.has_position,
+        lat_deg: v.lat_deg,
+        lon_deg: v.lon_deg,
+        sog_knots: v.sog_knots,
+        cog_deg: v.cog_deg,
+        true_heading: v.true_heading,
+        length_m: v.length_m,
+        beam_m: v.beam_m,
+        draught_m: v.draught_m,
+        destination: v.destination.clone(),
+        messages_seen: v.messages_seen,
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn trim_crlf_end(s: str) -> u64 {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == B_LF || s.byte(end - 1u64) == B_CR) {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || haystack.len() < needle.len() {
+        return 0u64
+    }
+    let count = 0u64
+    let i = 0u64
+    let limit = haystack.len() - needle.len() + 1u64
+    while i < limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn u64_to_dec(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_u64(v)
+    b.into_str_lossy()
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    move out
+}
+
+priv fn bytes_to_vec(src: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src.byte(i))
+    }
+    move out
+}
+
+priv fn bytes_to_str_strict_buf(b: std.bytes.Bytes) -> Result<str, SigintLiveError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn bytes_to_str_strict(data: Vec<u8>) -> Result<str, SigintLiveError> {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        b.push_byte(data[i])
+    }
+    bytes_to_str_strict_buf(b)
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>",
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
