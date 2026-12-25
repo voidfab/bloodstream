@@ -133,6 +133,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_reach_dnssd_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_dnssd_live`, `bm_reach_client` | `blood run bs_reach_dnssd_cli.main -- --self-test` (`--human`; redacted LAN discovery) |
 | `examples/bs_reach_relay_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_relay_live`, `bm_reach_core`, `bm_reach_client` | `blood run bs_reach_relay_cli.main -- --self-test` (`--human`; framing-only opaque relay) |
 | `examples/bs_reach_media_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_media_live`, `bm_reach_media` | `blood run bs_reach_media_cli.main -- --self-test` (`--human`) |
+| `examples/bs_reach_pairing_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_pairing_live`, `bm_reach_pairing` | `blood run bs_reach_pairing_cli.main -- --self-test` (`--human`; framing-only, redacted) |
+| `examples/bs_reach_doors_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_doors_live`, `bm_reach_doors` | `blood run bs_reach_doors_cli.main -- --self-test` (`--human`; framing-only, redacted) |
+| `examples/bs_reach_wake_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_wake_live`, `bm_reach_wake` | `blood run bs_reach_wake_cli.main -- --self-test` (`--human`; framing-only, redacted) |
+| `examples/bs_reach_blobs_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_blobs_live`, `bm_reach_blobs` | `blood run bs_reach_blobs_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -183,6 +187,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_reach_udp_live`, `bs_reach_dnssd_live`, `bs_reach_relay_live`, and `bs_reach_media_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files cleaned via `defer` verifying fail-closed `AcceptGate` (`4001..4009`, `"framing_only":true`), redacted DNS-SD `_reach._udp.local` discovery, stand-alone `Door`/`Hop` opaque relay, and AES67 L24/L16 RTP + chunked video + `.sdp` I/O.
 - Automated tests in `bs_reach_udp_cli`, `bs_reach_dnssd_cli`, `bs_reach_relay_cli`, and `bs_reach_media_cli` exercise end-to-end Reach `AcceptGate` + kit conformance, redacted `_reach._udp.local` browse + `ConnectRace`/`RouteMemory`, stand-alone `DoorRelay`/`HopForwarder` opaque forwarding, and AES67 L24 wrap + out-of-order video + SDP receipts (`"framing_only":true`).
 - Automated tests in `bs_reach_pairing_live`, `bs_reach_doors_live`, `bs_reach_wake_live`, and `bs_reach_blobs_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying redacted `0600` pairing/custody (`"framing_only":true`), door seat quotas/WebTransport/WebRTC framing & backpressure, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 disk/network blob transfers.
+- Automated tests in `bs_reach_pairing_cli`, `bs_reach_doors_cli`, `bs_reach_wake_cli`, and `bs_reach_blobs_cli` exercise end-to-end redacted pairing/custody (`0600` reload), WebTransport/WebRTC door seats & `RelayDoorWindow` recovery, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 blob transfer receipts (`"framing_only":true`).
 
 ## License
 
