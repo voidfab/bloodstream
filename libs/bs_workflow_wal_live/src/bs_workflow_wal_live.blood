@@ -1,0 +1,1937 @@
+namespace bs_workflow_wal_live
+
+/// Adapter receipt and audit report schema version.
+pub const FORMAT_VERSION: u16 = 1u16
+/// Default maximum WAL file size read or written in bytes (64 MiB).
+pub const DEFAULT_MAX_WAL_BYTES: u64 = 67108864u64
+/// Default maximum checkpoint file size read or written in bytes (64 MiB).
+pub const DEFAULT_MAX_CHECKPOINT_BYTES: u64 = 67108864u64
+/// Default maximum serialized JSON audit export size in bytes (64 MiB).
+pub const DEFAULT_MAX_EXPORT_BYTES: u64 = 67108864u64
+/// Default maximum driver loop iterations before fail-closed halt.
+pub const DEFAULT_MAX_DRIVER_STEPS: u64 = 4096u64
+/// Maximum host filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Default WAL filename inside a workflow store directory.
+pub const WAL_FILE_NAME: str = "workflow.wal"
+/// Default checkpoint filename inside a workflow store directory.
+pub const CHECKPOINT_FILE_NAME: str = "workflow.ckpt"
+
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const EEXIST_POSIX: i32 = 17i32
+priv const U64_MAX: u64 = 0xffffffffffffffffu64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DEL: u8 = 127u8
+
+/// I/O and driver bounds enforced across all live workflow WAL operations.
+@derive(Copy, Eq)
+pub struct WorkflowWalLimits {
+    pub max_wal_bytes: u64,
+    pub max_checkpoint_bytes: u64,
+    pub max_export_bytes: u64,
+    pub max_driver_steps: u64,
+}
+
+/// Returns conservative default bounds for live WAL persistence, compaction, and Saga driving.
+pub fn WorkflowWalLimits.defaults() -> WorkflowWalLimits {
+    WorkflowWalLimits {
+        max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
+        max_checkpoint_bytes: DEFAULT_MAX_CHECKPOINT_BYTES,
+        max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+        max_driver_steps: DEFAULT_MAX_DRIVER_STEPS,
+    }
+}
+
+/// Constructs custom WAL, checkpoint, export, and driver bounds.
+pub fn WorkflowWalLimits.custom(
+    max_wal_bytes: u64,
+    max_checkpoint_bytes: u64,
+    max_export_bytes: u64,
+    max_driver_steps: u64,
+) -> WorkflowWalLimits {
+    WorkflowWalLimits {
+        max_wal_bytes: max_wal_bytes,
+        max_checkpoint_bytes: max_checkpoint_bytes,
+        max_export_bytes: max_export_bytes,
+        max_driver_steps: max_driver_steps,
+    }
+}
+
+/// Controls path visibility in exported JSON reports to prevent temporary-path leakage.
+@derive(Copy, Eq)
+pub struct JsonExportOptions {
+    pub include_paths: bool,
+    pub redact_temp_paths: bool,
+}
+
+/// Omits filesystem paths from JSON exports (`null` for paths, zero temp-path leakage).
+pub fn JsonExportOptions.sanitized() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: false,
+        redact_temp_paths: true,
+    }
+}
+
+/// Replaces file paths with basenames and redacts directory roots so zero temp paths leak.
+pub fn JsonExportOptions.basename_only() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: true,
+    }
+}
+
+/// Emits unmodified validated paths in exported JSON reports.
+pub fn JsonExportOptions.full_paths() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: false,
+    }
+}
+
+/// Error returned by path validation, bounded atomic I/O, symlink checks, WAL/checkpoint
+/// decoding, crash recovery, compaction, and live Saga driving.
+@derive(Copy, Eq)
+pub enum WorkflowWalError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    MaxFileBytesExceeded,
+    InvalidUtf8,
+    NotRegularFile,
+    SymlinkRejected,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+    Workflow { kind: bm_workflow_fsm.WorkflowErrorKind },
+    StateHashMismatch,
+    WalGapDetected,
+    DriverStepLimitExceeded,
+}
+
+/// Returns a stable lowercase label for a `bm_workflow_fsm.WorkflowErrorKind`.
+pub fn workflow_error_kind_label(kind: bm_workflow_fsm.WorkflowErrorKind) -> str {
+    match kind {
+        .EmptyWorkflow => "empty_workflow",
+        .EmptyStepId => "empty_step_id",
+        .DuplicateStepId => "duplicate_step_id",
+        .MissingEntryStep => "missing_entry_step",
+        .UnknownStepRef => "unknown_step_ref",
+        .UnreachableStep => "unreachable_step",
+        .CycleDetected => "cycle_detected",
+        .InvalidForkJoin => "invalid_fork_join",
+        .InvalidRetryPolicy => "invalid_retry_policy",
+        .InvalidStepConfig => "invalid_step_config",
+        .InvalidEventSequence => "invalid_event_sequence",
+        .InvalidTransition => "invalid_transition",
+        .UnknownStep => "unknown_step",
+        .WorkflowAlreadyTerminal => "workflow_already_terminal",
+        .CorruptCrc => "corrupt_crc",
+        .TruncatedJournal => "truncated_journal",
+        .BadMagic => "bad_magic",
+        .UnsupportedVersion => "unsupported_version",
+        .MalformedUtf8 => "malformed_utf8",
+        .CapacityExceeded => "capacity_exceeded",
+    }
+}
+
+/// Returns a stable lowercase label describing `err`.
+pub fn WorkflowWalError.label(err: WorkflowWalError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .MaxFileBytesExceeded => "max_file_bytes_exceeded",
+        .InvalidUtf8 => "invalid_utf8",
+        .NotRegularFile => "not_regular_file",
+        .SymlinkRejected => "symlink_rejected",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+        .Workflow { kind } => workflow_error_kind_label(kind),
+        .StateHashMismatch => "state_hash_mismatch",
+        .WalGapDetected => "wal_gap_detected",
+        .DriverStepLimitExceeded => "driver_step_limit_exceeded",
+    }
+}
+
+/// Handle to a durable on-disk workflow WAL and atomic checkpoint store.
+pub struct WorkflowWalStore {
+    pub store_dir: str,
+    pub wal_path: str,
+    pub checkpoint_path: str,
+    pub limits: WorkflowWalLimits,
+}
+
+/// Receipt returned after an atomic WAL journal write.
+pub struct WalWriteReceipt {
+    pub path: str,
+    pub event_count: u64,
+    pub last_seq: u64,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+}
+
+/// Receipt returned after an atomic binary checkpoint write.
+pub struct CheckpointWriteReceipt {
+    pub path: str,
+    pub workflow_id: str,
+    pub last_seq: u64,
+    pub state_hash: u64,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+}
+
+/// Result of cold-start crash recovery from checkpoint and durable WAL tail.
+pub struct RecoveredWorkflow {
+    pub engine: bm_workflow_fsm.WorkflowEngine,
+    pub loaded_from_checkpoint: bool,
+    pub checkpoint_seq: u64,
+    pub replayed_tail_events: u64,
+    pub total_wal_events: u64,
+    pub state_hash: u64,
+    pub wal_bytes: u64,
+    pub checkpoint_bytes: u64,
+}
+
+/// Receipt returned by `compact_to_checkpoint` and `DurableWorkflow.compact`.
+pub struct CompactionReceipt {
+    pub workflow_id: str,
+    pub checkpoint_seq: u64,
+    pub trimmed_events: u64,
+    pub remaining_wal_events: u64,
+    pub checkpoint_bytes: u64,
+    pub wal_bytes: u64,
+    pub checkpoint_crc32c: u32,
+    pub wal_crc32c: u32,
+    pub state_hash: u64,
+}
+
+/// Live durable workflow instance coupling `WorkflowWalStore` with `WorkflowEngine`
+/// using write-ahead persistence (WAL synced to disk before committing in-memory state).
+pub struct DurableWorkflow {
+    pub store: WorkflowWalStore,
+    pub engine: bm_workflow_fsm.WorkflowEngine,
+    pub checkpoint_seq: u64,
+    pub total_wal_writes: u64,
+    pub total_compactions: u64,
+}
+
+/// Scripted activity execution outcome for the live Saga driver.
+pub enum StepOutcome {
+    Succeed { output: str, duration_ms: u64 },
+    FailTransient { error: str, duration_ms: u64 },
+    FailPermanent { error: str, duration_ms: u64 },
+    HangPastTimeout { extra_ms: u64 },
+}
+
+/// Rule mapping `(step_id, attempt)` (`attempt == 0` matches any attempt) to a `StepOutcome`.
+pub struct StepAttemptRule {
+    pub step_id: str,
+    pub attempt: u32,
+    pub outcome: StepOutcome,
+}
+
+/// Rule governing a step's Saga compensation action during LIFO rollback.
+pub struct CompensationRule {
+    pub step_id: str,
+    pub succeed: bool,
+    pub payload: str,
+    pub duration_ms: u64,
+}
+
+/// Rule governing external signal delivery for a `SignalWait` step.
+pub struct SignalRule {
+    pub step_id: str,
+    pub deliver_after_ms: u64,
+    pub payload: str,
+}
+
+/// Deterministic crash-injection trigger used to simulate process crashes at exact WAL points.
+@derive(Copy, Eq)
+pub enum CrashInjection {
+    None,
+    AfterSeq { seq: u64 },
+    AfterEventKind { kind: bm_workflow_fsm.JournalEventKind, nth: u32 },
+}
+
+/// Execution plan for driving `WorkflowEngine.poll_commands` through durable on-disk steps.
+pub struct SagaDriverPlan {
+    pub step_rules: Vec<StepAttemptRule>,
+    pub compensation_rules: Vec<CompensationRule>,
+    pub signal_rules: Vec<SignalRule>,
+    pub crash_at: CrashInjection,
+    pub compact_every_events: u64,
+    pub max_iterations: u64,
+}
+
+/// Constructs an empty default `SagaDriverPlan` (all activities and compensations succeed).
+pub fn SagaDriverPlan.defaults() -> SagaDriverPlan {
+    SagaDriverPlan {
+        step_rules: [],
+        compensation_rules: [],
+        signal_rules: [],
+        crash_at: .None,
+        compact_every_events: 0u64,
+        max_iterations: DEFAULT_MAX_DRIVER_STEPS,
+    }
+}
+
+/// Summary returned by `drive_workflow_until_stop`.
+pub struct DriverRunReport {
+    pub workflow_id: str,
+    pub status: bm_workflow_fsm.WorkflowStatus,
+    pub final_seq: u64,
+    pub final_clock_ms: u64,
+    pub state_hash: u64,
+    pub iterations: u64,
+    pub events_persisted: u64,
+    pub retries_scheduled: u64,
+    pub timeouts_escalated: u64,
+    pub compactions_performed: u64,
+    pub simulated_crash: bool,
+    pub stop_reason: str,
+    pub dispatched_steps: Vec<str>,
+    pub compensated_steps: Vec<str>,
+}
+
+/// Full on-disk audit summary of a workflow store, exportable to sanitized JSON.
+pub struct WorkflowAuditReport {
+    pub store_dir: str,
+    pub wal_path: str,
+    pub checkpoint_path: str,
+    pub workflow_id: str,
+    pub version: u32,
+    pub status: bm_workflow_fsm.WorkflowStatus,
+    pub last_seq: u64,
+    pub last_timestamp_ms: u64,
+    pub state_hash: u64,
+    pub has_checkpoint: bool,
+    pub has_wal: bool,
+    pub checkpoint_seq: u64,
+    pub wal_event_count: u64,
+    pub replayed_tail_events: u64,
+    pub checkpoint_bytes: u64,
+    pub wal_bytes: u64,
+    pub checkpoint_crc32c: u32,
+    pub wal_crc32c: u32,
+    pub compensation_count: u64,
+    pub state_snapshot_json: str,
+}
+
+// ===========================================================================
+// Internal Helpers: Path Validation, Bounded O_NOFOLLOW Reads, Atomic Writes
+// ===========================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if U64_MAX - a < b { U64_MAX } else { a + b }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return ""
+    }
+    let start = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_SLASH || b == B_BSLASH {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        out.push_byte(path.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> WorkflowWalError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn clone_event(ev: bm_workflow_fsm.JournalEvent) -> bm_workflow_fsm.JournalEvent {
+    bm_workflow_fsm.JournalEvent.new(
+        ev.seq,
+        ev.timestamp_ms,
+        ev.kind,
+        ev.step_id,
+        ev.attempt,
+        ev.payload,
+        ev.retry_at_ms,
+    )
+}
+
+priv fn clone_events(src: Vec<bm_workflow_fsm.JournalEvent>) -> Vec<bm_workflow_fsm.JournalEvent> {
+    let out: Vec<bm_workflow_fsm.JournalEvent> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(clone_event(src[i]))
+    }
+    move out
+}
+
+priv fn clone_store(s: WorkflowWalStore) -> WorkflowWalStore {
+    WorkflowWalStore {
+        store_dir: s.store_dir.clone(),
+        wal_path: s.wal_path.clone(),
+        checkpoint_path: s.checkpoint_path.clone(),
+        limits: s.limits,
+    }
+}
+
+/// Validates a host filesystem path against empty input, excessive length, NUL/control
+/// bytes, trailing separators, drive prefixes, and `..` traversal segments.
+pub fn validate_safe_path(path: str) -> Result<str, WorkflowWalError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(n - 1u64) == B_SLASH || path.byte(n - 1u64) == B_BSLASH {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.InvalidPathByte)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn check_dir_not_symlink(dir_path: str) -> Result<(), WorkflowWalError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let st = try {
+        std.sys.Fs.lstat(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .Dir => .Ok(()),
+        .Symlink => .Err(.SymlinkRejected),
+        .File => .Err(.NotDir),
+        _ => .Err(.NotDir),
+    }
+}
+
+priv fn ensure_dir_safe(dir_path: str) -> Result<str, WorkflowWalError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_dir)?
+        match st.kind {
+            .Dir => 1i32,
+            .Symlink => 2i32,
+            .File => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        try {
+            std.sys.Fs.create_dir(valid_dir)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        check_dir_not_symlink(valid_dir)?
+        return .Ok(valid_dir)
+    }
+    if status == 1i32 {
+        return .Ok(valid_dir)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    .Err(.NotDir)
+}
+
+priv fn check_file_presence_safe(path: str) -> Result<bool, WorkflowWalError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            .Dir => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        return .Ok(false)
+    }
+    if status == 1i32 {
+        return .Ok(true)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 3i32 {
+        return .Err(.IsDir)
+    }
+    .Err(.NotRegularFile)
+}
+
+/// Safely reads raw bytes from a regular file using `lstat`, `O_NOFOLLOW`, `stat_fd`, and `max_bytes`.
+pub fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, WorkflowWalError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(out)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32, attempt: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 56u64)
+    b.push_str(target)
+    b.push_str(".wf_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    if attempt > 0u64 {
+        b.push_str(".")
+        b.push_u64(attempt)
+    }
+    b.into_str_lossy()
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<(u64, u32), WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    let _present = check_file_presence_safe(valid_path)?
+    let len = bytes.len()
+    if len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let crc = std.hash.crc32c(bytes[0u64..len])
+    let now = std.sys.Clock.now()
+    let attempt = 0u64
+    while attempt < 8u64 {
+        let tmp_path = make_tmp_path(valid_path, now, crc, attempt)
+        let opened: Result<std.os.Fd, WorkflowWalError> = try {
+            .Ok(std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(map_io_err(e)),
+        }
+        match opened {
+            .Err(err) => {
+                match err {
+                    .IoFailed { code } => {
+                        if code == EEXIST_POSIX && attempt + 1u64 < 8u64 {
+                            attempt += 1u64
+                            continue
+                        }
+                        return .Err(err)
+                    }
+                    _ => return .Err(err),
+                }
+            }
+            .Ok(fd) => {
+                let write_res: Result<(), WorkflowWalError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                let close_res: Result<(), WorkflowWalError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                match write_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                match close_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                try {
+                    std.sys.Fs.rename(tmp_path, valid_path)?
+                } catch {
+                    e => {
+                        remove_quiet(tmp_path)
+                        return .Err(map_io_err(e))
+                    }
+                }
+                return .Ok((len, crc))
+            }
+        }
+    }
+    .Err(.IoFailed { code: EEXIST_POSIX })
+}
+
+// ===========================================================================
+// Durable Event-Sourced WAL & Atomic Checkpoint Store
+// ===========================================================================
+
+/// Opens or initializes a `WorkflowWalStore` in `store_dir` under `limits`, enforcing
+/// path safety and rejecting symlinks or non-directory roots.
+pub fn WorkflowWalStore.open_with_limits(
+    store_dir: str,
+    limits: WorkflowWalLimits,
+) -> Result<WorkflowWalStore, WorkflowWalError> needs { std.sys.Fs } {
+    let valid_dir = ensure_dir_safe(store_dir)?
+    let wal_path = validate_safe_path(join_path(valid_dir, WAL_FILE_NAME))?
+    let checkpoint_path = validate_safe_path(join_path(valid_dir, CHECKPOINT_FILE_NAME))?
+    let _wal_ok = check_file_presence_safe(wal_path)?
+    let _ckpt_ok = check_file_presence_safe(checkpoint_path)?
+    .Ok(WorkflowWalStore {
+        store_dir: valid_dir,
+        wal_path: wal_path,
+        checkpoint_path: checkpoint_path,
+        limits: limits,
+    })
+}
+
+/// Opens or initializes a `WorkflowWalStore` in `store_dir` with default limits.
+pub fn WorkflowWalStore.open(
+    store_dir: str,
+) -> Result<WorkflowWalStore, WorkflowWalError> needs { std.sys.Fs } {
+    WorkflowWalStore.open_with_limits(store_dir, WorkflowWalLimits.defaults())
+}
+
+/// Returns `true` if a regular WAL file exists in `store`; rejects symlinks and directories.
+pub fn WorkflowWalStore.has_wal(
+    store: WorkflowWalStore,
+) -> Result<bool, WorkflowWalError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store.store_dir)?
+    check_file_presence_safe(store.wal_path)
+}
+
+/// Returns `true` if a regular checkpoint file exists in `store`; rejects symlinks and directories.
+pub fn WorkflowWalStore.has_checkpoint(
+    store: WorkflowWalStore,
+) -> Result<bool, WorkflowWalError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store.store_dir)?
+    check_file_presence_safe(store.checkpoint_path)
+}
+
+/// Atomically encodes and writes a CRC32C-verified journal (`workflow.wal`) via temp
+/// `CreateNew` + `Fs.sync(.Stable)` + `Fs.rename`.
+pub fn WorkflowWalStore.write_journal_atomic(
+    store: WorkflowWalStore,
+    events: Vec<bm_workflow_fsm.JournalEvent>,
+) -> Result<WalWriteReceipt, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    check_dir_not_symlink(store.store_dir)?
+    let encoded = bm_workflow_fsm.encode_journal(events)
+    if encoded.len() > store.limits.max_wal_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let (written, crc) = write_file_atomic(store.wal_path, encoded, store.limits.max_wal_bytes)?
+    let last_seq = if events.len() > 0u64 {
+        events[events.len() - 1u64].seq
+    } else {
+        0u64
+    }
+    .Ok(WalWriteReceipt {
+        path: store.wal_path.clone(),
+        event_count: events.len(),
+        last_seq: last_seq,
+        bytes_written: written,
+        crc32c: crc,
+    })
+}
+
+/// Safely reads and CRC32C-verifies the durable WAL journal from disk (`O_NOFOLLOW`).
+pub fn WorkflowWalStore.read_journal(
+    store: WorkflowWalStore,
+) -> Result<Vec<bm_workflow_fsm.JournalEvent>, WorkflowWalError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store.store_dir)?
+    let raw = read_regular_file_bounded(store.wal_path, store.limits.max_wal_bytes)?
+    match bm_workflow_fsm.decode_journal(raw[0u64..raw.len()]) {
+        .Ok(evs) => .Ok(evs),
+        .Err(e) => .Err(.Workflow { kind: e.kind }),
+    }
+}
+
+/// Atomically encodes and writes a CRC32C-verified binary checkpoint (`workflow.ckpt`)
+/// via temp `CreateNew` + `Fs.sync(.Stable)` + `Fs.rename`.
+pub fn WorkflowWalStore.write_checkpoint_atomic(
+    store: WorkflowWalStore,
+    state: bm_workflow_fsm.WorkflowState,
+) -> Result<CheckpointWriteReceipt, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    check_dir_not_symlink(store.store_dir)?
+    let computed = bm_workflow_fsm.compute_state_hash(state)
+    if computed != state.state_hash {
+        return .Err(.StateHashMismatch)
+    }
+    let encoded = bm_workflow_fsm.encode_checkpoint(state)
+    if encoded.len() > store.limits.max_checkpoint_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let (written, crc) = write_file_atomic(
+        store.checkpoint_path,
+        encoded,
+        store.limits.max_checkpoint_bytes,
+    )?
+    .Ok(CheckpointWriteReceipt {
+        path: store.checkpoint_path.clone(),
+        workflow_id: state.workflow_id.clone(),
+        last_seq: state.last_seq,
+        state_hash: state.state_hash,
+        bytes_written: written,
+        crc32c: crc,
+    })
+}
+
+/// Safely reads, decodes, and verifies a binary checkpoint against `def` (`O_NOFOLLOW`).
+pub fn WorkflowWalStore.read_checkpoint(
+    store: WorkflowWalStore,
+    def: bm_workflow_fsm.WorkflowDef,
+) -> Result<bm_workflow_fsm.WorkflowState, WorkflowWalError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store.store_dir)?
+    let raw = read_regular_file_bounded(store.checkpoint_path, store.limits.max_checkpoint_bytes)?
+    let state = match bm_workflow_fsm.decode_checkpoint(def, raw[0u64..raw.len()]) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Workflow { kind: e.kind }),
+    }
+    let recomputed = bm_workflow_fsm.compute_state_hash(state)
+    if recomputed != state.state_hash {
+        return .Err(.StateHashMismatch)
+    }
+    .Ok(state)
+}
+
+// ===========================================================================
+// Crash-Recovery Replay & Checkpoint Compaction
+// ===========================================================================
+
+priv fn validate_wal_sequence_continuity(
+    events: Vec<bm_workflow_fsm.JournalEvent>,
+    checkpoint_seq: u64,
+    has_checkpoint: bool,
+) -> Result<u64, WorkflowWalError> {
+    let n = events.len()
+    if n == 0u64 {
+        return .Ok(0u64)
+    }
+    for i in 1u64..n {
+        if events[i].seq != events[i - 1u64].seq + 1u64 {
+            return .Err(.WalGapDetected)
+        }
+    }
+    if !has_checkpoint {
+        if events[0u64].seq != 1u64 {
+            return .Err(.WalGapDetected)
+        }
+        return .Ok(n)
+    }
+    let tail_count = 0u64
+    let expected_tail = checkpoint_seq + 1u64
+    for i in 0u64..n {
+        if events[i].seq > checkpoint_seq {
+            if events[i].seq != expected_tail {
+                return .Err(.WalGapDetected)
+            }
+            expected_tail += 1u64
+            tail_count += 1u64
+        }
+    }
+    .Ok(tail_count)
+}
+
+/// Cold-start crash recovery: loads the latest valid CRC32C-verified checkpoint (if present)
+/// and replays the durable CRC32C-verified WAL tail, failing closed on any corruption,
+/// truncation, sequence gap, symlink, or `compute_state_hash` mismatch.
+pub fn recover_workflow(
+    store: WorkflowWalStore,
+    def: bm_workflow_fsm.WorkflowDef,
+) -> Result<RecoveredWorkflow, WorkflowWalError> needs { std.sys.Fs } {
+    match bm_workflow_fsm.validate_workflow_def(def) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Workflow { kind: e.kind }),
+    }
+    check_dir_not_symlink(store.store_dir)?
+    let has_ckpt = check_file_presence_safe(store.checkpoint_path)?
+    let has_wal = check_file_presence_safe(store.wal_path)?
+    if !has_ckpt && !has_wal {
+        return .Err(.NotFound)
+    }
+
+    let ckpt_bytes = 0u64
+    let wal_bytes = 0u64
+    let wal_events: Vec<bm_workflow_fsm.JournalEvent> = []
+    if has_wal {
+        let raw_wal = read_regular_file_bounded(store.wal_path, store.limits.max_wal_bytes)?
+        wal_bytes = raw_wal.len()
+        wal_events = match bm_workflow_fsm.decode_journal(raw_wal[0u64..wal_bytes]) {
+            .Ok(evs) => evs,
+            .Err(e) => return .Err(.Workflow { kind: e.kind }),
+        }
+    }
+
+    if has_ckpt {
+        let raw_ckpt = read_regular_file_bounded(
+            store.checkpoint_path,
+            store.limits.max_checkpoint_bytes,
+        )?
+        ckpt_bytes = raw_ckpt.len()
+        let ckpt = match bm_workflow_fsm.decode_checkpoint(def, raw_ckpt[0u64..ckpt_bytes]) {
+            .Ok(st) => st,
+            .Err(e) => return .Err(.Workflow { kind: e.kind }),
+        }
+        if bm_workflow_fsm.compute_state_hash(ckpt) != ckpt.state_hash {
+            return .Err(.StateHashMismatch)
+        }
+        let ckpt_seq = ckpt.last_seq
+        let total_wal = wal_events.len()
+        let tail_count = validate_wal_sequence_continuity(wal_events, ckpt_seq, true)?
+        let engine = match bm_workflow_fsm.WorkflowEngine.from_checkpoint(def, ckpt, wal_events) {
+            .Ok(eng) => eng,
+            .Err(e) => return .Err(.Workflow { kind: e.kind }),
+        }
+        let recomputed = bm_workflow_fsm.compute_state_hash(engine.state)
+        if recomputed != engine.state.state_hash {
+            return .Err(.StateHashMismatch)
+        }
+        return .Ok(RecoveredWorkflow {
+            engine: engine,
+            loaded_from_checkpoint: true,
+            checkpoint_seq: ckpt_seq,
+            replayed_tail_events: tail_count,
+            total_wal_events: total_wal,
+            state_hash: recomputed,
+            wal_bytes: wal_bytes,
+            checkpoint_bytes: ckpt_bytes,
+        })
+    }
+
+    let total_wal = wal_events.len()
+    let _tail_ok = validate_wal_sequence_continuity(wal_events, 0u64, false)?
+    let engine = match bm_workflow_fsm.WorkflowEngine.from_journal(def, wal_events) {
+        .Ok(eng) => eng,
+        .Err(e) => return .Err(.Workflow { kind: e.kind }),
+    }
+    let recomputed = bm_workflow_fsm.compute_state_hash(engine.state)
+    if recomputed != engine.state.state_hash {
+        return .Err(.StateHashMismatch)
+    }
+    .Ok(RecoveredWorkflow {
+        engine: engine,
+        loaded_from_checkpoint: false,
+        checkpoint_seq: 0u64,
+        replayed_tail_events: total_wal,
+        total_wal_events: total_wal,
+        state_hash: recomputed,
+        wal_bytes: wal_bytes,
+        checkpoint_bytes: 0u64,
+    })
+}
+
+/// Recovers from `store` and verifies bit-exact `compute_state_hash`, sequence, and status
+/// parity against `expected_state`.
+pub fn verify_recovery_parity(
+    store: WorkflowWalStore,
+    def: bm_workflow_fsm.WorkflowDef,
+    expected_state: bm_workflow_fsm.WorkflowState,
+) -> Result<RecoveredWorkflow, WorkflowWalError> needs { std.sys.Fs } {
+    let rec = recover_workflow(store, def)?
+    let expected_hash = bm_workflow_fsm.compute_state_hash(expected_state)
+    if rec.state_hash != expected_hash
+        || rec.engine.state.last_seq != expected_state.last_seq
+        || rec.engine.state.status != expected_state.status
+    {
+        return .Err(.StateHashMismatch)
+    }
+    .Ok(rec)
+}
+
+/// Atomically snapshots the durable recovered `WorkflowState` to `workflow.ckpt` and safely
+/// trims compacted prefix events from `workflow.wal`, verifying post-compaction hash parity.
+pub fn compact_to_checkpoint(
+    store: WorkflowWalStore,
+    def: bm_workflow_fsm.WorkflowDef,
+) -> Result<CompactionReceipt, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let rec = recover_workflow(store, def)?
+    let ckpt_seq = rec.engine.state.last_seq
+    let expected_hash = rec.state_hash
+    let trimmed = rec.total_wal_events
+
+    // Write the checkpoint atomically FIRST so a crash before WAL trim stays recoverable.
+    let ckpt_rcpt = store.write_checkpoint_atomic(rec.engine.state)?
+    let empty_tail: Vec<bm_workflow_fsm.JournalEvent> = []
+    let wal_rcpt = store.write_journal_atomic(empty_tail)?
+
+    // Re-verify cold-start recovery parity from disk after compaction.
+    let post = recover_workflow(store, def)?
+    if post.state_hash != expected_hash || post.engine.state.last_seq != ckpt_seq {
+        return .Err(.StateHashMismatch)
+    }
+    .Ok(CompactionReceipt {
+        workflow_id: ckpt_rcpt.workflow_id,
+        checkpoint_seq: ckpt_seq,
+        trimmed_events: trimmed,
+        remaining_wal_events: wal_rcpt.event_count,
+        checkpoint_bytes: ckpt_rcpt.bytes_written,
+        wal_bytes: wal_rcpt.bytes_written,
+        checkpoint_crc32c: ckpt_rcpt.crc32c,
+        wal_crc32c: wal_rcpt.crc32c,
+        state_hash: expected_hash,
+    })
+}
+
+// ===========================================================================
+// DurableWorkflow Wrapper (WAL-Before-Commit Persistence)
+// ===========================================================================
+
+/// Creates a new `DurableWorkflow` backed by `store` and writes an initial empty WAL frame.
+pub fn DurableWorkflow.create(
+    store: WorkflowWalStore,
+    def: bm_workflow_fsm.WorkflowDef,
+) -> Result<DurableWorkflow, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let eng = match bm_workflow_fsm.WorkflowEngine.new(def) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(.Workflow { kind: err.kind }),
+    }
+    let empty: Vec<bm_workflow_fsm.JournalEvent> = []
+    let _rcpt = store.write_journal_atomic(empty)?
+    .Ok(DurableWorkflow {
+        store: clone_store(store),
+        engine: eng,
+        checkpoint_seq: 0u64,
+        total_wal_writes: 1u64,
+        total_compactions: 0u64,
+    })
+}
+
+/// Cold-starts a `DurableWorkflow` from `store` via `recover_workflow`.
+pub fn DurableWorkflow.recover(
+    store: WorkflowWalStore,
+    def: bm_workflow_fsm.WorkflowDef,
+) -> Result<DurableWorkflow, WorkflowWalError> needs { std.sys.Fs } {
+    let rec = recover_workflow(store, def)?
+    .Ok(DurableWorkflow {
+        store: clone_store(store),
+        engine: rec.engine,
+        checkpoint_seq: rec.checkpoint_seq,
+        total_wal_writes: 0u64,
+        total_compactions: 0u64,
+    })
+}
+
+/// Applies `event` against the current state, atomically syncs the WAL to disk BEFORE
+/// mutating in-memory `engine`, and returns the committed `JournalEvent`.
+pub fn DurableWorkflow.record_durable(
+    mut dw: DurableWorkflow,
+    timestamp_ms: u64,
+    kind: bm_workflow_fsm.JournalEventKind,
+    step_id: str,
+    attempt: u32,
+    payload: str,
+    retry_at_ms: u64,
+) -> Result<bm_workflow_fsm.JournalEvent, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let ev = bm_workflow_fsm.JournalEvent.new(
+        dw.engine.state.last_seq + 1u64,
+        timestamp_ms,
+        kind,
+        step_id,
+        attempt,
+        payload,
+        retry_at_ms,
+    )
+    let next_state = match bm_workflow_fsm.apply_event(dw.engine.state, ev) {
+        .Ok(st) => st,
+        .Err(err) => return .Err(.Workflow { kind: err.kind }),
+    }
+    let next_journal = clone_events(dw.engine.journal)
+    next_journal.push(clone_event(ev))
+    let _rcpt = dw.store.write_journal_atomic(next_journal)?
+    dw.engine.state = next_state
+    dw.engine.journal = next_journal
+    dw.total_wal_writes += 1u64
+    .Ok(ev)
+}
+
+/// Durably starts the workflow at `now_ms`.
+pub fn DurableWorkflow.start(
+    mut dw: DurableWorkflow,
+    now_ms: u64,
+) -> Result<bm_workflow_fsm.JournalEvent, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    dw.record_durable(now_ms, .WorkflowStarted, "", 0u32, "", 0u64)
+}
+
+/// Polls deterministic `EngineCommand`s for the workflow's current durable state at `now_ms`.
+pub fn DurableWorkflow.poll_commands(
+    dw: DurableWorkflow,
+    now_ms: u64,
+) -> Vec<bm_workflow_fsm.EngineCommand> {
+    dw.engine.poll_commands(now_ms)
+}
+
+/// Atomically checkpoints the workflow and trims its compacted WAL prefix.
+pub fn DurableWorkflow.compact(
+    mut dw: DurableWorkflow,
+) -> Result<CompactionReceipt, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let rcpt = compact_to_checkpoint(dw.store, dw.engine.def)?
+    let cleared: Vec<bm_workflow_fsm.JournalEvent> = []
+    dw.engine.journal = cleared
+    dw.checkpoint_seq = rcpt.checkpoint_seq
+    dw.total_compactions += 1u64
+    dw.total_wal_writes += 1u64
+    .Ok(rcpt)
+}
+
+/// Returns the deterministic 64-bit `compute_state_hash` of `dw`.
+pub fn DurableWorkflow.state_hash(dw: DurableWorkflow) -> u64 {
+    bm_workflow_fsm.compute_state_hash(dw.engine.state)
+}
+
+// ===========================================================================
+// Live Saga & Parallel Fork/Join Driver
+// ===========================================================================
+
+priv fn is_terminal_status(st: bm_workflow_fsm.WorkflowStatus) -> bool {
+    st == .Completed || st == .Compensated || st == .Failed
+}
+
+priv fn find_step_outcome(
+    rules: Vec<StepAttemptRule>,
+    step_id: str,
+    attempt: u32,
+) -> StepOutcome {
+    let fallback: Option<u64> = .None
+    for i in 0u64..rules.len() {
+        if rules[i].step_id == step_id {
+            if rules[i].attempt == attempt {
+                return clone_step_outcome(rules[i].outcome)
+            }
+            if rules[i].attempt == 0u32 && fallback.is_none() {
+                fallback = .Some(i)
+            }
+        }
+    }
+    match fallback {
+        .Some(idx) => clone_step_outcome(rules[idx].outcome),
+        .None => .Succeed { output: "ok", duration_ms: 10u64 },
+    }
+}
+
+priv fn clone_step_outcome(o: StepOutcome) -> StepOutcome {
+    match o {
+        .Succeed { output, duration_ms } => .Succeed {
+            output: output.clone(),
+            duration_ms: duration_ms,
+        },
+        .FailTransient { error, duration_ms } => .FailTransient {
+            error: error.clone(),
+            duration_ms: duration_ms,
+        },
+        .FailPermanent { error, duration_ms } => .FailPermanent {
+            error: error.clone(),
+            duration_ms: duration_ms,
+        },
+        .HangPastTimeout { extra_ms } => .HangPastTimeout { extra_ms: extra_ms },
+    }
+}
+
+priv fn find_comp_rule(
+    rules: Vec<CompensationRule>,
+    step_id: str,
+) -> CompensationRule {
+    for i in 0u64..rules.len() {
+        if rules[i].step_id == step_id {
+            return CompensationRule {
+                step_id: rules[i].step_id.clone(),
+                succeed: rules[i].succeed,
+                payload: rules[i].payload.clone(),
+                duration_ms: rules[i].duration_ms,
+            }
+        }
+    }
+    CompensationRule {
+        step_id: step_id.clone(),
+        succeed: true,
+        payload: "compensated",
+        duration_ms: 10u64,
+    }
+}
+
+priv fn find_signal_rule(
+    rules: Vec<SignalRule>,
+    step_id: str,
+) -> Option<SignalRule> {
+    for i in 0u64..rules.len() {
+        if rules[i].step_id == step_id {
+            return .Some(SignalRule {
+                step_id: rules[i].step_id.clone(),
+                deliver_after_ms: rules[i].deliver_after_ms,
+                payload: rules[i].payload.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn check_crash_trigger(
+    crash_at: CrashInjection,
+    ev: bm_workflow_fsm.JournalEvent,
+    kind_hits: u32,
+) -> (bool, u32) {
+    match crash_at {
+        .None => (false, kind_hits),
+        .AfterSeq { seq } => (ev.seq >= seq, kind_hits),
+        .AfterEventKind { kind, nth } => {
+            if ev.kind == kind {
+                let next_hits = kind_hits + 1u32
+                (next_hits >= nth, next_hits)
+            } else {
+                (false, kind_hits)
+            }
+        }
+    }
+}
+
+priv fn find_earliest_idle_wakeup(
+    dw: DurableWorkflow,
+    signal_rules: Vec<SignalRule>,
+) -> (bool, u64, Option<str>, str) {
+    let found = false
+    let best_ms = U64_MAX
+    let sig_step: Option<str> = .None
+    let sig_payload = ""
+
+    for i in 0u64..dw.engine.state.steps.len() {
+        let rt = dw.engine.state.steps[i]
+        if rt.status == .WaitingRetry && rt.retry_scheduled {
+            if !found || rt.next_retry_ms < best_ms {
+                found = true
+                best_ms = rt.next_retry_ms
+                sig_step = .None
+                sig_payload = ""
+            }
+        } else if rt.status == .Running && rt.deadline_ms > 0u64 {
+            if !found || rt.deadline_ms < best_ms {
+                found = true
+                best_ms = rt.deadline_ms
+                sig_step = .None
+                sig_payload = ""
+            }
+        } else if rt.status == .WaitingSignal {
+            match find_signal_rule(signal_rules, rt.step_id) {
+                .Some(sr) => {
+                    let deliver_at = saturating_add_u64(rt.started_at_ms, sr.deliver_after_ms)
+                    if rt.deadline_ms > 0u64 && rt.deadline_ms <= deliver_at {
+                        if !found || rt.deadline_ms < best_ms {
+                            found = true
+                            best_ms = rt.deadline_ms
+                            sig_step = .None
+                            sig_payload = ""
+                        }
+                    } else if !found || deliver_at < best_ms {
+                        found = true
+                        best_ms = deliver_at
+                        sig_step = .Some(rt.step_id.clone())
+                        sig_payload = sr.payload.clone()
+                    }
+                }
+                .None => {
+                    if rt.deadline_ms > 0u64 {
+                        if !found || rt.deadline_ms < best_ms {
+                            found = true
+                            best_ms = rt.deadline_ms
+                            sig_step = .None
+                            sig_payload = ""
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (found, best_ms, sig_step, sig_payload)
+}
+
+/// Drives `dw` through `WorkflowEngine.poll_commands` persisting every event to the on-disk
+/// WAL until the workflow reaches a terminal status, hits a configured `CrashInjection`, or
+/// waits with no runnable timers/signals.
+pub fn drive_workflow_until_stop(
+    mut dw: DurableWorkflow,
+    plan: SagaDriverPlan,
+    start_ms: u64,
+) -> Result<DriverRunReport, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = if start_ms > dw.engine.state.last_timestamp_ms {
+        start_ms
+    } else {
+        dw.engine.state.last_timestamp_ms
+    }
+    let max_iters = if plan.max_iterations > 0u64 && plan.max_iterations <= dw.store.limits.max_driver_steps {
+        plan.max_iterations
+    } else {
+        dw.store.limits.max_driver_steps
+    }
+
+    let iterations = 0u64
+    let events_persisted = 0u64
+    let events_since_compact = 0u64
+    let retries_scheduled = 0u64
+    let timeouts_escalated = 0u64
+    let compactions_performed = 0u64
+    let kind_hits = 0u32
+    let simulated_crash = false
+    let stop_reason = "terminal"
+    let dispatched_steps: Vec<str> = []
+    let compensated_steps: Vec<str> = []
+
+    if dw.engine.state.status == .Created {
+        let ev = dw.start(now_ms)?
+        events_persisted += 1u64
+        events_since_compact += 1u64
+        let (crashed, hits) = check_crash_trigger(plan.crash_at, ev, kind_hits)
+        kind_hits = hits
+        if crashed {
+            simulated_crash = true
+            stop_reason = "simulated_crash"
+        }
+    }
+
+    while !simulated_crash && !is_terminal_status(dw.engine.state.status) {
+        if iterations >= max_iters {
+            return .Err(.DriverStepLimitExceeded)
+        }
+        iterations += 1u64
+
+        let cmds = dw.poll_commands(now_ms)
+        if cmds.len() == 0u64 {
+            let (has_wake, wake_ms, sig_opt, sig_pay) = find_earliest_idle_wakeup(
+                dw,
+                plan.signal_rules,
+            )
+            if !has_wake {
+                stop_reason = "idle_no_commands"
+                break
+            }
+            if wake_ms > now_ms {
+                now_ms = wake_ms
+            }
+            match sig_opt {
+                .Some(sid) => {
+                    let ev = dw.record_durable(
+                        now_ms,
+                        .SignalReceived,
+                        sid,
+                        0u32,
+                        sig_pay,
+                        0u64,
+                    )?
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed, hits) = check_crash_trigger(plan.crash_at, ev, kind_hits)
+                    kind_hits = hits
+                    if crashed {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+                    if plan.compact_every_events > 0u64
+                        && events_since_compact >= plan.compact_every_events
+                    {
+                        let _rc = dw.compact()?
+                        compactions_performed += 1u64
+                        events_since_compact = 0u64
+                    }
+                }
+                .None => {}
+            }
+            continue
+        }
+
+        for ci in 0u64..cmds.len() {
+            if simulated_crash || is_terminal_status(dw.engine.state.status) {
+                break
+            }
+            match cmds[ci] {
+                .DispatchStep { step_id, action: _, attempt, deadline_ms } => {
+                    let d_ev = dw.record_durable(
+                        now_ms,
+                        .StepDispatched,
+                        step_id,
+                        attempt,
+                        "",
+                        0u64,
+                    )?
+                    dispatched_steps.push(step_id.clone())
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed1, hits1) = check_crash_trigger(plan.crash_at, d_ev, kind_hits)
+                    kind_hits = hits1
+                    if crashed1 {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+
+                    let outcome = find_step_outcome(plan.step_rules, step_id, attempt)
+                    match outcome {
+                        .Succeed { output, duration_ms } => {
+                            now_ms = saturating_add_u64(now_ms, duration_ms)
+                            let s_ev = dw.record_durable(
+                                now_ms,
+                                .StepSucceeded,
+                                step_id,
+                                attempt,
+                                output,
+                                0u64,
+                            )?
+                            events_persisted += 1u64
+                            events_since_compact += 1u64
+                            let (crashed2, hits2) = check_crash_trigger(plan.crash_at, s_ev, kind_hits)
+                            kind_hits = hits2
+                            if crashed2 {
+                                simulated_crash = true
+                                stop_reason = "simulated_crash"
+                                break
+                            }
+                        }
+                        .FailTransient { error, duration_ms } => {
+                            now_ms = saturating_add_u64(now_ms, duration_ms)
+                            let f_ev = dw.record_durable(
+                                now_ms,
+                                .StepFailedTransient,
+                                step_id,
+                                attempt,
+                                error,
+                                0u64,
+                            )?
+                            events_persisted += 1u64
+                            events_since_compact += 1u64
+                            let (crashed2, hits2) = check_crash_trigger(plan.crash_at, f_ev, kind_hits)
+                            kind_hits = hits2
+                            if crashed2 {
+                                simulated_crash = true
+                                stop_reason = "simulated_crash"
+                                break
+                            }
+                        }
+                        .FailPermanent { error, duration_ms } => {
+                            now_ms = saturating_add_u64(now_ms, duration_ms)
+                            let p_ev = dw.record_durable(
+                                now_ms,
+                                .StepFailedPermanent,
+                                step_id,
+                                attempt,
+                                error,
+                                0u64,
+                            )?
+                            events_persisted += 1u64
+                            events_since_compact += 1u64
+                            let (crashed2, hits2) = check_crash_trigger(plan.crash_at, p_ev, kind_hits)
+                            kind_hits = hits2
+                            if crashed2 {
+                                simulated_crash = true
+                                stop_reason = "simulated_crash"
+                                break
+                            }
+                        }
+                        .HangPastTimeout { extra_ms } => {
+                            if deadline_ms > 0u64 {
+                                let target_ms = saturating_add_u64(deadline_ms, extra_ms)
+                                if target_ms > now_ms {
+                                    now_ms = target_ms
+                                }
+                            }
+                        }
+                    }
+                }
+                .ScheduleRetry { step_id, attempt, delay_ms: _, retry_at_ms } => {
+                    let r_ev = dw.record_durable(
+                        now_ms,
+                        .StepRetryScheduled,
+                        step_id,
+                        attempt,
+                        "",
+                        retry_at_ms,
+                    )?
+                    retries_scheduled += 1u64
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed, hits) = check_crash_trigger(plan.crash_at, r_ev, kind_hits)
+                    kind_hits = hits
+                    if crashed {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+                }
+                .TimeoutStep { step_id, attempt, deadline_ms: _ } => {
+                    let t_ev = dw.record_durable(
+                        now_ms,
+                        .StepTimedOut,
+                        step_id,
+                        attempt,
+                        "step_timed_out",
+                        0u64,
+                    )?
+                    timeouts_escalated += 1u64
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed, hits) = check_crash_trigger(plan.crash_at, t_ev, kind_hits)
+                    kind_hits = hits
+                    if crashed {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+                }
+                .DispatchCompensation { step_id, action: _ } => {
+                    let cd_ev = dw.record_durable(
+                        now_ms,
+                        .CompensationDispatched,
+                        step_id,
+                        0u32,
+                        "",
+                        0u64,
+                    )?
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed1, hits1) = check_crash_trigger(plan.crash_at, cd_ev, kind_hits)
+                    kind_hits = hits1
+                    if crashed1 {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+
+                    let crule = find_comp_rule(plan.compensation_rules, step_id)
+                    now_ms = saturating_add_u64(now_ms, crule.duration_ms)
+                    let c_kind = if crule.succeed {
+                        bm_workflow_fsm.JournalEventKind.CompensationSucceeded
+                    } else {
+                        bm_workflow_fsm.JournalEventKind.CompensationFailed
+                    }
+                    let c_ev = dw.record_durable(
+                        now_ms,
+                        c_kind,
+                        step_id,
+                        0u32,
+                        crule.payload,
+                        0u64,
+                    )?
+                    if crule.succeed {
+                        compensated_steps.push(step_id.clone())
+                    }
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed2, hits2) = check_crash_trigger(plan.crash_at, c_ev, kind_hits)
+                    kind_hits = hits2
+                    if crashed2 {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+                }
+                .CompleteWorkflow { workflow_id: _ } => {
+                    let ev = dw.record_durable(
+                        now_ms,
+                        .WorkflowCompleted,
+                        "",
+                        0u32,
+                        "",
+                        0u64,
+                    )?
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed, hits) = check_crash_trigger(plan.crash_at, ev, kind_hits)
+                    kind_hits = hits
+                    if crashed {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+                }
+                .FailWorkflow { workflow_id: _, reason, compensated } => {
+                    let f_kind = if compensated {
+                        bm_workflow_fsm.JournalEventKind.WorkflowCompensated
+                    } else {
+                        bm_workflow_fsm.JournalEventKind.WorkflowFailed
+                    }
+                    let ev = dw.record_durable(
+                        now_ms,
+                        f_kind,
+                        "",
+                        0u32,
+                        reason,
+                        0u64,
+                    )?
+                    events_persisted += 1u64
+                    events_since_compact += 1u64
+                    let (crashed, hits) = check_crash_trigger(plan.crash_at, ev, kind_hits)
+                    kind_hits = hits
+                    if crashed {
+                        simulated_crash = true
+                        stop_reason = "simulated_crash"
+                        break
+                    }
+                }
+            }
+
+            if !simulated_crash
+                && plan.compact_every_events > 0u64
+                && events_since_compact >= plan.compact_every_events
+            {
+                let _rc = dw.compact()?
+                compactions_performed += 1u64
+                events_since_compact = 0u64
+            }
+        }
+    }
+
+    .Ok(DriverRunReport {
+        workflow_id: dw.engine.state.workflow_id.clone(),
+        status: dw.engine.state.status,
+        final_seq: dw.engine.state.last_seq,
+        final_clock_ms: now_ms,
+        state_hash: dw.state_hash(),
+        iterations: iterations,
+        events_persisted: events_persisted,
+        retries_scheduled: retries_scheduled,
+        timeouts_escalated: timeouts_escalated,
+        compactions_performed: compactions_performed,
+        simulated_crash: simulated_crash,
+        stop_reason: stop_reason,
+        dispatched_steps: move dispatched_steps,
+        compensated_steps: move compensated_steps,
+    })
+}
+
+// ===========================================================================
+// Store Audit & Deterministic Sanitized JSON Export (Zero /tmp/ Path Leakage)
+// ===========================================================================
+
+/// Audits `store` on disk by recovering and integrity-checking both checkpoint and WAL,
+/// returning a deterministic `WorkflowAuditReport`.
+pub fn audit_workflow_store(
+    store: WorkflowWalStore,
+    def: bm_workflow_fsm.WorkflowDef,
+) -> Result<WorkflowAuditReport, WorkflowWalError> needs { std.sys.Fs } {
+    let has_ckpt = store.has_checkpoint()?
+    let has_wal = store.has_wal()?
+    let rec = recover_workflow(store, def)?
+
+    let ckpt_crc = 0u32
+    if has_ckpt {
+        let raw_c = read_regular_file_bounded(store.checkpoint_path, store.limits.max_checkpoint_bytes)?
+        ckpt_crc = std.hash.crc32c(raw_c[0u64..raw_c.len()])
+    }
+    let wal_crc = 0u32
+    if has_wal {
+        let raw_w = read_regular_file_bounded(store.wal_path, store.limits.max_wal_bytes)?
+        wal_crc = std.hash.crc32c(raw_w[0u64..raw_w.len()])
+    }
+
+    .Ok(WorkflowAuditReport {
+        store_dir: store.store_dir.clone(),
+        wal_path: store.wal_path.clone(),
+        checkpoint_path: store.checkpoint_path.clone(),
+        workflow_id: rec.engine.state.workflow_id.clone(),
+        version: rec.engine.state.version,
+        status: rec.engine.state.status,
+        last_seq: rec.engine.state.last_seq,
+        last_timestamp_ms: rec.engine.state.last_timestamp_ms,
+        state_hash: rec.state_hash,
+        has_checkpoint: has_ckpt,
+        has_wal: has_wal,
+        checkpoint_seq: rec.checkpoint_seq,
+        wal_event_count: rec.total_wal_events,
+        replayed_tail_events: rec.replayed_tail_events,
+        checkpoint_bytes: rec.checkpoint_bytes,
+        wal_bytes: rec.wal_bytes,
+        checkpoint_crc32c: ckpt_crc,
+        wal_crc32c: wal_crc,
+        compensation_count: rec.engine.state.compensation_stack.len(),
+        state_snapshot_json: rec.engine.snapshot_json(),
+    })
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_u32_hex_quoted(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(B_QUOTE)
+    let shift = 28u32
+    for _i in 0u64..8u64 {
+        let nib = ((v >> shift) & 0x0fu32).to_u8()
+        push_hex_digit(mut out, nib)
+        if shift >= 4u32 {
+            shift -= 4u32
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_u64_hex_quoted(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("\"0x")
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 0x0fu64).to_u8()
+        push_hex_digit(mut out, nib)
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_str_val(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_digit(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_str_val(mut out, val)
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_str("[")
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_json_str_val(mut out, xs[i])
+    }
+    out.push_str("]")
+}
+
+priv fn push_json_path_field(
+    mut out: std.bytes.Bytes,
+    key: str,
+    raw_path: str,
+    opts: JsonExportOptions,
+) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str_val(mut out, path_basename(raw_path))
+    } else {
+        push_json_str_val(mut out, raw_path)
+    }
+}
+
+priv fn push_json_dir_field(
+    mut out: std.bytes.Bytes,
+    raw_dir: str,
+    opts: JsonExportOptions,
+) {
+    out.push_str("\"store_dir\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str_val(mut out, "<redacted>")
+    } else {
+        push_json_str_val(mut out, raw_dir)
+    }
+}
+
+/// Serializes `WorkflowAuditReport` to deterministic single-line JSON under `opts`.
+pub fn WorkflowAuditReport.snapshot_json(
+    report: WorkflowAuditReport,
+    opts: JsonExportOptions,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + report.state_snapshot_json.len())
+    out.push_str("{")
+    push_json_kv_u64(mut out, "format_version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_dir_field(mut out, report.store_dir, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "wal_path", report.wal_path, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "checkpoint_path", report.checkpoint_path, opts)
+    out.push_str(",")
+    push_json_kv_str(mut out, "workflow_id", report.workflow_id)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "version", report.version.to_u64())
+    out.push_str(",")
+    push_json_kv_str(mut out, "status", bm_workflow_fsm.WorkflowStatus.as_str(report.status))
+    out.push_str(",")
+    push_json_kv_u64(mut out, "last_seq", report.last_seq)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "last_timestamp_ms", report.last_timestamp_ms)
+    out.push_str(",\"state_hash\":")
+    push_u64_hex_quoted(mut out, report.state_hash)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "has_checkpoint", report.has_checkpoint)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "has_wal", report.has_wal)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "checkpoint_seq", report.checkpoint_seq)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "wal_event_count", report.wal_event_count)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "replayed_tail_events", report.replayed_tail_events)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "checkpoint_bytes", report.checkpoint_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "wal_bytes", report.wal_bytes)
+    out.push_str(",\"checkpoint_crc32c_hex\":")
+    push_u32_hex_quoted(mut out, report.checkpoint_crc32c)
+    out.push_str(",\"wal_crc32c_hex\":")
+    push_u32_hex_quoted(mut out, report.wal_crc32c)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "compensation_count", report.compensation_count)
+    out.push_str(",\"state\":")
+    out.push_str(report.state_snapshot_json)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serializes `DriverRunReport` to deterministic single-line JSON (contains zero filesystem paths).
+pub fn DriverRunReport.snapshot_json(report: DriverRunReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{")
+    push_json_kv_u64(mut out, "format_version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_kv_str(mut out, "workflow_id", report.workflow_id)
+    out.push_str(",")
+    push_json_kv_str(mut out, "status", bm_workflow_fsm.WorkflowStatus.as_str(report.status))
+    out.push_str(",")
+    push_json_kv_u64(mut out, "final_seq", report.final_seq)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "final_clock_ms", report.final_clock_ms)
+    out.push_str(",\"state_hash\":")
+    push_u64_hex_quoted(mut out, report.state_hash)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "iterations", report.iterations)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "events_persisted", report.events_persisted)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "retries_scheduled", report.retries_scheduled)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "timeouts_escalated", report.timeouts_escalated)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "compactions_performed", report.compactions_performed)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "simulated_crash", report.simulated_crash)
+    out.push_str(",")
+    push_json_kv_str(mut out, "stop_reason", report.stop_reason)
+    out.push_str(",\"dispatched_steps\":")
+    push_json_str_array(mut out, report.dispatched_steps)
+    out.push_str(",\"compensated_steps\":")
+    push_json_str_array(mut out, report.compensated_steps)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Atomically exports a `WorkflowAuditReport` JSON receipt to `path` under `opts`.
+pub fn export_workflow_audit_json_atomic(
+    path: str,
+    report: WorkflowAuditReport,
+    opts: JsonExportOptions,
+) -> Result<u64, WorkflowWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = report.snapshot_json(opts)
+    let (written, _crc) = write_file_atomic(path, str_to_vec_u8(payload), DEFAULT_MAX_EXPORT_BYTES)?
+    .Ok(written)
+}

@@ -91,6 +91,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_mpeg_ts_live` | `[.Net, .Fs, .Clock]` | `bm_mpeg_ts` | Real OS UDP 7x188B (`1316 B` MTU) MPEG-2 TS streamer/demuxer (PAT/PMT CRC-32, 33-bit PTS wrap, 42-bit PCR, CC drop/dup fault audit) & atomic `.ts` disk recording |
 | `libs/bs_abr_http_live` | `[.Net, .Fs, .Clock]` | `bm_dash_hls` | Real OS loopback TCP HTTP HLS/LL-HLS & DASH MPD origin (`400` traversal / `<!DOCTYPE` XXE guards), atomic disk manifest converter & live BOLA+EWMA ABR client |
 | `libs/bs_osc_dmx_live` | `[.Net, .Clock]` | `bm_osc_dmx` | Real OS loopback UDP OSC 1.0/1.1 (`#bundle`/globs) -> Art-Net 4 & sACN E1.31 lighting bridge with multi-source sACN priority arbitration & S-curve crossfade (`"framing_only":true`, redacted) |
+| `libs/bs_build_runner_live` | `[.Fs, .Process, .Clock]` | `bm_build_dag` | Real on-disk SHA-256 input hashing, content-addressed `DiskArtifactCache` (`O_NOFOLLOW`, atomic rename, tamper check) & direct-`argv` wave build executor with 0-spawn warm cache hits |
+| `libs/bs_workflow_wal_live` | `[.Fs, .Clock]` | `bm_workflow_fsm` | Real on-disk CRC32C WAL & atomic checkpoint store (`O_NOFOLLOW`, atomic rename) with crash-recovery replay hash parity, checkpoint compaction & mid-crash LIFO Saga compensation |
+| `libs/bs_config_watch_live` | `[.Fs, .Clock]` | `bm_config_toml` | Real on-disk layered TOML/dotenv `ConfigStack` & hot-reloading `ConfigWatcher` (`O_NOFOLLOW`, fail-closed reload preserving last-known-good state, `[REDACTED]` secret masking) |
+| `libs/bs_template_gen_live` | `[.Fs, .Clock]` | `bm_template_ast` | Real on-disk two-phase fail-closed idempotent template directory generator (`O_NOFOLLOW`, atomic rename, auto HTML/JSON XSS escaping, fuel limits & CRC32C manifest) |
 
 ## Runnable CLI Examples
 
@@ -208,6 +212,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_film_cli`, `bs_motion_cli`, `bs_frame_pipe_cli`, and `bs_caption_cli` exercise end-to-end 29.97 DF/60fps EDL/OTIO/`ffmpeg` renders, `.motion`/CSV/SVG/shake exports, 12-frame PostIndustrial PPM `FNV-1a` tamper-lock + H.264 `.mp4` pipelines, and VTT/SRT/ASS conform + CPS/collision QC receipts.
 - Automated tests in `bs_mp4_mux_live`, `bs_mpeg_ts_live`, `bs_abr_http_live`, and `bs_osc_dmx_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying CMAF `.mp4`/`.m4s` box/seek/tamper audits, 7x188B UDP MPEG-2 TS PAT/PMT/PES/CC streaming, loopback HTTP HLS/DASH ABR (`<!DOCTYPE` XXE guard), and UDP OSC -> Art-Net 4 / sACN E1.31 arbitration (`"framing_only":true`, redacted).
 - Automated tests in `bs_mp4_cli`, `bs_mpeg_ts_cli`, `bs_abr_cli`, and `bs_osc_dmx_cli` exercise end-to-end CMAF init/fragment seek & tamper audits, 7x188B UDP MPEG-2 TS PTS-wrap & CC-drop streaming + `.ts` reload, loopback HTTP HLS/DASH BOLA+EWMA ABR sessions (`0` rebuffers), and UDP OSC `#bundle`/glob -> Art-Net 4 / sACN priority arbitration receipts (`"framing_only":true`, redacted).
+- Automated tests in `bs_build_runner_live`, `bs_workflow_wal_live`, `bs_config_watch_live`, and `bs_template_gen_live` use `/tmp/` dirs (`defer` cleaned) verifying direct-`argv` content-addressed wave builds & 0-spawn cache hits, crash-recovery CRC32C WAL + LIFO Saga rollbacks, fail-closed TOML/dotenv hot-reload preserving last-known-good state (`[REDACTED]` secrets), and idempotent two-phase auto-escaped template generation.
 
 ## License
 

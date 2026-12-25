@@ -1,0 +1,1258 @@
+namespace bs_workflow_wal_live
+
+priv fn temp_path(tag: str, ext: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_workflow_wal_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.push_str(ext)
+    out.into_str_lossy()
+}
+
+priv fn remove_quiet_t(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn cleanup_store_dir(dir: str) needs { std.sys.Fs } {
+    remove_quiet_t(join_path(dir, WAL_FILE_NAME))
+    remove_quiet_t(join_path(dir, CHECKPOINT_FILE_NAME))
+    remove_quiet_t(dir)
+}
+
+priv fn write_raw_t(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        _ => { assert false }
+    }
+}
+
+priv fn read_raw_t(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    match read_regular_file_bounded(path, DEFAULT_MAX_WAL_BYTES) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_linear_saga_def(wf_id: str) -> bm_workflow_fsm.WorkflowDef {
+    let retry_3 = bm_workflow_fsm.RetryPolicy.new(100u64, 1000u64, 3u32, 25u64)
+    let steps: Vec<bm_workflow_fsm.WorkflowStep> = [
+        bm_workflow_fsm.WorkflowStep.activity(
+            "reserve_inv",
+            "inventory.reserve",
+            retry_3,
+            500u64,
+            .Some("inventory.release"),
+            .Some("charge_card"),
+        ),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "charge_card",
+            "billing.charge",
+            retry_3,
+            500u64,
+            .Some("billing.refund"),
+            .Some("allocate_ship"),
+        ),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "allocate_ship",
+            "shipping.allocate",
+            retry_3,
+            500u64,
+            .Some("shipping.cancel"),
+            .Some("confirm_order"),
+        ),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "confirm_order",
+            "orders.confirm",
+            bm_workflow_fsm.RetryPolicy.none(),
+            500u64,
+            .None,
+            .None,
+        ),
+    ]
+    bm_workflow_fsm.WorkflowDef {
+        workflow_id: wf_id.clone(),
+        version: 1u32,
+        entry_step: "reserve_inv",
+        steps: move steps,
+    }
+}
+
+priv fn make_fork_join_def(wf_id: str) -> bm_workflow_fsm.WorkflowDef {
+    let retry_2 = bm_workflow_fsm.RetryPolicy.new(50u64, 400u64, 2u32, 10u64)
+    let branches: Vec<str> = ["branch_a", "branch_b", "branch_c"]
+    let join_from: Vec<str> = ["branch_a", "branch_b", "branch_c"]
+    let steps: Vec<bm_workflow_fsm.WorkflowStep> = [
+        bm_workflow_fsm.WorkflowStep.activity(
+            "ingest",
+            "media.ingest",
+            retry_2,
+            500u64,
+            .Some("media.cleanup_ingest"),
+            .Some("fanout"),
+        ),
+        bm_workflow_fsm.WorkflowStep.parallel_fork("fanout", branches, "barrier"),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "branch_a",
+            "transcode.hd",
+            retry_2,
+            500u64,
+            .Some("transcode.delete_hd"),
+            .Some("barrier"),
+        ),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "branch_b",
+            "transcode.sd",
+            retry_2,
+            500u64,
+            .Some("transcode.delete_sd"),
+            .Some("barrier"),
+        ),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "branch_c",
+            "thumbs.generate",
+            retry_2,
+            500u64,
+            .Some("thumbs.delete"),
+            .Some("barrier"),
+        ),
+        bm_workflow_fsm.WorkflowStep.barrier_join("barrier", join_from, .Some("publish")),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "publish",
+            "cdn.publish",
+            bm_workflow_fsm.RetryPolicy.none(),
+            500u64,
+            .None,
+            .None,
+        ),
+    ]
+    bm_workflow_fsm.WorkflowDef {
+        workflow_id: wf_id.clone(),
+        version: 2u32,
+        entry_step: "ingest",
+        steps: move steps,
+    }
+}
+
+priv fn make_signal_def(wf_id: str, timeout_ms: u64) -> bm_workflow_fsm.WorkflowDef {
+    let steps: Vec<bm_workflow_fsm.WorkflowStep> = [
+        bm_workflow_fsm.WorkflowStep.activity(
+            "prepare",
+            "order.prepare",
+            bm_workflow_fsm.RetryPolicy.none(),
+            500u64,
+            .Some("order.abort_prepare"),
+            .Some("await_approval"),
+        ),
+        bm_workflow_fsm.WorkflowStep.signal_wait(
+            "await_approval",
+            "manager.approved",
+            timeout_ms,
+            .Some("execute"),
+        ),
+        bm_workflow_fsm.WorkflowStep.activity(
+            "execute",
+            "order.execute",
+            bm_workflow_fsm.RetryPolicy.none(),
+            500u64,
+            .None,
+            .None,
+        ),
+    ]
+    bm_workflow_fsm.WorkflowDef {
+        workflow_id: wf_id.clone(),
+        version: 1u32,
+        entry_step: "prepare",
+        steps: move steps,
+    }
+}
+
+test "durable happy path persists WAL and cold-start replay achieves bit-exact state hash parity" {
+    provide { std.sys.Host } {
+        let dir = temp_path("happy_path", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-happy-01")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let plan = SagaDriverPlan.defaults()
+        plan.step_rules.push(StepAttemptRule {
+            step_id: "reserve_inv",
+            attempt: 1u32,
+            outcome: .Succeed { output: "inv-42", duration_ms: 15u64 },
+        })
+        plan.step_rules.push(StepAttemptRule {
+            step_id: "confirm_order",
+            attempt: 1u32,
+            outcome: .Succeed { output: "ord-99", duration_ms: 20u64 },
+        })
+
+        let rep = match drive_workflow_until_stop(mut dw, plan, 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.status == .Completed
+        assert !rep.simulated_crash
+        assert rep.dispatched_steps.len() == 4u64
+        assert rep.compensated_steps.len() == 0u64
+        assert rep.final_seq == 10u64
+
+        // Cold-start recovery from disk WAL and bit-exact state_hash verification.
+        let rec = match verify_recovery_parity(store, def, dw.engine.state) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert !rec.loaded_from_checkpoint
+        assert rec.replayed_tail_events == 10u64
+        assert rec.state_hash == dw.state_hash()
+        assert rec.engine.state.status == .Completed
+        assert rec.engine.state.steps[0u64].output == "inv-42"
+        assert rec.engine.state.steps[3u64].output == "ord-99"
+    }
+}
+
+test "crash recovery mid-workflow resumes from WAL and matches full-replay state hash" {
+    provide { std.sys.Host } {
+        let dir = temp_path("crash_mid_wf", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-crash-mid-02")
+        let dw1 = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        // Crash right after 2nd StepSucceeded (reserve_inv and charge_card done).
+        let plan1 = SagaDriverPlan.defaults()
+        plan1.crash_at = .AfterEventKind { kind: .StepSucceeded, nth: 2u32 }
+        let rep1 = match drive_workflow_until_stop(mut dw1, plan1, 2000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep1.simulated_crash
+        assert rep1.status == .Running
+        assert rep1.final_seq == 5u64
+
+        // Cold-start recovery in a fresh DurableWorkflow instance.
+        let dw2 = match DurableWorkflow.recover(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert dw2.state_hash() == rep1.state_hash
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw2.engine.state, "charge_card") {
+            .Some(st) => st == .Succeeded,
+            .None => false,
+        }
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw2.engine.state, "allocate_ship") {
+            .Some(st) => st == .Scheduled,
+            .None => false,
+        }
+
+        let rep2 = match drive_workflow_until_stop(mut dw2, SagaDriverPlan.defaults(), rep1.final_clock_ms) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep2.status == .Completed
+        assert !rep2.simulated_crash
+        assert rep2.dispatched_steps.len() == 2u64
+        assert rep2.dispatched_steps[0u64] == "allocate_ship"
+        assert rep2.dispatched_steps[1u64] == "confirm_order"
+
+        let rec = match verify_recovery_parity(store, def, dw2.engine.state) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.state_hash == rep2.state_hash
+    }
+}
+
+test "transient failure exponential backoff retry persists across crash and succeeds on retry" {
+    provide { std.sys.Host } {
+        let dir = temp_path("retry_backoff", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-retry-03")
+        let dw1 = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        let plan1 = SagaDriverPlan.defaults()
+        plan1.step_rules.push(StepAttemptRule {
+            step_id: "charge_card",
+            attempt: 1u32,
+            outcome: .FailTransient { error: "gateway_503", duration_ms: 15u64 },
+        })
+        plan1.step_rules.push(StepAttemptRule {
+            step_id: "charge_card",
+            attempt: 2u32,
+            outcome: .FailTransient { error: "gateway_timeout", duration_ms: 20u64 },
+        })
+        plan1.crash_at = .AfterEventKind { kind: .StepRetryScheduled, nth: 2u32 }
+
+        let rep1 = match drive_workflow_until_stop(mut dw1, plan1, 5000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep1.simulated_crash
+        assert rep1.retries_scheduled == 2u64
+        assert rep1.status == .Running
+
+        // Cold-start recover while charge_card is WaitingRetry with scheduled backoff.
+        let dw2 = match DurableWorkflow.recover(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert dw2.state_hash() == rep1.state_hash
+        assert dw2.engine.state.steps[1u64].status == .WaitingRetry
+        assert dw2.engine.state.steps[1u64].retry_scheduled
+        assert dw2.engine.state.steps[1u64].attempts == 2u32
+        assert dw2.engine.state.steps[1u64].next_retry_ms > rep1.final_clock_ms
+
+        // Polling before retry_at_ms must emit zero commands.
+        let early_cmds = dw2.poll_commands(dw2.engine.state.steps[1u64].next_retry_ms - 1u64)
+        assert early_cmds.len() == 0u64
+
+        // Resume driver: advances clock to next_retry_ms, succeeds on attempt 3, finishes workflow.
+        let plan2 = SagaDriverPlan.defaults()
+        plan2.step_rules.push(StepAttemptRule {
+            step_id: "charge_card",
+            attempt: 3u32,
+            outcome: .Succeed { output: "tx-777", duration_ms: 12u64 },
+        })
+        let rep2 = match drive_workflow_until_stop(mut dw2, plan2, rep1.final_clock_ms) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep2.status == .Completed
+        assert dw2.engine.state.steps[1u64].attempts == 3u32
+        assert dw2.engine.state.steps[1u64].output == "tx-777"
+        assert match verify_recovery_parity(store, def, dw2.engine.state) { .Ok(_) => true, .Err(_) => false }
+    }
+}
+
+test "timeout deadline escalation retries then escalates to Saga LIFO compensation" {
+    provide { std.sys.Host } {
+        let dir = temp_path("timeout_escalate", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-timeout-04")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        // charge_card hangs past timeout on all 3 attempts -> exhausts retries -> compensates reserve_inv.
+        let plan = SagaDriverPlan.defaults()
+        plan.step_rules.push(StepAttemptRule {
+            step_id: "charge_card",
+            attempt: 0u32,
+            outcome: .HangPastTimeout { extra_ms: 5u64 },
+        })
+        let rep = match drive_workflow_until_stop(mut dw, plan, 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.status == .Compensated
+        assert rep.timeouts_escalated == 3u64
+        assert rep.retries_scheduled == 2u64
+        assert rep.compensated_steps.len() == 1u64
+        assert rep.compensated_steps[0u64] == "reserve_inv"
+        assert dw.engine.state.steps[0u64].status == .Compensated
+        assert dw.engine.state.steps[1u64].status == .Failed
+        assert dw.engine.state.steps[2u64].status == .Skipped
+        assert match verify_recovery_parity(store, def, dw.engine.state) { .Ok(_) => true, .Err(_) => false }
+    }
+}
+
+test "parallel fork and barrier join executes all branches and replays bit-exact hash" {
+    provide { std.sys.Host } {
+        let dir = temp_path("fork_join_happy", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_fork_join_def("wf-fork-05")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        let rep = match drive_workflow_until_stop(mut dw, SagaDriverPlan.defaults(), 3000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.status == .Completed
+        assert rep.dispatched_steps.len() == 5u64
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw.engine.state, "fanout") {
+            .Some(st) => st == .Succeeded,
+            .None => false,
+        }
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw.engine.state, "barrier") {
+            .Some(st) => st == .Succeeded,
+            .None => false,
+        }
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw.engine.state, "publish") {
+            .Some(st) => st == .Succeeded,
+            .None => false,
+        }
+        let rec = match verify_recovery_parity(store, def, dw.engine.state) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.state_hash == rep.state_hash
+    }
+}
+
+test "parallel fork barrier join survives crash mid-branches and satisfies barrier after cold start" {
+    provide { std.sys.Host } {
+        let dir = temp_path("fork_join_crash", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_fork_join_def("wf-fork-crash-06")
+        let dw1 = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        // Crash after 2nd StepSucceeded: ingest + branch_a completed, branch_b and branch_c pending.
+        let plan1 = SagaDriverPlan.defaults()
+        plan1.crash_at = .AfterEventKind { kind: .StepSucceeded, nth: 2u32 }
+        let rep1 = match drive_workflow_until_stop(mut dw1, plan1, 4000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep1.simulated_crash
+        assert rep1.status == .Running
+
+        // Cold-start recovery: barrier must remain Pending until branch_b and branch_c complete.
+        let dw2 = match DurableWorkflow.recover(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert dw2.state_hash() == rep1.state_hash
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw2.engine.state, "branch_a") {
+            .Some(st) => st == .Succeeded,
+            .None => false,
+        }
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw2.engine.state, "branch_b") {
+            .Some(st) => st == .Scheduled,
+            .None => false,
+        }
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw2.engine.state, "barrier") {
+            .Some(st) => st == .Pending,
+            .None => false,
+        }
+
+        let rep2 = match drive_workflow_until_stop(mut dw2, SagaDriverPlan.defaults(), rep1.final_clock_ms) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep2.status == .Completed
+        assert rep2.dispatched_steps.len() == 3u64
+        assert rep2.dispatched_steps[0u64] == "branch_b"
+        assert rep2.dispatched_steps[1u64] == "branch_c"
+        assert rep2.dispatched_steps[2u64] == "publish"
+        assert match verify_recovery_parity(store, def, dw2.engine.state) { .Ok(_) => true, .Err(_) => false }
+    }
+}
+
+test "permanent failure triggers strict LIFO Saga compensation unwinding" {
+    provide { std.sys.Host } {
+        let dir = temp_path("saga_lifo", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-saga-07")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        let plan = SagaDriverPlan.defaults()
+        plan.step_rules.push(StepAttemptRule {
+            step_id: "confirm_order",
+            attempt: 1u32,
+            outcome: .FailPermanent { error: "fraud_rejected", duration_ms: 10u64 },
+        })
+        let rep = match drive_workflow_until_stop(mut dw, plan, 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.status == .Compensated
+        assert rep.compensated_steps.len() == 3u64
+        assert rep.compensated_steps[0u64] == "allocate_ship"
+        assert rep.compensated_steps[1u64] == "charge_card"
+        assert rep.compensated_steps[2u64] == "reserve_inv"
+        assert dw.engine.state.failure_reason == "fraud_rejected"
+        assert match verify_recovery_parity(store, def, dw.engine.state) { .Ok(_) => true, .Err(_) => false }
+    }
+}
+
+test "crash recovery mid-compensation resumes strict LIFO rollback to Compensated" {
+    provide { std.sys.Host } {
+        let dir = temp_path("crash_mid_comp", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-mid-comp-08")
+        let dw1 = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        // Permanent failure on confirm_order; crash right after 1st compensation (allocate_ship) succeeds.
+        let plan1 = SagaDriverPlan.defaults()
+        plan1.step_rules.push(StepAttemptRule {
+            step_id: "confirm_order",
+            attempt: 1u32,
+            outcome: .FailPermanent { error: "carrier_unavailable", duration_ms: 10u64 },
+        })
+        plan1.crash_at = .AfterEventKind { kind: .CompensationSucceeded, nth: 1u32 }
+        let rep1 = match drive_workflow_until_stop(mut dw1, plan1, 6000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep1.simulated_crash
+        assert rep1.status == .Compensating
+        assert rep1.compensated_steps.len() == 1u64
+        assert rep1.compensated_steps[0u64] == "allocate_ship"
+
+        // Cold-start recover mid-compensation from WAL!
+        let dw2 = match DurableWorkflow.recover(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert dw2.state_hash() == rep1.state_hash
+        assert dw2.engine.state.status == .Compensating
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw2.engine.state, "allocate_ship") {
+            .Some(st) => st == .Compensated,
+            .None => false,
+        }
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw2.engine.state, "charge_card") {
+            .Some(st) => st == .Succeeded,
+            .None => false,
+        }
+
+        // Resume rollback after cold start: must unwind charge_card, then reserve_inv in strict LIFO order.
+        let rep2 = match drive_workflow_until_stop(mut dw2, SagaDriverPlan.defaults(), rep1.final_clock_ms) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep2.status == .Compensated
+        assert rep2.compensated_steps.len() == 2u64
+        assert rep2.compensated_steps[0u64] == "charge_card"
+        assert rep2.compensated_steps[1u64] == "reserve_inv"
+        let rec = match verify_recovery_parity(store, def, dw2.engine.state) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.state_hash == rep2.state_hash
+    }
+}
+
+test "compensation failure aborts rollback to terminal Failed and survives cold-start recovery" {
+    provide { std.sys.Host } {
+        let dir = temp_path("comp_failed", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-comp-fail-09")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        let plan = SagaDriverPlan.defaults()
+        plan.step_rules.push(StepAttemptRule {
+            step_id: "confirm_order",
+            attempt: 1u32,
+            outcome: .FailPermanent { error: "order_rejected", duration_ms: 5u64 },
+        })
+        plan.compensation_rules.push(CompensationRule {
+            step_id: "charge_card",
+            succeed: false,
+            payload: "refund_declined",
+            duration_ms: 10u64,
+        })
+        let rep = match drive_workflow_until_stop(mut dw, plan, 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.status == .Failed
+        assert rep.compensated_steps.len() == 1u64
+        assert rep.compensated_steps[0u64] == "allocate_ship"
+        assert dw.engine.state.compensation_aborted
+        assert dw.engine.state.steps[1u64].status == .CompensationFailed
+
+        let rec = match verify_recovery_parity(store, def, dw.engine.state) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.engine.state.status == .Failed
+        assert rec.engine.state.compensation_aborted
+    }
+}
+
+test "signal wait pauses across cold start then delivers or times out cleanly" {
+    provide { std.sys.Host } {
+        let dir1 = temp_path("sig_deliver", "")
+        let dir2 = temp_path("sig_timeout", "")
+        defer cleanup_store_dir(dir1)
+        defer cleanup_store_dir(dir2)
+
+        // Part A: signal pauses across crash, then delivers after cold start.
+        let store1 = match WorkflowWalStore.open(dir1) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def1 = make_signal_def("wf-sig-ok-10", 5000u64)
+        let dw1 = match DurableWorkflow.create(store1, def1) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let p_pause = SagaDriverPlan.defaults()
+        p_pause.crash_at = .AfterEventKind { kind: .StepSucceeded, nth: 1u32 }
+        let r_pause = match drive_workflow_until_stop(mut dw1, p_pause, 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_pause.simulated_crash
+
+        let dw1_rec = match DurableWorkflow.recover(store1, def1) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert match bm_workflow_fsm.WorkflowState.step_status(dw1_rec.engine.state, "await_approval") {
+            .Some(st) => st == .WaitingSignal,
+            .None => false,
+        }
+        let p_sig = SagaDriverPlan.defaults()
+        p_sig.signal_rules.push(SignalRule {
+            step_id: "await_approval",
+            deliver_after_ms: 250u64,
+            payload: "approved_by_ops",
+        })
+        let r_done = match drive_workflow_until_stop(mut dw1_rec, p_sig, r_pause.final_clock_ms) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_done.status == .Completed
+        assert dw1_rec.engine.state.steps[1u64].output == "approved_by_ops"
+        assert match verify_recovery_parity(store1, def1, dw1_rec.engine.state) { .Ok(_) => true, .Err(_) => false }
+
+        // Part B: missing signal triggers deadline timeout and compensates prepare step.
+        let store2 = match WorkflowWalStore.open(dir2) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def2 = make_signal_def("wf-sig-tmo-10", 300u64)
+        let dw2 = match DurableWorkflow.create(store2, def2) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let r_tmo = match drive_workflow_until_stop(mut dw2, SagaDriverPlan.defaults(), 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_tmo.status == .Compensated
+        assert r_tmo.timeouts_escalated == 1u64
+        assert r_tmo.compensated_steps.len() == 1u64
+        assert r_tmo.compensated_steps[0u64] == "prepare"
+    }
+}
+
+test "compact_to_checkpoint trims WAL prefix and replays checkpoint plus new tail with exact hash parity" {
+    provide { std.sys.Host } {
+        let dir = temp_path("compact_ckpt", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-compact-11")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+
+        // Run first 2 steps, then compact to atomic checkpoint.
+        let plan1 = SagaDriverPlan.defaults()
+        plan1.crash_at = .AfterEventKind { kind: .StepSucceeded, nth: 2u32 }
+        let rep1 = match drive_workflow_until_stop(mut dw, plan1, 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep1.final_seq == 5u64
+
+        let crcpt = match compact_to_checkpoint(store, def) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        assert crcpt.checkpoint_seq == 5u64
+        assert crcpt.trimmed_events == 5u64
+        assert crcpt.remaining_wal_events == 0u64
+        assert crcpt.state_hash == rep1.state_hash
+        assert crcpt.checkpoint_bytes > 24u64
+        assert crcpt.wal_bytes == 24u64
+
+        // Cold-start recovery immediately after compaction loads checkpoint + 0 tail events.
+        let rec_mid = match recover_workflow(store, def) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec_mid.loaded_from_checkpoint
+        assert rec_mid.checkpoint_seq == 5u64
+        assert rec_mid.replayed_tail_events == 0u64
+        assert rec_mid.state_hash == rep1.state_hash
+
+        // Continue workflow after compaction so new events append strictly to the post-checkpoint WAL tail.
+        let dw2 = match DurableWorkflow.recover(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let rep2 = match drive_workflow_until_stop(mut dw2, SagaDriverPlan.defaults(), rep1.final_clock_ms) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep2.status == .Completed
+        assert rep2.final_seq == 10u64
+
+        let rec_final = match verify_recovery_parity(store, def, dw2.engine.state) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec_final.loaded_from_checkpoint
+        assert rec_final.checkpoint_seq == 5u64
+        assert rec_final.replayed_tail_events == 5u64
+        assert rec_final.total_wal_events == 5u64
+        assert rec_final.state_hash == rep2.state_hash
+    }
+}
+
+test "auto-compaction during live fork-join Saga driver maintains continuous crash-recovery parity" {
+    provide { std.sys.Host } {
+        let dir = temp_path("auto_compact", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_fork_join_def("wf-auto-compact-12")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let plan = SagaDriverPlan.defaults()
+        plan.compact_every_events = 3u64
+        let rep = match drive_workflow_until_stop(mut dw, plan, 2000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.status == .Completed
+        assert rep.compactions_performed >= 3u64
+        assert dw.total_compactions == rep.compactions_performed
+
+        let rec = match verify_recovery_parity(store, def, dw.engine.state) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.loaded_from_checkpoint
+        assert rec.checkpoint_seq > 0u64
+        assert rec.state_hash == rep.state_hash
+    }
+}
+
+test "CRC32C tampered WAL is rejected fail closed even when a valid checkpoint exists" {
+    provide { std.sys.Host } {
+        let dir = temp_path("tamper_wal", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-tamper-wal-13")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let p1 = SagaDriverPlan.defaults()
+        p1.crash_at = .AfterSeq { seq: 3u64 }
+        assert match drive_workflow_until_stop(mut dw, p1, 1000u64) { .Ok(_) => true, .Err(_) => false }
+        assert match dw.compact() { .Ok(_) => true, .Err(_) => false }
+
+        // Append more events to the post-checkpoint WAL tail, then corrupt a payload byte on disk.
+        let p2 = SagaDriverPlan.defaults()
+        p2.crash_at = .AfterSeq { seq: 5u64 }
+        assert match drive_workflow_until_stop(mut dw, p2, 2000u64) { .Ok(_) => true, .Err(_) => false }
+
+        let raw = read_raw_t(store.wal_path)
+        assert raw.len() > 30u64
+        let mid = raw.len() / 2u64
+        raw[mid] = raw[mid] ^ 0x5au8
+        write_raw_t(store.wal_path, raw)
+
+        match store.read_journal() {
+            .Err(e) => { assert e == .Workflow { kind: .CorruptCrc } }
+            .Ok(_) => { assert false }
+        }
+        match recover_workflow(store, def) {
+            .Err(e) => { assert e == .Workflow { kind: .CorruptCrc } }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "truncated WAL and bad magic WAL are rejected fail closed" {
+    provide { std.sys.Host } {
+        let dir = temp_path("trunc_wal", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-trunc-wal-14")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert match dw.start(1000u64) { .Ok(_) => true, .Err(_) => false }
+
+        let orig = read_raw_t(store.wal_path)
+        assert orig.len() > 32u64
+
+        // Truncate below header+trailer.
+        let tiny: Vec<u8> = []
+        for i in 0u64..12u64 {
+            tiny.push(orig[i])
+        }
+        write_raw_t(store.wal_path, tiny)
+        match recover_workflow(store, def) {
+            .Err(e) => { assert e == .Workflow { kind: .TruncatedJournal } }
+            .Ok(_) => { assert false }
+        }
+
+        // Corrupt magic header bytes.
+        let bad_magic: Vec<u8> = []
+        for i in 0u64..orig.len() {
+            bad_magic.push(orig[i])
+        }
+        bad_magic[0u64] = 0x00u8
+        write_raw_t(store.wal_path, bad_magic)
+        match recover_workflow(store, def) {
+            .Err(e) => { assert e == .Workflow { kind: .BadMagic } }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "CRC32C tampered and truncated checkpoint files are rejected fail closed" {
+    provide { std.sys.Host } {
+        let dir = temp_path("tamper_ckpt", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-tamper-ckpt-15")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert match drive_workflow_until_stop(mut dw, SagaDriverPlan.defaults(), 1000u64) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        assert match compact_to_checkpoint(store, def) { .Ok(_) => true, .Err(_) => false }
+
+        let orig = read_raw_t(store.checkpoint_path)
+        assert orig.len() > 40u64
+
+        // Flip a byte inside the checkpoint body -> CRC mismatch.
+        let tampered: Vec<u8> = []
+        for i in 0u64..orig.len() {
+            tampered.push(orig[i])
+        }
+        tampered[28u64] = tampered[28u64] ^ 0xffu8
+        write_raw_t(store.checkpoint_path, tampered)
+        match store.read_checkpoint(def) {
+            .Err(e) => { assert e == .Workflow { kind: .CorruptCrc } }
+            .Ok(_) => { assert false }
+        }
+        match recover_workflow(store, def) {
+            .Err(e) => { assert e == .Workflow { kind: .CorruptCrc } }
+            .Ok(_) => { assert false }
+        }
+
+        // Truncate checkpoint -> TruncatedJournal.
+        let trunc: Vec<u8> = []
+        for i in 0u64..10u64 {
+            trunc.push(orig[i])
+        }
+        write_raw_t(store.checkpoint_path, trunc)
+        match recover_workflow(store, def) {
+            .Err(e) => { assert e == .Workflow { kind: .TruncatedJournal } }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "checkpoint workflow_id mismatch and WAL sequence gap fail closed" {
+    provide { std.sys.Host } {
+        let dir = temp_path("wal_gap", "")
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-gap-16")
+        let wrong_def = make_linear_saga_def("wf-other-99")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let p1 = SagaDriverPlan.defaults()
+        p1.crash_at = .AfterSeq { seq: 3u64 }
+        assert match drive_workflow_until_stop(mut dw, p1, 1000u64) { .Ok(_) => true, .Err(_) => false }
+        assert match compact_to_checkpoint(store, def) { .Ok(_) => true, .Err(_) => false }
+
+        // Mismatched WorkflowDef against persisted checkpoint must fail closed.
+        match recover_workflow(store, wrong_def) {
+            .Err(e) => { assert e == .Workflow { kind: .InvalidTransition } }
+            .Ok(_) => { assert false }
+        }
+
+        // Write a CRC-valid WAL whose first event skips seq=4 (starts at seq=5) -> WalGapDetected.
+        let gapped: Vec<bm_workflow_fsm.JournalEvent> = [
+            bm_workflow_fsm.JournalEvent.new(5u64, 2000u64, .StepDispatched, "charge_card", 1u32, "", 0u64),
+        ]
+        assert match store.write_journal_atomic(gapped) { .Ok(_) => true, .Err(_) => false }
+        match recover_workflow(store, def) {
+            .Err(e) => { assert e == .WalGapDetected }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "validate_safe_path rejects empty traversal nul control trailing slash drive prefix and overlong paths" {
+    provide { std.sys.Host } {
+        match validate_safe_path("") {
+            .Err(e) => { assert e == .EmptyPath }
+            .Ok(_) => { assert false }
+        }
+        match validate_safe_path("/tmp/../escape") {
+            .Err(e) => { assert e == .PathTraversal }
+            .Ok(_) => { assert false }
+        }
+        match validate_safe_path("../escape") {
+            .Err(e) => { assert e == .PathTraversal }
+            .Ok(_) => { assert false }
+        }
+        match validate_safe_path("/tmp/nul\u{0}wal") {
+            .Err(e) => { assert e == .InvalidPathByte }
+            .Ok(_) => { assert false }
+        }
+        match validate_safe_path("/tmp/lf\nwal") {
+            .Err(e) => { assert e == .InvalidPathByte }
+            .Ok(_) => { assert false }
+        }
+        match validate_safe_path("/tmp/tab\twal") {
+            .Err(e) => { assert e == .InvalidPathByte }
+            .Ok(_) => { assert false }
+        }
+        match validate_safe_path("/tmp/trailing/") {
+            .Err(e) => { assert e == .InvalidPathByte }
+            .Ok(_) => { assert false }
+        }
+        match validate_safe_path("C:/workflow") {
+            .Err(e) => { assert e == .InvalidPathByte }
+            .Ok(_) => { assert false }
+        }
+        let long_buf = std.bytes.Bytes.with_capacity(MAX_PATH_BYTES + 16u64)
+        long_buf.push_str("/tmp/")
+        for _i in 0u64..MAX_PATH_BYTES {
+            long_buf.push_str("a")
+        }
+        match validate_safe_path(long_buf.into_str_lossy()) {
+            .Err(e) => { assert e == .PathTooLong }
+            .Ok(_) => { assert false }
+        }
+
+        // Entrypoints fail closed on unsafe paths.
+        match WorkflowWalStore.open("/tmp/../bad_store") {
+            .Err(e) => { assert e == .PathTraversal }
+            .Ok(_) => { assert false }
+        }
+        match read_regular_file_bounded("/tmp/bad\u{0}file.wal", DEFAULT_MAX_WAL_BYTES) {
+            .Err(e) => { assert e == .InvalidPathByte }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "symlink and directory guards rejected via lstat and O_NOFOLLOW across store and export operations" {
+    provide { std.sys.Host } {
+        let real_dir = temp_path("sym_real_dir", "")
+        let sym_dir = temp_path("sym_link_dir", "")
+        let host_dir = temp_path("sym_host_dir", "")
+        let decoy_file = temp_path("sym_decoy", ".bin")
+        let link_wal = join_path(host_dir, WAL_FILE_NAME)
+        let link_ckpt = join_path(host_dir, CHECKPOINT_FILE_NAME)
+        let link_json = temp_path("sym_export", ".json")
+        defer remove_quiet_t(sym_dir)
+        defer remove_quiet_t(link_json)
+        defer remove_quiet_t(decoy_file)
+        defer cleanup_store_dir(real_dir)
+        defer remove_quiet_t(host_dir)
+        defer remove_quiet_t(link_wal)
+        defer remove_quiet_t(link_ckpt)
+
+        let real_store = match WorkflowWalStore.open(real_dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-sym-18")
+        let dw = match DurableWorkflow.create(real_store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert match dw.start(1000u64) { .Ok(_) => true, .Err(_) => false }
+        let audit = match audit_workflow_store(real_store, def) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+
+        write_raw_t(decoy_file, [1u8, 2u8, 3u8])
+        try {
+            std.sys.Fs.create_dir(host_dir)?
+            std.sys.Fs.symlink(real_dir, sym_dir)?
+            std.sys.Fs.symlink(decoy_file, link_wal)?
+            std.sys.Fs.symlink(decoy_file, link_ckpt)?
+            std.sys.Fs.symlink(decoy_file, link_json)?
+        } catch {
+            _ => { assert false }
+        }
+
+        // Symlinked store directory rejected.
+        match WorkflowWalStore.open(sym_dir) {
+            .Err(e) => { assert e == .SymlinkRejected }
+            .Ok(_) => { assert false }
+        }
+        // Directory containing symlinked WAL/checkpoint rejected on open.
+        match WorkflowWalStore.open(host_dir) {
+            .Err(e) => { assert e == .SymlinkRejected }
+            .Ok(_) => { assert false }
+        }
+        // Symlinked read target rejected by lstat + O_NOFOLLOW.
+        match read_regular_file_bounded(link_wal, DEFAULT_MAX_WAL_BYTES) {
+            .Err(e) => { assert e == .SymlinkRejected }
+            .Ok(_) => { assert false }
+        }
+        // Symlinked JSON export target rejected.
+        match export_workflow_audit_json_atomic(link_json, audit, JsonExportOptions.sanitized()) {
+            .Err(e) => { assert e == .SymlinkRejected }
+            .Ok(_) => { assert false }
+        }
+        // Directory passed as file target rejected with IsDir.
+        match read_regular_file_bounded(real_dir, DEFAULT_MAX_WAL_BYTES) {
+            .Err(e) => { assert e == .IsDir }
+            .Ok(_) => { assert false }
+        }
+        // Regular file passed as store_dir rejected with NotDir.
+        match WorkflowWalStore.open(decoy_file) {
+            .Err(e) => { assert e == .NotDir }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "WAL size bounds, missing store, and driver step limits enforced fail closed" {
+    provide { std.sys.Host } {
+        let dir = temp_path("limits_wal", "")
+        defer cleanup_store_dir(dir)
+
+        let def = make_linear_saga_def("wf-limits-19")
+        let empty_store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        // Empty store with neither WAL nor checkpoint fails closed with NotFound.
+        match recover_workflow(empty_store, def) {
+            .Err(e) => { assert e == .NotFound }
+            .Ok(_) => { assert false }
+        }
+
+        // Tiny WAL byte limit rejects write fail closed.
+        let tiny_limits = WorkflowWalLimits.custom(16u64, 16u64, 1024u64, 100u64)
+        let tiny_store = match WorkflowWalStore.open_with_limits(dir, tiny_limits) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        match DurableWorkflow.create(tiny_store, def) {
+            .Err(e) => { assert e == .MaxFileBytesExceeded }
+            .Ok(_) => { assert false }
+        }
+
+        // Driver step limit enforced fail closed.
+        let cap_limits = WorkflowWalLimits.custom(
+            DEFAULT_MAX_WAL_BYTES,
+            DEFAULT_MAX_CHECKPOINT_BYTES,
+            DEFAULT_MAX_EXPORT_BYTES,
+            2u64,
+        )
+        let cap_store = match WorkflowWalStore.open_with_limits(dir, cap_limits) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let dw = match DurableWorkflow.create(cap_store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        match drive_workflow_until_stop(mut dw, SagaDriverPlan.defaults(), 1000u64) {
+            .Err(e) => { assert e == .DriverStepLimitExceeded }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "sanitized JSON audit and driver export leak zero temp paths and match atomic disk file" {
+    provide { std.sys.Host } {
+        let dir = temp_path("json_export", "")
+        let out_json = temp_path("audit_receipt", ".json")
+        defer remove_quiet_t(out_json)
+        defer cleanup_store_dir(dir)
+
+        let store = match WorkflowWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let def = make_linear_saga_def("wf-audit-20")
+        let dw = match DurableWorkflow.create(store, def) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        let run_rep = match drive_workflow_until_stop(mut dw, SagaDriverPlan.defaults(), 1000u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert match compact_to_checkpoint(store, def) { .Ok(_) => true, .Err(_) => false }
+
+        let audit = match audit_workflow_store(store, def) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+        let sanitized_a = audit.snapshot_json(JsonExportOptions.sanitized())
+        let sanitized_b = audit.snapshot_json(JsonExportOptions.sanitized())
+        assert sanitized_a == sanitized_b
+        assert !str_contains(sanitized_a, "/tmp/")
+        assert str_contains(sanitized_a, "\"store_dir\":null")
+        assert str_contains(sanitized_a, "\"wal_path\":null")
+        assert str_contains(sanitized_a, "\"checkpoint_path\":null")
+        assert str_contains(sanitized_a, "\"workflow_id\":\"wf-audit-20\"")
+        assert str_contains(sanitized_a, "\"status\":\"completed\"")
+        assert str_contains(sanitized_a, "\"has_checkpoint\":true")
+
+        let base_json = audit.snapshot_json(JsonExportOptions.basename_only())
+        assert !str_contains(base_json, "/tmp/")
+        assert str_contains(base_json, "\"store_dir\":\"<redacted>\"")
+        assert str_contains(base_json, "\"wal_path\":\"workflow.wal\"")
+        assert str_contains(base_json, "\"checkpoint_path\":\"workflow.ckpt\"")
+
+        let driver_json = run_rep.snapshot_json()
+        assert !str_contains(driver_json, "/tmp/")
+        assert str_contains(driver_json, "\"workflow_id\":\"wf-audit-20\"")
+        assert str_contains(driver_json, "\"status\":\"completed\"")
+
+        let written = match export_workflow_audit_json_atomic(
+            out_json,
+            audit,
+            JsonExportOptions.sanitized(),
+        ) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        assert written == sanitized_a.len()
+        let disk_raw = read_raw_t(out_json)
+        let buf = std.bytes.Bytes.with_capacity(disk_raw.len())
+        for i in 0u64..disk_raw.len() {
+            buf.push_byte(disk_raw[i])
+        }
+        let disk_str = buf.into_str_lossy()
+        assert disk_str == sanitized_a
+        assert !str_contains(disk_str, "/tmp/")
+    }
+}

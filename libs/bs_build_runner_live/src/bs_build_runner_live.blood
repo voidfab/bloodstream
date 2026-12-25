@@ -1,0 +1,1458 @@
+namespace bs_build_runner_live
+
+pub const DEFAULT_MAX_INPUT_BYTES: u64 = 16_777_216u64
+pub const DEFAULT_MAX_CACHE_RECORD_BYTES: u64 = 262_144u64
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 4_194_304u64
+pub const DEFAULT_CMD_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const MAX_PATH_BYTES: u64 = 4096u64
+pub const CACHE_RECORD_SCHEMA: str = "bs.build.cache.v1"
+
+priv const IO_CHUNK_BYTES: u64 = 65_536u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const OUTPUT_DIGEST_DOMAIN: str = "bs.build.output.v1"
+
+pub struct BuildRunnerLimits {
+    pub max_input_bytes: u64,
+    pub max_cache_record_bytes: u64,
+    pub max_output_bytes: u64,
+    pub cmd_timeout_ns: u64,
+    pub allowed_programs: Vec<str>,
+}
+
+pub fn default_allowed_programs() -> Vec<str> {
+    [
+        "/bin/echo",
+        "/usr/bin/printf",
+        "/bin/cat",
+        "/usr/bin/false",
+        "/usr/bin/true",
+        "/bin/test",
+        "/usr/bin/wc",
+        "/usr/bin/tr",
+    ]
+}
+
+pub fn BuildRunnerLimits.defaults() -> BuildRunnerLimits {
+    BuildRunnerLimits {
+        max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+        max_cache_record_bytes: DEFAULT_MAX_CACHE_RECORD_BYTES,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        cmd_timeout_ns: DEFAULT_CMD_TIMEOUT_NS,
+        allowed_programs: default_allowed_programs(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DagRejectKind {
+    EmptyTaskId,
+    DuplicateTaskId,
+    MissingDependency,
+    SelfLoop,
+    EmptyCommand,
+    MaxTasksExceeded,
+    MaxEdgesExceeded,
+    CycleDetected,
+}
+
+@derive(Eq, Show)
+pub enum BuildLiveError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    OptionInjection,
+    SymlinkRejected,
+    NotRegularFile,
+    IsDir,
+    NotDir,
+    NotFound,
+    Denied,
+    MaxBytesExceeded,
+    InvalidUtf8,
+    IoFailed { code: i32 },
+    InvalidActionKey { key: str },
+    InvalidCommand { task_id: str, detail: str },
+    ProgramNotAllowed { task_id: str, program: str },
+    DagRejected { kind: DagRejectKind, detail: str },
+    CacheCorrupt { key: str, detail: str },
+    CacheTampered { key: str, detail: str },
+    SpawnFailed { task_id: str, program: str, detail: str },
+}
+
+pub fn BuildLiveError.label(err: BuildLiveError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .OptionInjection => "option_injection",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .IsDir => "is_dir",
+        .NotDir => "not_dir",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .MaxBytesExceeded => "max_bytes_exceeded",
+        .InvalidUtf8 => "invalid_utf8",
+        .IoFailed { code: _ } => "io_failed",
+        .InvalidActionKey { key: _ } => "invalid_action_key",
+        .InvalidCommand { task_id: _, detail: _ } => "invalid_command",
+        .ProgramNotAllowed { task_id: _, program: _ } => "program_not_allowed",
+        .DagRejected { kind: _, detail: _ } => "dag_rejected",
+        .CacheCorrupt { key: _, detail: _ } => "cache_corrupt",
+        .CacheTampered { key: _, detail: _ } => "cache_tampered",
+        .SpawnFailed { task_id: _, program: _, detail: _ } => "spawn_failed",
+    }
+}
+
+pub struct DiskCacheRecord {
+    pub action_key: bm_build_dag.ActionKey,
+    pub task_id: str,
+    pub exit_code: u8,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub output_digest: str,
+    pub record_digest: str,
+}
+
+pub struct DiskArtifactCache {
+    pub cache_dir: str,
+    pub max_record_bytes: u64,
+    pub records: Vec<DiskCacheRecord>,
+    pub memory_cache: bm_build_dag.ArtifactCache,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskRunStatus {
+    CacheHit,
+    ExecutedOk,
+    ExecutedFailed,
+    BlockedByFailure,
+}
+
+pub struct TaskRunRecord {
+    pub task_id: str,
+    pub action_key: bm_build_dag.ActionKey,
+    pub wave_index: u64,
+    pub status: TaskRunStatus,
+    pub spawned: bool,
+    pub exit_code: u8,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub output_digest: str,
+}
+
+pub struct BuildRunReport {
+    pub task_count: u64,
+    pub wave_count: u64,
+    pub cache_hit_count: u64,
+    pub executed_count: u64,
+    pub spawned_count: u64,
+    pub succeeded_count: u64,
+    pub failed_count: u64,
+    pub blocked_count: u64,
+    pub all_succeeded: bool,
+    pub results: Vec<TaskRunRecord>,
+}
+
+pub struct BuildRunner {
+    pub limits: BuildRunnerLimits,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else {
+        (b - 97u8) + 10u8
+    }
+}
+
+priv fn hex_to_bytes_32(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let i = 0u64
+    while i + 1u64 < hex.len() {
+        let hi = hex_nibble(hex.byte(i))
+        let lo = hex_nibble(hex.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    move out
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i32 }
+        if ba > bb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn clone_action_key(k: bm_build_dag.ActionKey) -> bm_build_dag.ActionKey {
+    bm_build_dag.ActionKey {
+        bytes: clone_u8_vec(k.bytes),
+        hex: k.hex.clone(),
+    }
+}
+
+priv fn clone_disk_record(r: DiskCacheRecord) -> DiskCacheRecord {
+    DiskCacheRecord {
+        action_key: clone_action_key(r.action_key),
+        task_id: r.task_id.clone(),
+        exit_code: r.exit_code,
+        stdout_bytes: r.stdout_bytes,
+        stderr_bytes: r.stderr_bytes,
+        output_digest: r.output_digest.clone(),
+        record_digest: r.record_digest.clone(),
+    }
+}
+
+priv fn clone_task_run_record(r: TaskRunRecord) -> TaskRunRecord {
+    TaskRunRecord {
+        task_id: r.task_id.clone(),
+        action_key: clone_action_key(r.action_key),
+        wave_index: r.wave_index,
+        status: r.status,
+        spawned: r.spawned,
+        exit_code: r.exit_code,
+        stdout_bytes: r.stdout_bytes,
+        stderr_bytes: r.stderr_bytes,
+        output_digest: r.output_digest.clone(),
+    }
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    move out
+}
+
+priv fn sanitize_control_bytes(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            out.push_byte('?')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn join_path(dir: str, leaf: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + leaf.len())
+    out.push_str(dir)
+    out.push_byte(47u8)
+    out.push_str(leaf)
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> BuildLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn map_dag_err(err: bm_build_dag.DagError) -> BuildLiveError {
+    let detail = bm_build_dag.dag_error_message(err)
+    let kind: DagRejectKind = match err {
+        .EmptyTaskId => .EmptyTaskId,
+        .DuplicateTaskId { task_id: _ } => .DuplicateTaskId,
+        .MissingDependency { task_id: _, dependency: _ } => .MissingDependency,
+        .SelfLoop { task_id: _ } => .SelfLoop,
+        .EmptyCommand { task_id: _ } => .EmptyCommand,
+        .MaxTasksExceeded { count: _, limit: _ } => .MaxTasksExceeded,
+        .MaxEdgesExceeded { count: _, limit: _ } => .MaxEdgesExceeded,
+        .CycleDetected { cycle: _ } => .CycleDetected,
+    }
+    .DagRejected { kind: kind, detail: detail }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".bsbld_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_nibble(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_nibble(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn push_len_str(mut buf: Vec<u8>, s: str) {
+    push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+pub fn validate_path(path: str) -> Result<str, BuildLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(0u64) == 45u8 {
+        return .Err(.OptionInjection)
+    }
+    if path.byte(n - 1u64) == 47u8 || path.byte(n - 1u64) == 92u8 {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8 {
+        return .Err(.InvalidPathByte)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == 47u8 || b == 92u8
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == 46u8
+                && path.byte(seg_start + 1u64) == 46u8
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+pub fn validate_action_key_hex(hex: str) -> Result<str, BuildLiveError> {
+    if hex.len() != 64u64 {
+        return .Err(.InvalidActionKey { key: sanitize_control_bytes(hex) })
+    }
+    for i in 0u64..64u64 {
+        if !is_lower_hex(hex.byte(i)) {
+            return .Err(.InvalidActionKey { key: sanitize_control_bytes(hex) })
+        }
+    }
+    .Ok(hex.clone())
+}
+
+pub fn validate_command_argv(
+    task_id: str,
+    argv: [str],
+    allowed_programs: [str],
+) -> Result<(), BuildLiveError> {
+    if argv.len() == 0u64 || argv[0u64].len() == 0u64 {
+        return .Err(.InvalidCommand {
+            task_id: task_id.clone(),
+            detail: "command argv must not be empty",
+        })
+    }
+    let prog = argv[0u64]
+    if prog.byte(0u64) == 45u8 {
+        return .Err(.InvalidCommand {
+            task_id: task_id.clone(),
+            detail: "program must not begin with '-'",
+        })
+    }
+    match validate_path(prog) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return .Err(.InvalidCommand {
+                task_id: task_id.clone(),
+                detail: "program path failed path safety validation",
+            })
+        }
+    }
+    if prog.byte(0u64) != 47u8 {
+        return .Err(.InvalidCommand {
+            task_id: task_id.clone(),
+            detail: "program must be an absolute path",
+        })
+    }
+    let permitted = for i in 0u64..allowed_programs.len() {
+        if allowed_programs[i] == prog {
+            break true
+        }
+    } else {
+        false
+    }
+    if !permitted {
+        return .Err(.ProgramNotAllowed {
+            task_id: task_id.clone(),
+            program: sanitize_control_bytes(prog),
+        })
+    }
+    for idx in 1u64..argv.len() {
+        let arg = argv[idx]
+        for j in 0u64..arg.len() {
+            let b = arg.byte(j)
+            if b < 0x20u8 || b == 0x7fu8 {
+                return .Err(.InvalidCommand {
+                    task_id: task_id.clone(),
+                    detail: "argument contains control byte",
+                })
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn reject_target_if_symlink_or_non_file(path: str) -> Result<(), BuildLiveError> needs { std.sys.Fs } {
+    let state = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if state == 1i32 { return .Err(.SymlinkRejected) }
+    if state == 2i32 { return .Err(.IsDir) }
+    if state == 3i32 { return .Err(.NotRegularFile) }
+    .Ok(())
+}
+
+priv fn check_existing_regular_via_lstat(path: str) -> Result<u64, BuildLiveError> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => .Ok(st.len),
+        .Symlink => .Err(.SymlinkRejected),
+        .Dir => .Err(.IsDir),
+        _ => .Err(.NotRegularFile),
+    }
+}
+
+priv fn ensure_real_dir(path: str) -> Result<(), BuildLiveError> needs { std.sys.Fs } {
+    let state = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .Dir => 0i32,
+            .Symlink => 1i32,
+            _ => 2i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 3i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if state == 0i32 { return .Ok(()) }
+    if state == 1i32 { return .Err(.SymlinkRejected) }
+    if state == 2i32 { return .Err(.NotDir) }
+    try {
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let st2 = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st2.kind {
+        .Dir => .Ok(()),
+        .Symlink => .Err(.SymlinkRejected),
+        _ => .Err(.NotDir),
+    }
+}
+
+priv fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BuildLiveError> needs { std.sys.Fs } {
+    let valid_path = validate_path(path)?
+    let _lstat_len = check_existing_regular_via_lstat(valid_path)?
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        .Symlink => return .Err(.SymlinkRejected),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(move out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(move out)
+}
+
+priv fn write_bytes_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<u64, BuildLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    reject_target_if_symlink_or_non_file(valid_path)?
+    let len = bytes.len()
+    if len > max_bytes {
+        return .Err(.MaxBytesExceeded)
+    }
+    let crc = std.hash.crc32c(bytes[0u64..len])
+    let tmp_path = make_tmp_path(valid_path, std.sys.Clock.now(), crc)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), BuildLiveError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), BuildLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match reject_target_if_symlink_or_non_file(valid_path) {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, valid_path)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok(len)
+}
+
+pub fn load_text_bounded(path: str, max_bytes: u64) -> Result<str, BuildLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, max_bytes)?
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        buf.push_byte(raw[i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+pub fn load_text_safe(path: str) -> Result<str, BuildLiveError> needs { std.sys.Fs } {
+    load_text_bounded(path, DEFAULT_MAX_INPUT_BYTES)
+}
+
+pub fn hash_disk_file_sha256(
+    disk_path: str,
+    max_bytes: u64,
+) -> Result<str, BuildLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(disk_path, max_bytes)?
+    let digest = bm_build_dag.sha256_bytes(raw)
+    .Ok(bm_build_dag.bytes_to_hex(digest))
+}
+
+pub fn hash_input_file_bounded(
+    disk_path: str,
+    logical_path: str,
+    max_bytes: u64,
+) -> Result<bm_build_dag.InputFile, BuildLiveError> needs { std.sys.Fs } {
+    let clean_logical = validate_path(logical_path)?
+    let digest_hex = hash_disk_file_sha256(disk_path, max_bytes)?
+    .Ok(bm_build_dag.InputFile.new(clean_logical, digest_hex))
+}
+
+pub fn hash_input_file(
+    disk_path: str,
+    logical_path: str,
+) -> Result<bm_build_dag.InputFile, BuildLiveError> needs { std.sys.Fs } {
+    hash_input_file_bounded(disk_path, logical_path, DEFAULT_MAX_INPUT_BYTES)
+}
+
+priv fn compute_output_digest(
+    action_key_hex: str,
+    exit_code: u8,
+    stdout_text: str,
+    stderr_text: str,
+) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(128u64 + stdout_text.len() + stderr_text.len())
+    push_len_str(mut buf, OUTPUT_DIGEST_DOMAIN)
+    push_len_str(mut buf, action_key_hex)
+    buf.push(exit_code)
+    push_len_str(mut buf, stdout_text)
+    push_len_str(mut buf, stderr_text)
+    let digest = bm_build_dag.sha256_bytes(buf)
+    bm_build_dag.bytes_to_hex(digest)
+}
+
+pub fn compute_cache_record_digest(
+    action_key_hex: str,
+    task_id: str,
+    exit_code: u8,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    output_digest: str,
+) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(256u64)
+    push_len_str(mut buf, CACHE_RECORD_SCHEMA)
+    push_len_str(mut buf, action_key_hex)
+    push_len_str(mut buf, task_id)
+    buf.push(exit_code)
+    push_u64_be(mut buf, stdout_bytes)
+    push_u64_be(mut buf, stderr_bytes)
+    push_len_str(mut buf, output_digest)
+    let digest = bm_build_dag.sha256_bytes(buf)
+    bm_build_dag.bytes_to_hex(digest)
+}
+
+priv fn serialize_disk_record_json(r: DiskCacheRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"schema\":")
+    push_json_escaped(mut out, CACHE_RECORD_SCHEMA)
+    out.push_str(",\"action_key\":")
+    push_json_escaped(mut out, r.action_key.hex)
+    out.push_str(",\"task_id\":")
+    push_json_escaped(mut out, r.task_id)
+    out.push_str(",\"exit_code\":")
+    out.push_u64(r.exit_code.to_u64())
+    out.push_str(",\"stdout_bytes\":")
+    out.push_u64(r.stdout_bytes)
+    out.push_str(",\"stderr_bytes\":")
+    out.push_u64(r.stderr_bytes)
+    out.push_str(",\"output_digest\":")
+    push_json_escaped(mut out, r.output_digest)
+    out.push_str(",\"record_digest\":")
+    push_json_escaped(mut out, r.record_digest)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+priv fn parse_and_verify_disk_record(
+    expected_key_hex: str,
+    json_text: str,
+) -> Result<DiskCacheRecord, BuildLiveError> {
+    let raw: [u8] = json_text
+    let root = std.json.Cursor.new(raw)
+    let schema = ""
+    let action_key_hex = ""
+    let task_id = ""
+    let exit_code_u64 = 0u64
+    let stdout_bytes = 0u64
+    let stderr_bytes = 0u64
+    let output_digest = ""
+    let record_digest = ""
+    let missing = false
+
+    let ok = try {
+        match root.opt_str("schema")? {
+            Option.Some(v) => { schema = v }
+            Option.None => { missing = true }
+        }
+        match root.opt_str("action_key")? {
+            Option.Some(v) => { action_key_hex = v }
+            Option.None => { missing = true }
+        }
+        match root.opt_str("task_id")? {
+            Option.Some(v) => { task_id = v }
+            Option.None => { missing = true }
+        }
+        match root.opt_field("exit_code")? {
+            Option.Some(_) => { exit_code_u64 = root.u64_or("exit_code", 256u64)? }
+            Option.None => { missing = true }
+        }
+        match root.opt_field("stdout_bytes")? {
+            Option.Some(_) => { stdout_bytes = root.u64_or("stdout_bytes", 0u64)? }
+            Option.None => { missing = true }
+        }
+        match root.opt_field("stderr_bytes")? {
+            Option.Some(_) => { stderr_bytes = root.u64_or("stderr_bytes", 0u64)? }
+            Option.None => { missing = true }
+        }
+        match root.opt_str("output_digest")? {
+            Option.Some(v) => { output_digest = v }
+            Option.None => { missing = true }
+        }
+        match root.opt_str("record_digest")? {
+            Option.Some(v) => { record_digest = v }
+            Option.None => { missing = true }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if !ok || missing {
+        return .Err(.CacheCorrupt {
+            key: expected_key_hex.clone(),
+            detail: "malformed or incomplete cache record json",
+        })
+    }
+    if schema != CACHE_RECORD_SCHEMA {
+        return .Err(.CacheCorrupt {
+            key: expected_key_hex.clone(),
+            detail: "unexpected cache record schema",
+        })
+    }
+    if exit_code_u64 > 255u64 {
+        return .Err(.CacheCorrupt {
+            key: expected_key_hex.clone(),
+            detail: "exit_code out of u8 range",
+        })
+    }
+    match validate_action_key_hex(action_key_hex) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return .Err(.CacheCorrupt {
+                key: expected_key_hex.clone(),
+                detail: "invalid action_key hex",
+            })
+        }
+    }
+    match validate_action_key_hex(output_digest) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return .Err(.CacheCorrupt {
+                key: expected_key_hex.clone(),
+                detail: "invalid output_digest hex",
+            })
+        }
+    }
+    match validate_action_key_hex(record_digest) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return .Err(.CacheCorrupt {
+                key: expected_key_hex.clone(),
+                detail: "invalid record_digest hex",
+            })
+        }
+    }
+    if action_key_hex != expected_key_hex {
+        return .Err(.CacheTampered {
+            key: expected_key_hex.clone(),
+            detail: "action_key does not match filename stem",
+        })
+    }
+    let exit_code = exit_code_u64.to_u8()
+    let expected_digest = compute_cache_record_digest(
+        action_key_hex,
+        task_id,
+        exit_code,
+        stdout_bytes,
+        stderr_bytes,
+        output_digest,
+    )
+    if record_digest != expected_digest {
+        return .Err(.CacheTampered {
+            key: expected_key_hex.clone(),
+            detail: "record_digest mismatch",
+        })
+    }
+    let key = bm_build_dag.ActionKey {
+        bytes: hex_to_bytes_32(action_key_hex),
+        hex: action_key_hex,
+    }
+    .Ok(DiskCacheRecord {
+        action_key: key,
+        task_id: task_id,
+        exit_code: exit_code,
+        stdout_bytes: stdout_bytes,
+        stderr_bytes: stderr_bytes,
+        output_digest: output_digest,
+        record_digest: record_digest,
+    })
+}
+
+priv fn insert_record_sorted(mut records: Vec<DiskCacheRecord>, rec: DiskCacheRecord) {
+    for i in 0u64..records.len() {
+        if records[i].action_key.hex == rec.action_key.hex {
+            records[i] = clone_disk_record(rec)
+            return
+        }
+    }
+    records.push(clone_disk_record(rec))
+    let j = records.len() - 1u64
+    while j > 0u64 {
+        if cmp_str_lex(records[j].action_key.hex, records[j - 1u64].action_key.hex) < 0i32 {
+            let tmp = clone_disk_record(records[j])
+            records[j] = clone_disk_record(records[j - 1u64])
+            records[j - 1u64] = tmp
+            j -= 1u64
+        } else {
+            break
+        }
+    }
+}
+
+pub fn DiskArtifactCache.open_with_limit(
+    cache_dir: str,
+    max_record_bytes: u64,
+) -> Result<DiskArtifactCache, BuildLiveError> needs { std.sys.Fs } {
+    let valid_dir = validate_path(cache_dir)?
+    ensure_real_dir(valid_dir)?
+
+    let listing = try {
+        std.sys.Fs.list(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+
+    let records: Vec<DiskCacheRecord> = Vec.new()
+    let mem = bm_build_dag.ArtifactCache.new()
+    for i in 0u64..listing.len() {
+        let ent = listing[i]
+        match ent.kind {
+            .Symlink => return .Err(.SymlinkRejected),
+            .File => {},
+            _ => continue,
+        }
+        if !ends_with(ent.name, ".json") {
+            continue
+        }
+        let stem = str_slice(ent.name, 0u64, ent.name.len() - 5u64)
+        let valid_stem = match validate_action_key_hex(stem) {
+            .Ok(s) => s,
+            .Err(_) => {
+                return .Err(.CacheCorrupt {
+                    key: sanitize_control_bytes(stem),
+                    detail: "cache filename stem is not a valid 64-hex action key",
+                })
+            }
+        }
+        let full_path = join_path(valid_dir, ent.name)
+        let text = load_text_bounded(full_path, max_record_bytes)?
+        let rec = parse_and_verify_disk_record(valid_stem, text)?
+        mem.insert(clone_action_key(rec.action_key), rec.output_digest)
+        insert_record_sorted(mut records, rec)
+    }
+
+    .Ok(DiskArtifactCache {
+        cache_dir: valid_dir,
+        max_record_bytes: max_record_bytes,
+        records: move records,
+        memory_cache: mem,
+    })
+}
+
+pub fn DiskArtifactCache.open(
+    cache_dir: str,
+) -> Result<DiskArtifactCache, BuildLiveError> needs { std.sys.Fs } {
+    DiskArtifactCache.open_with_limit(cache_dir, DEFAULT_MAX_CACHE_RECORD_BYTES)
+}
+
+pub fn DiskArtifactCache.reload(
+    cache: DiskArtifactCache,
+) -> Result<DiskArtifactCache, BuildLiveError> needs { std.sys.Fs } {
+    DiskArtifactCache.open_with_limit(cache.cache_dir, cache.max_record_bytes)
+}
+
+pub fn DiskArtifactCache.record_path(
+    cache: DiskArtifactCache,
+    action_key: bm_build_dag.ActionKey,
+) -> Result<str, BuildLiveError> {
+    let valid_hex = validate_action_key_hex(action_key.hex)?
+    let leaf = std.bytes.Bytes.with_capacity(69u64)
+    leaf.push_str(valid_hex)
+    leaf.push_str(".json")
+    .Ok(join_path(cache.cache_dir, leaf.into_str_lossy()))
+}
+
+pub fn DiskArtifactCache.put(
+    mut cache: DiskArtifactCache,
+    action_key: bm_build_dag.ActionKey,
+    task_id: str,
+    exit_code: u8,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    output_digest: str,
+) -> Result<u64, BuildLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_key_hex = validate_action_key_hex(action_key.hex)?
+    let valid_out_hex = validate_action_key_hex(output_digest)?
+    ensure_real_dir(cache.cache_dir)?
+    let rec_digest = compute_cache_record_digest(
+        valid_key_hex,
+        task_id,
+        exit_code,
+        stdout_bytes,
+        stderr_bytes,
+        valid_out_hex,
+    )
+    let key_obj = bm_build_dag.ActionKey {
+        bytes: hex_to_bytes_32(valid_key_hex),
+        hex: valid_key_hex,
+    }
+    let rec = DiskCacheRecord {
+        action_key: clone_action_key(key_obj),
+        task_id: task_id.clone(),
+        exit_code: exit_code,
+        stdout_bytes: stdout_bytes,
+        stderr_bytes: stderr_bytes,
+        output_digest: valid_out_hex.clone(),
+        record_digest: rec_digest,
+    }
+    let json_text = serialize_disk_record_json(rec)
+    let target_path = cache.record_path(clone_action_key(key_obj))?
+    let written = write_bytes_atomic(target_path, str_to_vec_u8(json_text), cache.max_record_bytes)?
+    cache.memory_cache.insert(clone_action_key(key_obj), valid_out_hex)
+    insert_record_sorted(mut cache.records, rec)
+    .Ok(written)
+}
+
+pub fn DiskArtifactCache.get(
+    cache: DiskArtifactCache,
+    action_key: bm_build_dag.ActionKey,
+) -> Option<DiskCacheRecord> {
+    for i in 0u64..cache.records.len() {
+        if cache.records[i].action_key.hex == action_key.hex {
+            return .Some(clone_disk_record(cache.records[i]))
+        }
+    }
+    .None
+}
+
+pub fn DiskArtifactCache.contains(
+    cache: DiskArtifactCache,
+    action_key: bm_build_dag.ActionKey,
+) -> bool {
+    match cache.get(action_key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn DiskArtifactCache.len(cache: DiskArtifactCache) -> u64 {
+    cache.records.len()
+}
+
+pub fn BuildRunReport.result_for(report: BuildRunReport, task_id: str) -> Option<TaskRunRecord> {
+    for i in 0u64..report.results.len() {
+        if report.results[i].task_id == task_id {
+            return .Some(clone_task_run_record(report.results[i]))
+        }
+    }
+    .None
+}
+
+pub fn BuildRunner.new() -> BuildRunner {
+    BuildRunner { limits: BuildRunnerLimits.defaults() }
+}
+
+pub fn BuildRunner.with_limits(limits: BuildRunnerLimits) -> BuildRunner {
+    let progs: Vec<str> = Vec.with_capacity(limits.allowed_programs.len())
+    for i in 0u64..limits.allowed_programs.len() {
+        progs.push(limits.allowed_programs[i].clone())
+    }
+    BuildRunner {
+        limits: BuildRunnerLimits {
+            max_input_bytes: limits.max_input_bytes,
+            max_cache_record_bytes: limits.max_cache_record_bytes,
+            max_output_bytes: limits.max_output_bytes,
+            cmd_timeout_ns: limits.cmd_timeout_ns,
+            allowed_programs: move progs,
+        },
+    }
+}
+
+priv fn find_task_in_graph(graph: bm_build_dag.BuildGraph, task_id: str) -> Option<u64> {
+    for i in 0u64..graph.tasks.len() {
+        if graph.tasks[i].id.name == task_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn BuildRunner.plan_dry_run(
+    runner: BuildRunner,
+    graph: bm_build_dag.BuildGraph,
+) -> Result<bm_build_dag.BuildPlan, BuildLiveError> {
+    let plan = match bm_build_dag.plan_build(graph) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(map_dag_err(e)),
+    }
+    for i in 0u64..graph.tasks.len() {
+        validate_command_argv(
+            graph.tasks[i].id.name,
+            graph.tasks[i].command,
+            runner.limits.allowed_programs,
+        )?
+    }
+    .Ok(plan)
+}
+
+pub fn BuildRunner.plan_incremental(
+    runner: BuildRunner,
+    graph: bm_build_dag.BuildGraph,
+    cache: DiskArtifactCache,
+) -> Result<bm_build_dag.ExecutionPlan, BuildLiveError> {
+    let exec = match bm_build_dag.plan_incremental(graph, cache.memory_cache) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(map_dag_err(e)),
+    }
+    for i in 0u64..graph.tasks.len() {
+        validate_command_argv(
+            graph.tasks[i].id.name,
+            graph.tasks[i].command,
+            runner.limits.allowed_programs,
+        )?
+    }
+    .Ok(exec)
+}
+
+pub fn BuildRunner.execute(
+    runner: BuildRunner,
+    graph: bm_build_dag.BuildGraph,
+    mut cache: DiskArtifactCache,
+) -> Result<BuildRunReport, BuildLiveError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Fail-closed DAG planning and command allowlist preflight before spawning any OS process.
+    let exec = match bm_build_dag.plan_incremental(graph, cache.memory_cache) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(map_dag_err(e)),
+    }
+    for i in 0u64..graph.tasks.len() {
+        validate_command_argv(
+            graph.tasks[i].id.name,
+            graph.tasks[i].command,
+            runner.limits.allowed_programs,
+        )?
+    }
+
+    let failed_ids: Vec<str> = Vec.new()
+    let blocked_ids: Vec<str> = Vec.new()
+    let results: Vec<TaskRunRecord> = Vec.with_capacity(exec.plan.task_count)
+    let cache_hit_count = 0u64
+    let executed_count = 0u64
+    let spawned_count = 0u64
+    let succeeded_count = 0u64
+    let failed_count = 0u64
+    let blocked_count = 0u64
+
+    for w in 0u64..exec.plan.waves.len() {
+        let wave = exec.plan.waves[w]
+        for j in 0u64..wave.tasks.len() {
+            let tid = wave.tasks[j].name
+            let planned = match exec.plan.task_for(tid) {
+                .Some(pt) => pt,
+                .None => {
+                    return .Err(.DagRejected {
+                        kind: .MissingDependency,
+                        detail: "planned task missing from build plan",
+                    })
+                }
+            }
+            let dep_failed = for k in 0u64..planned.deps.len() {
+                let dep_name = planned.deps[k].name
+                if str_vec_contains(failed_ids, dep_name) || str_vec_contains(blocked_ids, dep_name) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dep_failed {
+                blocked_ids.push(tid.clone())
+                blocked_count += 1u64
+                results.push(TaskRunRecord {
+                    task_id: tid.clone(),
+                    action_key: clone_action_key(planned.action_key),
+                    wave_index: planned.wave_index,
+                    status: .BlockedByFailure,
+                    spawned: false,
+                    exit_code: 0u8,
+                    stdout_bytes: 0u64,
+                    stderr_bytes: 0u64,
+                    output_digest: "",
+                })
+                continue
+            }
+
+            let is_hit = match exec.decision_for(tid) {
+                .Some(.Hit) => true,
+                _ => false,
+            }
+            if is_hit {
+                match cache.get(clone_action_key(planned.action_key)) {
+                    .Some(rec) => {
+                        cache_hit_count += 1u64
+                        succeeded_count += 1u64
+                        results.push(TaskRunRecord {
+                            task_id: tid.clone(),
+                            action_key: clone_action_key(planned.action_key),
+                            wave_index: planned.wave_index,
+                            status: .CacheHit,
+                            spawned: false,
+                            exit_code: rec.exit_code,
+                            stdout_bytes: rec.stdout_bytes,
+                            stderr_bytes: rec.stderr_bytes,
+                            output_digest: rec.output_digest,
+                        })
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+
+            let g_idx = match find_task_in_graph(graph, tid) {
+                .Some(idx) => idx,
+                .None => {
+                    return .Err(.DagRejected {
+                        kind: .MissingDependency,
+                        detail: "task missing from graph",
+                    })
+                }
+            }
+            let task = graph.tasks[g_idx]
+            let prog = task.command[0u64].clone()
+            let args: Vec<str> = Vec.with_capacity(if task.command.len() > 0u64 { task.command.len() - 1u64 } else { 0u64 })
+            for ai in 1u64..task.command.len() {
+                args.push(task.command[ai].clone())
+            }
+            let cmd = std.sys.Command {
+                program: prog.clone(),
+                args: move args,
+                cwd: "",
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: runner.limits.cmd_timeout_ns,
+            }
+            let out = try {
+                std.sys.Process.run_status(cmd)?
+            } catch {
+                e => {
+                    return .Err(.SpawnFailed {
+                        task_id: tid.clone(),
+                        program: sanitize_control_bytes(prog),
+                        detail: sanitize_control_bytes(e.kind.message()),
+                    })
+                }
+            }
+            spawned_count += 1u64
+            executed_count += 1u64
+            let stdout_len = out.stdout.len()
+            let stderr_len = out.stderr.len()
+            if stdout_len > runner.limits.max_output_bytes || stderr_len > runner.limits.max_output_bytes {
+                return .Err(.MaxBytesExceeded)
+            }
+            let exit_code: u8 = match out.status {
+                std.sys.Exit.Code { code } => code
+                _ => 255u8
+            }
+            let out_digest = compute_output_digest(
+                planned.action_key.hex,
+                exit_code,
+                out.stdout,
+                out.stderr,
+            )
+            if exit_code == 0u8 {
+                let _written = cache.put(
+                    clone_action_key(planned.action_key),
+                    tid,
+                    exit_code,
+                    stdout_len,
+                    stderr_len,
+                    out_digest,
+                )?
+                succeeded_count += 1u64
+                results.push(TaskRunRecord {
+                    task_id: tid.clone(),
+                    action_key: clone_action_key(planned.action_key),
+                    wave_index: planned.wave_index,
+                    status: .ExecutedOk,
+                    spawned: true,
+                    exit_code: exit_code,
+                    stdout_bytes: stdout_len,
+                    stderr_bytes: stderr_len,
+                    output_digest: out_digest,
+                })
+            } else {
+                failed_ids.push(tid.clone())
+                failed_count += 1u64
+                results.push(TaskRunRecord {
+                    task_id: tid.clone(),
+                    action_key: clone_action_key(planned.action_key),
+                    wave_index: planned.wave_index,
+                    status: .ExecutedFailed,
+                    spawned: true,
+                    exit_code: exit_code,
+                    stdout_bytes: stdout_len,
+                    stderr_bytes: stderr_len,
+                    output_digest: out_digest,
+                })
+            }
+        }
+    }
+
+    .Ok(BuildRunReport {
+        task_count: exec.plan.task_count,
+        wave_count: exec.plan.waves.len(),
+        cache_hit_count: cache_hit_count,
+        executed_count: executed_count,
+        spawned_count: spawned_count,
+        succeeded_count: succeeded_count,
+        failed_count: failed_count,
+        blocked_count: blocked_count,
+        all_succeeded: failed_count == 0u64 && blocked_count == 0u64,
+        results: move results,
+    })
+}
+
+pub fn sanitize_temp_paths(text: str, temp_root: str) -> str {
+    let n = text.len()
+    let m = temp_root.len()
+    if m == 0u64 || m > n {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let matched = if i + m <= n {
+            for j in 0u64..m {
+                if text.byte(i + j) != temp_root.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        if matched {
+            out.push_str("<WORK_ROOT>")
+            i += m
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn export_plan_json_atomic(
+    path: str,
+    plan: bm_build_dag.BuildPlan,
+) -> Result<u64, BuildLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = bm_build_dag.export_plan_json(plan)
+    write_bytes_atomic(path, str_to_vec_u8(text), DEFAULT_MAX_INPUT_BYTES)
+}
+
+pub fn export_plan_json_sanitized_atomic(
+    path: str,
+    plan: bm_build_dag.BuildPlan,
+    temp_root: str,
+) -> Result<u64, BuildLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = sanitize_temp_paths(bm_build_dag.export_plan_json(plan), temp_root)
+    write_bytes_atomic(path, str_to_vec_u8(text), DEFAULT_MAX_INPUT_BYTES)
+}
+
+pub fn export_execution_plan_json_atomic(
+    path: str,
+    exec: bm_build_dag.ExecutionPlan,
+) -> Result<u64, BuildLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = bm_build_dag.export_execution_plan_json(exec)
+    write_bytes_atomic(path, str_to_vec_u8(text), DEFAULT_MAX_INPUT_BYTES)
+}
+
+pub fn export_dot_atomic(
+    path: str,
+    plan: bm_build_dag.BuildPlan,
+) -> Result<u64, BuildLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = bm_build_dag.export_dot(plan)
+    write_bytes_atomic(path, str_to_vec_u8(text), DEFAULT_MAX_INPUT_BYTES)
+}
+
+pub fn export_dot_sanitized_atomic(
+    path: str,
+    plan: bm_build_dag.BuildPlan,
+    temp_root: str,
+) -> Result<u64, BuildLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = sanitize_temp_paths(bm_build_dag.export_dot(plan), temp_root)
+    write_bytes_atomic(path, str_to_vec_u8(text), DEFAULT_MAX_INPUT_BYTES)
+}
