@@ -1,0 +1,752 @@
+/// `bs_ode_cli`: runnable live ODE simulation, trace, invariant, and guard self-test CLI
+/// composing `bs_ode_trace_live` and `bm_ode_sim`.
+namespace bs_ode_cli
+
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+/// Mathematical constant pi used for orbit and harmonic zero-crossing checks.
+pub const PI_VAL: f64 = 3.141592653589793f64
+/// Lorenz dense Hermite query timestamp used by `--self-test`.
+pub const LORENZ_QUERY_T: f64 = 2.35f64
+
+priv const B_LF: u8 = 10u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_LOWER_E: u8 = 101u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_ode_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured telemetry emitted by the live ODE simulation self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub config_roundtrip_ok: bool,
+    pub kepler_steps: u64,
+    pub kepler_csv_bytes: u64,
+    pub kepler_energy_rel_drift: f64,
+    pub kepler_angmom_abs_drift: f64,
+    pub kepler_invariants_ok: bool,
+    pub lorenz_steps: u64,
+    pub lorenz_csv_bytes: u64,
+    pub lorenz_jsonl_bytes: u64,
+    pub lorenz_jsonl_roundtrip_ok: bool,
+    pub lorenz_hermite_max_err: f64,
+    pub lorenz_hermite_ok: bool,
+    pub dahlquist_steps: u64,
+    pub dahlquist_final_err: f64,
+    pub dahlquist_stiff_ok: bool,
+    pub event_steps: u64,
+    pub event_hit: bool,
+    pub event_t: f64,
+    pub event_t_err: f64,
+    pub event_detection_ok: bool,
+    pub receipt_json_bytes: u64,
+    pub receipt_roundtrip_ok: bool,
+    pub traversal_guard_rejected: bool,
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_ode_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e6f64 || ax < 1.0e-4f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let whole = std.f64.floor(mant).to_u64()
+        let rem = mant - whole.to_f64()
+        let frac = std.f64.round(rem * 1.0e9f64).to_u64()
+        if frac >= 1000000000u64 {
+            frac = 0u64
+            whole += 1u64
+        }
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 9u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let whole = std.f64.floor(ax).to_u64()
+    let rem = ax - whole.to_f64()
+    let frac = std.f64.round(rem * 1.0e9f64).to_u64()
+    if frac >= 1000000000u64 {
+        frac = 0u64
+        whole += 1u64
+    }
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 9u64)
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, val: u64) {
+    let shift = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((val >> shift) & 0x0fu64).to_u8()
+        if nib < 10u8 {
+            out.push_byte(B_ZERO + nib)
+        } else {
+            out.push_byte(87u8 + nib)
+        }
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_ode_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    push_hex_u64(mut buf, std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+priv fn vec_max_diff(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    if a.len() != b.len() {
+        return 1.0e9f64
+    }
+    let max_d = 0.0f64
+    for i in 0u64..a.len() {
+        let d = std.f64.abs(a[i] - b[i])
+        if d > max_d {
+            max_d = d
+        }
+    }
+    max_d
+}
+
+/// Builds the Velocity-Verlet Kepler 2D eccentric orbit simulation config.
+pub fn build_kepler_verlet_config() -> bs_ode_trace_live.OdeSimConfig {
+    let ecc = 0.4f64
+    let x0 = 1.0f64 - ecc
+    let vy0 = std.f64.sqrt((1.0f64 + ecc) / (1.0f64 - ecc))
+    let cfg = bs_ode_trace_live.OdeSimConfig.new(
+        "kepler_verlet",
+        .Kepler2D { mu: 1.0f64 },
+        .Verlet,
+        0.0f64,
+        4.0f64 * PI_VAL,
+        [x0, 0.0f64, 0.0f64, vy0],
+    )
+    cfg.dt = 0.01f64
+    cfg.max_steps = 5000u32
+    move cfg
+}
+
+/// Builds the adaptive RK45 Lorenz attractor simulation config.
+pub fn build_lorenz_rk45_config() -> bs_ode_trace_live.OdeSimConfig {
+    let cfg = bs_ode_trace_live.OdeSimConfig.new(
+        "lorenz_rk45",
+        .Lorenz { sigma: 10.0f64, rho: 28.0f64, beta: 8.0f64 / 3.0f64 },
+        .Rk45,
+        0.0f64,
+        5.0f64,
+        [1.0f64, 1.0f64, 1.0f64],
+    )
+    cfg.rtol = 1.0e-7f64
+    cfg.atol = 1.0e-10f64
+    move cfg
+}
+
+/// Builds the stiff Dahlquist Trapezoidal simulation config.
+pub fn build_dahlquist_trapezoidal_config() -> bs_ode_trace_live.OdeSimConfig {
+    let cfg = bs_ode_trace_live.OdeSimConfig.new(
+        "dahlquist_trap",
+        .DahlquistStiff { lambda: -1000.0f64, forcing_amp: 1.0f64, forcing_omega: 2.0f64 },
+        .Trapezoidal,
+        0.0f64,
+        1.0f64,
+        [1.0f64],
+    )
+    cfg.dt = 0.05f64
+    move cfg
+}
+
+/// Builds the harmonic oscillator zero-crossing event simulation config.
+pub fn build_event_config() -> bs_ode_trace_live.OdeSimConfig {
+    let cfg = bs_ode_trace_live.OdeSimConfig.new(
+        "harmonic_event",
+        .Harmonic { omega: 1.0f64, damping: 0.0f64 },
+        .Rk45,
+        0.0f64,
+        4.0f64,
+        [1.0f64, 0.0f64],
+    )
+    cfg.rtol = 1.0e-8f64
+    cfg.atol = 1.0e-11f64
+    cfg.event = .Some(bs_ode_trace_live.EventSpec.zero_crossing(0u32, .Falling))
+    move cfg
+}
+
+priv fn check_traversal_guard(
+    valid_cfg: str,
+    valid_csv: str,
+    cfg: bs_ode_trace_live.OdeSimConfig,
+    traj: bm_ode_sim.OdeTrajectory,
+    lim: bs_ode_trace_live.OdeTraceLimits,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v1 = bs_ode_trace_live.validate_path("/tmp/../etc/passwd") is .Err(.PathTraversal)
+    let v2 = bs_ode_trace_live.validate_path("a\\..\\b.odesim") is .Err(.PathTraversal)
+    let r1 = bs_ode_trace_live.read_config_file("/tmp/../escape.odesim", lim) is .Err(.PathTraversal)
+    let w1 = bs_ode_trace_live.write_config_file("/tmp/../escape.odesim", cfg, lim) is .Err(.PathTraversal)
+    let r2 = bs_ode_trace_live.read_trajectory_csv("/tmp/../escape.csv", lim) is .Err(.PathTraversal)
+    let w2 = bs_ode_trace_live.write_trajectory_csv("/tmp/../escape.csv", traj, lim) is .Err(.PathTraversal)
+    let w3 = bs_ode_trace_live.write_trajectory_jsonl("/tmp/../escape.jsonl", traj, lim) is .Err(.PathTraversal)
+    let p1 = bs_ode_trace_live.run_config_and_record(
+        "/tmp/../escape.odesim",
+        valid_csv,
+        "/tmp/bs_ode_cli_unused.json",
+        lim,
+    ) is .Err(.PathTraversal)
+    let p2 = bs_ode_trace_live.run_config_and_record(
+        valid_cfg,
+        "/tmp/../escape.csv",
+        "/tmp/bs_ode_cli_unused.json",
+        lim,
+    ) is .Err(.PathTraversal)
+    let p3 = bs_ode_trace_live.run_config_and_record(
+        valid_cfg,
+        valid_csv,
+        "/tmp/../escape.json",
+        lim,
+    ) is .Err(.PathTraversal)
+    v1 && v2 && r1 && w1 && r2 && w2 && w3 && p1 && p2 && p3
+}
+
+/// Runs the live end-to-end ODE simulation, trace, invariant, event, and guard self-test with `/tmp/` cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let lim = bs_ode_trace_live.OdeTraceLimits.defaults()
+
+    // 1. Velocity-Verlet Kepler 2D orbit: .odesim write/reload, CSV + receipt, symplectic invariant check.
+    let kepler_cfg = build_kepler_verlet_config()
+    let kepler_cfg_path = join_path(tmp_dir, "kepler.odesim")
+    let kepler_csv_path = join_path(tmp_dir, "kepler.csv")
+    let kepler_rec_path = join_path(tmp_dir, "kepler_receipt.json")
+    match bs_ode_trace_live.write_config_file(kepler_cfg_path, kepler_cfg, lim) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let reloaded_kepler_cfg = match bs_ode_trace_live.read_config_file(kepler_cfg_path, lim) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let config_rt_ok = reloaded_kepler_cfg.name == "kepler_verlet"
+        && reloaded_kepler_cfg.solver == .Verlet
+        && reloaded_kepler_cfg.y0.len() == 4u64
+        && approx_eq(reloaded_kepler_cfg.t1, 4.0f64 * PI_VAL, 1.0e-12f64)
+
+    let kepler_rec = match bs_ode_trace_live.run_config_and_record(
+        kepler_cfg_path,
+        kepler_csv_path,
+        kepler_rec_path,
+        lim,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let kepler_audit = match bs_ode_trace_live.audit_invariants_csv(
+        .Kepler2D { mu: 1.0f64 },
+        kepler_csv_path,
+        lim,
+    ) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let kepler_inv_ok = kepler_audit.kind == "kepler_2d"
+        && kepler_audit.sample_count == kepler_rec.step_count
+        && approx_eq(kepler_audit.initial_primary, -0.5f64, 1.0e-9f64)
+        && kepler_audit.max_rel_drift < 2.0e-3f64
+        && kepler_audit.has_secondary
+        && kepler_audit.max_abs_secondary_drift < 1.0e-9f64
+
+    // 2. Adaptive RK45 Lorenz: .odesim config, CSV + JSONL traces, cubic Hermite dense interpolation.
+    let lorenz_cfg = build_lorenz_rk45_config()
+    let lorenz_cfg_path = join_path(tmp_dir, "lorenz.odesim")
+    let lorenz_csv_path = join_path(tmp_dir, "lorenz.csv")
+    let lorenz_jsonl_path = join_path(tmp_dir, "lorenz.jsonl")
+    match bs_ode_trace_live.write_config_file(lorenz_cfg_path, lorenz_cfg, lim) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let lorenz_traj = match bs_ode_trace_live.simulate_config_file(lorenz_cfg_path, lim) {
+        .Ok(tr) => tr,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let lorenz_csv_bytes = match bs_ode_trace_live.write_trajectory_csv(lorenz_csv_path, lorenz_traj, lim) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let lorenz_jsonl_bytes = match bs_ode_trace_live.write_trajectory_jsonl(lorenz_jsonl_path, lorenz_traj, lim) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let lorenz_jsonl_reloaded = match bs_ode_trace_live.read_trajectory_jsonl(lorenz_jsonl_path, lim) {
+        .Ok(tr) => tr,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let lorenz_live_y = match bs_ode_trace_live.interpolate_trajectory(lorenz_traj, LORENZ_QUERY_T) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let lorenz_csv_y = match bs_ode_trace_live.interpolate_csv_file(lorenz_csv_path, LORENZ_QUERY_T, lim) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let lorenz_jsonl_y = match bs_ode_trace_live.interpolate_trajectory(lorenz_jsonl_reloaded, LORENZ_QUERY_T) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let err_csv = vec_max_diff(lorenz_live_y, lorenz_csv_y)
+    let err_jsonl = vec_max_diff(lorenz_live_y, lorenz_jsonl_y)
+    let hermite_max_err = if err_csv > err_jsonl { err_csv } else { err_jsonl }
+    let lorenz_bounded = lorenz_csv_y.len() == 3u64
+        && std.f64.abs(lorenz_csv_y[0u64]) < 60.0f64
+        && std.f64.abs(lorenz_csv_y[1u64]) < 60.0f64
+        && std.f64.abs(lorenz_csv_y[2u64]) < 60.0f64
+    let lorenz_jsonl_rt_ok = lorenz_jsonl_reloaded.steps.len() == lorenz_traj.steps.len()
+        && lorenz_jsonl_reloaded.slopes.len() == lorenz_traj.steps.len()
+        && err_jsonl < 1.0e-8f64
+    let lorenz_hermite_ok = hermite_max_err < 1.0e-8f64 && lorenz_bounded
+
+    // 3. Stiff Dahlquist Trapezoidal: .odesim config, CSV + receipt, tracking forcing solution.
+    let dahlquist_cfg = build_dahlquist_trapezoidal_config()
+    let dahlquist_cfg_path = join_path(tmp_dir, "dahlquist.odesim")
+    let dahlquist_csv_path = join_path(tmp_dir, "dahlquist.csv")
+    let dahlquist_rec_path = join_path(tmp_dir, "dahlquist_receipt.json")
+    match bs_ode_trace_live.write_config_file(dahlquist_cfg_path, dahlquist_cfg, lim) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let dahlquist_rec = match bs_ode_trace_live.run_config_and_record(
+        dahlquist_cfg_path,
+        dahlquist_csv_path,
+        dahlquist_rec_path,
+        lim,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let dahlquist_reloaded = match bs_ode_trace_live.read_trajectory_csv(dahlquist_csv_path, lim) {
+        .Ok(tr) => tr,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let dahlquist_last = match bm_ode_sim.OdeTrajectory.last_step(dahlquist_reloaded) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("dahlquist_empty"),
+    }
+    let dahlquist_target = std.f64.cos(2.0f64)
+    let dahlquist_final_err = std.f64.abs(dahlquist_last.y[0u64] - dahlquist_target)
+    let dahlquist_stiff_ok = dahlquist_rec.step_count == 21u64 && dahlquist_final_err < 0.05f64
+
+    // 4. Zero-crossing event run: .odesim config, CSV + atomic JSON receipt reload, event verification.
+    let event_cfg = build_event_config()
+    let event_cfg_path = join_path(tmp_dir, "event.odesim")
+    let event_csv_path = join_path(tmp_dir, "event.csv")
+    let event_rec_path = join_path(tmp_dir, "event_receipt.json")
+    match bs_ode_trace_live.write_config_file(event_cfg_path, event_cfg, lim) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let event_rec = match bs_ode_trace_live.run_config_and_record(
+        event_cfg_path,
+        event_csv_path,
+        event_rec_path,
+        lim,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let ev_reloaded = match bs_ode_trace_live.detect_event_csv(
+        event_csv_path,
+        bs_ode_trace_live.EventSpec.zero_crossing(0u32, .Falling),
+        lim,
+    ) {
+        .Ok(ev) => ev,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let expected_event_t = 0.5f64 * PI_VAL
+    let event_t_err = std.f64.abs(ev_reloaded.t - expected_event_t)
+    let event_rec_hit = match event_rec.event_result {
+        .Some(ev) => ev.hit && approx_eq(ev.t, ev_reloaded.t, 1.0e-9f64),
+        .None => false,
+    }
+    let event_ok = ev_reloaded.hit
+        && event_rec_hit
+        && event_t_err < 1.0e-6f64
+        && std.f64.abs(ev_reloaded.g_val) < 1.0e-6f64
+        && approx_eq(ev_reloaded.y[1u64], -1.0f64, 1.0e-5f64)
+
+    // Atomic JSON receipt reload checks for Kepler & Event runs.
+    let expected_event_json = bs_ode_trace_live.snapshot_json(event_rec)
+    let reloaded_event_json = match bs_ode_trace_live.read_text_file_bounded(
+        event_rec_path,
+        lim.max_export_bytes,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let expected_kepler_json = bs_ode_trace_live.snapshot_json(kepler_rec)
+    let reloaded_kepler_json = match bs_ode_trace_live.read_text_file_bounded(
+        kepler_rec_path,
+        lim.max_export_bytes,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_ode_trace_live.OdeTraceError.label(e)),
+    }
+    let receipt_rt_ok = reloaded_event_json == expected_event_json
+        && reloaded_kepler_json == expected_kepler_json
+        && reloaded_event_json.contains("\"version\":1")
+        && reloaded_event_json.contains("\"event_result\":{\"hit\":true,")
+        && reloaded_kepler_json.contains("\"invariant_audit\":{\"kind\":\"kepler_2d\",")
+
+    // 5. Path-traversal rejection checks.
+    let traversal_ok = check_traversal_guard(kepler_cfg_path, kepler_csv_path, kepler_cfg, lorenz_traj, lim)
+
+    let ok = config_rt_ok
+        && kepler_inv_ok
+        && lorenz_jsonl_rt_ok
+        && lorenz_hermite_ok
+        && dahlquist_stiff_ok
+        && event_ok
+        && receipt_rt_ok
+        && traversal_ok
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        config_roundtrip_ok: config_rt_ok,
+        kepler_steps: kepler_rec.step_count,
+        kepler_csv_bytes: kepler_rec.trace_bytes,
+        kepler_energy_rel_drift: kepler_audit.max_rel_drift,
+        kepler_angmom_abs_drift: kepler_audit.max_abs_secondary_drift,
+        kepler_invariants_ok: kepler_inv_ok,
+        lorenz_steps: lorenz_traj.steps.len(),
+        lorenz_csv_bytes: lorenz_csv_bytes,
+        lorenz_jsonl_bytes: lorenz_jsonl_bytes,
+        lorenz_jsonl_roundtrip_ok: lorenz_jsonl_rt_ok,
+        lorenz_hermite_max_err: hermite_max_err,
+        lorenz_hermite_ok: lorenz_hermite_ok,
+        dahlquist_steps: dahlquist_rec.step_count,
+        dahlquist_final_err: dahlquist_final_err,
+        dahlquist_stiff_ok: dahlquist_stiff_ok,
+        event_steps: event_rec.step_count,
+        event_hit: ev_reloaded.hit,
+        event_t: ev_reloaded.t,
+        event_t_err: event_t_err,
+        event_detection_ok: event_ok,
+        receipt_json_bytes: reloaded_event_json.len(),
+        receipt_roundtrip_ok: receipt_rt_ok,
+        traversal_guard_rejected: traversal_ok,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"schema\":\"bs_ode_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"config_roundtrip_ok\":")
+    push_json_bool(mut out, r.config_roundtrip_ok)
+    out.push_str(",\"kepler_steps\":")
+    out.push_u64(r.kepler_steps)
+    out.push_str(",\"kepler_csv_bytes\":")
+    out.push_u64(r.kepler_csv_bytes)
+    out.push_str(",\"kepler_energy_rel_drift\":")
+    push_json_f64(mut out, r.kepler_energy_rel_drift)
+    out.push_str(",\"kepler_angmom_abs_drift\":")
+    push_json_f64(mut out, r.kepler_angmom_abs_drift)
+    out.push_str(",\"kepler_invariants_ok\":")
+    push_json_bool(mut out, r.kepler_invariants_ok)
+    out.push_str(",\"lorenz_steps\":")
+    out.push_u64(r.lorenz_steps)
+    out.push_str(",\"lorenz_csv_bytes\":")
+    out.push_u64(r.lorenz_csv_bytes)
+    out.push_str(",\"lorenz_jsonl_bytes\":")
+    out.push_u64(r.lorenz_jsonl_bytes)
+    out.push_str(",\"lorenz_jsonl_roundtrip_ok\":")
+    push_json_bool(mut out, r.lorenz_jsonl_roundtrip_ok)
+    out.push_str(",\"lorenz_hermite_max_err\":")
+    push_json_f64(mut out, r.lorenz_hermite_max_err)
+    out.push_str(",\"lorenz_hermite_ok\":")
+    push_json_bool(mut out, r.lorenz_hermite_ok)
+    out.push_str(",\"dahlquist_steps\":")
+    out.push_u64(r.dahlquist_steps)
+    out.push_str(",\"dahlquist_final_err\":")
+    push_json_f64(mut out, r.dahlquist_final_err)
+    out.push_str(",\"dahlquist_stiff_ok\":")
+    push_json_bool(mut out, r.dahlquist_stiff_ok)
+    out.push_str(",\"event_steps\":")
+    out.push_u64(r.event_steps)
+    out.push_str(",\"event_hit\":")
+    push_json_bool(mut out, r.event_hit)
+    out.push_str(",\"event_t\":")
+    push_json_f64(mut out, r.event_t)
+    out.push_str(",\"event_t_err\":")
+    push_json_f64(mut out, r.event_t_err)
+    out.push_str(",\"event_detection_ok\":")
+    push_json_bool(mut out, r.event_detection_ok)
+    out.push_str(",\"receipt_json_bytes\":")
+    out.push_u64(r.receipt_json_bytes)
+    out.push_str(",\"receipt_roundtrip_ok\":")
+    push_json_bool(mut out, r.receipt_roundtrip_ok)
+    out.push_str(",\"traversal_guard_rejected\":")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_ode_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str(" config_rt_ok=")
+    push_json_bool(mut out, r.config_roundtrip_ok)
+    out.push_str("\nkepler_verlet: steps=")
+    out.push_u64(r.kepler_steps)
+    out.push_str(" csv_bytes=")
+    out.push_u64(r.kepler_csv_bytes)
+    out.push_str(" e_rel_drift=")
+    push_json_f64(mut out, r.kepler_energy_rel_drift)
+    out.push_str(" l_abs_drift=")
+    push_json_f64(mut out, r.kepler_angmom_abs_drift)
+    out.push_str(" inv_ok=")
+    push_json_bool(mut out, r.kepler_invariants_ok)
+    out.push_str("\nlorenz_rk45: steps=")
+    out.push_u64(r.lorenz_steps)
+    out.push_str(" csv_bytes=")
+    out.push_u64(r.lorenz_csv_bytes)
+    out.push_str(" jsonl_bytes=")
+    out.push_u64(r.lorenz_jsonl_bytes)
+    out.push_str(" jsonl_ok=")
+    push_json_bool(mut out, r.lorenz_jsonl_roundtrip_ok)
+    out.push_str(" hermite_err=")
+    push_json_f64(mut out, r.lorenz_hermite_max_err)
+    out.push_str(" hermite_ok=")
+    push_json_bool(mut out, r.lorenz_hermite_ok)
+    out.push_str("\ndahlquist_trap: steps=")
+    out.push_u64(r.dahlquist_steps)
+    out.push_str(" final_err=")
+    push_json_f64(mut out, r.dahlquist_final_err)
+    out.push_str(" stiff_ok=")
+    push_json_bool(mut out, r.dahlquist_stiff_ok)
+    out.push_str("\nevent_zero: steps=")
+    out.push_u64(r.event_steps)
+    out.push_str(" hit=")
+    push_json_bool(mut out, r.event_hit)
+    out.push_str(" t=")
+    push_json_f64(mut out, r.event_t)
+    out.push_str(" t_err=")
+    push_json_f64(mut out, r.event_t_err)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.event_detection_ok)
+    out.push_str("\nreceipt_guards: receipt_bytes=")
+    out.push_u64(r.receipt_json_bytes)
+    out.push_str(" receipt_ok=")
+    push_json_bool(mut out, r.receipt_roundtrip_ok)
+    out.push_str(" traversal_rejected=")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return 1u8
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !write_stdout_line(body) {
+        return 1u8
+    }
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

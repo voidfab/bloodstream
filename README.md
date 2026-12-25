@@ -117,6 +117,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_qr_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_qr_code_live`, `bm_qr_barcode` | `blood run bs_qr_cli.main -- --self-test` (`--human`) |
 | `examples/bs_pdf_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pdf_export_live`, `bm_pdf_mini` | `blood run bs_pdf_cli.main -- --self-test` (`--human`) |
 | `examples/bs_color_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_color_lut_live`, `bm_color_profile` | `blood run bs_color_cli.main -- --self-test` (`--human`) |
+| `examples/bs_stats_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_stats_csv_live`, `bm_stats_prob` | `blood run bs_stats_cli.main -- --self-test` (`--human`) |
+| `examples/bs_matrix_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_matrix_io_live`, `bm_linalg_dense` | `blood run bs_matrix_cli.main -- --self-test` (`--human`) |
+| `examples/bs_opt_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_opt_job_live`, `bm_opt_solver` | `blood run bs_opt_cli.main -- --self-test` (`--human`) |
+| `examples/bs_ode_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_ode_trace_live`, `bm_ode_sim` | `blood run bs_ode_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -163,6 +167,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_image_cv_live`, `bs_qr_code_live`, `bs_pdf_export_live`, and `bs_color_lut_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, Netpbm CV overlays, QR/barcode disk roundtrips & RS/BCH recovery, PDF `xref` verification/tamper rejection, `.cube` 3D LUT PPM grading, and WCAG/APCA/DeltaE2000 palette audits.
 - Automated tests in `bs_cv_cli`, `bs_qr_cli`, `bs_pdf_cli`, and `bs_color_cli` exercise end-to-end PGM/PPM CV overlay pipelines, V3-M QR + RS/BCH recovery + EAN-13/Code-128B label sheets, multi-page `%PDF-1.4` generation + tampered `xref` directory audits, and `.cube` 3D LUT grading + PostIndustrial WCAG/APCA/DeltaE2000 audits.
 - Automated tests in `bs_stats_csv_live`, `bs_matrix_io_live`, `bs_opt_job_live`, and `bs_ode_trace_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, CSV statistical inference, Matrix Market LU/Cholesky/QR/Eig/SVD solvers, `.optjob` LP/nonlinear batch runs, and `.odesim` RK45/Verlet/stiff CSV/JSONL trajectory reloads & invariant conservation.
+- Automated tests in `bs_stats_cli`, `bs_matrix_cli`, `bs_opt_cli`, and `bs_ode_cli` exercise end-to-end CSV stats/OLS/bootstrap JSON+MD reports, `.mtx` LU/Cholesky/QR/Eig/SVD decompositions, `.optjob` LP/BFGS/PGD/Brent batch runs, and `.odesim` Kepler Velocity-Verlet/Lorenz Hermite/stiff Dahlquist/event traces.
 
 ## License
 
