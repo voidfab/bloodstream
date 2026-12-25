@@ -1,0 +1,2701 @@
+// Copyright (c) 2026 Voidfab. Licensed under the MIT License.
+namespace bs_ledger_wal_live
+
+/// Adapter WAL, snapshot, and audit JSON format version.
+pub const FORMAT_VERSION: u16 = 1u16
+/// Binary WAL frame magic (`"BLWL"`).
+pub const WAL_MAGIC: u32 = 0x424c574cu32
+/// Fixed binary WAL frame header size in bytes.
+pub const WAL_HEADER_BYTES: u64 = 24u64
+/// Fixed binary WAL frame trailer size in bytes (4-byte CRC32C + 32-byte SHA-256).
+pub const WAL_TRAILER_BYTES: u64 = 36u64
+/// Default maximum WAL file size read or written in bytes (64 MiB).
+pub const DEFAULT_MAX_WAL_BYTES: u64 = 67108864u64
+/// Default maximum single WAL record payload size in bytes (1 MiB).
+pub const DEFAULT_MAX_RECORD_BYTES: u64 = 1048576u64
+/// Default maximum snapshot JSON file size read or written in bytes (64 MiB).
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 67108864u64
+/// Default maximum exported audit JSON size in bytes (64 MiB).
+pub const DEFAULT_MAX_EXPORT_BYTES: u64 = 67108864u64
+/// Maximum host filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Default WAL filename inside a ledger store directory.
+pub const WAL_FILE_NAME: str = "ledger.wal"
+/// Default atomic checkpoint snapshot JSON filename inside a ledger store directory.
+pub const SNAPSHOT_FILE_NAME: str = "ledger.snapshot.json"
+
+priv const WAL_HASH_DOMAIN: str = "bs.ledger.wal.v1"
+priv const SNAPSHOT_HASH_DOMAIN: str = "bs.ledger.snapshot.v1"
+priv const SNAPSHOT_SCHEMA: str = "bs.ledger.snapshot.v1"
+priv const AUDIT_SCHEMA: str = "bs.ledger.audit.v1"
+priv const REC_CREATE_ACCOUNT: u8 = 1u8
+priv const REC_POST_ENTRY: u8 = 2u8
+priv const REC_POST_FX: u8 = 3u8
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const EEXIST_POSIX: i32 = 17i32
+priv const I64_MAX_U64: u64 = 9223372036854775807u64
+priv const I64_MIN_MAG_U64: u64 = 9223372036854775808u64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_F: u8 = 102u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_RBRACK: u8 = 93u8
+priv const B_DEL: u8 = 127u8
+
+/// I/O and record-size bounds enforced across all live ledger WAL operations.
+@derive(Copy, Eq)
+pub struct LedgerWalLimits {
+    pub max_wal_bytes: u64,
+    pub max_record_bytes: u64,
+    pub max_snapshot_bytes: u64,
+    pub max_export_bytes: u64,
+}
+
+/// Returns default conservative limits for WAL persistence, snapshots, and exports.
+pub fn LedgerWalLimits.defaults() -> LedgerWalLimits {
+    LedgerWalLimits {
+        max_wal_bytes: DEFAULT_MAX_WAL_BYTES,
+        max_record_bytes: DEFAULT_MAX_RECORD_BYTES,
+        max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+        max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+    }
+}
+
+/// Constructs custom WAL, record, snapshot, and audit export size bounds.
+pub fn LedgerWalLimits.custom(
+    max_wal_bytes: u64,
+    max_record_bytes: u64,
+    max_snapshot_bytes: u64,
+    max_export_bytes: u64,
+) -> LedgerWalLimits {
+    LedgerWalLimits {
+        max_wal_bytes: max_wal_bytes,
+        max_record_bytes: max_record_bytes,
+        max_snapshot_bytes: max_snapshot_bytes,
+        max_export_bytes: max_export_bytes,
+    }
+}
+
+/// Controls filesystem path visibility in exported audit JSON reports.
+@derive(Copy, Eq)
+pub struct JsonExportOptions {
+    pub include_paths: bool,
+    pub redact_temp_paths: bool,
+}
+
+/// Omits filesystem paths from audit JSON exports (zero temporary-path leakage).
+pub fn JsonExportOptions.sanitized() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: false,
+        redact_temp_paths: true,
+    }
+}
+
+/// Replaces file paths with basenames and redacts directory roots in audit JSON exports.
+pub fn JsonExportOptions.basename_only() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: true,
+    }
+}
+
+/// Emits unmodified validated paths in exported audit JSON reports.
+pub fn JsonExportOptions.full_paths() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: false,
+    }
+}
+
+/// Structured fail-closed error returned by ledger WAL, snapshot, recovery, and audit operations.
+pub enum LedgerWalError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    SymlinkRejected,
+    NotRegularFile,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+    MaxFileBytesExceeded,
+    MaxRecordBytesExceeded { size: u64, limit: u64 },
+    InvalidUtf8,
+    WalRecordTampered { wal_seq: u64, offset: u64, reason: str },
+    WalTruncatedTail { valid_bytes: u64, total_bytes: u64 },
+    WalChainBroken { expected_seq: u64, actual_seq: u64 },
+    SnapshotTampered { reason: str },
+    Ledger { err: bm_ledger_double.LedgerError },
+    LedgerIntegrityFailed { reason: str },
+    EntryHashMismatch { entry_id: u64 },
+}
+
+/// Returns a stable lowercase machine-readable label for `err`.
+pub fn LedgerWalError.label(err: LedgerWalError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+        .MaxFileBytesExceeded => "max_file_bytes_exceeded",
+        .MaxRecordBytesExceeded { size: _, limit: _ } => "max_record_bytes_exceeded",
+        .InvalidUtf8 => "invalid_utf8",
+        .WalRecordTampered { wal_seq: _, offset: _, reason: _ } => "wal_record_tampered",
+        .WalTruncatedTail { valid_bytes: _, total_bytes: _ } => "wal_truncated_tail",
+        .WalChainBroken { expected_seq: _, actual_seq: _ } => "wal_chain_broken",
+        .SnapshotTampered { reason: _ } => "snapshot_tampered",
+        .Ledger { err: _ } => "ledger_error",
+        .LedgerIntegrityFailed { reason: _ } => "ledger_integrity_failed",
+        .EntryHashMismatch { entry_id: _ } => "entry_hash_mismatch",
+    }
+}
+
+/// Live persistent double-entry accounting ledger backed by a crash-safe on-disk WAL and atomic snapshots.
+pub struct LedgerWalStore {
+    pub store_dir: str,
+    pub wal_path: str,
+    pub snapshot_path: str,
+    pub limits: LedgerWalLimits,
+    pub ledger: bm_ledger_double.Ledger,
+    pub wal_seq: u64,
+    pub wal_tail_hash: str,
+    pub snapshot_wal_seq: u64,
+    pub wal_bytes_on_disk: u64,
+    pub had_truncated_tail: bool,
+    pub truncated_tail_bytes: u64,
+}
+
+/// Receipt returned after durably appending a `create_account` frame to the WAL.
+pub struct WalAppendReceipt {
+    pub wal_seq: u64,
+    pub frame_bytes: u64,
+    pub wal_bytes_on_disk: u64,
+    pub payload_crc32c: u32,
+    pub wal_tail_hash: str,
+}
+
+/// Receipt returned after durably committing a double-entry journal posting to the WAL.
+pub struct PostedEntryReceipt {
+    pub entry_id: u64,
+    pub entry_hash: str,
+    pub wal_seq: u64,
+    pub frame_bytes: u64,
+    pub wal_bytes_on_disk: u64,
+    pub wal_tail_hash: str,
+    pub deduplicated: bool,
+}
+
+/// Receipt returned after durably committing an FX conversion (and optional residual sweep) to the WAL.
+pub struct FxWalReceipt {
+    pub conversion: bm_ledger_double.FxConversion,
+    pub head_hash: str,
+    pub wal_seq: u64,
+    pub frame_bytes: u64,
+    pub wal_bytes_on_disk: u64,
+    pub wal_tail_hash: str,
+    pub deduplicated: bool,
+}
+
+/// Receipt returned after atomically writing a SHA-256-sealed snapshot JSON checkpoint.
+pub struct SnapshotReceipt {
+    pub snapshot_path: str,
+    pub wal_seq: u64,
+    pub wal_tail_hash: str,
+    pub head_hash: str,
+    pub account_count: u64,
+    pub entry_count: u64,
+    pub bytes_written: u64,
+    pub snapshot_sha256: str,
+    pub wal_compacted: bool,
+}
+
+/// Result of cold-start crash recovery reconstructing a verified `bm_ledger_double.Ledger` from disk.
+pub struct RecoveredLedger {
+    pub ledger: bm_ledger_double.Ledger,
+    pub trial_balance: bm_ledger_double.TrialBalance,
+    pub loaded_from_snapshot: bool,
+    pub snapshot_wal_seq: u64,
+    pub replayed_wal_records: u64,
+    pub last_wal_seq: u64,
+    pub wal_tail_hash: str,
+    pub wal_bytes: u64,
+    pub valid_wal_bytes: u64,
+    pub had_truncated_tail: bool,
+    pub truncated_tail_bytes: u64,
+    pub snapshot_bytes: u64,
+}
+
+/// Strict on-disk integrity verification report produced by `verify_disk_integrity`.
+pub struct DiskIntegrityReport {
+    pub verified: bool,
+    pub has_snapshot: bool,
+    pub has_wal: bool,
+    pub snapshot_wal_seq: u64,
+    pub wal_record_count: u64,
+    pub last_wal_seq: u64,
+    pub wal_bytes: u64,
+    pub snapshot_bytes: u64,
+    pub account_count: u64,
+    pub entry_count: u64,
+    pub head_hash: str,
+    pub wal_tail_hash: str,
+    pub hash_chain_valid: bool,
+    pub trial_balance_balanced: bool,
+}
+
+priv struct DecodedSnapshot {
+    ledger: bm_ledger_double.Ledger,
+    wal_seq: u64,
+    wal_tail_hash: str,
+    snapshot_bytes: u64,
+}
+
+priv struct WalScanResult {
+    ledger: bm_ledger_double.Ledger,
+    replayed_records: u64,
+    total_frames_verified: u64,
+    last_wal_seq: u64,
+    wal_tail_hash: str,
+    valid_bytes: u64,
+    had_truncated_tail: bool,
+    truncated_tail_bytes: u64,
+}
+
+priv struct BinReader {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+priv struct JsonReader {
+    data: str,
+    pos: u64,
+}
+
+// ===========================================================================
+// Path Safety, Symlink Rejection, Bounded Reads & Atomic Writes
+// ===========================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return ""
+    }
+    let start = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_SLASH || b == B_BSLASH {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        out.push_byte(path.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> LedgerWalError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+/// Validates a host filesystem path against empty input, excessive length, NUL/control
+/// bytes, trailing separators, Windows drive prefixes, and `..` traversal segments.
+pub fn validate_safe_path(path: str) -> Result<str, LedgerWalError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(n - 1u64) == B_SLASH || path.byte(n - 1u64) == B_BSLASH {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.InvalidPathByte)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn check_dir_not_symlink(dir_path: str) -> Result<(), LedgerWalError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let st = try {
+        std.sys.Fs.lstat(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .Dir => .Ok(()),
+        .Symlink => .Err(.SymlinkRejected),
+        .File => .Err(.NotDir),
+        _ => .Err(.NotDir),
+    }
+}
+
+priv fn ensure_dir_safe(dir_path: str) -> Result<str, LedgerWalError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_dir)?
+        match st.kind {
+            .Dir => 1i32,
+            .Symlink => 2i32,
+            .File => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        try {
+            std.sys.Fs.create_dir(valid_dir)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        check_dir_not_symlink(valid_dir)?
+        return .Ok(valid_dir)
+    }
+    if status == 1i32 {
+        return .Ok(valid_dir)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    .Err(.NotDir)
+}
+
+priv fn check_file_presence_safe(path: str) -> Result<bool, LedgerWalError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            .Dir => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 0i32 {
+        return .Ok(false)
+    }
+    if status == 1i32 {
+        return .Ok(true)
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 3i32 {
+        return .Err(.IsDir)
+    }
+    .Err(.NotRegularFile)
+}
+
+/// Safely reads bytes from a regular file using `lstat`, `O_NOFOLLOW`, `stat_fd`, and `max_bytes`.
+pub fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, LedgerWalError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(out)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32, attempt: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 56u64)
+    b.push_str(target)
+    b.push_str(".lw_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    if attempt > 0u64 {
+        b.push_str(".")
+        b.push_u64(attempt)
+    }
+    b.into_str_lossy()
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<(u64, u32), LedgerWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    let _present = check_file_presence_safe(valid_path)?
+    let len = bytes.len()
+    if len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let crc = std.hash.crc32c(bytes[0u64..len])
+    let now = std.sys.Clock.now()
+    let attempt = 0u64
+    while attempt < 8u64 {
+        let tmp_path = make_tmp_path(valid_path, now, crc, attempt)
+        let opened: Result<std.os.Fd, LedgerWalError> = try {
+            .Ok(std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(map_io_err(e)),
+        }
+        match opened {
+            .Err(err) => {
+                match err {
+                    .IoFailed { code } => {
+                        if code == EEXIST_POSIX && attempt + 1u64 < 8u64 {
+                            attempt += 1u64
+                            continue
+                        }
+                        return .Err(err)
+                    }
+                    _ => return .Err(err),
+                }
+            }
+            .Ok(fd) => {
+                let write_res: Result<(), LedgerWalError> = try {
+                    if len > 0u64 {
+                        std.sys.Fs.write_all(fd, bytes)?
+                    }
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                let close_res: Result<(), LedgerWalError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                match write_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                match close_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                try {
+                    std.sys.Fs.rename(tmp_path, valid_path)?
+                } catch {
+                    e => {
+                        remove_quiet(tmp_path)
+                        return .Err(map_io_err(e))
+                    }
+                }
+                return .Ok((len, crc))
+            }
+        }
+    }
+    .Err(.IoFailed { code: EEXIST_POSIX })
+}
+
+priv fn append_wal_frame_durable(
+    store_dir: str,
+    wal_path: str,
+    frame: Vec<u8>,
+    max_wal_bytes: u64,
+) -> Result<u64, LedgerWalError> needs { std.sys.Fs } {
+    check_dir_not_symlink(store_dir)?
+    let valid_wal = validate_safe_path(wal_path)?
+    let present = check_file_presence_safe(valid_wal)?
+    if !present {
+        return .Err(.NotFound)
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_wal, std.sys.OpenHow.Append)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(map_io_err(e))
+        }
+    }
+    match st.kind {
+        .File => {},
+        .Dir => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.IsDir)
+        }
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(.NotRegularFile)
+        }
+    }
+    if frame.len() > max_wal_bytes || st.len > max_wal_bytes - frame.len() {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let write_res: Result<(), LedgerWalError> = try {
+        std.sys.Fs.write_all(fd, frame)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), LedgerWalError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => {}
+    }
+    .Ok(st.len + frame.len())
+}
+
+// ===========================================================================
+// Ledger Cloning Helpers
+// ===========================================================================
+
+priv fn clone_currency(c: bm_ledger_double.Currency) -> bm_ledger_double.Currency {
+    bm_ledger_double.Currency { code: c.code.clone(), minor_units: c.minor_units }
+}
+
+priv fn clone_account(a: bm_ledger_double.Account) -> bm_ledger_double.Account {
+    bm_ledger_double.Account {
+        id: a.id.clone(),
+        name: a.name.clone(),
+        account_type: a.account_type,
+        currency: clone_currency(a.currency),
+        allow_negative: a.allow_negative,
+        balance: a.balance,
+        total_debits: a.total_debits,
+        total_credits: a.total_credits,
+    }
+}
+
+priv fn clone_journal_line(ln: bm_ledger_double.JournalLine) -> bm_ledger_double.JournalLine {
+    bm_ledger_double.JournalLine {
+        account_id: ln.account_id.clone(),
+        side: ln.side,
+        amount: ln.amount,
+        currency: clone_currency(ln.currency),
+    }
+}
+
+priv fn clone_journal_lines(src: [bm_ledger_double.JournalLine]) -> Vec<bm_ledger_double.JournalLine> {
+    let out: Vec<bm_ledger_double.JournalLine> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(clone_journal_line(src[i]))
+    }
+    out
+}
+
+priv fn clone_entry(e: bm_ledger_double.JournalEntry) -> bm_ledger_double.JournalEntry {
+    bm_ledger_double.JournalEntry {
+        id: e.id,
+        idempotency_key: e.idempotency_key.clone(),
+        timestamp_ms: e.timestamp_ms,
+        memo: e.memo.clone(),
+        lines: clone_journal_lines(e.lines),
+        prev_hash: e.prev_hash.clone(),
+        entry_hash: e.entry_hash.clone(),
+    }
+}
+
+priv fn clone_fx_bucket(b: bm_ledger_double.FxResidualBucket) -> bm_ledger_double.FxResidualBucket {
+    bm_ledger_double.FxResidualBucket {
+        currency: clone_currency(b.currency),
+        clearing_account_id: b.clearing_account_id.clone(),
+        residual_account_id: b.residual_account_id.clone(),
+        num: b.num,
+        den: b.den,
+    }
+}
+
+priv fn clone_ledger(l: bm_ledger_double.Ledger) -> bm_ledger_double.Ledger {
+    let accts: Vec<bm_ledger_double.Account> = Vec.with_capacity(l.accounts.len())
+    for i in 0u64..l.accounts.len() {
+        accts.push(clone_account(l.accounts[i]))
+    }
+    let ents: Vec<bm_ledger_double.JournalEntry> = Vec.with_capacity(l.entries.len())
+    for i in 0u64..l.entries.len() {
+        ents.push(clone_entry(l.entries[i]))
+    }
+    let res: Vec<bm_ledger_double.FxResidualBucket> = Vec.with_capacity(l.fx_residuals.len())
+    for i in 0u64..l.fx_residuals.len() {
+        res.push(clone_fx_bucket(l.fx_residuals[i]))
+    }
+    bm_ledger_double.Ledger {
+        accounts: accts,
+        entries: ents,
+        head_hash: l.head_hash.clone(),
+        fx_residuals: res,
+    }
+}
+
+// ===========================================================================
+// Binary WAL Encoding & Decoding (CRC32C + SHA-256 Hash-Chained Frames)
+// ===========================================================================
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn bytes_slice_to_str_strict(src: [u8]) -> Result<str, LedgerWalError> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        b.push_byte(src[i])
+    }
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn hex_nibble_val(b: u8) -> Option<u8> {
+    if b >= B_ZERO && b <= B_NINE {
+        .Some(b - B_ZERO)
+    } else if b >= B_LOWER_A && b <= B_LOWER_F {
+        .Some(10u8 + (b - B_LOWER_A))
+    } else {
+        .None
+    }
+}
+
+priv fn hex_to_bytes_32(hex: str) -> Option<Vec<u8>> {
+    if hex.len() != 64u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        let hi = match hex_nibble_val(hex.byte(i * 2u64)) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let lo = match hex_nibble_val(hex.byte(i * 2u64 + 1u64)) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push((hi << 4u8) | lo)
+    }
+    .Some(out)
+}
+
+priv fn push_u16_be(mut buf: Vec<u8>, v: u16) {
+    buf.push(((v >> 8u16) & 0xffu16).to_u8())
+    buf.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24u32) & 0xffu32).to_u8())
+    buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    buf.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn push_i64_bin(mut buf: Vec<u8>, v: i64) {
+    if v < 0i64 {
+        buf.push(1u8)
+        let mag = if v == bm_ledger_double.I64_MIN { I64_MIN_MAG_U64 } else { (-v).to_u64() }
+        push_u64_be(mut buf, mag)
+    } else {
+        buf.push(0u8)
+        push_u64_be(mut buf, v.to_u64())
+    }
+}
+
+priv fn push_str_bin(mut buf: Vec<u8>, s: str) {
+    push_u32_be(mut buf, s.len().to_u32())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn read_u64_be(data: [u8], off: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = (acc << 8u64) | data[off + i].to_u64()
+    }
+    acc
+}
+
+priv fn BinReader.new(move data: Vec<u8>) -> BinReader {
+    BinReader { data: move data, pos: 0u64 }
+}
+
+priv fn BinReader.read_u8(mut r: BinReader, wal_seq: u64, frame_off: u64) -> Result<u8, LedgerWalError> {
+    if r.pos >= r.data.len() {
+        return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "payload_eof_u8" })
+    }
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    .Ok(v)
+}
+
+priv fn BinReader.read_u32(mut r: BinReader, wal_seq: u64, frame_off: u64) -> Result<u32, LedgerWalError> {
+    if r.data.len() - r.pos < 4u64 {
+        return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "payload_eof_u32" })
+    }
+    let v = read_u32_be(r.data[0u64..r.data.len()], r.pos)
+    r.pos += 4u64
+    .Ok(v)
+}
+
+priv fn BinReader.read_u64(mut r: BinReader, wal_seq: u64, frame_off: u64) -> Result<u64, LedgerWalError> {
+    if r.data.len() - r.pos < 8u64 {
+        return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "payload_eof_u64" })
+    }
+    let v = read_u64_be(r.data[0u64..r.data.len()], r.pos)
+    r.pos += 8u64
+    .Ok(v)
+}
+
+priv fn BinReader.read_i64(mut r: BinReader, wal_seq: u64, frame_off: u64) -> Result<i64, LedgerWalError> {
+    let sign = r.read_u8(wal_seq, frame_off)?
+    let mag = r.read_u64(wal_seq, frame_off)?
+    if sign == 0u8 {
+        if mag > I64_MAX_U64 {
+            return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "i64_overflow" })
+        }
+        .Ok(mag.to_i64())
+    } else if sign == 1u8 {
+        if mag == I64_MIN_MAG_U64 {
+            .Ok(bm_ledger_double.I64_MIN)
+        } else if mag > I64_MIN_MAG_U64 {
+            .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "i64_underflow" })
+        } else {
+            .Ok(-(mag.to_i64()))
+        }
+    } else {
+        .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "bad_i64_sign" })
+    }
+}
+
+priv fn BinReader.read_str(mut r: BinReader, wal_seq: u64, frame_off: u64) -> Result<str, LedgerWalError> {
+    let slen = r.read_u32(wal_seq, frame_off)?.to_u64()
+    if r.data.len() - r.pos < slen {
+        return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "payload_eof_str" })
+    }
+    let s = bytes_slice_to_str_strict(r.data[r.pos..(r.pos + slen)])?
+    r.pos += slen
+    .Ok(s)
+}
+
+priv fn account_type_to_u8(t: bm_ledger_double.AccountType) -> u8 {
+    match t {
+        .Asset => 0u8,
+        .Liability => 1u8,
+        .Equity => 2u8,
+        .Revenue => 3u8,
+        .Expense => 4u8,
+    }
+}
+
+priv fn u8_to_account_type(v: u8, wal_seq: u64, frame_off: u64) -> Result<bm_ledger_double.AccountType, LedgerWalError> {
+    if v == 0u8 {
+        .Ok(.Asset)
+    } else if v == 1u8 {
+        .Ok(.Liability)
+    } else if v == 2u8 {
+        .Ok(.Equity)
+    } else if v == 3u8 {
+        .Ok(.Revenue)
+    } else if v == 4u8 {
+        .Ok(.Expense)
+    } else {
+        .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "bad_account_type" })
+    }
+}
+
+priv fn side_to_u8(s: bm_ledger_double.PostingSide) -> u8 {
+    match s {
+        .Debit => 0u8,
+        .Credit => 1u8,
+    }
+}
+
+priv fn u8_to_side(v: u8, wal_seq: u64, frame_off: u64) -> Result<bm_ledger_double.PostingSide, LedgerWalError> {
+    if v == 0u8 {
+        .Ok(.Debit)
+    } else if v == 1u8 {
+        .Ok(.Credit)
+    } else {
+        .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "bad_posting_side" })
+    }
+}
+
+priv fn compute_wal_frame_sha256(
+    prev_hash_hex: str,
+    header_24: [u8],
+    payload: [u8],
+) -> Result<Vec<u8>, LedgerWalError> {
+    let prev_bytes = match hex_to_bytes_32(prev_hash_hex) {
+        .Some(v) => v,
+        .None => return .Err(.LedgerIntegrityFailed { reason: "invalid_prev_wal_hash" }),
+    }
+    let buf: Vec<u8> = Vec.with_capacity(WAL_HASH_DOMAIN.len() + 1u64 + 32u64 + header_24.len() + payload.len())
+    for i in 0u64..WAL_HASH_DOMAIN.len() {
+        buf.push(WAL_HASH_DOMAIN.byte(i))
+    }
+    buf.push(0u8)
+    for i in 0u64..32u64 {
+        buf.push(prev_bytes[i])
+    }
+    for i in 0u64..header_24.len() {
+        buf.push(header_24[i])
+    }
+    for i in 0u64..payload.len() {
+        buf.push(payload[i])
+    }
+    .Ok(bm_ledger_double.sha256_bytes(buf[0u64..buf.len()]))
+}
+
+priv fn encode_wal_frame(
+    record_kind: u8,
+    wal_seq: u64,
+    prev_wal_hash: str,
+    payload: Vec<u8>,
+    max_record_bytes: u64,
+) -> Result<(Vec<u8>, u32, str), LedgerWalError> {
+    if payload.len() > max_record_bytes {
+        return .Err(.MaxRecordBytesExceeded { size: payload.len(), limit: max_record_bytes })
+    }
+    let header: Vec<u8> = Vec.with_capacity(WAL_HEADER_BYTES)
+    push_u32_be(mut header, WAL_MAGIC)
+    push_u16_be(mut header, FORMAT_VERSION)
+    header.push(record_kind)
+    header.push(0u8)
+    push_u64_be(mut header, wal_seq)
+    push_u32_be(mut header, payload.len().to_u32())
+    let hdr_crc = std.hash.crc32c(header[0u64..20u64])
+    push_u32_be(mut header, hdr_crc)
+
+    let payload_crc = std.hash.crc32c(payload[0u64..payload.len()])
+    let digest = compute_wal_frame_sha256(
+        prev_wal_hash,
+        header[0u64..WAL_HEADER_BYTES],
+        payload[0u64..payload.len()],
+    )?
+    let digest_hex = bm_ledger_double.bytes_to_hex(digest[0u64..digest.len()])
+
+    let frame: Vec<u8> = Vec.with_capacity(WAL_HEADER_BYTES + payload.len() + WAL_TRAILER_BYTES)
+    for i in 0u64..header.len() {
+        frame.push(header[i])
+    }
+    for i in 0u64..payload.len() {
+        frame.push(payload[i])
+    }
+    push_u32_be(mut frame, payload_crc)
+    for i in 0u64..digest.len() {
+        frame.push(digest[i])
+    }
+    .Ok((frame, payload_crc, digest_hex))
+}
+
+priv fn encode_create_account_payload(
+    id: str,
+    name: str,
+    account_type: bm_ledger_double.AccountType,
+    currency: bm_ledger_double.Currency,
+    allow_negative: bool,
+) -> Vec<u8> {
+    let p: Vec<u8> = []
+    push_str_bin(mut p, id)
+    push_str_bin(mut p, name)
+    p.push(account_type_to_u8(account_type))
+    push_str_bin(mut p, currency.code)
+    p.push(currency.minor_units)
+    p.push(if allow_negative { 1u8 } else { 0u8 })
+    p
+}
+
+priv fn encode_post_entry_payload(
+    idempotency_key: str,
+    timestamp_ms: u64,
+    memo: str,
+    lines: [bm_ledger_double.JournalLine],
+    expected_entry_id: u64,
+    expected_entry_hash: str,
+) -> Vec<u8> {
+    let p: Vec<u8> = []
+    push_str_bin(mut p, idempotency_key)
+    push_u64_be(mut p, timestamp_ms)
+    push_str_bin(mut p, memo)
+    push_u32_be(mut p, lines.len().to_u32())
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        push_str_bin(mut p, ln.account_id)
+        p.push(side_to_u8(ln.side))
+        push_i64_bin(mut p, ln.amount)
+        push_str_bin(mut p, ln.currency.code)
+        p.push(ln.currency.minor_units)
+    }
+    push_u64_be(mut p, expected_entry_id)
+    push_str_bin(mut p, expected_entry_hash)
+    p
+}
+
+priv fn encode_post_fx_payload(
+    idempotency_key: str,
+    timestamp_ms: u64,
+    memo: str,
+    accounts: bm_ledger_double.FxAccounts,
+    source_amount: i64,
+    rate: bm_ledger_double.FxRate,
+    expected_entry_id: u64,
+    expected_residual_entry_id: Option<u64>,
+    expected_head_hash: str,
+) -> Vec<u8> {
+    let p: Vec<u8> = []
+    push_str_bin(mut p, idempotency_key)
+    push_u64_be(mut p, timestamp_ms)
+    push_str_bin(mut p, memo)
+    push_str_bin(mut p, accounts.source_account_id)
+    push_str_bin(mut p, accounts.target_account_id)
+    push_str_bin(mut p, accounts.fx_clearing_source_id)
+    push_str_bin(mut p, accounts.fx_clearing_target_id)
+    push_str_bin(mut p, accounts.rounding_residual_account_id)
+    push_i64_bin(mut p, source_amount)
+    push_str_bin(mut p, rate.base.code)
+    p.push(rate.base.minor_units)
+    push_str_bin(mut p, rate.quote.code)
+    p.push(rate.quote.minor_units)
+    push_u64_be(mut p, rate.rate_num)
+    push_u64_be(mut p, rate.rate_den)
+    push_u64_be(mut p, expected_entry_id)
+    match expected_residual_entry_id {
+        .Some(rid) => {
+            p.push(1u8)
+            push_u64_be(mut p, rid)
+        }
+        .None => {
+            p.push(0u8)
+            push_u64_be(mut p, 0u64)
+        }
+    }
+    push_str_bin(mut p, expected_head_hash)
+    p
+}
+
+priv fn apply_wal_payload(
+    mut ledger: bm_ledger_double.Ledger,
+    record_kind: u8,
+    wal_seq: u64,
+    frame_off: u64,
+    move payload: Vec<u8>,
+) -> Result<(), LedgerWalError> {
+    let r = BinReader.new(move payload)
+    if record_kind == REC_CREATE_ACCOUNT {
+        let id = r.read_str(wal_seq, frame_off)?
+        let name = r.read_str(wal_seq, frame_off)?
+        let atype = u8_to_account_type(r.read_u8(wal_seq, frame_off)?, wal_seq, frame_off)?
+        let ccy_code = r.read_str(wal_seq, frame_off)?
+        let minor_units = r.read_u8(wal_seq, frame_off)?
+        let allow_neg_b = r.read_u8(wal_seq, frame_off)?
+        if allow_neg_b > 1u8 || r.pos != r.data.len() {
+            return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "create_account_trailing_bytes" })
+        }
+        let ccy = match bm_ledger_double.Currency.new(ccy_code, minor_units) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        match ledger.create_account(id, name, atype, ccy, allow_neg_b == 1u8) {
+            .Ok(()) => .Ok(()),
+            .Err(e) => .Err(.Ledger { err: e }),
+        }
+    } else if record_kind == REC_POST_ENTRY {
+        let idem_key = r.read_str(wal_seq, frame_off)?
+        let ts = r.read_u64(wal_seq, frame_off)?
+        let memo = r.read_str(wal_seq, frame_off)?
+        let line_count = r.read_u32(wal_seq, frame_off)?.to_u64()
+        if line_count > bm_ledger_double.MAX_LINES_PER_ENTRY {
+            return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "line_count_exceeds_limit" })
+        }
+        let lines: Vec<bm_ledger_double.JournalLine> = Vec.with_capacity(line_count)
+        for _i in 0u64..line_count {
+            let acct_id = r.read_str(wal_seq, frame_off)?
+            let side = u8_to_side(r.read_u8(wal_seq, frame_off)?, wal_seq, frame_off)?
+            let amount = r.read_i64(wal_seq, frame_off)?
+            let ccy_code = r.read_str(wal_seq, frame_off)?
+            let minor_units = r.read_u8(wal_seq, frame_off)?
+            let ccy = match bm_ledger_double.Currency.new(ccy_code, minor_units) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Ledger { err: e }),
+            }
+            lines.push(bm_ledger_double.JournalLine.new(acct_id, side, amount, ccy))
+        }
+        let expected_id = r.read_u64(wal_seq, frame_off)?
+        let expected_hash = r.read_str(wal_seq, frame_off)?
+        if r.pos != r.data.len() {
+            return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "post_entry_trailing_bytes" })
+        }
+        let actual_id = match ledger.post_entry(idem_key, ts, memo, lines) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        if actual_id != expected_id || ledger.head_hash != expected_hash {
+            return .Err(.EntryHashMismatch { entry_id: expected_id })
+        }
+        .Ok(())
+    } else if record_kind == REC_POST_FX {
+        let idem_key = r.read_str(wal_seq, frame_off)?
+        let ts = r.read_u64(wal_seq, frame_off)?
+        let memo = r.read_str(wal_seq, frame_off)?
+        let src_id = r.read_str(wal_seq, frame_off)?
+        let dst_id = r.read_str(wal_seq, frame_off)?
+        let clr_src_id = r.read_str(wal_seq, frame_off)?
+        let clr_dst_id = r.read_str(wal_seq, frame_off)?
+        let res_id = r.read_str(wal_seq, frame_off)?
+        let source_amount = r.read_i64(wal_seq, frame_off)?
+        let base_code = r.read_str(wal_seq, frame_off)?
+        let base_minor = r.read_u8(wal_seq, frame_off)?
+        let quote_code = r.read_str(wal_seq, frame_off)?
+        let quote_minor = r.read_u8(wal_seq, frame_off)?
+        let rate_num = r.read_u64(wal_seq, frame_off)?
+        let rate_den = r.read_u64(wal_seq, frame_off)?
+        let expected_id = r.read_u64(wal_seq, frame_off)?
+        let has_res = r.read_u8(wal_seq, frame_off)?
+        let expected_res_id = r.read_u64(wal_seq, frame_off)?
+        let expected_head = r.read_str(wal_seq, frame_off)?
+        if has_res > 1u8 || r.pos != r.data.len() {
+            return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "post_fx_trailing_bytes" })
+        }
+        let base_ccy = match bm_ledger_double.Currency.new(base_code, base_minor) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        let quote_ccy = match bm_ledger_double.Currency.new(quote_code, quote_minor) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        let rate = match bm_ledger_double.FxRate.new(base_ccy, quote_ccy, rate_num, rate_den) {
+            .Ok(rt) => rt,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        let fx_accts = bm_ledger_double.FxAccounts {
+            source_account_id: src_id,
+            target_account_id: dst_id,
+            fx_clearing_source_id: clr_src_id,
+            fx_clearing_target_id: clr_dst_id,
+            rounding_residual_account_id: res_id,
+        }
+        let conv = match ledger.post_fx_conversion(idem_key, ts, memo, fx_accts, source_amount, rate) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        let res_match = match conv.residual_entry_id {
+            .Some(rid) => has_res == 1u8 && rid == expected_res_id,
+            .None => has_res == 0u8,
+        }
+        if conv.entry_id != expected_id || !res_match || ledger.head_hash != expected_head {
+            return .Err(.EntryHashMismatch { entry_id: expected_id })
+        }
+        .Ok(())
+    } else {
+        .Err(.WalRecordTampered { wal_seq: wal_seq, offset: frame_off, reason: "unknown_record_kind" })
+    }
+}
+
+priv fn is_valid_partial_header(raw: [u8], off: u64) -> bool {
+    let rem = raw.len() - off
+    let magic_bytes: Vec<u8> = [0x42u8, 0x4cu8, 0x57u8, 0x4cu8]
+    let m_chk = if rem < 4u64 { rem } else { 4u64 }
+    for i in 0u64..m_chk {
+        if raw[off + i] != magic_bytes[i] {
+            return false
+        }
+    }
+    if rem >= 6u64 && read_u16_be(raw, off + 4u64) != FORMAT_VERSION {
+        return false
+    }
+    if rem >= 7u64 {
+        let kind = raw[off + 6u64]
+        if kind < REC_CREATE_ACCOUNT || kind > REC_POST_FX {
+            return false
+        }
+    }
+    if rem >= 8u64 && raw[off + 7u64] != 0u8 {
+        return false
+    }
+    true
+}
+
+priv fn scan_and_replay_wal(
+    base_ledger: bm_ledger_double.Ledger,
+    raw: [u8],
+    snapshot_wal_seq: u64,
+    snapshot_wal_tail_hash: str,
+    limits: LedgerWalLimits,
+    allow_truncated_tail: bool,
+) -> Result<WalScanResult, LedgerWalError> {
+    let ledger = clone_ledger(base_ledger)
+    let total_len = raw.len()
+    if total_len == 0u64 {
+        return .Ok(WalScanResult {
+            ledger: ledger,
+            replayed_records: 0u64,
+            total_frames_verified: 0u64,
+            last_wal_seq: snapshot_wal_seq,
+            wal_tail_hash: snapshot_wal_tail_hash.clone(),
+            valid_bytes: 0u64,
+            had_truncated_tail: false,
+            truncated_tail_bytes: 0u64,
+        })
+    }
+
+    // Determine whether WAL starts at genesis (full WAL) or at snapshot_wal_seq + 1 (compacted tail).
+    let expected_seq = 1u64
+    let prev_hash = bm_ledger_double.GENESIS_HASH.clone()
+    let expecting_snapshot_anchor = false
+    if snapshot_wal_seq > 0u64 {
+        if total_len < WAL_HEADER_BYTES {
+            if !is_valid_partial_header(raw, 0u64) {
+                return .Err(.WalRecordTampered { wal_seq: snapshot_wal_seq + 1u64, offset: 0u64, reason: "corrupt_partial_header" })
+            }
+            if !allow_truncated_tail {
+                return .Err(.WalTruncatedTail { valid_bytes: 0u64, total_bytes: total_len })
+            }
+            return .Ok(WalScanResult {
+                ledger: ledger,
+                replayed_records: 0u64,
+                total_frames_verified: 0u64,
+                last_wal_seq: snapshot_wal_seq,
+                wal_tail_hash: snapshot_wal_tail_hash.clone(),
+                valid_bytes: 0u64,
+                had_truncated_tail: true,
+                truncated_tail_bytes: total_len,
+            })
+        }
+        let first_magic = read_u32_be(raw, 0u64)
+        if first_magic != WAL_MAGIC {
+            return .Err(.WalRecordTampered { wal_seq: 1u64, offset: 0u64, reason: "bad_frame_magic" })
+        }
+        let first_hdr_crc = read_u32_be(raw, 20u64)
+        if std.hash.crc32c(raw[0u64..20u64]) != first_hdr_crc {
+            return .Err(.WalRecordTampered { wal_seq: 1u64, offset: 0u64, reason: "header_crc32c_mismatch" })
+        }
+        let first_seq = read_u64_be(raw, 8u64)
+        if first_seq == snapshot_wal_seq + 1u64 {
+            expected_seq = snapshot_wal_seq + 1u64
+            prev_hash = snapshot_wal_tail_hash.clone()
+            expecting_snapshot_anchor = false
+        } else if first_seq == 1u64 {
+            expected_seq = 1u64
+            prev_hash = bm_ledger_double.GENESIS_HASH.clone()
+            expecting_snapshot_anchor = true
+        } else {
+            return .Err(.WalChainBroken { expected_seq: snapshot_wal_seq + 1u64, actual_seq: first_seq })
+        }
+    }
+
+    let pos = 0u64
+    let replayed = 0u64
+    let verified_frames = 0u64
+    let last_seq = snapshot_wal_seq
+    let matched_snapshot_anchor = !expecting_snapshot_anchor
+    let had_trunc = false
+    let trunc_bytes = 0u64
+
+    while pos < total_len {
+        let rem = total_len - pos
+        if rem < WAL_HEADER_BYTES {
+            if !is_valid_partial_header(raw, pos) {
+                return .Err(.WalRecordTampered { wal_seq: expected_seq, offset: pos, reason: "corrupt_partial_header" })
+            }
+            if !allow_truncated_tail {
+                return .Err(.WalTruncatedTail { valid_bytes: pos, total_bytes: total_len })
+            }
+            had_trunc = true
+            trunc_bytes = rem
+            break
+        }
+
+        let magic = read_u32_be(raw, pos)
+        if magic != WAL_MAGIC {
+            return .Err(.WalRecordTampered { wal_seq: expected_seq, offset: pos, reason: "bad_frame_magic" })
+        }
+        let ver = read_u16_be(raw, pos + 4u64)
+        let kind = raw[pos + 6u64]
+        let flags = raw[pos + 7u64]
+        let wal_seq = read_u64_be(raw, pos + 8u64)
+        let payload_len = read_u32_be(raw, pos + 16u64).to_u64()
+        let hdr_crc = read_u32_be(raw, pos + 20u64)
+        let computed_hdr_crc = std.hash.crc32c(raw[pos..(pos + 20u64)])
+        if computed_hdr_crc != hdr_crc {
+            return .Err(.WalRecordTampered { wal_seq: expected_seq, offset: pos, reason: "header_crc32c_mismatch" })
+        }
+        if ver != FORMAT_VERSION || flags != 0u8 || kind < REC_CREATE_ACCOUNT || kind > REC_POST_FX {
+            return .Err(.WalRecordTampered { wal_seq: expected_seq, offset: pos, reason: "invalid_header_fields" })
+        }
+        if payload_len > limits.max_record_bytes {
+            return .Err(.MaxRecordBytesExceeded { size: payload_len, limit: limits.max_record_bytes })
+        }
+        if wal_seq != expected_seq {
+            return .Err(.WalChainBroken { expected_seq: expected_seq, actual_seq: wal_seq })
+        }
+
+        let frame_size = WAL_HEADER_BYTES + payload_len + WAL_TRAILER_BYTES
+        if rem < frame_size {
+            if !allow_truncated_tail {
+                return .Err(.WalTruncatedTail { valid_bytes: pos, total_bytes: total_len })
+            }
+            had_trunc = true
+            trunc_bytes = rem
+            break
+        }
+
+        let payload_start = pos + WAL_HEADER_BYTES
+        let payload_end = payload_start + payload_len
+        let stored_payload_crc = read_u32_be(raw, payload_end)
+        let computed_payload_crc = std.hash.crc32c(raw[payload_start..payload_end])
+        if computed_payload_crc != stored_payload_crc {
+            return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: pos, reason: "payload_crc32c_mismatch" })
+        }
+
+        let computed_sha = compute_wal_frame_sha256(
+            prev_hash,
+            raw[pos..(pos + WAL_HEADER_BYTES)],
+            raw[payload_start..payload_end],
+        )?
+        let sha_start = payload_end + 4u64
+        for b_idx in 0u64..32u64 {
+            if computed_sha[b_idx] != raw[sha_start + b_idx] {
+                return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: pos, reason: "frame_sha256_mismatch" })
+            }
+        }
+        let frame_hash_hex = bm_ledger_double.bytes_to_hex(computed_sha[0u64..32u64])
+
+        if wal_seq > snapshot_wal_seq {
+            let p_vec: Vec<u8> = Vec.with_capacity(payload_len)
+            for j in 0u64..payload_len {
+                p_vec.push(raw[payload_start + j])
+            }
+            apply_wal_payload(mut ledger, kind, wal_seq, pos, move p_vec)?
+            replayed += 1u64
+        } else if wal_seq == snapshot_wal_seq {
+            if frame_hash_hex != snapshot_wal_tail_hash {
+                return .Err(.WalRecordTampered { wal_seq: wal_seq, offset: pos, reason: "snapshot_wal_anchor_mismatch" })
+            }
+            matched_snapshot_anchor = true
+        }
+
+        prev_hash = frame_hash_hex
+        last_seq = wal_seq
+        expected_seq += 1u64
+        verified_frames += 1u64
+        pos += frame_size
+    }
+
+    if !matched_snapshot_anchor {
+        return .Err(.WalChainBroken { expected_seq: snapshot_wal_seq, actual_seq: last_seq })
+    }
+
+    let final_tail_hash = if verified_frames > 0u64 { prev_hash } else { snapshot_wal_tail_hash.clone() }
+    .Ok(WalScanResult {
+        ledger: ledger,
+        replayed_records: replayed,
+        total_frames_verified: verified_frames,
+        last_wal_seq: last_seq,
+        wal_tail_hash: final_tail_hash,
+        valid_bytes: pos,
+        had_truncated_tail: had_trunc,
+        truncated_tail_bytes: trunc_bytes,
+    })
+}
+
+// ===========================================================================
+// Canonical JSON Encoding & Strict Snapshot JSON Parsing
+// ===========================================================================
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(B_ZERO + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let mag = if v == bm_ledger_double.I64_MIN { I64_MIN_MAG_U64 } else { (-v).to_u64() }
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < B_SPACE {
+            out.push_str("\\u00")
+            push_hex_nibble(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_nibble(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_path_field(
+    mut out: std.bytes.Bytes,
+    key: str,
+    raw_path: str,
+    opts: JsonExportOptions,
+) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str(mut out, path_basename(raw_path))
+    } else {
+        push_json_str(mut out, raw_path)
+    }
+}
+
+priv fn push_json_dir_field(
+    mut out: std.bytes.Bytes,
+    raw_dir: str,
+    opts: JsonExportOptions,
+) {
+    out.push_str("\"store_dir\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str(mut out, "<redacted>")
+    } else {
+        push_json_str(mut out, raw_dir)
+    }
+}
+
+priv fn compute_snapshot_sha256(prefix_json: str) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(SNAPSHOT_HASH_DOMAIN.len() + 1u64 + prefix_json.len())
+    for i in 0u64..SNAPSHOT_HASH_DOMAIN.len() {
+        buf.push(SNAPSHOT_HASH_DOMAIN.byte(i))
+    }
+    buf.push(0u8)
+    for i in 0u64..prefix_json.len() {
+        buf.push(prefix_json.byte(i))
+    }
+    bm_ledger_double.sha256_hex(buf[0u64..buf.len()])
+}
+
+priv fn encode_snapshot_json(
+    ledger: bm_ledger_double.Ledger,
+    wal_seq: u64,
+    wal_tail_hash: str,
+) -> (str, str) {
+    let summary = bm_ledger_double.snapshot_json(ledger)
+    let out = std.bytes.Bytes.with_capacity(1024u64 + summary.len())
+    out.push_str("{\"schema\":")
+    push_json_str(mut out, SNAPSHOT_SCHEMA)
+    out.push_str(",\"format_version\":")
+    out.push_u64(FORMAT_VERSION.to_u64())
+    out.push_str(",\"wal_seq\":")
+    out.push_u64(wal_seq)
+    out.push_str(",\"wal_tail_hash\":")
+    push_json_str(mut out, wal_tail_hash)
+    out.push_str(",\"head_hash\":")
+    push_json_str(mut out, ledger.head_hash)
+    out.push_str(",\"accounts\":[")
+    for i in 0u64..ledger.accounts.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let a = ledger.accounts[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, a.id)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, a.name)
+        out.push_str(",\"account_type\":")
+        push_json_str(mut out, bm_ledger_double.account_type_str(a.account_type))
+        out.push_str(",\"currency_code\":")
+        push_json_str(mut out, a.currency.code)
+        out.push_str(",\"minor_units\":")
+        out.push_u64(a.currency.minor_units.to_u64())
+        out.push_str(",\"allow_negative\":")
+        push_json_bool(mut out, a.allow_negative)
+        out.push_str(",\"balance\":")
+        push_i64_dec(mut out, a.balance)
+        out.push_str(",\"total_debits\":")
+        push_i64_dec(mut out, a.total_debits)
+        out.push_str(",\"total_credits\":")
+        push_i64_dec(mut out, a.total_credits)
+        out.push_str("}")
+    }
+    out.push_str("],\"entries\":[")
+    for i in 0u64..ledger.entries.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let e = ledger.entries[i]
+        out.push_str("{\"id\":")
+        out.push_u64(e.id)
+        out.push_str(",\"idempotency_key\":")
+        push_json_str(mut out, e.idempotency_key)
+        out.push_str(",\"timestamp_ms\":")
+        out.push_u64(e.timestamp_ms)
+        out.push_str(",\"memo\":")
+        push_json_str(mut out, e.memo)
+        out.push_str(",\"prev_hash\":")
+        push_json_str(mut out, e.prev_hash)
+        out.push_str(",\"entry_hash\":")
+        push_json_str(mut out, e.entry_hash)
+        out.push_str(",\"lines\":[")
+        for j in 0u64..e.lines.len() {
+            if j > 0u64 {
+                out.push_str(",")
+            }
+            let ln = e.lines[j]
+            out.push_str("{\"account_id\":")
+            push_json_str(mut out, ln.account_id)
+            out.push_str(",\"side\":")
+            push_json_str(mut out, bm_ledger_double.posting_side_str(ln.side))
+            out.push_str(",\"amount\":")
+            push_i64_dec(mut out, ln.amount)
+            out.push_str(",\"currency_code\":")
+            push_json_str(mut out, ln.currency.code)
+            out.push_str(",\"minor_units\":")
+            out.push_u64(ln.currency.minor_units.to_u64())
+            out.push_str("}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"fx_residuals\":[")
+    for i in 0u64..ledger.fx_residuals.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let b = ledger.fx_residuals[i]
+        out.push_str("{\"currency_code\":")
+        push_json_str(mut out, b.currency.code)
+        out.push_str(",\"minor_units\":")
+        out.push_u64(b.currency.minor_units.to_u64())
+        out.push_str(",\"clearing_account_id\":")
+        push_json_str(mut out, b.clearing_account_id)
+        out.push_str(",\"residual_account_id\":")
+        push_json_str(mut out, b.residual_account_id)
+        out.push_str(",\"num\":")
+        push_i64_dec(mut out, b.num)
+        out.push_str(",\"den\":")
+        out.push_u64(b.den)
+        out.push_str("}")
+    }
+    out.push_str("],\"summary\":")
+    out.push_str(summary)
+
+    let prefix = out.into_str_lossy()
+    let digest = compute_snapshot_sha256(prefix)
+
+    let full = std.bytes.Bytes.with_capacity(prefix.len() + 96u64)
+    full.push_str(prefix)
+    full.push_str(",\"snapshot_sha256\":")
+    push_json_str(mut full, digest)
+    full.push_str("}")
+    (full.into_str_lossy(), digest)
+}
+
+priv fn JsonReader.new(s: str) -> JsonReader {
+    JsonReader { data: s.clone(), pos: 0u64 }
+}
+
+priv fn JsonReader.expect_lit(mut r: JsonReader, lit: str) -> Result<(), LedgerWalError> {
+    if r.data.len() - r.pos < lit.len() {
+        return .Err(.SnapshotTampered { reason: "json_unexpected_eof" })
+    }
+    for i in 0u64..lit.len() {
+        if r.data.byte(r.pos + i) != lit.byte(i) {
+            return .Err(.SnapshotTampered { reason: "json_literal_mismatch" })
+        }
+    }
+    r.pos += lit.len()
+    .Ok(())
+}
+
+priv fn JsonReader.peek(r: JsonReader) -> Option<u8> {
+    if r.pos >= r.data.len() {
+        .None
+    } else {
+        .Some(r.data.byte(r.pos))
+    }
+}
+
+priv fn JsonReader.read_string(mut r: JsonReader) -> Result<str, LedgerWalError> {
+    r.expect_lit("\"")?
+    let out = std.bytes.Bytes.new()
+    while r.pos < r.data.len() {
+        let b = r.data.byte(r.pos)
+        r.pos += 1u64
+        if b == B_QUOTE {
+            return try {
+                .Ok(out.to_str()?)
+            } catch {
+                std.Malformed { .. } => .Err(.InvalidUtf8),
+            }
+        }
+        if b == B_BSLASH {
+            if r.pos >= r.data.len() {
+                return .Err(.SnapshotTampered { reason: "json_escape_eof" })
+            }
+            let esc = r.data.byte(r.pos)
+            r.pos += 1u64
+            if esc == B_QUOTE {
+                out.push_byte(B_QUOTE)
+            } else if esc == B_BSLASH {
+                out.push_byte(B_BSLASH)
+            } else if esc == 98u8 {
+                out.push_byte(B_BS)
+            } else if esc == 102u8 {
+                out.push_byte(B_FF)
+            } else if esc == 110u8 {
+                out.push_byte(B_LF)
+            } else if esc == 114u8 {
+                out.push_byte(B_CR)
+            } else if esc == 116u8 {
+                out.push_byte(B_TAB)
+            } else if esc == 117u8 {
+                if r.data.len() - r.pos < 4u64 {
+                    return .Err(.SnapshotTampered { reason: "json_unicode_eof" })
+                }
+                if r.data.byte(r.pos) != B_ZERO || r.data.byte(r.pos + 1u64) != B_ZERO {
+                    return .Err(.SnapshotTampered { reason: "json_unicode_range" })
+                }
+                let hi = match hex_nibble_val(r.data.byte(r.pos + 2u64)) {
+                    .Some(v) => v,
+                    .None => return .Err(.SnapshotTampered { reason: "json_unicode_hex" }),
+                }
+                let lo = match hex_nibble_val(r.data.byte(r.pos + 3u64)) {
+                    .Some(v) => v,
+                    .None => return .Err(.SnapshotTampered { reason: "json_unicode_hex" }),
+                }
+                r.pos += 4u64
+                out.push_byte((hi << 4u8) | lo)
+            } else {
+                return .Err(.SnapshotTampered { reason: "json_bad_escape" })
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .Err(.SnapshotTampered { reason: "json_unterminated_string" })
+}
+
+priv fn JsonReader.read_u64(mut r: JsonReader) -> Result<u64, LedgerWalError> {
+    let start = r.pos
+    let acc = 0u64
+    while r.pos < r.data.len() {
+        let b = r.data.byte(r.pos)
+        if b < B_ZERO || b > B_NINE {
+            break
+        }
+        let digit = (b - B_ZERO).to_u64()
+        if acc > (0xffffffffffffffffu64 - digit) / 10u64 {
+            return .Err(.SnapshotTampered { reason: "json_u64_overflow" })
+        }
+        acc = acc * 10u64 + digit
+        r.pos += 1u64
+    }
+    if r.pos == start {
+        return .Err(.SnapshotTampered { reason: "json_expected_u64" })
+    }
+    .Ok(acc)
+}
+
+priv fn JsonReader.read_i64(mut r: JsonReader) -> Result<i64, LedgerWalError> {
+    let neg = false
+    if r.pos < r.data.len() && r.data.byte(r.pos) == B_MINUS {
+        neg = true
+        r.pos += 1u64
+    }
+    let mag = r.read_u64()?
+    if !neg {
+        if mag > I64_MAX_U64 {
+            return .Err(.SnapshotTampered { reason: "json_i64_overflow" })
+        }
+        .Ok(mag.to_i64())
+    } else if mag == I64_MIN_MAG_U64 {
+        .Ok(bm_ledger_double.I64_MIN)
+    } else if mag > I64_MIN_MAG_U64 {
+        .Err(.SnapshotTampered { reason: "json_i64_underflow" })
+    } else {
+        .Ok(-(mag.to_i64()))
+    }
+}
+
+priv fn JsonReader.read_bool(mut r: JsonReader) -> Result<bool, LedgerWalError> {
+    match r.peek() {
+        .Some(b) => {
+            if b == 116u8 {
+                r.expect_lit("true")?
+                .Ok(true)
+            } else if b == 102u8 {
+                r.expect_lit("false")?
+                .Ok(false)
+            } else {
+                .Err(.SnapshotTampered { reason: "json_expected_bool" })
+            }
+        }
+        .None => .Err(.SnapshotTampered { reason: "json_eof_bool" }),
+    }
+}
+
+priv fn JsonReader.skip_object(mut r: JsonReader) -> Result<(), LedgerWalError> {
+    r.expect_lit("{")?
+    let depth = 1u64
+    while r.pos < r.data.len() && depth > 0u64 {
+        let b = r.data.byte(r.pos)
+        if b == B_QUOTE {
+            let _s = r.read_string()?
+        } else if b == B_LBRACE {
+            depth += 1u64
+            r.pos += 1u64
+        } else if b == B_RBRACE {
+            depth -= 1u64
+            r.pos += 1u64
+        } else {
+            r.pos += 1u64
+        }
+    }
+    if depth != 0u64 {
+        return .Err(.SnapshotTampered { reason: "json_unterminated_object" })
+    }
+    .Ok(())
+}
+
+priv fn parse_account_type_str(s: str) -> Result<bm_ledger_double.AccountType, LedgerWalError> {
+    if s == "asset" {
+        .Ok(.Asset)
+    } else if s == "liability" {
+        .Ok(.Liability)
+    } else if s == "equity" {
+        .Ok(.Equity)
+    } else if s == "revenue" {
+        .Ok(.Revenue)
+    } else if s == "expense" {
+        .Ok(.Expense)
+    } else {
+        .Err(.SnapshotTampered { reason: "invalid_account_type" })
+    }
+}
+
+priv fn parse_side_str(s: str) -> Result<bm_ledger_double.PostingSide, LedgerWalError> {
+    if s == "debit" {
+        .Ok(.Debit)
+    } else if s == "credit" {
+        .Ok(.Credit)
+    } else {
+        .Err(.SnapshotTampered { reason: "invalid_posting_side" })
+    }
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn decode_snapshot_json(raw: Vec<u8>) -> Result<DecodedSnapshot, LedgerWalError> {
+    let text = bytes_slice_to_str_strict(raw[0u64..raw.len()])?
+    let marker = ",\"snapshot_sha256\":\""
+    let suffix_len = marker.len() + 64u64 + 2u64
+    if text.len() <= suffix_len {
+        return .Err(.SnapshotTampered { reason: "snapshot_too_short" })
+    }
+    let marker_pos = text.len() - suffix_len
+    for i in 0u64..marker.len() {
+        if text.byte(marker_pos + i) != marker.byte(i) {
+            return .Err(.SnapshotTampered { reason: "missing_snapshot_sha256_seal" })
+        }
+    }
+    if text.byte(text.len() - 2u64) != B_QUOTE || text.byte(text.len() - 1u64) != B_RBRACE {
+        return .Err(.SnapshotTampered { reason: "malformed_snapshot_trailer" })
+    }
+    let prefix = str_slice(text, 0u64, marker_pos)
+    let stored_digest = str_slice(text, marker_pos + marker.len(), text.len() - 2u64)
+    let computed_digest = compute_snapshot_sha256(prefix)
+    if computed_digest != stored_digest {
+        return .Err(.SnapshotTampered { reason: "snapshot_sha256_mismatch" })
+    }
+
+    let r = JsonReader.new(prefix)
+    r.expect_lit("{\"schema\":")?
+    let schema = r.read_string()?
+    if schema != SNAPSHOT_SCHEMA {
+        return .Err(.SnapshotTampered { reason: "unsupported_snapshot_schema" })
+    }
+    r.expect_lit(",\"format_version\":")?
+    let ver = r.read_u64()?
+    if ver != FORMAT_VERSION.to_u64() {
+        return .Err(.SnapshotTampered { reason: "unsupported_snapshot_version" })
+    }
+    r.expect_lit(",\"wal_seq\":")?
+    let wal_seq = r.read_u64()?
+    r.expect_lit(",\"wal_tail_hash\":")?
+    let wal_tail_hash = r.read_string()?
+    match hex_to_bytes_32(wal_tail_hash) {
+        .Some(_) => {},
+        .None => return .Err(.SnapshotTampered { reason: "invalid_wal_tail_hash" }),
+    }
+    r.expect_lit(",\"head_hash\":")?
+    let head_hash = r.read_string()?
+
+    r.expect_lit(",\"accounts\":[")?
+    let accounts: Vec<bm_ledger_double.Account> = []
+    let first_acct = true
+    while true {
+        match r.peek() {
+            .Some(b) => {
+                if b == B_RBRACK {
+                    r.pos += 1u64
+                    break
+                }
+            }
+            .None => return .Err(.SnapshotTampered { reason: "eof_in_accounts" }),
+        }
+        if !first_acct {
+            r.expect_lit(",")?
+        }
+        first_acct = false
+        if accounts.len() >= bm_ledger_double.MAX_ACCOUNTS {
+            return .Err(.SnapshotTampered { reason: "account_limit_exceeded" })
+        }
+        r.expect_lit("{\"id\":")?
+        let id = r.read_string()?
+        r.expect_lit(",\"name\":")?
+        let name = r.read_string()?
+        r.expect_lit(",\"account_type\":")?
+        let atype = parse_account_type_str(r.read_string()?)?
+        r.expect_lit(",\"currency_code\":")?
+        let ccy_code = r.read_string()?
+        r.expect_lit(",\"minor_units\":")?
+        let minor_u64 = r.read_u64()?
+        if minor_u64 > bm_ledger_double.MAX_MINOR_UNITS.to_u64() {
+            return .Err(.SnapshotTampered { reason: "invalid_minor_units" })
+        }
+        let ccy = match bm_ledger_double.Currency.new(ccy_code, minor_u64.to_u8()) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        r.expect_lit(",\"allow_negative\":")?
+        let allow_neg = r.read_bool()?
+        r.expect_lit(",\"balance\":")?
+        let bal = r.read_i64()?
+        r.expect_lit(",\"total_debits\":")?
+        let tot_d = r.read_i64()?
+        r.expect_lit(",\"total_credits\":")?
+        let tot_c = r.read_i64()?
+        r.expect_lit("}")?
+        accounts.push(bm_ledger_double.Account {
+            id: id,
+            name: name,
+            account_type: atype,
+            currency: ccy,
+            allow_negative: allow_neg,
+            balance: bal,
+            total_debits: tot_d,
+            total_credits: tot_c,
+        })
+    }
+
+    r.expect_lit(",\"entries\":[")?
+    let entries: Vec<bm_ledger_double.JournalEntry> = []
+    let first_ent = true
+    while true {
+        match r.peek() {
+            .Some(b) => {
+                if b == B_RBRACK {
+                    r.pos += 1u64
+                    break
+                }
+            }
+            .None => return .Err(.SnapshotTampered { reason: "eof_in_entries" }),
+        }
+        if !first_ent {
+            r.expect_lit(",")?
+        }
+        first_ent = false
+        r.expect_lit("{\"id\":")?
+        let eid = r.read_u64()?
+        r.expect_lit(",\"idempotency_key\":")?
+        let idem = r.read_string()?
+        r.expect_lit(",\"timestamp_ms\":")?
+        let ts = r.read_u64()?
+        r.expect_lit(",\"memo\":")?
+        let memo = r.read_string()?
+        r.expect_lit(",\"prev_hash\":")?
+        let prev_h = r.read_string()?
+        r.expect_lit(",\"entry_hash\":")?
+        let ent_h = r.read_string()?
+        r.expect_lit(",\"lines\":[")?
+        let lines: Vec<bm_ledger_double.JournalLine> = []
+        let first_ln = true
+        while true {
+            match r.peek() {
+                .Some(b) => {
+                    if b == B_RBRACK {
+                        r.pos += 1u64
+                        break
+                    }
+                }
+                .None => return .Err(.SnapshotTampered { reason: "eof_in_lines" }),
+            }
+            if !first_ln {
+                r.expect_lit(",")?
+            }
+            first_ln = false
+            if lines.len() >= bm_ledger_double.MAX_LINES_PER_ENTRY {
+                return .Err(.SnapshotTampered { reason: "entry_lines_limit_exceeded" })
+            }
+            r.expect_lit("{\"account_id\":")?
+            let aid = r.read_string()?
+            r.expect_lit(",\"side\":")?
+            let side = parse_side_str(r.read_string()?)?
+            r.expect_lit(",\"amount\":")?
+            let amt = r.read_i64()?
+            r.expect_lit(",\"currency_code\":")?
+            let l_code = r.read_string()?
+            r.expect_lit(",\"minor_units\":")?
+            let l_minor = r.read_u64()?
+            if l_minor > bm_ledger_double.MAX_MINOR_UNITS.to_u64() {
+                return .Err(.SnapshotTampered { reason: "invalid_line_minor_units" })
+            }
+            let l_ccy = match bm_ledger_double.Currency.new(l_code, l_minor.to_u8()) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Ledger { err: e }),
+            }
+            r.expect_lit("}")?
+            lines.push(bm_ledger_double.JournalLine.new(aid, side, amt, l_ccy))
+        }
+        r.expect_lit("}")?
+        entries.push(bm_ledger_double.JournalEntry {
+            id: eid,
+            idempotency_key: idem,
+            timestamp_ms: ts,
+            memo: memo,
+            lines: lines,
+            prev_hash: prev_h,
+            entry_hash: ent_h,
+        })
+    }
+
+    r.expect_lit(",\"fx_residuals\":[")?
+    let residuals: Vec<bm_ledger_double.FxResidualBucket> = []
+    let first_res = true
+    while true {
+        match r.peek() {
+            .Some(b) => {
+                if b == B_RBRACK {
+                    r.pos += 1u64
+                    break
+                }
+            }
+            .None => return .Err(.SnapshotTampered { reason: "eof_in_residuals" }),
+        }
+        if !first_res {
+            r.expect_lit(",")?
+        }
+        first_res = false
+        r.expect_lit("{\"currency_code\":")?
+        let r_code = r.read_string()?
+        r.expect_lit(",\"minor_units\":")?
+        let r_minor = r.read_u64()?
+        if r_minor > bm_ledger_double.MAX_MINOR_UNITS.to_u64() {
+            return .Err(.SnapshotTampered { reason: "invalid_residual_minor_units" })
+        }
+        let r_ccy = match bm_ledger_double.Currency.new(r_code, r_minor.to_u8()) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Ledger { err: e }),
+        }
+        r.expect_lit(",\"clearing_account_id\":")?
+        let clr_id = r.read_string()?
+        r.expect_lit(",\"residual_account_id\":")?
+        let res_id = r.read_string()?
+        r.expect_lit(",\"num\":")?
+        let num = r.read_i64()?
+        r.expect_lit(",\"den\":")?
+        let den = r.read_u64()?
+        if den == 0u64 {
+            return .Err(.SnapshotTampered { reason: "zero_residual_den" })
+        }
+        r.expect_lit("}")?
+        residuals.push(bm_ledger_double.FxResidualBucket {
+            currency: r_ccy,
+            clearing_account_id: clr_id,
+            residual_account_id: res_id,
+            num: num,
+            den: den,
+        })
+    }
+
+    r.expect_lit(",\"summary\":")?
+    r.skip_object()?
+    if r.pos != r.data.len() {
+        return .Err(.SnapshotTampered { reason: "snapshot_trailing_garbage" })
+    }
+
+    let ledger = bm_ledger_double.Ledger {
+        accounts: accounts,
+        entries: entries,
+        head_hash: head_hash,
+        fx_residuals: residuals,
+    }
+    if !bm_ledger_double.verify_hash_chain(ledger) {
+        return .Err(.LedgerIntegrityFailed { reason: "snapshot_hash_chain_invalid" })
+    }
+    let tb = match bm_ledger_double.trial_balance(ledger) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.Ledger { err: e }),
+    }
+    if !tb.is_balanced {
+        return .Err(.LedgerIntegrityFailed { reason: "snapshot_trial_balance_unbalanced" })
+    }
+
+    .Ok(DecodedSnapshot {
+        ledger: ledger,
+        wal_seq: wal_seq,
+        wal_tail_hash: wal_tail_hash,
+        snapshot_bytes: raw.len(),
+    })
+}
+
+// ===========================================================================
+// Recovery & Strict Integrity Engine
+// ===========================================================================
+
+priv fn load_and_verify_internal(
+    store_dir: str,
+    limits: LedgerWalLimits,
+    allow_truncated_tail: bool,
+) -> Result<(RecoveredLedger, bool, bool, u64), LedgerWalError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(store_dir)?
+    check_dir_not_symlink(valid_dir)?
+    let wal_path = validate_safe_path(join_path(valid_dir, WAL_FILE_NAME))?
+    let snapshot_path = validate_safe_path(join_path(valid_dir, SNAPSHOT_FILE_NAME))?
+
+    let has_snap = check_file_presence_safe(snapshot_path)?
+    let has_wal = check_file_presence_safe(wal_path)?
+
+    let base_ledger = bm_ledger_double.Ledger.new()
+    let snap_wal_seq = 0u64
+    let snap_wal_tail_hash = bm_ledger_double.GENESIS_HASH.clone()
+    let snap_bytes = 0u64
+    if has_snap {
+        let snap_raw = read_regular_file_bounded(snapshot_path, limits.max_snapshot_bytes)?
+        let decoded = decode_snapshot_json(snap_raw)?
+        base_ledger = decoded.ledger
+        snap_wal_seq = decoded.wal_seq
+        snap_wal_tail_hash = decoded.wal_tail_hash
+        snap_bytes = decoded.snapshot_bytes
+    }
+
+    let wal_raw: Vec<u8> = if has_wal {
+        read_regular_file_bounded(wal_path, limits.max_wal_bytes)?
+    } else {
+        []
+    }
+    let wal_total_bytes = wal_raw.len()
+    let scan = scan_and_replay_wal(
+        base_ledger,
+        wal_raw[0u64..wal_total_bytes],
+        snap_wal_seq,
+        snap_wal_tail_hash,
+        limits,
+        allow_truncated_tail,
+    )?
+
+    if !bm_ledger_double.verify_hash_chain(scan.ledger) {
+        return .Err(.LedgerIntegrityFailed { reason: "replayed_hash_chain_invalid" })
+    }
+    let tb = match bm_ledger_double.trial_balance(scan.ledger) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.Ledger { err: e }),
+    }
+    if !tb.is_balanced || !tb.hash_chain_valid {
+        return .Err(.LedgerIntegrityFailed { reason: "replayed_trial_balance_unbalanced" })
+    }
+
+    let rec = RecoveredLedger {
+        ledger: scan.ledger,
+        trial_balance: tb,
+        loaded_from_snapshot: has_snap,
+        snapshot_wal_seq: snap_wal_seq,
+        replayed_wal_records: scan.replayed_records,
+        last_wal_seq: scan.last_wal_seq,
+        wal_tail_hash: scan.wal_tail_hash,
+        wal_bytes: wal_total_bytes,
+        valid_wal_bytes: scan.valid_bytes,
+        had_truncated_tail: scan.had_truncated_tail,
+        truncated_tail_bytes: scan.truncated_tail_bytes,
+        snapshot_bytes: snap_bytes,
+    }
+    .Ok((rec, has_snap, has_wal, scan.total_frames_verified))
+}
+
+/// Cold-start replay from disk reconstructing a verified `bm_ledger_double.Ledger` from snapshot and/or WAL.
+/// Rejects any tampered byte or chain break fail-closed; salvages clean prefix frames before a torn tail crash.
+pub fn recover_from_disk_with_limits(
+    store_dir: str,
+    limits: LedgerWalLimits,
+) -> Result<RecoveredLedger, LedgerWalError> needs { std.sys.Fs } {
+    let (rec, _has_snap, _has_wal, _frames) = load_and_verify_internal(store_dir, limits, true)?
+    .Ok(rec)
+}
+
+/// Cold-start replay from disk using default bounds.
+pub fn recover_from_disk(
+    store_dir: str,
+) -> Result<RecoveredLedger, LedgerWalError> needs { std.sys.Fs } {
+    recover_from_disk_with_limits(store_dir, LedgerWalLimits.defaults())
+}
+
+/// Strictly verifies snapshot and WAL on disk under `limits`, failing closed on any 1-byte tamper,
+/// broken hash chain, trial-balance violation, or truncated tail record.
+pub fn verify_disk_integrity_with_limits(
+    store_dir: str,
+    limits: LedgerWalLimits,
+) -> Result<DiskIntegrityReport, LedgerWalError> needs { std.sys.Fs } {
+    let (rec, has_snap, has_wal, frames) = load_and_verify_internal(store_dir, limits, false)?
+    .Ok(DiskIntegrityReport {
+        verified: true,
+        has_snapshot: has_snap,
+        has_wal: has_wal,
+        snapshot_wal_seq: rec.snapshot_wal_seq,
+        wal_record_count: frames,
+        last_wal_seq: rec.last_wal_seq,
+        wal_bytes: rec.wal_bytes,
+        snapshot_bytes: rec.snapshot_bytes,
+        account_count: rec.trial_balance.account_count,
+        entry_count: rec.trial_balance.entry_count,
+        head_hash: rec.trial_balance.head_hash,
+        wal_tail_hash: rec.wal_tail_hash,
+        hash_chain_valid: rec.trial_balance.hash_chain_valid,
+        trial_balance_balanced: rec.trial_balance.is_balanced,
+    })
+}
+
+/// Strictly verifies snapshot and WAL on disk using default bounds.
+pub fn verify_disk_integrity(
+    store_dir: str,
+) -> Result<DiskIntegrityReport, LedgerWalError> needs { std.sys.Fs } {
+    verify_disk_integrity_with_limits(store_dir, LedgerWalLimits.defaults())
+}
+
+// ===========================================================================
+// LedgerWalStore Public Persistent Operations
+// ===========================================================================
+
+/// Opens an existing ledger store (replaying snapshot + WAL and healing any torn tail atomically)
+/// or creates a fresh store directory with an initialized empty WAL file under `limits`.
+pub fn LedgerWalStore.open_with_limits(
+    store_dir: str,
+    limits: LedgerWalLimits,
+) -> Result<LedgerWalStore, LedgerWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_dir = ensure_dir_safe(store_dir)?
+    let wal_path = validate_safe_path(join_path(valid_dir, WAL_FILE_NAME))?
+    let snapshot_path = validate_safe_path(join_path(valid_dir, SNAPSHOT_FILE_NAME))?
+    let has_wal = check_file_presence_safe(wal_path)?
+    let has_snap = check_file_presence_safe(snapshot_path)?
+
+    if !has_wal && !has_snap {
+        let empty: Vec<u8> = []
+        let (_w, _c) = write_file_atomic(wal_path, empty, limits.max_wal_bytes)?
+        return .Ok(LedgerWalStore {
+            store_dir: valid_dir,
+            wal_path: wal_path,
+            snapshot_path: snapshot_path,
+            limits: limits,
+            ledger: bm_ledger_double.Ledger.new(),
+            wal_seq: 0u64,
+            wal_tail_hash: bm_ledger_double.GENESIS_HASH.clone(),
+            snapshot_wal_seq: 0u64,
+            wal_bytes_on_disk: 0u64,
+            had_truncated_tail: false,
+            truncated_tail_bytes: 0u64,
+        })
+    }
+
+    let rec = recover_from_disk_with_limits(valid_dir, limits)?
+    let final_wal_bytes = rec.valid_wal_bytes
+    if !has_wal {
+        let empty: Vec<u8> = []
+        let (_w, _c) = write_file_atomic(wal_path, empty, limits.max_wal_bytes)?
+        final_wal_bytes = 0u64
+    } else if rec.had_truncated_tail {
+        // Atomically truncate torn crash tail so subsequent appends begin on a valid frame boundary.
+        let full_raw = read_regular_file_bounded(wal_path, limits.max_wal_bytes)?
+        let clean: Vec<u8> = Vec.with_capacity(rec.valid_wal_bytes)
+        for i in 0u64..rec.valid_wal_bytes {
+            clean.push(full_raw[i])
+        }
+        let (_w, _c) = write_file_atomic(wal_path, clean, limits.max_wal_bytes)?
+    }
+
+    .Ok(LedgerWalStore {
+        store_dir: valid_dir,
+        wal_path: wal_path,
+        snapshot_path: snapshot_path,
+        limits: limits,
+        ledger: rec.ledger,
+        wal_seq: rec.last_wal_seq,
+        wal_tail_hash: rec.wal_tail_hash,
+        snapshot_wal_seq: rec.snapshot_wal_seq,
+        wal_bytes_on_disk: final_wal_bytes,
+        had_truncated_tail: rec.had_truncated_tail,
+        truncated_tail_bytes: rec.truncated_tail_bytes,
+    })
+}
+
+/// Opens or creates a `LedgerWalStore` at `store_dir` using default bounds.
+pub fn LedgerWalStore.open(
+    store_dir: str,
+) -> Result<LedgerWalStore, LedgerWalError> needs { std.sys.Fs, std.sys.Clock } {
+    LedgerWalStore.open_with_limits(store_dir, LedgerWalLimits.defaults())
+}
+
+/// Cold-start recovery convenience method delegating to `recover_from_disk`.
+pub fn LedgerWalStore.recover_from_disk(
+    store_dir: str,
+) -> Result<RecoveredLedger, LedgerWalError> needs { std.sys.Fs } {
+    recover_from_disk(store_dir)
+}
+
+/// Validates and durably persists a new chart-of-accounts entry to the WAL before updating in-memory state.
+pub fn LedgerWalStore.create_account(
+    mut store: LedgerWalStore,
+    id: str,
+    name: str,
+    account_type: bm_ledger_double.AccountType,
+    currency: bm_ledger_double.Currency,
+    allow_negative: bool,
+) -> Result<WalAppendReceipt, LedgerWalError> needs { std.sys.Fs } {
+    let staged = clone_ledger(store.ledger)
+    match staged.create_account(id, name, account_type, currency, allow_negative) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Ledger { err: e }),
+    }
+    let next_seq = store.wal_seq + 1u64
+    let payload = encode_create_account_payload(id, name, account_type, currency, allow_negative)
+    let (frame, payload_crc, next_hash) = encode_wal_frame(
+        REC_CREATE_ACCOUNT,
+        next_seq,
+        store.wal_tail_hash,
+        payload,
+        store.limits.max_record_bytes,
+    )?
+    let frame_len = frame.len()
+    let new_wal_bytes = append_wal_frame_durable(
+        store.store_dir,
+        store.wal_path,
+        frame,
+        store.limits.max_wal_bytes,
+    )?
+    store.ledger = staged
+    store.wal_seq = next_seq
+    store.wal_tail_hash = next_hash.clone()
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(WalAppendReceipt {
+        wal_seq: next_seq,
+        frame_bytes: frame_len,
+        wal_bytes_on_disk: new_wal_bytes,
+        payload_crc32c: payload_crc,
+        wal_tail_hash: next_hash,
+    })
+}
+
+/// Validates and durably commits a balanced multi-line journal entry to the WAL before updating state.
+/// Invalid or unbalanced postings fail closed leaving the on-disk WAL completely untouched.
+pub fn LedgerWalStore.post_entry(
+    mut store: LedgerWalStore,
+    idempotency_key: str,
+    timestamp_ms: u64,
+    memo: str,
+    lines: Vec<bm_ledger_double.JournalLine>,
+) -> Result<PostedEntryReceipt, LedgerWalError> needs { std.sys.Fs } {
+    let prev_entries = store.ledger.entries.len()
+    let staged = clone_ledger(store.ledger)
+    let cloned_lines = clone_journal_lines(lines[0u64..lines.len()])
+    let entry_id = match staged.post_entry(idempotency_key, timestamp_ms, memo, cloned_lines) {
+        .Ok(id) => id,
+        .Err(e) => return .Err(.Ledger { err: e }),
+    }
+    if staged.entries.len() == prev_entries {
+        let existing_hash = match store.ledger.entry_by_id(entry_id) {
+            .Some(e) => e.entry_hash,
+            .None => store.ledger.head_hash.clone(),
+        }
+        return .Ok(PostedEntryReceipt {
+            entry_id: entry_id,
+            entry_hash: existing_hash,
+            wal_seq: store.wal_seq,
+            frame_bytes: 0u64,
+            wal_bytes_on_disk: store.wal_bytes_on_disk,
+            wal_tail_hash: store.wal_tail_hash.clone(),
+            deduplicated: true,
+        })
+    }
+
+    let next_seq = store.wal_seq + 1u64
+    let entry_hash = staged.head_hash.clone()
+    let payload = encode_post_entry_payload(
+        idempotency_key,
+        timestamp_ms,
+        memo,
+        lines[0u64..lines.len()],
+        entry_id,
+        entry_hash,
+    )
+    let (frame, _crc, next_hash) = encode_wal_frame(
+        REC_POST_ENTRY,
+        next_seq,
+        store.wal_tail_hash,
+        payload,
+        store.limits.max_record_bytes,
+    )?
+    let frame_len = frame.len()
+    let new_wal_bytes = append_wal_frame_durable(
+        store.store_dir,
+        store.wal_path,
+        frame,
+        store.limits.max_wal_bytes,
+    )?
+    store.ledger = staged
+    store.wal_seq = next_seq
+    store.wal_tail_hash = next_hash.clone()
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(PostedEntryReceipt {
+        entry_id: entry_id,
+        entry_hash: entry_hash,
+        wal_seq: next_seq,
+        frame_bytes: frame_len,
+        wal_bytes_on_disk: new_wal_bytes,
+        wal_tail_hash: next_hash,
+        deduplicated: false,
+    })
+}
+
+/// Validates and durably commits a multi-currency FX conversion and any triggered rounding-residual sweep.
+pub fn LedgerWalStore.post_fx_conversion(
+    mut store: LedgerWalStore,
+    idempotency_key: str,
+    timestamp_ms: u64,
+    memo: str,
+    accounts: bm_ledger_double.FxAccounts,
+    source_amount: i64,
+    rate: bm_ledger_double.FxRate,
+) -> Result<FxWalReceipt, LedgerWalError> needs { std.sys.Fs } {
+    let prev_entries = store.ledger.entries.len()
+    let staged = clone_ledger(store.ledger)
+    let accts_copy = bm_ledger_double.FxAccounts {
+        source_account_id: accounts.source_account_id.clone(),
+        target_account_id: accounts.target_account_id.clone(),
+        fx_clearing_source_id: accounts.fx_clearing_source_id.clone(),
+        fx_clearing_target_id: accounts.fx_clearing_target_id.clone(),
+        rounding_residual_account_id: accounts.rounding_residual_account_id.clone(),
+    }
+    let rate_copy = bm_ledger_double.FxRate {
+        base: clone_currency(rate.base),
+        quote: clone_currency(rate.quote),
+        rate_num: rate.rate_num,
+        rate_den: rate.rate_den,
+    }
+    let conv = match staged.post_fx_conversion(
+        idempotency_key,
+        timestamp_ms,
+        memo,
+        accts_copy,
+        source_amount,
+        rate_copy,
+    ) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.Ledger { err: e }),
+    }
+    if staged.entries.len() == prev_entries {
+        return .Ok(FxWalReceipt {
+            conversion: conv,
+            head_hash: store.ledger.head_hash.clone(),
+            wal_seq: store.wal_seq,
+            frame_bytes: 0u64,
+            wal_bytes_on_disk: store.wal_bytes_on_disk,
+            wal_tail_hash: store.wal_tail_hash.clone(),
+            deduplicated: true,
+        })
+    }
+
+    let next_seq = store.wal_seq + 1u64
+    let head_hash = staged.head_hash.clone()
+    let payload = encode_post_fx_payload(
+        idempotency_key,
+        timestamp_ms,
+        memo,
+        accounts,
+        source_amount,
+        rate,
+        conv.entry_id,
+        conv.residual_entry_id,
+        head_hash,
+    )
+    let (frame, _crc, next_hash) = encode_wal_frame(
+        REC_POST_FX,
+        next_seq,
+        store.wal_tail_hash,
+        payload,
+        store.limits.max_record_bytes,
+    )?
+    let frame_len = frame.len()
+    let new_wal_bytes = append_wal_frame_durable(
+        store.store_dir,
+        store.wal_path,
+        frame,
+        store.limits.max_wal_bytes,
+    )?
+    store.ledger = staged
+    store.wal_seq = next_seq
+    store.wal_tail_hash = next_hash.clone()
+    store.wal_bytes_on_disk = new_wal_bytes
+    .Ok(FxWalReceipt {
+        conversion: conv,
+        head_hash: head_hash,
+        wal_seq: next_seq,
+        frame_bytes: frame_len,
+        wal_bytes_on_disk: new_wal_bytes,
+        wal_tail_hash: next_hash,
+        deduplicated: false,
+    })
+}
+
+/// Atomically writes a SHA-256-sealed snapshot JSON checkpoint (`ledger.snapshot.json`)
+/// via temp `CreateNew` + `Fs.sync(.Stable)` + `Fs.rename`.
+pub fn LedgerWalStore.checkpoint_snapshot(
+    mut store: LedgerWalStore,
+) -> Result<SnapshotReceipt, LedgerWalError> needs { std.sys.Fs, std.sys.Clock } {
+    check_dir_not_symlink(store.store_dir)?
+    if !bm_ledger_double.verify_hash_chain(store.ledger) {
+        return .Err(.LedgerIntegrityFailed { reason: "in_memory_hash_chain_invalid" })
+    }
+    let tb = match bm_ledger_double.trial_balance(store.ledger) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.Ledger { err: e }),
+    }
+    if !tb.is_balanced {
+        return .Err(.LedgerIntegrityFailed { reason: "in_memory_trial_balance_unbalanced" })
+    }
+    let (json_text, digest) = encode_snapshot_json(store.ledger, store.wal_seq, store.wal_tail_hash)
+    let bytes = str_to_vec_u8(json_text)
+    let (written, _crc) = write_file_atomic(
+        store.snapshot_path,
+        bytes,
+        store.limits.max_snapshot_bytes,
+    )?
+    store.snapshot_wal_seq = store.wal_seq
+    .Ok(SnapshotReceipt {
+        snapshot_path: store.snapshot_path.clone(),
+        wal_seq: store.wal_seq,
+        wal_tail_hash: store.wal_tail_hash.clone(),
+        head_hash: store.ledger.head_hash.clone(),
+        account_count: tb.account_count,
+        entry_count: tb.entry_count,
+        bytes_written: written,
+        snapshot_sha256: digest,
+        wal_compacted: false,
+    })
+}
+
+/// Atomically writes a snapshot JSON checkpoint and compacts `ledger.wal` to empty so future
+/// writes form a pure incremental WAL tail chained to `snapshot.wal_tail_hash`.
+pub fn LedgerWalStore.checkpoint_and_compact(
+    mut store: LedgerWalStore,
+) -> Result<SnapshotReceipt, LedgerWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let rec = store.checkpoint_snapshot()?
+    let empty: Vec<u8> = []
+    let (_w, _c) = write_file_atomic(store.wal_path, empty, store.limits.max_wal_bytes)?
+    store.wal_bytes_on_disk = 0u64
+    .Ok(SnapshotReceipt {
+        snapshot_path: rec.snapshot_path,
+        wal_seq: rec.wal_seq,
+        wal_tail_hash: rec.wal_tail_hash,
+        head_hash: rec.head_hash,
+        account_count: rec.account_count,
+        entry_count: rec.entry_count,
+        bytes_written: rec.bytes_written,
+        snapshot_sha256: rec.snapshot_sha256,
+        wal_compacted: true,
+    })
+}
+
+/// Strictly verifies on-disk snapshot and WAL integrity for `store` and confirms parity with in-memory state.
+pub fn LedgerWalStore.verify_disk_integrity(
+    store: LedgerWalStore,
+) -> Result<DiskIntegrityReport, LedgerWalError> needs { std.sys.Fs } {
+    let report = verify_disk_integrity_with_limits(store.store_dir, store.limits)?
+    if report.head_hash != store.ledger.head_hash || report.last_wal_seq != store.wal_seq {
+        return .Err(.LedgerIntegrityFailed { reason: "disk_memory_state_divergence" })
+    }
+    .Ok(report)
+}
+
+/// Emits a deterministic canonical audit JSON report combining WAL metadata with `bm_ledger_double.snapshot_json`.
+/// Sensitive memos are redacted by `bm_ledger_double.snapshot_json`; paths honor `opts`.
+pub fn LedgerWalStore.export_audit_json(
+    store: LedgerWalStore,
+    opts: JsonExportOptions,
+) -> Result<str, LedgerWalError> {
+    let ledger_snap = bm_ledger_double.snapshot_json(store.ledger)
+    let out = std.bytes.Bytes.with_capacity(512u64 + ledger_snap.len())
+    out.push_str("{\"schema\":")
+    push_json_str(mut out, AUDIT_SCHEMA)
+    out.push_str(",\"format_version\":")
+    out.push_u64(FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_dir_field(mut out, store.store_dir, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "wal_path", store.wal_path, opts)
+    out.push_str(",")
+    push_json_path_field(mut out, "snapshot_path", store.snapshot_path, opts)
+    out.push_str(",\"wal_seq\":")
+    out.push_u64(store.wal_seq)
+    out.push_str(",\"snapshot_wal_seq\":")
+    out.push_u64(store.snapshot_wal_seq)
+    out.push_str(",\"wal_tail_hash\":")
+    push_json_str(mut out, store.wal_tail_hash)
+    out.push_str(",\"wal_bytes_on_disk\":")
+    out.push_u64(store.wal_bytes_on_disk)
+    out.push_str(",\"had_truncated_tail\":")
+    push_json_bool(mut out, store.had_truncated_tail)
+    out.push_str(",\"ledger\":")
+    out.push_str(ledger_snap)
+    out.push_str("}")
+    let payload = out.into_str_lossy()
+    if payload.len() > store.limits.max_export_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    .Ok(payload)
+}
+
+/// Atomically writes the deterministic audit JSON report to `path` under `opts`.
+pub fn LedgerWalStore.export_audit_json_to_file(
+    store: LedgerWalStore,
+    path: str,
+    opts: JsonExportOptions,
+) -> Result<u64, LedgerWalError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = store.export_audit_json(opts)?
+    let (written, _crc) = write_file_atomic(
+        path,
+        str_to_vec_u8(payload),
+        store.limits.max_export_bytes,
+    )?
+    .Ok(written)
+}

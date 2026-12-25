@@ -1,0 +1,919 @@
+namespace bs_orderbook_tcp_live
+
+priv fn temp_tape_path(tag: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_orderbook_tcp_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.push_str(".tape")
+    out.into_str_lossy()
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let matched = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn f64_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+priv fn u16_to_str(v: u16) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v.to_u64())
+    b.into_str_lossy()
+}
+
+test "wire codec roundtrip for all commands and responses" {
+    let req = bm_orderbook_lob.OrderRequest.limit(101u64, 7u64, .Bid, 50000i64, 25u64, .Gtc, .CancelTaker)
+    let enc_sub = match encode_command(.Submit { req: req }) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    match decode_command_line(enc_sub.into_str_lossy()) {
+        .Ok(.Submit { req: r }) => {
+            assert r.order_id == 101u64
+            assert r.participant_id == 7u64
+            assert r.price_ticks == 50000i64
+            assert r.qty == 25u64
+        },
+        _ => assert false,
+    }
+
+    let enc_can = match encode_command(.Cancel { order_id: 101u64 }) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    match decode_command_line(enc_can.into_str_lossy()) {
+        .Ok(.Cancel { order_id }) => assert order_id == 101u64,
+        _ => assert false,
+    }
+
+    let enc_mod = match encode_command(.Modify { order_id: 101u64, new_price_ticks: 50010i64, new_qty: 12u64 }) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    match decode_command_line(enc_mod.into_str_lossy()) {
+        .Ok(.Modify { order_id, new_price_ticks, new_qty }) => {
+            assert order_id == 101u64 && new_price_ticks == 50010i64 && new_qty == 12u64
+        },
+        _ => assert false,
+    }
+
+    let enc_dep = match encode_command(.Depth { levels: 5u64 }) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    match decode_command_line(enc_dep.into_str_lossy()) {
+        .Ok(.Depth { levels }) => assert levels == 5u64,
+        _ => assert false,
+    }
+
+    assert decode_command_line("METRICS\n") is .Ok(.Metrics)
+    assert decode_command_line("AUDIT\r\n") is .Ok(.Audit)
+    assert decode_command_line("QUIT\n") is .Ok(.Quit)
+    assert decode_command_line("NOOP\n") is .Err(.UnknownCommand)
+    assert decode_command_line("CANCEL notanumber\n") is .Err(.MalformedFrame)
+    assert decode_command_line("DEPTH 9999\n") is .Err(.MalformedFrame)
+
+    let err_wire = match encode_response(.Err(.Lob(.FokUnfillable))) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    match decode_response_line(err_wire.into_str_lossy()) {
+        .Ok(.Err(.Lob(.FokUnfillable))) => {},
+        _ => assert false,
+    }
+}
+
+test "TCP live loopback bind on ephemeral port 0 and clean QUIT" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+        assert server.bound_port > 0u16
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_quit(500u64) is .Ok(_)
+        let receipts = match server.serve_connection(4u64, 500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert receipts.len() == 1u64
+        assert receipts[0u64].command == .Quit
+        assert receipts[0u64].peer_quit
+        assert client.recv_quit(500u64) is .Ok(())
+        assert server.connections_accepted == 1u64
+        assert server.frames_served == 1u64
+    }
+}
+
+test "TCP live limit bid and ask resting book with L2 depth query" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 10u64, .Bid, 100i64, 15u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 11u64, .Bid, 100i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 12u64, .Bid, 99i64, 30u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(4u64, 20u64, .Ask, 102i64, 20u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_depth(5u64, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let receipts = match server.serve_connection(8u64, 500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert receipts.len() == 6u64
+
+        let r1 = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let r2 = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let r3 = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let r4 = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert r1.resting_qty == 15u64 && r2.resting_qty == 10u64 && r3.resting_qty == 30u64 && r4.resting_qty == 20u64
+
+        let depth = match client.recv_depth(500u64) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert depth.bids.len() == 2u64
+        assert depth.bids[0u64].price_ticks == 100i64
+        assert depth.bids[0u64].total_qty == 25u64
+        assert depth.bids[0u64].order_count == 2u64
+        assert depth.bids[1u64].price_ticks == 99i64
+        assert depth.bids[1u64].total_qty == 30u64
+        assert depth.asks.len() == 1u64
+        assert depth.asks[0u64].price_ticks == 102i64
+        assert depth.asks[0u64].total_qty == 20u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live crossing limit order fills at maker price and rests remainder" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(10u64, 1u64, .Ask, 105i64, 40u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(11u64, 2u64, .Bid, 106i64, 65u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_depth(3u64, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let receipts = match server.serve_connection(4u64, 500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert receipts.len() == 4u64
+        assert receipts[1u64].trades_executed == 1u64
+
+        let _m = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let taker = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert taker.filled_qty == 40u64
+        assert taker.resting_qty == 25u64
+        assert taker.trades.len() == 1u64
+        assert taker.trades[0u64].price_ticks == 105i64
+        assert taker.trades[0u64].qty == 40u64
+        assert taker.trades[0u64].maker_order_id == 10u64
+        assert taker.trades[0u64].taker_order_id == 11u64
+
+        let depth = match client.recv_depth(500u64) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert depth.asks.len() == 0u64
+        assert depth.bids.len() == 1u64
+        assert depth.bids[0u64].price_ticks == 106i64
+        assert depth.bids[0u64].total_qty == 25u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live strict FIFO price-time priority across multiple resting makers" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 100u64, .Ask, 200i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 101u64, .Ask, 200i64, 15u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 102u64, .Ask, 199i64, 5u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(4u64, 200u64, .Bid, 200i64, 20u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(5u64, 500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let fill = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert fill.filled_qty == 20u64
+        assert fill.trades.len() == 3u64
+        assert fill.trades[0u64].maker_order_id == 3u64 && fill.trades[0u64].price_ticks == 199i64 && fill.trades[0u64].qty == 5u64
+        assert fill.trades[1u64].maker_order_id == 1u64 && fill.trades[1u64].price_ticks == 200i64 && fill.trades[1u64].qty == 10u64
+        assert fill.trades[2u64].maker_order_id == 2u64 && fill.trades[2u64].price_ticks == 200i64 && fill.trades[2u64].qty == 5u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live market IOC order sweeps multiple price levels" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Bid, 100i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Bid, 98i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_market(3u64, 3u64, .Ask, 25u64, .Ioc, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(4u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let mkt = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert mkt.filled_qty == 20u64
+        assert mkt.resting_qty == 0u64
+        assert mkt.canceled_qty == 5u64
+        assert mkt.trades.len() == 2u64
+        assert mkt.trades[0u64].price_ticks == 100i64
+        assert mkt.trades[1u64].price_ticks == 98i64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live cancel resting order and subsequent OrderNotFound error" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(55u64, 9u64, .Bid, 1010i64, 80u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_cancel(55u64, 500u64) is .Ok(_)
+        assert client.send_cancel(55u64, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(4u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let canceled = match client.recv_cancel(500u64) { .Ok(o) => o, .Err(_) => { assert false; return } }
+        assert canceled.order_id == 55u64
+        assert canceled.participant_id == 9u64
+        assert canceled.price_ticks == 1010i64
+        assert canceled.remaining_qty == 80u64
+        assert client.recv_cancel(500u64) is .Err(.Lob(.OrderNotFound))
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live modify order quantity decrease preserves FIFO priority" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 10u64, .Bid, 500i64, 20u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 11u64, .Bid, 500i64, 20u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_modify(1u64, 500i64, 8u64, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 20u64, .Ask, 500i64, 12u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(5u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let mres = match client.recv_modify(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert mres.resting_qty == 8u64 && mres.canceled_qty == 12u64
+
+        let taker = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert taker.trades.len() == 2u64
+        assert taker.trades[0u64].maker_order_id == 1u64 && taker.trades[0u64].qty == 8u64
+        assert taker.trades[1u64].maker_order_id == 2u64 && taker.trades[1u64].qty == 4u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live modify order price change crosses book and executes fill" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Ask, 300i64, 15u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Bid, 290i64, 20u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_modify(2u64, 305i64, 20u64, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(4u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let mres = match client.recv_modify(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert mres.filled_qty == 15u64
+        assert mres.resting_qty == 5u64
+        assert mres.trades.len() == 1u64
+        assert mres.trades[0u64].price_ticks == 300i64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live IOC order partial fill cancels unfilled remainder" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Ask, 400i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Bid, 400i64, 30u64, .Ioc, .None, 500u64) is .Ok(_)
+        assert client.send_depth(5u64, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(4u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let ioc = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert ioc.filled_qty == 10u64
+        assert ioc.resting_qty == 0u64
+        assert ioc.canceled_qty == 20u64
+        let depth = match client.recv_depth(500u64) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert depth.bids.len() == 0u64 && depth.asks.len() == 0u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live FOK order atomic rejection when unfillable and full fill when fillable" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Ask, 1000i64, 15u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Bid, 1000i64, 20u64, .Fok, .None, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 2u64, .Bid, 1000i64, 15u64, .Fok, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(4u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert client.recv_submit(500u64) is .Err(.Lob(.FokUnfillable))
+        let ok_fok = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert ok_fok.filled_qty == 15u64 && ok_fok.resting_qty == 0u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live PostOnly order rejects crossing and rests when passive" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Ask, 500i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Bid, 500i64, 10u64, .PostOnly, .None, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 2u64, .Bid, 499i64, 10u64, .PostOnly, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(4u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert client.recv_submit(500u64) is .Err(.Lob(.PostOnlyWouldCross))
+        let passive = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert passive.resting_qty == 10u64 && passive.filled_qty == 0u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live STP CancelTaker prevents self-trade and cancels taker" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 77u64, .Ask, 600i64, 20u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 77u64, .Bid, 600i64, 15u64, .Gtc, .CancelTaker, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(3u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let res = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert res.filled_qty == 0u64
+        assert res.resting_qty == 0u64
+        assert res.canceled_qty == 15u64
+        assert server.book.get_order(1u64) is .Some(_)
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live STP CancelMaker cancels resting self-orders and matches third party" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 77u64, .Ask, 600i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 88u64, .Ask, 600i64, 12u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 77u64, .Bid, 600i64, 12u64, .Gtc, .CancelMaker, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(4u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let res = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert res.stp_canceled_maker_orders == 1u64
+        assert res.stp_canceled_maker_qty == 10u64
+        assert res.filled_qty == 12u64
+        assert res.trades.len() == 1u64
+        assert res.trades[0u64].maker_order_id == 2u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live metrics query returns exact spread, mid_price_x2, imbalance, and VWAP" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Ask, 100i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 1u64, .Ask, 110i64, 30u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 2u64, .Bid, 110i64, 20u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(4u64, 2u64, .Bid, 104i64, 60u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_metrics(500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(6u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        for _i in 0u64..4u64 {
+            let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        }
+        let m = match client.recv_metrics(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert m.best_bid == .Some(104i64)
+        assert m.best_ask == .Some(110i64)
+        assert m.spread_ticks == .Some(6i64)
+        assert m.mid_price_x2 == .Some(214i64)
+        assert m.bid_volume == 60u64
+        assert m.ask_volume == 20u64
+        assert f64_approx_eq(m.book_imbalance, 0.5f64, 0.00001f64)
+        assert m.total_trades == 2u64
+        assert m.total_volume == 20u64
+        match m.vwap_ticks {
+            .Some(v) => assert f64_approx_eq(v, 105.0f64, 0.00001f64),
+            .None => assert false,
+        }
+        assert m.active_orders == 2u64
+        assert m.uncrossed
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live conservation audit passes after mixed submits, fills, cancels, and modifies" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Bid, 100i64, 50u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Ask, 102i64, 40u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_modify(1u64, 100i64, 30u64, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 3u64, .Ask, 100i64, 10u64, .Ioc, .None, 500u64) is .Ok(_)
+        assert client.send_cancel(2u64, 500u64) is .Ok(_)
+        assert client.send_audit(500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(7u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_modify(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match client.recv_cancel(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+
+        let audit = match client.recv_audit(500u64) { .Ok(a) => a, .Err(_) => { assert false; return } }
+        assert audit.ok
+        assert audit.uncrossed
+        assert audit.conserved
+        assert audit.total_initial_qty == 100u64
+        assert audit.total_filled_qty == 20u64
+        assert audit.total_resting_qty == 20u64
+        assert audit.total_canceled_qty == 60u64
+        assert audit.total_trade_volume == 10u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live LOB validation rejections return structured error codes" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(0u64, 1u64, .Bid, 100i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(1u64, 1u64, .Bid, 0i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 1u64, .Bid, 100i64, 0u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_market(3u64, 1u64, .Bid, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(4u64, 1u64, .Bid, 100i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(4u64, 1u64, .Bid, 101i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let _ = match server.serve_connection(7u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert client.recv_submit(500u64) is .Err(.Lob(.InvalidOrderId))
+        assert client.recv_submit(500u64) is .Err(.Lob(.InvalidPrice))
+        assert client.recv_submit(500u64) is .Err(.Lob(.InvalidQty))
+        assert client.recv_submit(500u64) is .Err(.Lob(.InvalidTimeInForce))
+        assert client.recv_submit(500u64) is .Ok(_)
+        assert client.recv_submit(500u64) is .Err(.Lob(.DuplicateOrderId))
+        assert client.recv_quit(500u64) is .Ok(())
+        assert server.lob_rejections == 5u64
+    }
+}
+
+test "TCP live malformed frames rejected without crashing server and valid follow-up succeeds" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        let bad1 = str_to_vec_u8("UNKNOWN_CMD 1 2\n")
+        let bad2 = str_to_vec_u8("SUBMIT only_two_args\n")
+        let bad3 = str_to_vec_u8("CANCEL  99\n")
+        assert client.send_raw_bytes(bad1.view_of(), 500u64) is .Ok(_)
+        assert client.send_raw_bytes(bad2.view_of(), 500u64) is .Ok(_)
+        assert client.send_raw_bytes(bad3.view_of(), 500u64) is .Ok(_)
+        assert client.send_limit(99u64, 5u64, .Bid, 777i64, 12u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let receipts = match server.serve_connection(6u64, 500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert receipts.len() == 5u64
+        assert server.frames_rejected == 3u64
+
+        assert client.recv_response(500u64) is .Ok(.Err(.UnknownCommand))
+        assert client.recv_response(500u64) is .Ok(.Err(.MalformedFrame))
+        assert client.recv_response(500u64) is .Ok(.Err(.MalformedFrame))
+        let good = match client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert good.order_id == 99u64 && good.resting_qty == 12u64
+        assert client.recv_quit(500u64) is .Ok(())
+    }
+}
+
+test "TCP live oversized frame rejected cleanly and server continues accepting new clients" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let bad_client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer bad_client.close()
+
+        let huge: Vec<u8> = Vec.with_capacity(MAX_FRAME_BYTES + 32u64)
+        for _i in 0u64..(MAX_FRAME_BYTES + 16u64) {
+            huge.push(65u8)
+        }
+        huge.push(10u8)
+        assert bad_client.send_raw_bytes(huge.view_of(), 500u64) is .Ok(_)
+
+        let bad_rec = match server.serve_once(500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert !bad_rec.ok
+        assert bad_rec.command == .Invalid
+        assert server.frames_rejected == 1u64
+        assert bad_client.recv_response(500u64) is .Ok(.Err(.FrameTooLarge))
+
+        let good_client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer good_client.close()
+
+        assert good_client.send_limit(1u64, 1u64, .Bid, 100i64, 5u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert server.serve_once(500u64) is .Ok(_)
+        let ok_res = match good_client.recv_submit(500u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert ok_res.resting_qty == 5u64
+    }
+}
+
+test "UDP L2 depth loopback publisher emits canonical JSON snapshots on every book mutation" {
+    provide { std.sys.Host } {
+        let sub = match L2UdpSubscriber.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer sub.close()
+        assert sub.bound_port > 0u16
+
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        let pub_port = match server.enable_udp_publisher(sub.bound_port, 5u64) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert pub_port > 0u16
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Bid, 500i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Ask, 502i64, 8u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_metrics(500u64) is .Ok(_)
+        assert client.send_cancel(2u64, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let receipts = match server.serve_connection(5u64, 500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert receipts.len() == 5u64
+        assert receipts[0u64].udp_published
+        assert receipts[1u64].udp_published
+        assert !receipts[2u64].udp_published
+        assert receipts[3u64].udp_published
+        assert server.udp_snapshots_sent == 3u64
+
+        let snap1 = match sub.recv_snapshot(500u64) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let snap2 = match sub.recv_snapshot(500u64) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let snap3 = match sub.recv_snapshot(500u64) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(snap1, "\"schema\":\"bm.orderbook.lob.v1\"")
+        assert str_contains(snap1, "\"best_bid\":500")
+        assert str_contains(snap2, "\"best_ask\":502")
+        assert str_contains(snap2, "\"spread_ticks\":2")
+        assert str_contains(snap3, "\"best_ask\":null")
+        assert str_eq(snap3, server.book.snapshot_json(5u64))
+        assert sub.datagrams_received == 3u64
+    }
+}
+
+test "disk trade-tape and event-log persistence with deterministic replay matching live book state" {
+    provide { std.sys.Host } {
+        let tape_path = temp_tape_path("replay")
+        defer remove_quiet(tape_path)
+
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        assert server.enable_tape_log(tape_path) is .Ok(())
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 10u64, .Ask, 1000i64, 25u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 11u64, .Ask, 1005i64, 30u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(3u64, 20u64, .Bid, 1005i64, 40u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(4u64, 21u64, .Bid, 995i64, 50u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_modify(4u64, 998i64, 45u64, 500u64) is .Ok(_)
+        assert client.send_cancel(2u64, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+
+        let receipts = match server.serve_connection(7u64, 500u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert receipts.len() == 7u64
+        assert receipts[0u64].tape_flushed
+        assert receipts[2u64].trades_executed == 2u64
+        assert server.tape_writes == 7u64
+
+        let ver = match replay_tape_file(tape_path, 10u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert ver.tape_event_count == 6u64
+        assert ver.tape_trade_count == 2u64
+        assert ver.trades_match_tape
+        assert ver.report.invariant_ok_every_step
+        assert ver.report.audit.ok
+        assert str_eq(ver.snapshot_json, server.book.snapshot_json(10u64))
+
+        let matches_live = match verify_tape_matches_book(tape_path, server.book, 10u64) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert matches_live
+    }
+}
+
+test "disk tape guards path traversal, detects tampered trade tape, and server snapshot redacts endpoints" {
+    provide { std.sys.Host } {
+        let tape_path = temp_tape_path("tamper")
+        defer remove_quiet(tape_path)
+
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        assert server.enable_tape_log("/tmp/../etc/passwd") is .Err(.PathTraversal)
+        assert server.enable_tape_log("") is .Err(.EmptyPath)
+        assert server.enable_tape_log(tape_path) is .Ok(())
+
+        let client = match OrderbookClient.connect_loopback(server.bound_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_limit(1u64, 1u64, .Ask, 200i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_limit(2u64, 2u64, .Bid, 200i64, 10u64, .Gtc, .None, 500u64) is .Ok(_)
+        assert client.send_quit(500u64) is .Ok(_)
+        let _ = match server.serve_connection(3u64, 500u64) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        let snap = server.snapshot_json(5u64)
+        assert str_contains(snap, "\"framing_only\":true")
+        assert str_contains(snap, "\"endpoints_redacted\":true")
+        assert str_contains(snap, "\"paths_redacted\":true")
+        assert !str_contains(snap, "127.0.0.1")
+        assert !str_contains(snap, "/tmp/")
+        assert !str_contains(snap, u16_to_str(server.bound_port))
+
+        let tampered = "# bs_orderbook_tcp_live.tape.v1\nEV SUBMIT 1 1 ASK LIMIT GTC NONE 200 10\nEV SUBMIT 2 2 BID LIMIT GTC NONE 200 10\nTR 1 2 999 10 2 1 2 1 BID\n"
+        let _ = match write_file_atomic(tape_path, str_to_vec_u8(tampered), MAX_TAPE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let ver = match replay_tape_file(tape_path, 5u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert !ver.trades_match_tape
+    }
+}
+
+test "TCP live serve_once timeout on idle listener and invalid timeout rejection" {
+    provide { std.sys.Host } {
+        let server = match OrderbookServer.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer server.close()
+
+        assert server.serve_once(0u64) is .Err(.InvalidTimeout)
+        assert server.serve_once(MAX_TIMEOUT_MS + 1u64) is .Err(.InvalidTimeout)
+        assert server.serve_once(20u64) is .Err(.TimedOut)
+        assert OrderbookClient.connect_loopback(server.bound_port, 0u64) is .Err(.InvalidTimeout)
+    }
+}

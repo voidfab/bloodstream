@@ -1,0 +1,1164 @@
+// Copyright (c) 2026 Voidfab. Licensed under the MIT License.
+namespace bs_ledger_wal_live
+
+priv fn temp_dir(tag: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_ledger_wal_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.into_str_lossy()
+}
+
+priv fn remove_quiet_t(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn cleanup_store_dir(dir: str) needs { std.sys.Fs } {
+    remove_quiet_t(join_path(dir, WAL_FILE_NAME))
+    remove_quiet_t(join_path(dir, SNAPSHOT_FILE_NAME))
+    remove_quiet_t(join_path(dir, "audit.json"))
+    remove_quiet_t(dir)
+}
+
+priv fn write_raw_t(path: str, data: Vec<u8>) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        _ => { assert false }
+    }
+}
+
+priv fn read_raw_t(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    match read_regular_file_bounded(path, DEFAULT_MAX_WAL_BYTES) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return .None
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn assert_balance(ledger: bm_ledger_double.Ledger, account_id: str, expected: i64) {
+    match ledger.balance_of(account_id) {
+        .Ok(v) => { assert v == expected }
+        .Err(_) => { assert false }
+    }
+}
+
+priv fn setup_basic_usd_accounts(mut store: LedgerWalStore) needs { std.sys.Fs } {
+    let usd = bm_ledger_double.Currency.usd()
+    match store.create_account("cash_usd", "Operating Cash USD", .Asset, usd, false) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("equity_usd", "Owner Equity USD", .Equity, usd, true) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("rev_usd", "Sales Revenue USD", .Revenue, usd, true) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("exp_usd", "Hosting Expense USD", .Expense, usd, true) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+}
+
+priv fn setup_fx_usd_eur_accounts(mut store: LedgerWalStore) -> bm_ledger_double.FxAccounts needs { std.sys.Fs } {
+    let usd = bm_ledger_double.Currency.usd()
+    let eur = bm_ledger_double.Currency.eur()
+    match store.create_account("cash_usd", "Cash USD", .Asset, usd, false) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("equity_usd", "Equity USD", .Equity, usd, true) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("cash_eur", "Cash EUR", .Asset, eur, false) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("fx_clr_usd", "FX Clearing USD", .Asset, usd, true) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("fx_clr_eur", "FX Clearing EUR", .Asset, eur, true) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    match store.create_account("fx_res_eur", "FX Rounding Residual EUR", .Revenue, eur, true) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    let fund: Vec<bm_ledger_double.JournalLine> = [
+        bm_ledger_double.JournalLine.debit("cash_usd", 1000000i64, usd),
+        bm_ledger_double.JournalLine.credit("equity_usd", 1000000i64, usd),
+    ]
+    match store.post_entry("fund-usd", 1000u64, "initial capital", fund) {
+        .Ok(_) => {},
+        .Err(_) => { assert false }
+    }
+    bm_ledger_double.FxAccounts {
+        source_account_id: "cash_usd",
+        target_account_id: "cash_eur",
+        fx_clearing_source_id: "fx_clr_usd",
+        fx_clearing_target_id: "fx_clr_eur",
+        rounding_residual_account_id: "fx_res_eur",
+    }
+}
+
+test "01 fresh store open creates real WAL file on disk and passes strict integrity check" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t01_fresh")
+        defer cleanup_store_dir(dir)
+
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert store.wal_seq == 0u64
+        assert store.wal_bytes_on_disk == 0u64
+        assert store.wal_tail_hash == bm_ledger_double.GENESIS_HASH
+        assert store.ledger.head_hash == bm_ledger_double.GENESIS_HASH
+
+        let rep = match store.verify_disk_integrity() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.verified
+        assert rep.has_wal
+        assert !rep.has_snapshot
+        assert rep.wal_bytes == 0u64
+        assert rep.hash_chain_valid
+        assert rep.trial_balance_balanced
+    }
+}
+
+test "02 create_account and multi-entry posting persist across close and cold-start replay" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t02_persist")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let expected_head = ""
+        let expected_wal_seq = 0u64
+        {
+            let store = match LedgerWalStore.open(dir) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return }
+            }
+            setup_basic_usd_accounts(mut store)
+
+            let e1: Vec<bm_ledger_double.JournalLine> = [
+                bm_ledger_double.JournalLine.debit("cash_usd", 50000i64, usd),
+                bm_ledger_double.JournalLine.credit("equity_usd", 50000i64, usd),
+            ]
+            let r1 = match store.post_entry("tx-001", 1001u64, "seed equity", e1) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert r1.entry_id == 1u64
+            assert !r1.deduplicated
+
+            let e2: Vec<bm_ledger_double.JournalLine> = [
+                bm_ledger_double.JournalLine.debit("cash_usd", 12500i64, usd),
+                bm_ledger_double.JournalLine.credit("rev_usd", 12500i64, usd),
+            ]
+            let r2 = match store.post_entry("tx-002", 1002u64, "invoice paid", e2) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert r2.entry_id == 2u64
+
+            let e3: Vec<bm_ledger_double.JournalLine> = [
+                bm_ledger_double.JournalLine.debit("exp_usd", 4325i64, usd),
+                bm_ledger_double.JournalLine.credit("cash_usd", 4325i64, usd),
+            ]
+            let r3 = match store.post_entry("tx-003", 1003u64, "cloud bill", e3) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert r3.entry_id == 3u64
+            expected_head = store.ledger.head_hash.clone()
+            expected_wal_seq = store.wal_seq
+        }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert !rec.loaded_from_snapshot
+        assert rec.last_wal_seq == expected_wal_seq
+        assert rec.replayed_wal_records == 7u64
+        assert rec.ledger.head_hash == expected_head
+        assert rec.trial_balance.is_balanced
+        assert rec.trial_balance.hash_chain_valid
+        assert_balance(rec.ledger, "cash_usd", 58175i64)
+        assert_balance(rec.ledger, "equity_usd", 50000i64)
+        assert_balance(rec.ledger, "rev_usd", 12500i64)
+        assert_balance(rec.ledger, "exp_usd", 4325i64)
+
+        let reopened = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert reopened.ledger.head_hash == expected_head
+        assert reopened.wal_seq == expected_wal_seq
+    }
+}
+
+test "03 multi-currency posting balances independently across USD EUR JPY and persists across restart" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t03_multiccy")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let eur = bm_ledger_double.Currency.eur()
+        let jpy = bm_ledger_double.Currency.jpy()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.create_account("a_usd", "Cash USD", .Asset, usd, false) { .Ok(_) => true, .Err(_) => false }
+        assert match store.create_account("e_usd", "Eq USD", .Equity, usd, true) { .Ok(_) => true, .Err(_) => false }
+        assert match store.create_account("a_eur", "Cash EUR", .Asset, eur, false) { .Ok(_) => true, .Err(_) => false }
+        assert match store.create_account("e_eur", "Eq EUR", .Equity, eur, true) { .Ok(_) => true, .Err(_) => false }
+        assert match store.create_account("a_jpy", "Cash JPY", .Asset, jpy, false) { .Ok(_) => true, .Err(_) => false }
+        assert match store.create_account("e_jpy", "Eq JPY", .Equity, jpy, true) { .Ok(_) => true, .Err(_) => false }
+
+        let lines: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("a_usd", 25000i64, usd),
+            bm_ledger_double.JournalLine.credit("e_usd", 25000i64, usd),
+            bm_ledger_double.JournalLine.debit("a_eur", 19000i64, eur),
+            bm_ledger_double.JournalLine.credit("e_eur", 19000i64, eur),
+            bm_ledger_double.JournalLine.debit("a_jpy", 150000i64, jpy),
+            bm_ledger_double.JournalLine.credit("e_jpy", 150000i64, jpy),
+        ]
+        assert match store.post_entry("multi-1", 2000u64, "global funding", lines) { .Ok(_) => true, .Err(_) => false }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.trial_balance.currencies.len() == 3u64
+        assert rec.trial_balance.is_balanced
+        assert_balance(rec.ledger, "a_usd", 25000i64)
+        assert_balance(rec.ledger, "a_eur", 19000i64)
+        assert_balance(rec.ledger, "a_jpy", 150000i64)
+    }
+}
+
+test "04 multi-currency FX conversion with exact half-even rounding persists across restart" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t04_fx_single")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let eur = bm_ledger_double.Currency.eur()
+        let rate = match bm_ledger_double.FxRate.new(usd, eur, 1u64, 3u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let fx_accts = setup_fx_usd_eur_accounts(mut store)
+        let fx_rec = match store.post_fx_conversion("fx-1", 3001u64, "convert 100c at 1/3", fx_accts, 100i64, rate) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert fx_rec.conversion.converted_amount == 33i64
+        assert fx_rec.conversion.rounding_error_num == -1i64
+        assert fx_rec.conversion.rounding_error_den == 3u64
+        assert fx_rec.conversion.settled_residual_minor == 0i64
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.ledger.head_hash == fx_rec.head_hash
+        assert_balance(rec.ledger, "cash_eur", 33i64)
+        assert_balance(rec.ledger, "cash_usd", 999900i64)
+        match rec.ledger.fx_residual("EUR", "fx_clr_eur", "fx_res_eur") {
+            .Some(b) => {
+                assert b.num == -1i64
+                assert b.den == 3u64
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "05 multi-step FX conversions triggering rounding residual penny sweep conserve every cent across restart" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t05_fx_sweep")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let eur = bm_ledger_double.Currency.eur()
+        let rate = match bm_ledger_double.FxRate.new(usd, eur, 1u64, 3u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let fx_accts = setup_fx_usd_eur_accounts(mut store)
+
+        let r1 = match store.post_fx_conversion("fx-a", 4001u64, "leg 1", bm_ledger_double.FxAccounts {
+            source_account_id: fx_accts.source_account_id.clone(),
+            target_account_id: fx_accts.target_account_id.clone(),
+            fx_clearing_source_id: fx_accts.fx_clearing_source_id.clone(),
+            fx_clearing_target_id: fx_accts.fx_clearing_target_id.clone(),
+            rounding_residual_account_id: fx_accts.rounding_residual_account_id.clone(),
+        }, 100i64, bm_ledger_double.FxRate { base: bm_ledger_double.Currency.usd(), quote: bm_ledger_double.Currency.eur(), rate_num: rate.rate_num, rate_den: rate.rate_den }) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r1.conversion.settled_residual_minor == 0i64
+
+        let r2 = match store.post_fx_conversion("fx-b", 4002u64, "leg 2", bm_ledger_double.FxAccounts {
+            source_account_id: fx_accts.source_account_id.clone(),
+            target_account_id: fx_accts.target_account_id.clone(),
+            fx_clearing_source_id: fx_accts.fx_clearing_source_id.clone(),
+            fx_clearing_target_id: fx_accts.fx_clearing_target_id.clone(),
+            rounding_residual_account_id: fx_accts.rounding_residual_account_id.clone(),
+        }, 100i64, bm_ledger_double.FxRate { base: bm_ledger_double.Currency.usd(), quote: bm_ledger_double.Currency.eur(), rate_num: rate.rate_num, rate_den: rate.rate_den }) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r2.conversion.settled_residual_minor == 0i64
+
+        let r3 = match store.post_fx_conversion("fx-c", 4003u64, "leg 3", fx_accts, 100i64, rate) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r3.conversion.settled_residual_minor == -1i64
+        assert match r3.conversion.residual_entry_id { .Some(_) => true, .None => false }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.ledger.head_hash == store.ledger.head_hash
+        assert rec.trial_balance.is_balanced
+        assert_balance(rec.ledger, "cash_eur", 99i64)
+        assert_balance(rec.ledger, "fx_res_eur", -1i64)
+        match rec.ledger.fx_residual("EUR", "fx_clr_eur", "fx_res_eur") {
+            .Some(b) => { assert b.num == 0i64 }
+            .None => { assert false }
+        }
+        assert match verify_disk_integrity(dir) { .Ok(v) => v.verified, .Err(_) => false }
+    }
+}
+
+test "06 unbalanced entry rejection leaves WAL file bytes and ledger state completely untouched" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t06_unbalanced")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let bytes_before = read_raw_t(store.wal_path)
+        let seq_before = store.wal_seq
+        let head_before = store.ledger.head_hash.clone()
+
+        let bad_lines: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 1000i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 999i64, usd),
+        ]
+        match store.post_entry("bad-unbal", 5000u64, "off by 1 cent", bad_lines) {
+            .Ok(_) => { assert false }
+            .Err(err) => {
+                assert err.label() == "ledger_error"
+            }
+        }
+        let bytes_after = read_raw_t(store.wal_path)
+        assert bytes_after.len() == bytes_before.len()
+        for i in 0u64..bytes_before.len() {
+            assert bytes_after[i] == bytes_before[i]
+        }
+        assert store.wal_seq == seq_before
+        assert store.ledger.head_hash == head_before
+        assert match store.verify_disk_integrity() { .Ok(r) => r.verified, .Err(_) => false }
+    }
+}
+
+test "07 overdraft rejection non-positive amount and currency mismatch leave WAL untouched" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t07_rejects")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let eur = bm_ledger_double.Currency.eur()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let wal_len_before = store.wal_bytes_on_disk
+
+        let overdraft: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("exp_usd", 500i64, usd),
+            bm_ledger_double.JournalLine.credit("cash_usd", 500i64, usd),
+        ]
+        assert match store.post_entry("od-1", 5100u64, "overdraft", overdraft) { .Err(_) => true, .Ok(_) => false }
+
+        let zero_amt: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 0i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 0i64, usd),
+        ]
+        assert match store.post_entry("zero-1", 5101u64, "zero", zero_amt) { .Err(_) => true, .Ok(_) => false }
+
+        let bad_ccy: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 100i64, eur),
+            bm_ledger_double.JournalLine.credit("equity_usd", 100i64, eur),
+        ]
+        assert match store.post_entry("ccy-1", 5102u64, "wrong ccy", bad_ccy) { .Err(_) => true, .Ok(_) => false }
+
+        assert store.wal_bytes_on_disk == wal_len_before
+        assert read_raw_t(store.wal_path).len() == wal_len_before
+        assert store.ledger.entry_count() == 0u64
+    }
+}
+
+test "08 idempotent replay deduplicates without extra WAL frames while conflict fails closed" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t08_idem")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+
+        let l1: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 7500i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 7500i64, usd),
+        ]
+        let r1 = match store.post_entry("idem-key-1", 6000u64, "deposit", l1) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert !r1.deduplicated
+        let wal_len_after_first = store.wal_bytes_on_disk
+
+        let l1_dup: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 7500i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 7500i64, usd),
+        ]
+        let r2 = match store.post_entry("idem-key-1", 6000u64, "deposit", l1_dup) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r2.deduplicated
+        assert r2.entry_id == r1.entry_id
+        assert store.wal_bytes_on_disk == wal_len_after_first
+
+        let l1_conflict: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 7501i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 7501i64, usd),
+        ]
+        assert match store.post_entry("idem-key-1", 6000u64, "deposit", l1_conflict) {
+            .Err(e) => e.label() == "ledger_error",
+            .Ok(_) => false,
+        }
+        assert store.wal_bytes_on_disk == wal_len_after_first
+    }
+}
+
+test "09 1-cent tamper in posted entry amount on disk is detected by verify and recover" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t09_tamper_1cent")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let lines: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 123456i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 123456i64, usd),
+        ]
+        assert match store.post_entry("tx-tamper", 7000u64, "exact amount", lines) { .Ok(_) => true, .Err(_) => false }
+
+        // Locate the canonical 9-byte encoded amount (0x00 + big-endian u64 123456 = 0x000000000001e240) and add +1 cent.
+        let raw = read_raw_t(store.wal_path)
+        let needle: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0xe2u8, 0x40u8]
+        let found = match find_subslice(raw[0u64..raw.len()], needle[0u64..needle.len()]) {
+            .Some(pos) => pos,
+            .None => { assert false; return }
+        }
+        raw[found + 8u64] = 0x41u8
+        write_raw_t(store.wal_path, raw)
+
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+        match recover_from_disk(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+    }
+}
+
+test "10 1-byte flip in WAL frame header length or magic is rejected as tampered not truncated" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t10_tamper_hdr")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.create_account("cash_usd", "Cash", .Asset, usd, false) { .Ok(_) => true, .Err(_) => false }
+
+        let orig = read_raw_t(store.wal_path)
+        // Corrupt payload_len high byte (offset 16) to simulate huge length; header CRC must catch it as tampered.
+        let bad_len: Vec<u8> = []
+        for i in 0u64..orig.len() { bad_len.push(orig[i]) }
+        bad_len[16u64] = bad_len[16u64] ^ 0x01u8
+        write_raw_t(store.wal_path, bad_len)
+
+        match recover_from_disk(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+
+        // Corrupt magic byte (offset 0).
+        let bad_magic: Vec<u8> = []
+        for i in 0u64..orig.len() { bad_magic.push(orig[i]) }
+        bad_magic[0u64] = bad_magic[0u64] ^ 0xffu8
+        write_raw_t(store.wal_path, bad_magic)
+
+        match recover_from_disk(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+    }
+}
+
+test "11 1-byte tamper in WAL frame trailer CRC32C or SHA-256 hash is rejected" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t11_tamper_trailer")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.create_account("cash_usd", "Cash", .Asset, usd, false) { .Ok(_) => true, .Err(_) => false }
+
+        let orig = read_raw_t(store.wal_path)
+        let n = orig.len()
+
+        // Flip 1 bit in SHA-256 digest (last byte of frame).
+        let bad_sha: Vec<u8> = []
+        for i in 0u64..n { bad_sha.push(orig[i]) }
+        bad_sha[n - 1u64] = bad_sha[n - 1u64] ^ 0x01u8
+        write_raw_t(store.wal_path, bad_sha)
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+        match recover_from_disk(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+
+        // Flip 1 bit in payload_crc32c (n - 36).
+        let bad_crc: Vec<u8> = []
+        for i in 0u64..n { bad_crc.push(orig[i]) }
+        bad_crc[n - 36u64] = bad_crc[n - 36u64] ^ 0x01u8
+        write_raw_t(store.wal_path, bad_crc)
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+    }
+}
+
+test "12 corrupt middle frame among multiple WAL records is rejected by both recover and verify" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t12_middle_corrupt")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let frame_start_mid = store.wal_bytes_on_disk
+
+        let l1: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 1000i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 1000i64, usd),
+        ]
+        assert match store.post_entry("mid-1", 8001u64, "middle entry", l1) { .Ok(_) => true, .Err(_) => false }
+        let l2: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 2000i64, usd),
+            bm_ledger_double.JournalLine.credit("rev_usd", 2000i64, usd),
+        ]
+        assert match store.post_entry("tail-2", 8002u64, "final entry", l2) { .Ok(_) => true, .Err(_) => false }
+
+        let raw = read_raw_t(store.wal_path)
+        // Corrupt a byte inside the middle frame's payload (after its 24-byte header).
+        raw[frame_start_mid + WAL_HEADER_BYTES + 4u64] = raw[frame_start_mid + WAL_HEADER_BYTES + 4u64] ^ 0x04u8
+        write_raw_t(store.wal_path, raw)
+
+        match recover_from_disk(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_record_tampered" }
+        }
+    }
+}
+
+test "13 truncated tail crash mid-payload recovers prior complete entries while verify rejects torn tail" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t13_trunc_payload")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let l1: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 5000i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 5000i64, usd),
+        ]
+        assert match store.post_entry("ok-1", 9001u64, "committed before crash", l1) { .Ok(_) => true, .Err(_) => false }
+        let good_len = store.wal_bytes_on_disk
+        let good_head = store.ledger.head_hash.clone()
+
+        let l2: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 9999i64, usd),
+            bm_ledger_double.JournalLine.credit("rev_usd", 9999i64, usd),
+        ]
+        assert match store.post_entry("torn-2", 9002u64, "torn frame payload", l2) { .Ok(_) => true, .Err(_) => false }
+
+        // Simulate power loss cutting off the last 20 bytes of frame 6.
+        let full = read_raw_t(store.wal_path)
+        let cut_len = full.len() - 20u64
+        let torn: Vec<u8> = []
+        for i in 0u64..cut_len { torn.push(full[i]) }
+        write_raw_t(store.wal_path, torn)
+
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_truncated_tail" }
+        }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.had_truncated_tail
+        assert rec.valid_wal_bytes == good_len
+        assert rec.truncated_tail_bytes == cut_len - good_len
+        assert rec.ledger.head_hash == good_head
+        assert rec.ledger.entry_count() == 1u64
+        assert_balance(rec.ledger, "cash_usd", 5000i64)
+        assert rec.trial_balance.is_balanced
+    }
+}
+
+test "14 truncated tail crash mid-header recovers cleanly and reopen heals WAL for subsequent appends" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t14_trunc_header_heal")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let good_len = store.wal_bytes_on_disk
+
+        let l1: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 3000i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 3000i64, usd),
+        ]
+        assert match store.post_entry("torn-hdr", 9100u64, "partial header write", l1) { .Ok(_) => true, .Err(_) => false }
+
+        // Keep only 10 bytes of the final frame header past good_len.
+        let full = read_raw_t(store.wal_path)
+        let torn: Vec<u8> = []
+        for i in 0u64..(good_len + 10u64) { torn.push(full[i]) }
+        write_raw_t(store.wal_path, torn)
+
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_truncated_tail" }
+        }
+
+        // Reopen heals the torn tail atomically and accepts a new durable entry.
+        let healed = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert healed.had_truncated_tail
+        assert healed.truncated_tail_bytes == 10u64
+        assert healed.wal_bytes_on_disk == good_len
+        assert healed.ledger.entry_count() == 0u64
+
+        let l_new: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 4200i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 4200i64, usd),
+        ]
+        assert match healed.post_entry("post-heal-1", 9101u64, "clean append after heal", l_new) { .Ok(_) => true, .Err(_) => false }
+
+        let rep = match healed.verify_disk_integrity() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.verified
+        assert rep.entry_count == 1u64
+        assert_balance(healed.ledger, "cash_usd", 4200i64)
+    }
+}
+
+test "15 checkpoint_snapshot writes atomic snapshot JSON and cold-start replays incremental WAL tail" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t15_snap_tail")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let l1: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 10000i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 10000i64, usd),
+        ]
+        assert match store.post_entry("s-1", 10001u64, "before snapshot", l1) { .Ok(_) => true, .Err(_) => false }
+
+        let snap = match store.checkpoint_snapshot() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert !snap.wal_compacted
+        assert snap.wal_seq == 5u64
+        assert snap.entry_count == 1u64
+        assert snap.snapshot_sha256.len() == 64u64
+
+        // Append two incremental WAL entries after snapshot.
+        let l2: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 2500i64, usd),
+            bm_ledger_double.JournalLine.credit("rev_usd", 2500i64, usd),
+        ]
+        assert match store.post_entry("s-2", 10002u64, "after snapshot 1", l2) { .Ok(_) => true, .Err(_) => false }
+        let l3: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("exp_usd", 750i64, usd),
+            bm_ledger_double.JournalLine.credit("cash_usd", 750i64, usd),
+        ]
+        assert match store.post_entry("s-3", 10003u64, "after snapshot 2", l3) { .Ok(_) => true, .Err(_) => false }
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.loaded_from_snapshot
+        assert rec.snapshot_wal_seq == 5u64
+        assert rec.replayed_wal_records == 2u64
+        assert rec.last_wal_seq == 7u64
+        assert rec.ledger.head_hash == store.ledger.head_hash
+        assert_balance(rec.ledger, "cash_usd", 11750i64)
+        assert match store.verify_disk_integrity() { .Ok(v) => v.verified && v.has_snapshot, .Err(_) => false }
+    }
+}
+
+test "16 checkpoint_and_compact trims WAL and cold-start replays post-snapshot incremental WAL tail only" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t16_compact_tail")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let l1: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 80000i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 80000i64, usd),
+        ]
+        assert match store.post_entry("c-1", 11001u64, "pre-compact entry", l1) { .Ok(_) => true, .Err(_) => false }
+        let pre_compact_bytes = store.wal_bytes_on_disk
+
+        let snap = match store.checkpoint_and_compact() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert snap.wal_compacted
+        assert store.wal_bytes_on_disk == 0u64
+        assert read_raw_t(store.wal_path).len() == 0u64
+
+        // Post an incremental entry into the freshly compacted WAL tail.
+        let l2: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("exp_usd", 1200i64, usd),
+            bm_ledger_double.JournalLine.credit("cash_usd", 1200i64, usd),
+        ]
+        assert match store.post_entry("c-2", 11002u64, "post-compact tail entry", l2) { .Ok(_) => true, .Err(_) => false }
+        assert store.wal_bytes_on_disk < pre_compact_bytes
+
+        let rec = match recover_from_disk(dir) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.loaded_from_snapshot
+        assert rec.snapshot_wal_seq == 5u64
+        assert rec.replayed_wal_records == 1u64
+        assert rec.last_wal_seq == 6u64
+        assert rec.ledger.head_hash == store.ledger.head_hash
+        assert_balance(rec.ledger, "cash_usd", 78800i64)
+        assert rec.trial_balance.is_balanced
+        assert match store.verify_disk_integrity() { .Ok(v) => v.verified && v.wal_record_count == 1u64, .Err(_) => false }
+    }
+}
+
+test "17 1-byte tamper in ledger.snapshot.json is detected by verify_disk_integrity and recover_from_disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t17_snap_tamper")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let l1: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 55500i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 55500i64, usd),
+        ]
+        assert match store.post_entry("st-1", 12001u64, "snap entry", l1) { .Ok(_) => true, .Err(_) => false }
+        assert match store.checkpoint_snapshot() { .Ok(_) => true, .Err(_) => false }
+
+        let raw = read_raw_t(store.snapshot_path)
+        let needle = str_to_vec_u8("55500")
+        let pos = match find_subslice(raw[0u64..raw.len()], needle[0u64..needle.len()]) {
+            .Some(p) => p,
+            .None => { assert false; return }
+        }
+        // Change 55500 to 55501 (1 cent tamper inside snapshot JSON).
+        raw[pos + 4u64] = 49u8
+        write_raw_t(store.snapshot_path, raw)
+
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "snapshot_tampered" }
+        }
+        match recover_from_disk(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "snapshot_tampered" }
+        }
+    }
+}
+
+test "18 WAL sequence gap or deleted middle frame is rejected as chain broken" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t18_seq_gap")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert match store.create_account("cash_usd", "Cash", .Asset, usd, false) { .Ok(_) => true, .Err(_) => false }
+        let after_f1 = store.wal_bytes_on_disk
+        assert match store.create_account("equity_usd", "Equity", .Equity, usd, true) { .Ok(_) => true, .Err(_) => false }
+        let after_f2 = store.wal_bytes_on_disk
+        assert match store.create_account("rev_usd", "Rev", .Revenue, usd, true) { .Ok(_) => true, .Err(_) => false }
+
+        // Splice out frame 2 (leaving frame 1 followed directly by frame 3).
+        let raw = read_raw_t(store.wal_path)
+        let spliced: Vec<u8> = []
+        for i in 0u64..after_f1 { spliced.push(raw[i]) }
+        for i in after_f2..raw.len() { spliced.push(raw[i]) }
+        write_raw_t(store.wal_path, spliced)
+
+        match verify_disk_integrity(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_chain_broken" }
+        }
+        match recover_from_disk(dir) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "wal_chain_broken" }
+        }
+    }
+}
+
+test "19 export_audit_json sanitized mode has zero temp-path leakage and redacts sensitive memos" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t19_audit_sanitized")
+        defer cleanup_store_dir(dir)
+
+        let usd = bm_ledger_double.Currency.usd()
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let lines: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 42000i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 42000i64, usd),
+        ]
+        assert match store.post_entry("sec-1", 13001u64, "SECRET-CLIENT-SSN-999-88-7777", lines) { .Ok(_) => true, .Err(_) => false }
+
+        let sanitized = match store.export_audit_json(JsonExportOptions.sanitized()) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(sanitized, "\"schema\":\"bs.ledger.audit.v1\"")
+        assert str_contains(sanitized, "\"store_dir\":null")
+        assert str_contains(sanitized, "\"wal_path\":null")
+        assert str_contains(sanitized, "\"redacted\":true")
+        assert str_contains(sanitized, "\"trial_balance_balanced\":true")
+        assert !str_contains(sanitized, "/tmp/")
+        assert !str_contains(sanitized, "SECRET-CLIENT-SSN")
+
+        let base_only = match store.export_audit_json(JsonExportOptions.basename_only()) {
+            .Ok(j) => j,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(base_only, "\"store_dir\":\"<redacted>\"")
+        assert str_contains(base_only, "\"wal_path\":\"ledger.wal\"")
+        assert !str_contains(base_only, "/tmp/")
+    }
+}
+
+test "20 export_audit_json_to_file writes atomic valid JSON file and rejects unsafe export path" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t20_audit_file")
+        defer cleanup_store_dir(dir)
+
+        let store = match LedgerWalStore.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+
+        let out_path = join_path(dir, "audit.json")
+        let written = match store.export_audit_json_to_file(out_path, JsonExportOptions.sanitized()) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return }
+        }
+        assert written > 50u64
+        let raw = read_raw_t(out_path)
+        assert raw.len() == written
+        let text = match bytes_slice_to_str_strict(raw[0u64..raw.len()]) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains(text, "\"schema\":\"bs.ledger.audit.v1\"")
+        assert !str_contains(text, "/tmp/")
+
+        match store.export_audit_json_to_file("/tmp/../escape.json", JsonExportOptions.sanitized()) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "path_traversal" }
+        }
+    }
+}
+
+test "21 path traversal dot-dot empty path control byte and drive prefix rejected across APIs" {
+    provide { std.sys.Host } {
+        assert match LedgerWalStore.open("") { .Err(e) => e.label() == "empty_path", .Ok(_) => false }
+        assert match LedgerWalStore.open("/tmp/safe/../escape") { .Err(e) => e.label() == "path_traversal", .Ok(_) => false }
+        assert match LedgerWalStore.open("../relative_escape") { .Err(e) => e.label() == "path_traversal", .Ok(_) => false }
+        assert match LedgerWalStore.open("C:\\ledger") { .Err(e) => e.label() == "invalid_path_byte", .Ok(_) => false }
+        assert match LedgerWalStore.open("/tmp/bad\npath") { .Err(e) => e.label() == "invalid_path_byte", .Ok(_) => false }
+        assert match LedgerWalStore.open("/tmp/trailing/") { .Err(e) => e.label() == "invalid_path_byte", .Ok(_) => false }
+
+        assert match recover_from_disk("/tmp/a/../b") { .Err(e) => e.label() == "path_traversal", .Ok(_) => false }
+        assert match recover_from_disk("") { .Err(e) => e.label() == "empty_path", .Ok(_) => false }
+        assert match verify_disk_integrity("/tmp/a/../b") { .Err(e) => e.label() == "path_traversal", .Ok(_) => false }
+        assert match verify_disk_integrity("") { .Err(e) => e.label() == "empty_path", .Ok(_) => false }
+    }
+}
+
+test "22 symlink store directory symlink WAL and symlink snapshot rejected fail-closed" {
+    provide { std.sys.Host } {
+        let base = temp_dir("t22_symlink")
+        let real_dir = join_path(base, "real")
+        let sym_dir = join_path(base, "sym_dir")
+        let host_dir = join_path(base, "host")
+        let decoy = join_path(base, "decoy.bin")
+        let sym_wal = join_path(host_dir, WAL_FILE_NAME)
+        let sym_snap = join_path(host_dir, SNAPSHOT_FILE_NAME)
+
+        defer {
+            remove_quiet_t(sym_wal)
+            remove_quiet_t(sym_snap)
+            remove_quiet_t(sym_dir)
+            remove_quiet_t(decoy)
+            remove_quiet_t(host_dir)
+            remove_quiet_t(real_dir)
+            remove_quiet_t(base)
+        }
+
+        try {
+            std.sys.Fs.create_dir(base)?
+            std.sys.Fs.create_dir(real_dir)?
+            std.sys.Fs.create_dir(host_dir)?
+            std.sys.Fs.write(decoy, [1u8, 2u8, 3u8])?
+            std.sys.Fs.symlink(real_dir, sym_dir)?
+            std.sys.Fs.symlink(decoy, sym_wal)?
+        } catch {
+            _ => { assert false; return }
+        }
+
+        assert match LedgerWalStore.open(sym_dir) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+        assert match LedgerWalStore.open(host_dir) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+        assert match verify_disk_integrity(host_dir) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+
+        remove_quiet_t(sym_wal)
+        try {
+            std.sys.Fs.symlink(decoy, sym_snap)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert match recover_from_disk(host_dir) { .Err(e) => e.label() == "symlink_rejected", .Ok(_) => false }
+    }
+}
+
+test "23 bounded record size limit rejects oversized entry before touching disk" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t23_max_record")
+        defer cleanup_store_dir(dir)
+
+        let tight = LedgerWalLimits.custom(65536u64, 96u64, 65536u64, 65536u64)
+        let store = match LedgerWalStore.open_with_limits(dir, tight) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        setup_basic_usd_accounts(mut store)
+        let bytes_before = store.wal_bytes_on_disk
+
+        let big_memo_b = std.bytes.Bytes.with_capacity(200u64)
+        for _i in 0u64..200u64 { big_memo_b.push_byte(65u8) }
+        let big_memo = big_memo_b.into_str_lossy()
+
+        let usd = bm_ledger_double.Currency.usd()
+        let lines: Vec<bm_ledger_double.JournalLine> = [
+            bm_ledger_double.JournalLine.debit("cash_usd", 100i64, usd),
+            bm_ledger_double.JournalLine.credit("equity_usd", 100i64, usd),
+        ]
+        match store.post_entry("big-1", 14001u64, big_memo, lines) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "max_record_bytes_exceeded" }
+        }
+        assert store.wal_bytes_on_disk == bytes_before
+        assert store.ledger.entry_count() == 0u64
+        assert match store.verify_disk_integrity() { .Ok(r) => r.verified, .Err(_) => false }
+    }
+}
+
+test "24 bounded WAL file size limit rejects append exceeding max_wal_bytes leaving WAL intact" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("t24_max_wal")
+        defer cleanup_store_dir(dir)
+
+        let tight = LedgerWalLimits.custom(220u64, 1024u64, 65536u64, 65536u64)
+        let store = match LedgerWalStore.open_with_limits(dir, tight) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let usd = bm_ledger_double.Currency.usd()
+        assert match store.create_account("a1", "Account One", .Asset, usd, false) { .Ok(_) => true, .Err(_) => false }
+        let len_after_one = store.wal_bytes_on_disk
+        assert match store.create_account("a2", "Account Two", .Equity, usd, true) { .Ok(_) => true, .Err(_) => false }
+        let len_after_two = store.wal_bytes_on_disk
+        assert len_after_two > len_after_one
+
+        match store.create_account("a3", "Account Three Overflowing Small WAL Budget", .Revenue, usd, true) {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.label() == "max_file_bytes_exceeded" }
+        }
+        assert store.wal_bytes_on_disk == len_after_two
+        assert read_raw_t(store.wal_path).len() == len_after_two
+        assert store.ledger.account_count() == 2u64
+        assert match store.verify_disk_integrity() { .Ok(r) => r.verified, .Err(_) => false }
+    }
+}
