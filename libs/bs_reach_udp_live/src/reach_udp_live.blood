@@ -1,0 +1,3024 @@
+namespace bs_reach_udp_live
+
+// Real OS loopback UDP/TCP Reach carrier wire-framing (`BRCH` v1 CRC32C) and
+// fail-closed `AcceptGate` adapter over `bm_reach_core` and `bm_reach_kit`.
+//
+// HONESTY / BOUNDARY NOTE (`"framing_only":true`):
+// This adapter provides OS UDP/TCP socket I/O, `BRCH` v1 CRC32C wire framing,
+// on-disk paired-peer registry persistence, and pre-payload `AcceptGate`
+// enforcement. It does NOT perform TLS/Noise key exchange, AEAD encryption, or
+// cryptographic peer-key/attestation verification; callers must supply
+// authenticated transport identity and signature verification.
+
+/// Wire framing protocol version for `BRCH` v1.
+pub const WIRE_VERSION: u8 = 1u8
+/// Fixed `BRCH` v1 header length in bytes (`magic[4] + ver[1] + kind[1] + flags[1] + rsv[1] + sid[8] + seq[8] + len[2]`).
+pub const WIRE_HEADER_SIZE: u64 = 26u64
+/// Fixed Castagnoli CRC32C trailer length in bytes.
+pub const WIRE_TRAILER_SIZE: u64 = 4u64
+/// Maximum Reach datagram payload size in bytes (`1200`, matching `bm_reach_core.MAX_DATAGRAM_BYTES`).
+pub const MAX_DATAGRAM_BYTES: u64 = 1200u64
+/// Maximum raw `BRCH` wire frame length accepted by transport receive buffers.
+pub const MAX_WIRE_FRAME_BYTES: u64 = 4096u64
+/// Maximum permitted poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default poll timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Default maximum on-disk paired-peer registry file size in bytes (1 MiB).
+pub const DEFAULT_MAX_REGISTRY_BYTES: u64 = 1048576u64
+/// Default maximum on-disk JSON receipt file size in bytes (1 MiB).
+pub const DEFAULT_MAX_RECEIPT_BYTES: u64 = 1048576u64
+/// Maximum concurrent active sessions tracked by one server instance.
+pub const MAX_ACTIVE_SESSIONS: u64 = 256u64
+/// Maximum UTF-8 byte length of a `Close` reason string.
+pub const MAX_REASON_BYTES: u64 = 128u64
+/// Maximum byte length of a delegated admission identifier.
+pub const MAX_ADMISSION_ID_LEN: u64 = 64u64
+
+priv const MAGIC_0: u8 = 0x42u8
+priv const MAGIC_1: u8 = 0x52u8
+priv const MAGIC_2: u8 = 0x43u8
+priv const MAGIC_3: u8 = 0x48u8
+priv const CRC32C_POLY: u32 = 0x82F63B78u32
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const DEFAULT_TCP_BACKLOG: i32 = 64i32
+priv const REGISTRY_HEADER: str = "REACH_REGISTRY v1 framing_only=true"
+
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_PIPE: u8 = 124u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Wire frame discriminator carried in `BRCH` v1 headers.
+@derive(Copy, Eq)
+pub enum FrameKind {
+    Connect,
+    Admit,
+    Close,
+    DoorHello,
+    ServiceHeader,
+    Datagram,
+    ServiceAck,
+    DoorAck,
+}
+
+/// Returns the 1-byte wire tag for `kind`.
+pub fn FrameKind.wire_id(kind: FrameKind) -> u8 {
+    match kind {
+        .Connect => 1u8,
+        .Admit => 2u8,
+        .Close => 3u8,
+        .DoorHello => 4u8,
+        .ServiceHeader => 5u8,
+        .Datagram => 6u8,
+        .ServiceAck => 7u8,
+        .DoorAck => 8u8,
+    }
+}
+
+/// Decodes a 1-byte wire tag into a `FrameKind`, failing closed on unknown values.
+pub fn frame_kind_from_u8(v: u8) -> Option<FrameKind> {
+    if v == 1u8 { .Some(.Connect) }
+    else if v == 2u8 { .Some(.Admit) }
+    else if v == 3u8 { .Some(.Close) }
+    else if v == 4u8 { .Some(.DoorHello) }
+    else if v == 5u8 { .Some(.ServiceHeader) }
+    else if v == 6u8 { .Some(.Datagram) }
+    else if v == 7u8 { .Some(.ServiceAck) }
+    else if v == 8u8 { .Some(.DoorAck) }
+    else { .None }
+}
+
+/// Returns the stable lowercase label for `kind`.
+pub fn FrameKind.as_str(kind: FrameKind) -> str {
+    match kind {
+        .Connect => "connect",
+        .Admit => "admit",
+        .Close => "close",
+        .DoorHello => "door_hello",
+        .ServiceHeader => "service_header",
+        .Datagram => "datagram",
+        .ServiceAck => "service_ack",
+        .DoorAck => "door_ack",
+    }
+}
+
+/// Errors returned by `bs_reach_udp_live` registry I/O, framing, and UDP/TCP operations.
+@derive(Copy, Eq)
+pub enum ReachLiveError {
+    EmptyPath,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    NotFound,
+    Denied,
+    NotFile,
+    FileTooLarge,
+    InvalidUtf8,
+    InvalidRegistryFormat,
+    UnknownAlpn,
+    InvalidRole,
+    InvalidJson,
+    InvalidParameter,
+    InvalidTimeout,
+    TimedOut,
+    SessionClosed,
+    SessionNotFound,
+    SessionLimitExceeded,
+    NetworkError,
+    Eof,
+    BadMagic,
+    BadVersion,
+    BadFrameKind,
+    BadFlags,
+    TruncatedFrame,
+    TrailingBytes,
+    FrameTooLarge,
+    CrcMismatch,
+    DatagramCapExceeded,
+    InvalidPayload,
+    ClosedByPeer { code: u16 },
+    IoFailed { code: i32 },
+    CoreError(bm_reach_core.ReachErrorKind),
+    KitError(bm_reach_kit.KitErrorKind),
+}
+
+/// Returns a stable lowercase label for `err`.
+pub fn ReachLiveError.label(err: ReachLiveError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotFile => "not_file",
+        .FileTooLarge => "file_too_large",
+        .InvalidUtf8 => "invalid_utf8",
+        .InvalidRegistryFormat => "invalid_registry_format",
+        .UnknownAlpn => "unknown_alpn",
+        .InvalidRole => "invalid_role",
+        .InvalidJson => "invalid_json",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SessionClosed => "session_closed",
+        .SessionNotFound => "session_not_found",
+        .SessionLimitExceeded => "session_limit_exceeded",
+        .NetworkError => "network_error",
+        .Eof => "eof",
+        .BadMagic => "bad_magic",
+        .BadVersion => "bad_version",
+        .BadFrameKind => "bad_frame_kind",
+        .BadFlags => "bad_flags",
+        .TruncatedFrame => "truncated_frame",
+        .TrailingBytes => "trailing_bytes",
+        .FrameTooLarge => "frame_too_large",
+        .CrcMismatch => "crc_mismatch",
+        .DatagramCapExceeded => "datagram_cap_exceeded",
+        .InvalidPayload => "invalid_payload",
+        .ClosedByPeer { code: _ } => "closed_by_peer",
+        .IoFailed { code: _ } => "io_failed",
+        .CoreError(_) => "core_error",
+        .KitError(_) => "kit_error",
+    }
+}
+
+/// Decoded and CRC32C-verified `BRCH` v1 wire frame.
+pub struct WireFrame {
+    pub kind: FrameKind,
+    pub session_id: u64,
+    pub seq: u64,
+    pub payload: Vec<u8>,
+    pub crc32c: u32,
+}
+
+/// Decoded `Connect` handshake request evaluated by `AcceptGate.admit`.
+pub struct ConnectRequest {
+    pub peer_id: bm_reach_core.PeerId,
+    pub alpn: bm_reach_core.Alpn,
+    pub delegated: Option<bm_reach_core.DelegatedAdmission>,
+}
+
+/// Decoded `Admit` reply sent by a server after `AcceptGate.admit` succeeds.
+@derive(Copy, Eq)
+pub struct AdmitReply {
+    pub session_id: u64,
+    pub alpn: bm_reach_core.Alpn,
+    pub max_datagram_bytes: u64,
+    pub via_delegation: bool,
+}
+
+/// Decoded `Close` frame carrying a Reach close code (`0` or `4001..=4009`).
+pub struct CloseFrame {
+    pub session_id: u64,
+    pub close_code: bm_reach_core.CloseCode,
+    pub reason: str,
+}
+
+/// Summary returned after an atomic on-disk paired-peer registry save.
+pub struct RegistryFileReport {
+    pub path: str,
+    pub peer_count: u64,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+}
+
+/// Summary returned after an atomic on-disk JSON receipt export.
+pub struct ReceiptReport {
+    pub path: str,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+}
+
+/// Server-side record of an admitted Reach session.
+pub struct ActiveSession {
+    pub session_id: u64,
+    pub peer_id: bm_reach_core.PeerId,
+    pub alpn: bm_reach_core.Alpn,
+    pub via_delegation: bool,
+    pub max_datagram_bytes: u64,
+    pub authorized_service: str,
+    pub door_hello_seen: bool,
+    pub closed: bool,
+    pub close_code: bm_reach_core.CloseCode,
+    pub peer_addr: std.sys.SocketAddr,
+}
+
+/// Cumulative telemetry counters for a live Reach server.
+@derive(Eq)
+pub struct ServerMetrics {
+    pub connect_attempts: u64,
+    pub sessions_admitted: u64,
+    pub sessions_denied: u64,
+    pub datagrams_echoed: u64,
+    pub bytes_echoed: u64,
+    pub door_hellos_accepted: u64,
+    pub services_authorized: u64,
+    pub services_denied: u64,
+    pub revocations_enforced: u64,
+    pub datagram_cap_rejections: u64,
+    pub crc_errors: u64,
+    pub invalid_frames: u64,
+    pub last_close_code: u16,
+}
+
+/// Returns zero-initialized `ServerMetrics`.
+pub fn ServerMetrics.zero() -> ServerMetrics {
+    ServerMetrics {
+        connect_attempts: 0u64,
+        sessions_admitted: 0u64,
+        sessions_denied: 0u64,
+        datagrams_echoed: 0u64,
+        bytes_echoed: 0u64,
+        door_hellos_accepted: 0u64,
+        services_authorized: 0u64,
+        services_denied: 0u64,
+        revocations_enforced: 0u64,
+        datagram_cap_rejections: 0u64,
+        crc_errors: 0u64,
+        invalid_frames: 0u64,
+        last_close_code: 0u16,
+    }
+}
+
+/// Outcome returned by one server step (`ReachUdpServer.step_once` or `ReachTcpServer.serve_conn_step`).
+pub struct StepOutcome {
+    pub kind: FrameKind,
+    pub session_id: u64,
+    pub accepted: bool,
+    pub close_code: bm_reach_core.CloseCode,
+    pub echoed_bytes: u64,
+    pub detail: str,
+}
+
+/// Live OS loopback UDP Reach server enforcing `bm_reach_core.AcceptGate` before payload handling.
+pub struct ReachUdpServer {
+    fd: i32,
+    port: u16,
+    closed: bool,
+    pub gate: bm_reach_core.AcceptGate,
+    pub sessions: Vec<ActiveSession>,
+    pub next_session_id: u64,
+    pub max_datagram_bytes: u64,
+    pub metrics: ServerMetrics,
+}
+
+/// Live OS loopback UDP Reach client bound on `127.0.0.1:0`.
+pub struct ReachUdpClient {
+    fd: i32,
+    port: u16,
+    closed: bool,
+    remote_addr: std.sys.SocketAddr,
+    pub session_id: u64,
+    pub connected: bool,
+    pub max_datagram_bytes: u64,
+    pub via_delegation: bool,
+    pub next_seq: u64,
+    pub last_close_code: bm_reach_core.CloseCode,
+}
+
+/// Live OS loopback TCP Reach listener enforcing `bm_reach_core.AcceptGate` before payload handling.
+pub struct ReachTcpServer {
+    fd: i32,
+    port: u16,
+    closed: bool,
+    pub gate: bm_reach_core.AcceptGate,
+    pub next_session_id: u64,
+    pub max_datagram_bytes: u64,
+    pub metrics: ServerMetrics,
+}
+
+/// Live OS loopback TCP Reach stream connection (used by both client and accepted server side).
+pub struct ReachTcpConn {
+    fd: i32,
+    closed: bool,
+    pub admitted: bool,
+    pub session_id: u64,
+    pub peer_id: bm_reach_core.PeerId,
+    pub alpn: bm_reach_core.Alpn,
+    pub via_delegation: bool,
+    pub max_datagram_bytes: u64,
+    pub authorized_service: str,
+    pub door_hello_seen: bool,
+    pub next_seq: u64,
+    pub last_close_code: bm_reach_core.CloseCode,
+}
+
+// ---------------------------------------------------------------------------
+// Internal utility helpers
+// ---------------------------------------------------------------------------
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_CR || b == B_LF
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+    }
+    if a.len() < b.len() { -1i64 } else if a.len() > b.len() { 1i64 } else { 0i64 }
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        out.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u16_be(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+priv fn read_u64_be(buf: [u8], off: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        acc = acc | (buf[off + i].to_u64() << shift)
+    }
+    acc
+}
+
+priv fn vec_from_bytes(b: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        out.push(b.byte(i))
+    }
+    move out
+}
+
+priv fn bytes_from_slice(raw: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        b.push_byte(raw[i])
+    }
+    move b
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    move out
+}
+
+priv fn vec_u8_to_str(raw: [u8]) -> Result<str, ReachLiveError> {
+    let b = bytes_from_slice(raw)
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn slice_str_range(s: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn split_by_byte(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == sep {
+            parts.push(slice_str_range(s, start, i))
+            start = i + 1u64
+        }
+    }
+    parts.push(slice_str_range(s, start, s.len()))
+    move parts
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    let v = nib & 15u8
+    if v < 10u8 { B_ZERO + v } else { B_LOWER_A + (v - 10u8) }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == B_QUOTE {
+            out.push_str("\\\"")
+        } else if ch == B_BSLASH {
+            out.push_str("\\\\")
+        } else if ch == B_LF {
+            out.push_str("\\n")
+        } else if ch == B_CR {
+            out.push_str("\\r")
+        } else if ch == B_TAB {
+            out.push_str("\\t")
+        } else if ch < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(ch >> 4u8))
+            out.push_byte(hex_digit_lower(ch))
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data[start..start+len]`.
+pub fn crc32c_slice(data: [u8], start: u64, len: u64) -> u32 {
+    let crc = 0xffffffffu32
+    let end = start + len
+    for i in start..end {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32C_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    crc32c_slice(data, 0u64, data.len())
+}
+
+// ---------------------------------------------------------------------------
+// Path validation & atomic / O_NOFOLLOW file I/O
+// ---------------------------------------------------------------------------
+
+/// Validates a filesystem path, rejecting empty paths, control bytes, Windows drives, and `..` traversal.
+pub fn validate_path(path: str) -> Result<str, ReachLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> ReachLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .IsDir => .NotFile,
+        .Other { code } => .IoFailed { code: code },
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".brch_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    nonce: u32,
+) -> Result<(), ReachLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    let tmp_path = make_tmp_path(valid_path, std.sys.Clock.now(), nonce)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), ReachLiveError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), ReachLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, valid_path)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        },
+    }
+    .Ok(())
+}
+
+priv fn read_regular_file_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, ReachLiveError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let valid_path = validate_path(path)?
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        _ => return .Err(.NotFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// On-disk paired-peer registry store (fail-closed)
+// ---------------------------------------------------------------------------
+
+priv fn parse_role_str(s: str) -> Result<bm_reach_core.Role, ReachLiveError> {
+    if str_eq(s, "client") {
+        .Ok(.Client)
+    } else if str_eq(s, "brain") {
+        .Ok(.Brain)
+    } else if str_eq(s, "agent_signer") {
+        .Ok(.AgentSigner)
+    } else {
+        .Err(.InvalidRole)
+    }
+}
+
+priv fn parse_bool_strict(s: str) -> Result<bool, ReachLiveError> {
+    if str_eq(s, "true") {
+        .Ok(true)
+    } else if str_eq(s, "false") {
+        .Ok(false)
+    } else {
+        .Err(.InvalidRegistryFormat)
+    }
+}
+
+priv fn parse_alpn_csv(csv: str) -> Result<u32, ReachLiveError> {
+    if csv.len() == 0u64 {
+        return .Ok(0u32)
+    }
+    let parts = split_by_byte(csv, B_COMMA)
+    let mask = 0u32
+    for i in 0u64..parts.len() {
+        let tok = parts[i]
+        if tok.len() == 0u64 {
+            return .Err(.UnknownAlpn)
+        }
+        let alpn = match bm_reach_core.parse_alpn(tok) {
+            .Some(a) => a,
+            .None => return .Err(.UnknownAlpn),
+        }
+        let bit = bm_reach_core.Alpn.bit(alpn)
+        if (mask & bit) != 0u32 {
+            return .Err(.InvalidRegistryFormat)
+        }
+        mask = mask | bit
+    }
+    .Ok(mask)
+}
+
+priv fn parse_str_csv(csv: str) -> Result<Vec<str>, ReachLiveError> {
+    let out: Vec<str> = []
+    if csv.len() == 0u64 {
+        return .Ok(out)
+    }
+    let parts = split_by_byte(csv, B_COMMA)
+    for i in 0u64..parts.len() {
+        if parts[i].len() == 0u64 {
+            return .Err(.InvalidRegistryFormat)
+        }
+        out.push(parts[i].clone())
+    }
+    .Ok(out)
+}
+
+priv fn push_alpn_mask_csv(mut out: std.bytes.Bytes, mask: u32) {
+    let all: [bm_reach_core.Alpn; 13] = [
+        .Ws, .Relay, .Quic, .Tcp, .Acp, .Voice, .Avatar,
+        .Blobs, .Hop, .Door, .Brain, .Delegate, .Mcp,
+    ]
+    let first = true
+    for i in 0u64..13u64 {
+        let a = all[i]
+        if (mask & bm_reach_core.Alpn.bit(a)) != 0u32 {
+            if !first {
+                out.push_byte(B_COMMA)
+            }
+            out.push_str(bm_reach_core.Alpn.as_str(a))
+            first = false
+        }
+    }
+}
+
+priv fn push_str_vec_csv(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_str(xs[i])
+    }
+}
+
+priv fn sorted_row_indices(rows: Vec<bm_reach_core.PairedRow>) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0u64..rows.len() {
+        idx.push(i)
+    }
+    let i = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && str_cmp(rows[idx[j - 1u64]].label, rows[cur].label) > 0i64 {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    move idx
+}
+
+/// Deterministically serializes a validated `bm_reach_core.PairedRegistry` into canonical line text.
+pub fn serialize_paired_registry(reg: bm_reach_core.PairedRegistry) -> Result<str, ReachLiveError> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(REGISTRY_HEADER)
+    out.push_byte(B_LF)
+    let order = sorted_row_indices(reg.rows)
+    for k in 0u64..order.len() {
+        let r = reg.rows[order[k]]
+        match r.grants.validate(r.role) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        out.push_str("peer|")
+        out.push_str(r.label)
+        out.push_byte(B_PIPE)
+        out.push_str(r.peer_id.to_hex())
+        out.push_byte(B_PIPE)
+        out.push_str(r.role.as_str())
+        out.push_byte(B_PIPE)
+        push_alpn_mask_csv(mut out, r.grants.alpn_mask)
+        out.push_byte(B_PIPE)
+        push_alpn_mask_csv(mut out, r.grants.may_delegate_mask)
+        out.push_byte(B_PIPE)
+        push_str_vec_csv(mut out, r.grants.tcp_services)
+        out.push_byte(B_PIPE)
+        push_str_vec_csv(mut out, r.grants.hop_peers)
+        out.push_byte(B_PIPE)
+        out.push_str(if r.attested { "true" } else { "false" })
+        out.push_byte(B_PIPE)
+        out.push_str(if r.revoked { "true" } else { "false" })
+        out.push_byte(B_LF)
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn strip_trailing_cr(line: str) -> str {
+    if line.len() > 0u64 && line.byte(line.len() - 1u64) == B_CR {
+        slice_str_range(line, 0u64, line.len() - 1u64)
+    } else {
+        line.clone()
+    }
+}
+
+/// Strictly parses a canonical paired-peer registry text, failing closed on unknown ALPNs,
+/// widened grants, direct `Mcp` grants, non-standalone `Door` grants, or malformed rows.
+pub fn parse_paired_registry(text: str) -> Result<bm_reach_core.PairedRegistry, ReachLiveError> {
+    if text.len() == 0u64 {
+        return .Err(.InvalidRegistryFormat)
+    }
+    let lines = split_by_byte(text, B_LF)
+    let seen_header = false
+    let reg = bm_reach_core.PairedRegistry.new()
+    for i in 0u64..lines.len() {
+        let line = strip_trailing_cr(lines[i])
+        if line.len() == 0u64 {
+            continue
+        }
+        if !seen_header {
+            if !str_eq(line, REGISTRY_HEADER) {
+                return .Err(.InvalidRegistryFormat)
+            }
+            seen_header = true
+            continue
+        }
+        let fields = split_by_byte(line, B_PIPE)
+        if fields.len() != 10u64 || !str_eq(fields[0u64], "peer") {
+            return .Err(.InvalidRegistryFormat)
+        }
+        let label = fields[1u64]
+        let peer_id = match bm_reach_core.PeerId.from_hex(fields[2u64]) {
+            .Ok(pid) => pid,
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        let role = parse_role_str(fields[3u64])?
+        let alpn_mask = parse_alpn_csv(fields[4u64])?
+        let delegate_mask = parse_alpn_csv(fields[5u64])?
+        let tcp_services = parse_str_csv(fields[6u64])?
+        let hop_peers = parse_str_csv(fields[7u64])?
+        let attested = parse_bool_strict(fields[8u64])?
+        let revoked = parse_bool_strict(fields[9u64])?
+        let grants = bm_reach_core.Grants {
+            alpn_mask: alpn_mask,
+            tcp_services: tcp_services,
+            hop_peers: hop_peers,
+            may_delegate_mask: delegate_mask,
+        }
+        match grants.validate(role) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        let row = match bm_reach_core.PairedRow.new(label, peer_id, role, move grants, attested) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        match reg.register(move row) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        if revoked {
+            let _ = reg.revoke(peer_id)
+        }
+    }
+    if !seen_header {
+        return .Err(.InvalidRegistryFormat)
+    }
+    .Ok(reg)
+}
+
+/// Atomically persists a validated `bm_reach_core.PairedRegistry` to `path` (`.tmp` + `sync` + `rename`).
+pub fn save_paired_registry_atomic(
+    path: str,
+    reg: bm_reach_core.PairedRegistry,
+) -> Result<RegistryFileReport, ReachLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    let text = serialize_paired_registry(reg)?
+    let raw = str_to_vec_u8(text)
+    let len = raw.len()
+    let checksum = crc32c(raw.view_of())
+    write_file_atomic(valid_path, raw, checksum)?
+    .Ok(RegistryFileReport {
+        path: valid_path,
+        peer_count: reg.len(),
+        bytes_written: len,
+        crc32c: checksum,
+    })
+}
+
+/// Loads and strictly validates a paired-peer registry from disk using `O_NOFOLLOW`, traversal guards,
+/// regular-file checks, size caps, and fail-closed grant/ALPN validation.
+pub fn load_paired_registry(
+    path: str,
+    max_bytes: u64,
+) -> Result<bm_reach_core.PairedRegistry, ReachLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, max_bytes)?
+    let text = vec_u8_to_str(raw.view_of())?
+    parse_paired_registry(text)
+}
+
+priv fn validate_json_object_text(json: str) -> Result<(), ReachLiveError> {
+    let n = json.len()
+    if n < 2u64 {
+        return .Err(.InvalidJson)
+    }
+    let start = 0u64
+    while start < n && is_json_ws(json.byte(start)) {
+        start += 1u64
+    }
+    let end = n
+    while end > start && is_json_ws(json.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if end - start < 2u64 || json.byte(start) != B_LBRACE || json.byte(end - 1u64) != B_RBRACE {
+        return .Err(.InvalidJson)
+    }
+    .Ok(())
+}
+
+/// Atomically exports a JSON session or conformance receipt to `path` (`.tmp` + `sync` + `rename`).
+pub fn export_receipt_atomic(
+    path: str,
+    json: str,
+) -> Result<ReceiptReport, ReachLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    validate_json_object_text(json)?
+    let raw = str_to_vec_u8(json)
+    let len = raw.len()
+    let checksum = crc32c(raw.view_of())
+    write_file_atomic(valid_path, raw, checksum)?
+    .Ok(ReceiptReport {
+        path: valid_path,
+        bytes_written: len,
+        crc32c: checksum,
+    })
+}
+
+/// Safely reads a JSON receipt from disk using `O_NOFOLLOW`, regular-file check, and bounded length.
+pub fn read_receipt_file(path: str, max_bytes: u64) -> Result<str, ReachLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, max_bytes)?
+    let text = vec_u8_to_str(raw.view_of())?
+    validate_json_object_text(text)?
+    .Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// `BRCH` v1 CRC32C wire framing codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes a `BRCH` v1 wire frame with Castagnoli CRC32C trailer.
+pub fn encode_wire_frame(
+    kind: FrameKind,
+    session_id: u64,
+    seq: u64,
+    payload: [u8],
+) -> Result<Vec<u8>, ReachLiveError> {
+    let body_len = WIRE_HEADER_SIZE + payload.len()
+    let total_len = body_len + WIRE_TRAILER_SIZE
+    if total_len > MAX_WIRE_FRAME_BYTES || payload.len() > 65535u64 {
+        return .Err(.FrameTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(total_len)
+    out.push(MAGIC_0)
+    out.push(MAGIC_1)
+    out.push(MAGIC_2)
+    out.push(MAGIC_3)
+    out.push(WIRE_VERSION)
+    out.push(kind.wire_id())
+    out.push(0u8)
+    out.push(0u8)
+    push_u64_be(mut out, session_id)
+    push_u64_be(mut out, seq)
+    push_u16_be(mut out, payload.len().to_u16())
+    for i in 0u64..payload.len() {
+        out.push(payload[i])
+    }
+    let crc = crc32c_slice(out.view_of(), 0u64, body_len)
+    push_u32_be(mut out, crc)
+    .Ok(out)
+}
+
+/// Decodes and CRC32C-verifies a `BRCH` v1 wire frame.
+pub fn decode_wire_frame(raw: [u8]) -> Result<WireFrame, ReachLiveError> {
+    let n = raw.len()
+    if n > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    if n < WIRE_HEADER_SIZE + WIRE_TRAILER_SIZE {
+        return .Err(.TruncatedFrame)
+    }
+    if raw[0u64] != MAGIC_0 || raw[1u64] != MAGIC_1 || raw[2u64] != MAGIC_2 || raw[3u64] != MAGIC_3 {
+        return .Err(.BadMagic)
+    }
+    if raw[4u64] != WIRE_VERSION {
+        return .Err(.BadVersion)
+    }
+    let kind = match frame_kind_from_u8(raw[5u64]) {
+        .Some(k) => k,
+        .None => return .Err(.BadFrameKind),
+    }
+    if raw[6u64] != 0u8 || raw[7u64] != 0u8 {
+        return .Err(.BadFlags)
+    }
+    let session_id = read_u64_be(raw, 8u64)
+    let seq = read_u64_be(raw, 16u64)
+    let payload_len = read_u16_be(raw, 24u64).to_u64()
+    let body_len = WIRE_HEADER_SIZE + payload_len
+    let expected_len = body_len + WIRE_TRAILER_SIZE
+    if expected_len > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    if n < expected_len {
+        return .Err(.TruncatedFrame)
+    }
+    if n > expected_len {
+        return .Err(.TrailingBytes)
+    }
+    let stored_crc = read_u32_be(raw, body_len)
+    let actual_crc = crc32c_slice(raw, 0u64, body_len)
+    if stored_crc != actual_crc {
+        return .Err(.CrcMismatch)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0u64..payload_len {
+        payload.push(raw[WIRE_HEADER_SIZE + i])
+    }
+    .Ok(WireFrame {
+        kind: kind,
+        session_id: session_id,
+        seq: seq,
+        payload: payload,
+        crc32c: stored_crc,
+    })
+}
+
+/// Encodes a `Connect` request payload carrying `PeerId`, `Alpn`, and optional `DelegatedAdmission`.
+pub fn encode_connect_payload(req: ConnectRequest) -> Result<Vec<u8>, ReachLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(128u64)
+    for i in 0u64..32u64 {
+        out.push(req.peer_id.bytes[i])
+    }
+    out.push(req.alpn.wire_id())
+    match req.delegated {
+        .None => {
+            out.push(0u8)
+        },
+        .Some(del) => {
+            if del.admission_id.len() == 0u64 || del.admission_id.len() > MAX_ADMISSION_ID_LEN {
+                return .Err(.InvalidPayload)
+            }
+            out.push(1u8)
+            for i in 0u64..32u64 {
+                out.push(del.signer_peer_id.bytes[i])
+            }
+            for i in 0u64..32u64 {
+                out.push(del.grantee_peer_id.bytes[i])
+            }
+            out.push(del.alpn.wire_id())
+            push_u64_be(mut out, del.expires_at_ms)
+            out.push(if del.signature_verified { 1u8 } else { 0u8 })
+            out.push(del.admission_id.len().to_u8())
+            for i in 0u64..del.admission_id.len() {
+                out.push(del.admission_id.byte(i))
+            }
+        },
+    }
+    .Ok(out)
+}
+
+/// Decodes a `Connect` request payload strictly, failing closed on unknown ALPNs or trailing bytes.
+pub fn decode_connect_payload(raw: [u8]) -> Result<ConnectRequest, ReachLiveError> {
+    if raw.len() < 34u64 {
+        return .Err(.TruncatedFrame)
+    }
+    let pid_bytes: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        pid_bytes[i] = raw[i]
+    }
+    let peer_id = bm_reach_core.PeerId.from_bytes(pid_bytes)
+    let alpn = match bm_reach_core.alpn_from_wire_id(raw[32u64]) {
+        .Some(a) => a,
+        .None => return .Err(.UnknownAlpn),
+    }
+    let has_del = raw[33u64]
+    if has_del == 0u8 {
+        if raw.len() != 34u64 {
+            return .Err(.TrailingBytes)
+        }
+        return .Ok(ConnectRequest { peer_id: peer_id, alpn: alpn, delegated: .None })
+    }
+    if has_del != 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    if raw.len() < 34u64 + 75u64 {
+        return .Err(.TruncatedFrame)
+    }
+    let signer_bytes: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        signer_bytes[i] = raw[34u64 + i]
+    }
+    let grantee_bytes: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        grantee_bytes[i] = raw[66u64 + i]
+    }
+    let del_alpn = match bm_reach_core.alpn_from_wire_id(raw[98u64]) {
+        .Some(a) => a,
+        .None => return .Err(.UnknownAlpn),
+    }
+    let expires_at_ms = read_u64_be(raw, 99u64)
+    let sig_byte = raw[107u64]
+    if sig_byte != 0u8 && sig_byte != 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    let sig_verified = sig_byte == 1u8
+    let id_len = raw[108u64].to_u64()
+    if id_len == 0u64 || id_len > MAX_ADMISSION_ID_LEN {
+        return .Err(.InvalidPayload)
+    }
+    let expected = 109u64 + id_len
+    if raw.len() < expected {
+        return .Err(.TruncatedFrame)
+    }
+    if raw.len() > expected {
+        return .Err(.TrailingBytes)
+    }
+    let id_vec: Vec<u8> = Vec.with_capacity(id_len)
+    for i in 0u64..id_len {
+        id_vec.push(raw[109u64 + i])
+    }
+    let admission_id = vec_u8_to_str(id_vec.view_of())?
+    let del = bm_reach_core.DelegatedAdmission.new(
+        admission_id,
+        bm_reach_core.PeerId.from_bytes(signer_bytes),
+        bm_reach_core.PeerId.from_bytes(grantee_bytes),
+        del_alpn,
+        expires_at_ms,
+        sig_verified,
+    )
+    .Ok(ConnectRequest {
+        peer_id: peer_id,
+        alpn: alpn,
+        delegated: .Some(del),
+    })
+}
+
+/// Encodes an `Admit` reply payload.
+pub fn encode_admit_payload(rep: AdmitReply) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4u64)
+    out.push(rep.alpn.wire_id())
+    push_u16_be(mut out, rep.max_datagram_bytes.to_u16())
+    out.push(if rep.via_delegation { 1u8 } else { 0u8 })
+    move out
+}
+
+/// Decodes an `Admit` reply payload.
+pub fn decode_admit_payload(raw: [u8], session_id: u64) -> Result<AdmitReply, ReachLiveError> {
+    if raw.len() != 4u64 {
+        return .Err(.InvalidPayload)
+    }
+    let alpn = match bm_reach_core.alpn_from_wire_id(raw[0u64]) {
+        .Some(a) => a,
+        .None => return .Err(.UnknownAlpn),
+    }
+    let cap = read_u16_be(raw, 1u64).to_u64()
+    if cap == 0u64 || cap > MAX_DATAGRAM_BYTES {
+        return .Err(.InvalidPayload)
+    }
+    let del_byte = raw[3u64]
+    if del_byte != 0u8 && del_byte != 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    .Ok(AdmitReply {
+        session_id: session_id,
+        alpn: alpn,
+        max_datagram_bytes: cap,
+        via_delegation: del_byte == 1u8,
+    })
+}
+
+/// Encodes a `Close` payload carrying a Reach close code (`0` or `4001..=4009`) and short reason.
+pub fn encode_close_payload(
+    code: bm_reach_core.CloseCode,
+    reason: str,
+) -> Result<Vec<u8>, ReachLiveError> {
+    let rlen = if reason.len() > MAX_REASON_BYTES { MAX_REASON_BYTES } else { reason.len() }
+    let out: Vec<u8> = Vec.with_capacity(4u64 + rlen)
+    push_u16_be(mut out, code.code())
+    push_u16_be(mut out, rlen.to_u16())
+    for i in 0u64..rlen {
+        out.push(reason.byte(i))
+    }
+    .Ok(out)
+}
+
+/// Decodes a `Close` payload strictly, failing closed on unknown close codes.
+pub fn decode_close_payload(raw: [u8], session_id: u64) -> Result<CloseFrame, ReachLiveError> {
+    if raw.len() < 4u64 {
+        return .Err(.TruncatedFrame)
+    }
+    let code_u16 = read_u16_be(raw, 0u64)
+    let code = match bm_reach_core.close_code_from_u16(code_u16) {
+        .Some(c) => c,
+        .None => return .Err(.InvalidPayload),
+    }
+    let rlen = read_u16_be(raw, 2u64).to_u64()
+    if rlen > MAX_REASON_BYTES {
+        return .Err(.InvalidPayload)
+    }
+    if raw.len() < 4u64 + rlen {
+        return .Err(.TruncatedFrame)
+    }
+    if raw.len() > 4u64 + rlen {
+        return .Err(.TrailingBytes)
+    }
+    let rvec: Vec<u8> = Vec.with_capacity(rlen)
+    for i in 0u64..rlen {
+        rvec.push(raw[4u64 + i])
+    }
+    let reason = vec_u8_to_str(rvec.view_of())?
+    .Ok(CloseFrame {
+        session_id: session_id,
+        close_code: code,
+        reason: reason,
+    })
+}
+
+/// Encodes a `bm_reach_core.DoorHello` inside a `BRCH` v1 CRC32C wire frame.
+pub fn encode_door_hello_frame(
+    session_id: u64,
+    seq: u64,
+    hello: bm_reach_core.DoorHello,
+) -> Result<Vec<u8>, ReachLiveError> {
+    let inner = match hello.encode() {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let raw = vec_from_bytes(inner)
+    encode_wire_frame(.DoorHello, session_id, seq, raw.view_of())
+}
+
+/// Decodes a `bm_reach_core.DoorHello` from a `BRCH` `DoorHello` frame payload.
+pub fn decode_door_hello_payload(raw: [u8]) -> Result<bm_reach_core.DoorHello, ReachLiveError> {
+    let b = bytes_from_slice(raw)
+    match bm_reach_core.DoorHello.decode(b) {
+        .Ok(h) => .Ok(h),
+        .Err(e) => .Err(.CoreError(e.kind)),
+    }
+}
+
+/// Encodes a `bm_reach_core.ServiceHeader` inside a `BRCH` v1 CRC32C wire frame.
+pub fn encode_service_header_frame(
+    session_id: u64,
+    seq: u64,
+    hdr: bm_reach_core.ServiceHeader,
+) -> Result<Vec<u8>, ReachLiveError> {
+    let inner = match hdr.encode() {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let raw = vec_from_bytes(inner)
+    encode_wire_frame(.ServiceHeader, session_id, seq, raw.view_of())
+}
+
+/// Decodes a `bm_reach_core.ServiceHeader` from a `BRCH` `ServiceHeader` frame payload.
+pub fn decode_service_header_payload(raw: [u8]) -> Result<bm_reach_core.ServiceHeader, ReachLiveError> {
+    let b = bytes_from_slice(raw)
+    match bm_reach_core.ServiceHeader.decode(b) {
+        .Ok(h) => .Ok(h),
+        .Err(e) => .Err(.CoreError(e.kind)),
+    }
+}
+
+/// Encodes a `Datagram` frame capped strictly at `MAX_DATAGRAM_BYTES` (`1200`).
+pub fn encode_datagram_frame(
+    session_id: u64,
+    seq: u64,
+    payload: [u8],
+) -> Result<Vec<u8>, ReachLiveError> {
+    if payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    encode_wire_frame(.Datagram, session_id, seq, payload)
+}
+
+// ---------------------------------------------------------------------------
+// OS non-blocking UDP & TCP socket helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, ReachLiveError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_loopback_raw() -> Result<(i32, u16), ReachLiveError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, ReachLiveError> = try {
+        .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, ReachLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn wait_fd_event(
+    raw: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, ReachLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, ReachLiveError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+priv fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, ReachLiveError> needs { std.sys.Net } {
+    if payload.len() > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, ReachLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = max_bytes.wrapping_add(1u64)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.FrameTooLarge)
+                }
+                let out: Vec<u8> = Vec.with_capacity(info.len)
+                for i in 0u64..info.len {
+                    out.push(buf.byte(i))
+                }
+                return .Ok((info.addr, out))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_event(raw, false, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn tcp_write_all_raw(
+    raw: i32,
+    data: [u8],
+    timeout_ms: u64,
+) -> Result<(), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = bytes_from_slice(data)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                sent = sent + n
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let _ = wait_fd_event(raw, true, bounded_ms)?
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn tcp_read_exact_raw(
+    raw: i32,
+    exact_len: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let out: Vec<u8> = Vec.with_capacity(exact_len)
+    let chunk = std.bytes.Bytes.with_capacity(exact_len)
+    while out.len() < exact_len {
+        let need = exact_len - out.len()
+        chunk.clear()
+        let f = std.os.from_raw(raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let _ = wait_fd_event(raw, false, bounded_ms)?
+            },
+        }
+    }
+    .Ok(out)
+}
+
+priv fn tcp_recv_wire_frame_raw(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<WireFrame, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = tcp_read_exact_raw(raw, WIRE_HEADER_SIZE, timeout_ms)?
+    if hdr[0u64] != MAGIC_0 || hdr[1u64] != MAGIC_1 || hdr[2u64] != MAGIC_2 || hdr[3u64] != MAGIC_3 {
+        return .Err(.BadMagic)
+    }
+    if hdr[4u64] != WIRE_VERSION {
+        return .Err(.BadVersion)
+    }
+    let payload_len = read_u16_be(hdr.view_of(), 24u64).to_u64()
+    let total_len = WIRE_HEADER_SIZE + payload_len + WIRE_TRAILER_SIZE
+    if total_len > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let rest = tcp_read_exact_raw(raw, payload_len + WIRE_TRAILER_SIZE, timeout_ms)?
+    let full: Vec<u8> = Vec.with_capacity(total_len)
+    for i in 0u64..hdr.len() {
+        full.push(hdr[i])
+    }
+    for i in 0u64..rest.len() {
+        full.push(rest[i])
+    }
+    decode_wire_frame(full.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Live loopback UDP Reach Server
+// ---------------------------------------------------------------------------
+
+/// Binds a live loopback (`127.0.0.1:0`) UDP Reach server over `registry` and `attest_policy`.
+pub fn ReachUdpServer.bind_loopback(
+    move registry: bm_reach_core.PairedRegistry,
+    attest_policy: bm_reach_core.AttestPolicy,
+) -> Result<ReachUdpServer, ReachLiveError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_loopback_raw()?
+    .Ok(ReachUdpServer {
+        fd: fd,
+        port: port,
+        closed: false,
+        gate: bm_reach_core.AcceptGate.new(move registry, attest_policy),
+        sessions: [],
+        next_session_id: 1u64,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        metrics: ServerMetrics.zero(),
+    })
+}
+
+/// Loads a paired-peer registry fail-closed from disk and binds a loopback UDP Reach server.
+pub fn ReachUdpServer.bind_loopback_from_file(
+    path: str,
+    max_bytes: u64,
+    attest_policy: bm_reach_core.AttestPolicy,
+) -> Result<ReachUdpServer, ReachLiveError> needs { std.sys.Net, std.sys.Fs } {
+    let reg = load_paired_registry(path, max_bytes)?
+    ReachUdpServer.bind_loopback(move reg, attest_policy)
+}
+
+/// Returns the bound local UDP port.
+pub fn ReachUdpServer.local_port(s: ReachUdpServer) -> u16 {
+    s.port
+}
+
+/// Returns the bound local loopback UDP address.
+pub fn ReachUdpServer.local_addr(s: ReachUdpServer) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(s.port)
+}
+
+/// Closes the underlying OS UDP socket.
+pub fn ReachUdpServer.close(mut s: ReachUdpServer) needs { std.sys.Net } {
+    if !s.closed {
+        close_raw_fd(s.fd)
+        s.fd = -1i32
+        s.closed = true
+    }
+}
+
+/// Revokes `peer_id` live in the server's `AcceptGate` registry and marks matching active sessions closed (`4003`).
+pub fn ReachUdpServer.revoke_peer(
+    mut s: ReachUdpServer,
+    peer_id: bm_reach_core.PeerId,
+) -> bool {
+    let revoked = s.gate.registry.revoke(peer_id)
+    if revoked {
+        for i in 0u64..s.sessions.len() {
+            if bm_reach_core.PeerId.equals(s.sessions[i].peer_id, peer_id) {
+                s.sessions[i].closed = true
+                s.sessions[i].close_code = .Revoked
+            }
+        }
+    }
+    revoked
+}
+
+priv fn udp_find_session_index(s: ReachUdpServer, session_id: u64) -> Option<u64> {
+    for i in 0u64..s.sessions.len() {
+        if s.sessions[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn udp_send_close(
+    mut s: ReachUdpServer,
+    peer: std.sys.SocketAddr,
+    session_id: u64,
+    seq: u64,
+    code: bm_reach_core.CloseCode,
+    reason: str,
+) -> Result<(), ReachLiveError> needs { std.sys.Net } {
+    s.metrics.last_close_code = code.code()
+    let payload = encode_close_payload(code, reason)?
+    let frame = encode_wire_frame(.Close, session_id, seq, payload.view_of())?
+    let _ = send_udp_bytes(s.fd, peer, frame.view_of())?
+    .Ok(())
+}
+
+priv fn is_peer_currently_revoked(gate: bm_reach_core.AcceptGate, peer_id: bm_reach_core.PeerId) -> bool {
+    match gate.registry.lookup(peer_id) {
+        .Some(row) => row.revoked,
+        .None => true,
+    }
+}
+
+/// Processes one incoming UDP `BRCH` v1 frame within `timeout_ms`.
+/// Always evaluates `bm_reach_core.AcceptGate.admit()` before admitting any session or reading protocol payload bytes.
+pub fn ReachUdpServer.step_once(
+    mut s: ReachUdpServer,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<StepOutcome, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.closed {
+        return .Err(.SessionClosed)
+    }
+    let (peer, raw) = recv_udp_bytes(s.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
+    let frame = match decode_wire_frame(raw.view_of()) {
+        .Ok(f) => f,
+        .Err(err) => {
+            if err == .CrcMismatch {
+                s.metrics.crc_errors = sat_add_u64(s.metrics.crc_errors, 1u64)
+            } else {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+            }
+            let _ = udp_send_close(mut s, peer, 0u64, 0u64, .InvalidFrame, err.label())
+            return .Err(err)
+        },
+    }
+    match frame.kind {
+        .Connect => {
+            s.metrics.connect_attempts = sat_add_u64(s.metrics.connect_attempts, 1u64)
+            let req = match decode_connect_payload(frame.payload.view_of()) {
+                .Ok(r) => r,
+                .Err(err) => {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, 0u64, frame.seq, .InvalidFrame, err.label())
+                    return .Err(err)
+                },
+            }
+            // Fail-closed pre-payload AcceptGate check BEFORE creating any session.
+            let decision = s.gate.admit(req.peer_id, req.alpn, req.delegated, now_ms)
+            if !decision.admitted {
+                s.metrics.sessions_denied = sat_add_u64(s.metrics.sessions_denied, 1u64)
+                let _ = udp_send_close(mut s, peer, 0u64, frame.seq, decision.close_code, decision.reason)
+                return .Ok(StepOutcome {
+                    kind: .Connect,
+                    session_id: 0u64,
+                    accepted: false,
+                    close_code: decision.close_code,
+                    echoed_bytes: 0u64,
+                    detail: decision.reason,
+                })
+            }
+            if s.sessions.len() >= MAX_ACTIVE_SESSIONS {
+                let _ = udp_send_close(mut s, peer, 0u64, frame.seq, .InvalidFrame, "session_limit_exceeded")
+                return .Err(.SessionLimitExceeded)
+            }
+            let sid = s.next_session_id
+            s.next_session_id = sat_add_u64(s.next_session_id, 1u64)
+            s.metrics.sessions_admitted = sat_add_u64(s.metrics.sessions_admitted, 1u64)
+            s.sessions.push(ActiveSession {
+                session_id: sid,
+                peer_id: req.peer_id,
+                alpn: req.alpn,
+                via_delegation: decision.via_delegation,
+                max_datagram_bytes: s.max_datagram_bytes,
+                authorized_service: "",
+                door_hello_seen: false,
+                closed: false,
+                close_code: .Ok,
+                peer_addr: peer,
+            })
+            let rep = AdmitReply {
+                session_id: sid,
+                alpn: req.alpn,
+                max_datagram_bytes: s.max_datagram_bytes,
+                via_delegation: decision.via_delegation,
+            }
+            let rep_payload = encode_admit_payload(rep)
+            let rep_frame = encode_wire_frame(.Admit, sid, frame.seq, rep_payload.view_of())?
+            let _ = send_udp_bytes(s.fd, peer, rep_frame.view_of())?
+            .Ok(StepOutcome {
+                kind: .Connect,
+                session_id: sid,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: 0u64,
+                detail: decision.reason,
+            })
+        },
+        .DoorHello => {
+            let idx = match udp_find_session_index(s, frame.session_id) {
+                .Some(i) => i,
+                .None => {
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .Unpaired, "unknown_session")
+                    return .Ok(StepOutcome {
+                        kind: .DoorHello,
+                        session_id: frame.session_id,
+                        accepted: false,
+                        close_code: .Unpaired,
+                        echoed_bytes: 0u64,
+                        detail: "unknown_session",
+                    })
+                },
+            }
+            if s.sessions[idx].closed || is_peer_currently_revoked(s.gate, s.sessions[idx].peer_id) {
+                s.sessions[idx].closed = true
+                s.sessions[idx].close_code = .Revoked
+                s.metrics.revocations_enforced = sat_add_u64(s.metrics.revocations_enforced, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .Revoked, "revoked")
+                return .Ok(StepOutcome {
+                    kind: .DoorHello,
+                    session_id: frame.session_id,
+                    accepted: false,
+                    close_code: .Revoked,
+                    echoed_bytes: 0u64,
+                    detail: "revoked",
+                })
+            }
+            let hello = match decode_door_hello_payload(frame.payload.view_of()) {
+                .Ok(h) => h,
+                .Err(err) => {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, err.label())
+                    return .Ok(StepOutcome {
+                        kind: .DoorHello,
+                        session_id: frame.session_id,
+                        accepted: false,
+                        close_code: .InvalidFrame,
+                        echoed_bytes: 0u64,
+                        detail: err.label(),
+                    })
+                },
+            }
+            if hello.alpn != s.sessions[idx].alpn
+                || !str_eq(hello.peer_tag, s.sessions[idx].peer_id.tag())
+            {
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .RoleDenied, "door_hello_mismatch")
+                return .Ok(StepOutcome {
+                    kind: .DoorHello,
+                    session_id: frame.session_id,
+                    accepted: false,
+                    close_code: .RoleDenied,
+                    echoed_bytes: 0u64,
+                    detail: "door_hello_mismatch",
+                })
+            }
+            s.sessions[idx].door_hello_seen = true
+            s.metrics.door_hellos_accepted = sat_add_u64(s.metrics.door_hellos_accepted, 1u64)
+            let ack_payload = str_to_vec_u8(hello.peer_tag)
+            let ack = encode_wire_frame(.DoorAck, frame.session_id, frame.seq, ack_payload.view_of())?
+            let _ = send_udp_bytes(s.fd, peer, ack.view_of())?
+            .Ok(StepOutcome {
+                kind: .DoorHello,
+                session_id: frame.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: 0u64,
+                detail: "door_hello_accepted",
+            })
+        },
+        .ServiceHeader => {
+            let idx = match udp_find_session_index(s, frame.session_id) {
+                .Some(i) => i,
+                .None => {
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .Unpaired, "unknown_session")
+                    return .Ok(StepOutcome {
+                        kind: .ServiceHeader,
+                        session_id: frame.session_id,
+                        accepted: false,
+                        close_code: .Unpaired,
+                        echoed_bytes: 0u64,
+                        detail: "unknown_session",
+                    })
+                },
+            }
+            if s.sessions[idx].closed || is_peer_currently_revoked(s.gate, s.sessions[idx].peer_id) {
+                s.sessions[idx].closed = true
+                s.sessions[idx].close_code = .Revoked
+                s.metrics.revocations_enforced = sat_add_u64(s.metrics.revocations_enforced, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .Revoked, "revoked")
+                return .Ok(StepOutcome {
+                    kind: .ServiceHeader,
+                    session_id: frame.session_id,
+                    accepted: false,
+                    close_code: .Revoked,
+                    echoed_bytes: 0u64,
+                    detail: "revoked",
+                })
+            }
+            let hdr = match decode_service_header_payload(frame.payload.view_of()) {
+                .Ok(h) => h,
+                .Err(err) => {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, err.label())
+                    return .Ok(StepOutcome {
+                        kind: .ServiceHeader,
+                        session_id: frame.session_id,
+                        accepted: false,
+                        close_code: .InvalidFrame,
+                        echoed_bytes: 0u64,
+                        detail: err.label(),
+                    })
+                },
+            }
+            let svc_code = s.gate.check_service(s.sessions[idx].peer_id, hdr.service_name)
+            if svc_code != .Ok {
+                s.metrics.services_denied = sat_add_u64(s.metrics.services_denied, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, svc_code, svc_code.as_str())
+                return .Ok(StepOutcome {
+                    kind: .ServiceHeader,
+                    session_id: frame.session_id,
+                    accepted: false,
+                    close_code: svc_code,
+                    echoed_bytes: 0u64,
+                    detail: svc_code.as_str(),
+                })
+            }
+            s.sessions[idx].authorized_service = hdr.service_name.clone()
+            s.metrics.services_authorized = sat_add_u64(s.metrics.services_authorized, 1u64)
+            let ack_payload = str_to_vec_u8(hdr.service_name)
+            let ack = encode_wire_frame(.ServiceAck, frame.session_id, frame.seq, ack_payload.view_of())?
+            let _ = send_udp_bytes(s.fd, peer, ack.view_of())?
+            .Ok(StepOutcome {
+                kind: .ServiceHeader,
+                session_id: frame.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: 0u64,
+                detail: hdr.service_name,
+            })
+        },
+        .Datagram => {
+            let idx = match udp_find_session_index(s, frame.session_id) {
+                .Some(i) => i,
+                .None => {
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .Unpaired, "unknown_session")
+                    return .Ok(StepOutcome {
+                        kind: .Datagram,
+                        session_id: frame.session_id,
+                        accepted: false,
+                        close_code: .Unpaired,
+                        echoed_bytes: 0u64,
+                        detail: "unknown_session",
+                    })
+                },
+            }
+            if s.sessions[idx].closed || is_peer_currently_revoked(s.gate, s.sessions[idx].peer_id) {
+                s.sessions[idx].closed = true
+                s.sessions[idx].close_code = .Revoked
+                s.metrics.revocations_enforced = sat_add_u64(s.metrics.revocations_enforced, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .Revoked, "revoked")
+                return .Ok(StepOutcome {
+                    kind: .Datagram,
+                    session_id: frame.session_id,
+                    accepted: false,
+                    close_code: .Revoked,
+                    echoed_bytes: 0u64,
+                    detail: "revoked",
+                })
+            }
+            let dlen = frame.payload.len()
+            if dlen > s.sessions[idx].max_datagram_bytes || dlen > MAX_DATAGRAM_BYTES {
+                s.metrics.datagram_cap_rejections = sat_add_u64(s.metrics.datagram_cap_rejections, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .DatagramCap, "datagram_cap")
+                return .Ok(StepOutcome {
+                    kind: .Datagram,
+                    session_id: frame.session_id,
+                    accepted: false,
+                    close_code: .DatagramCap,
+                    echoed_bytes: 0u64,
+                    detail: "datagram_cap",
+                })
+            }
+            let echo = encode_datagram_frame(frame.session_id, frame.seq, frame.payload.view_of())?
+            let _ = send_udp_bytes(s.fd, peer, echo.view_of())?
+            s.metrics.datagrams_echoed = sat_add_u64(s.metrics.datagrams_echoed, 1u64)
+            s.metrics.bytes_echoed = sat_add_u64(s.metrics.bytes_echoed, dlen)
+            .Ok(StepOutcome {
+                kind: .Datagram,
+                session_id: frame.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: dlen,
+                detail: "echoed",
+            })
+        },
+        .Close => {
+            match udp_find_session_index(s, frame.session_id) {
+                .Some(idx) => {
+                    s.sessions[idx].closed = true
+                    s.sessions[idx].close_code = .Ok
+                },
+                .None => {},
+            }
+            .Ok(StepOutcome {
+                kind: .Close,
+                session_id: frame.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: 0u64,
+                detail: "closed",
+            })
+        },
+        _ => {
+            s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+            let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "unexpected_frame_kind")
+            .Ok(StepOutcome {
+                kind: frame.kind,
+                session_id: frame.session_id,
+                accepted: false,
+                close_code: .InvalidFrame,
+                echoed_bytes: 0u64,
+                detail: "unexpected_frame_kind",
+            })
+        },
+    }
+}
+
+priv fn push_metrics_json(mut out: std.bytes.Bytes, m: ServerMetrics) {
+    out.push_str("{\"connect_attempts\":")
+    out.push_u64(m.connect_attempts)
+    out.push_str(",\"sessions_admitted\":")
+    out.push_u64(m.sessions_admitted)
+    out.push_str(",\"sessions_denied\":")
+    out.push_u64(m.sessions_denied)
+    out.push_str(",\"datagrams_echoed\":")
+    out.push_u64(m.datagrams_echoed)
+    out.push_str(",\"bytes_echoed\":")
+    out.push_u64(m.bytes_echoed)
+    out.push_str(",\"door_hellos_accepted\":")
+    out.push_u64(m.door_hellos_accepted)
+    out.push_str(",\"services_authorized\":")
+    out.push_u64(m.services_authorized)
+    out.push_str(",\"services_denied\":")
+    out.push_u64(m.services_denied)
+    out.push_str(",\"revocations_enforced\":")
+    out.push_u64(m.revocations_enforced)
+    out.push_str(",\"datagram_cap_rejections\":")
+    out.push_u64(m.datagram_cap_rejections)
+    out.push_str(",\"crc_errors\":")
+    out.push_u64(m.crc_errors)
+    out.push_str(",\"invalid_frames\":")
+    out.push_u64(m.invalid_frames)
+    out.push_str(",\"last_close_code\":")
+    out.push_u64(m.last_close_code.to_u64())
+    out.push_byte(B_RBRACE)
+}
+
+/// Formats `ReachUdpServer` telemetry and gate state as deterministic canonical JSON with `"framing_only":true`.
+pub fn ReachUdpServer.snapshot_json(s: ReachUdpServer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"adapter\":\"bs_reach_udp_live\",\"transport\":\"udp_loopback\",\"wire_magic\":\"BRCH\",\"wire_version\":")
+    out.push_u64(WIRE_VERSION.to_u64())
+    out.push_str(",\"framing_only\":true,\"local_port\":")
+    out.push_u64(s.port.to_u64())
+    out.push_str(",\"max_datagram_bytes\":")
+    out.push_u64(s.max_datagram_bytes)
+    out.push_str(",\"active_sessions\":")
+    out.push_u64(s.sessions.len())
+    out.push_str(",\"metrics\":")
+    push_metrics_json(mut out, s.metrics)
+    out.push_str(",\"gate\":")
+    out.push_str(bm_reach_core.snapshot_json(s.gate))
+    out.push_byte(B_RBRACE)
+    bytes_to_str_safe(out)
+}
+
+/// Top-level convenience snapshot helper for `ReachUdpServer` emitting `"framing_only":true`.
+pub fn snapshot_json(server: ReachUdpServer) -> str {
+    ReachUdpServer.snapshot_json(server)
+}
+
+// ---------------------------------------------------------------------------
+// Live loopback UDP Reach Client
+// ---------------------------------------------------------------------------
+
+/// Binds a non-blocking loopback (`127.0.0.1:0`) UDP Reach client targeting `127.0.0.1:server_port`.
+pub fn ReachUdpClient.bind_loopback(server_port: u16) -> Result<ReachUdpClient, ReachLiveError> needs { std.sys.Net } {
+    if server_port == 0u16 {
+        return .Err(.InvalidParameter)
+    }
+    let (fd, port) = bind_udp_loopback_raw()?
+    .Ok(ReachUdpClient {
+        fd: fd,
+        port: port,
+        closed: false,
+        remote_addr: std.sys.SocketAddr.localhost(server_port),
+        session_id: 0u64,
+        connected: false,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        via_delegation: false,
+        next_seq: 1u64,
+        last_close_code: .Ok,
+    })
+}
+
+/// Returns the client's bound local UDP port.
+pub fn ReachUdpClient.local_port(c: ReachUdpClient) -> u16 {
+    c.port
+}
+
+/// Closes the client UDP socket.
+pub fn ReachUdpClient.close(mut c: ReachUdpClient) needs { std.sys.Net } {
+    if !c.closed {
+        close_raw_fd(c.fd)
+        c.fd = -1i32
+        c.closed = true
+    }
+}
+
+priv fn clone_opt_delegated(
+    delegated: Option<bm_reach_core.DelegatedAdmission>,
+) -> Option<bm_reach_core.DelegatedAdmission> {
+    match delegated {
+        .None => .None,
+        .Some(d) => .Some(bm_reach_core.DelegatedAdmission.new(
+            d.admission_id,
+            d.signer_peer_id,
+            d.grantee_peer_id,
+            d.alpn,
+            d.expires_at_ms,
+            d.signature_verified,
+        )),
+    }
+}
+
+/// Sends a `BRCH` v1 `Connect` frame to the server.
+pub fn ReachUdpClient.send_connect(
+    mut c: ReachUdpClient,
+    peer_id: bm_reach_core.PeerId,
+    alpn: bm_reach_core.Alpn,
+    delegated: Option<bm_reach_core.DelegatedAdmission>,
+) -> Result<u64, ReachLiveError> needs { std.sys.Net } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let payload = encode_connect_payload(ConnectRequest {
+        peer_id: peer_id,
+        alpn: alpn,
+        delegated: clone_opt_delegated(delegated),
+    })?
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_wire_frame(.Connect, 0u64, seq, payload.view_of())?
+    send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
+}
+
+/// Receives the server's `Admit` or `Close` reply to a `Connect` request.
+pub fn ReachUdpClient.recv_connect_reply(
+    mut c: ReachUdpClient,
+    timeout_ms: u64,
+) -> Result<AdmitReply, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
+    let frame = decode_wire_frame(raw.view_of())?
+    match frame.kind {
+        .Admit => {
+            let rep = decode_admit_payload(frame.payload.view_of(), frame.session_id)?
+            c.session_id = rep.session_id
+            c.connected = true
+            c.max_datagram_bytes = rep.max_datagram_bytes
+            c.via_delegation = rep.via_delegation
+            c.last_close_code = .Ok
+            .Ok(rep)
+        },
+        .Close => {
+            let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
+            c.connected = false
+            c.last_close_code = cl.close_code
+            .Err(.ClosedByPeer { code: cl.close_code.code() })
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `bm_reach_core.DoorHello` frame over the admitted UDP session.
+pub fn ReachUdpClient.send_door_hello(
+    mut c: ReachUdpClient,
+    hello: bm_reach_core.DoorHello,
+) -> Result<u64, ReachLiveError> needs { std.sys.Net } {
+    if c.closed || !c.connected {
+        return .Err(.SessionClosed)
+    }
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_door_hello_frame(c.session_id, seq, hello)?
+    send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
+}
+
+/// Receives a `DoorAck` or `Close` reply from the server.
+pub fn ReachUdpClient.recv_door_ack(
+    mut c: ReachUdpClient,
+    timeout_ms: u64,
+) -> Result<str, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
+    let frame = decode_wire_frame(raw.view_of())?
+    match frame.kind {
+        .DoorAck => vec_u8_to_str(frame.payload.view_of()),
+        .Close => {
+            let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
+            c.last_close_code = cl.close_code
+            .Err(.ClosedByPeer { code: cl.close_code.code() })
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `bm_reach_core.ServiceHeader` frame over the admitted UDP session.
+pub fn ReachUdpClient.send_service_header(
+    mut c: ReachUdpClient,
+    hdr: bm_reach_core.ServiceHeader,
+) -> Result<u64, ReachLiveError> needs { std.sys.Net } {
+    if c.closed || !c.connected {
+        return .Err(.SessionClosed)
+    }
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_service_header_frame(c.session_id, seq, hdr)?
+    send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
+}
+
+/// Receives a `ServiceAck` or `Close` reply from the server.
+pub fn ReachUdpClient.recv_service_ack(
+    mut c: ReachUdpClient,
+    timeout_ms: u64,
+) -> Result<str, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
+    let frame = decode_wire_frame(raw.view_of())?
+    match frame.kind {
+        .ServiceAck => vec_u8_to_str(frame.payload.view_of()),
+        .Close => {
+            let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
+            c.last_close_code = cl.close_code
+            .Err(.ClosedByPeer { code: cl.close_code.code() })
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `Datagram` frame capped at `MAX_DATAGRAM_BYTES` (`1200`) over the admitted UDP session.
+pub fn ReachUdpClient.send_datagram(
+    mut c: ReachUdpClient,
+    payload: [u8],
+) -> Result<u64, ReachLiveError> needs { std.sys.Net } {
+    if c.closed || !c.connected {
+        return .Err(.SessionClosed)
+    }
+    if payload.len() > c.max_datagram_bytes || payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_datagram_frame(c.session_id, seq, payload)?
+    send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
+}
+
+/// Sends raw wire bytes to the server (used for negative testing of CRC32C tamper and oversized datagrams).
+pub fn ReachUdpClient.send_raw(
+    mut c: ReachUdpClient,
+    raw: [u8],
+) -> Result<u64, ReachLiveError> needs { std.sys.Net } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    send_udp_bytes(c.fd, c.remote_addr, raw)
+}
+
+/// Receives an echoed `Datagram` or `Close` frame from the server.
+pub fn ReachUdpClient.recv_datagram(
+    mut c: ReachUdpClient,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
+    let frame = decode_wire_frame(raw.view_of())?
+    match frame.kind {
+        .Datagram => .Ok(frame.payload),
+        .Close => {
+            let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
+            c.last_close_code = cl.close_code
+            if cl.close_code == .Revoked {
+                c.connected = false
+            }
+            .Err(.ClosedByPeer { code: cl.close_code.code() })
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live loopback TCP Reach Server & Connection (`127.0.0.1:0`)
+// ---------------------------------------------------------------------------
+
+/// Binds a non-blocking loopback (`127.0.0.1:0`) TCP Reach listener over `registry` and `attest_policy`.
+pub fn ReachTcpServer.bind_loopback(
+    move registry: bm_reach_core.PairedRegistry,
+    attest_policy: bm_reach_core.AttestPolicy,
+) -> Result<ReachTcpServer, ReachLiveError> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: DEFAULT_TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !cfg_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, ReachLiveError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(port) => .Ok(ReachTcpServer {
+            fd: std.os.into_raw(move listener),
+            port: port,
+            closed: false,
+            gate: bm_reach_core.AcceptGate.new(move registry, attest_policy),
+            next_session_id: 1u64,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+            metrics: ServerMetrics.zero(),
+        }),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+/// Returns the bound local TCP port.
+pub fn ReachTcpServer.local_port(s: ReachTcpServer) -> u16 {
+    s.port
+}
+
+/// Revokes `peer_id` live in the TCP server's `AcceptGate` registry.
+pub fn ReachTcpServer.revoke_peer(
+    mut s: ReachTcpServer,
+    peer_id: bm_reach_core.PeerId,
+) -> bool {
+    s.gate.registry.revoke(peer_id)
+}
+
+/// Closes the TCP listener socket.
+pub fn ReachTcpServer.close(mut s: ReachTcpServer) needs { std.sys.Net } {
+    if !s.closed {
+        close_raw_fd(s.fd)
+        s.fd = -1i32
+        s.closed = true
+    }
+}
+
+/// Accepts one incoming TCP connection within `timeout_ms`.
+pub fn ReachTcpServer.accept_conn(
+    mut s: ReachTcpServer,
+    timeout_ms: u64,
+) -> Result<ReachTcpConn, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.closed {
+        return .Err(.SessionClosed)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    loop {
+        let l = std.os.from_raw(s.fd)
+        let res: Result<Option<i32>, std.sys.IoError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_err: Option<std.sys.IoError> = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            match nb_err {
+                .Some(e) => {
+                    std.sys.Net.close_quiet(move client)
+                    .Err(e)
+                },
+                .None => .Ok(.Some(std.os.into_raw(move client))),
+            }
+        } catch {
+            err => {
+                if is_would_block(err) {
+                    .Ok(.None)
+                } else {
+                    .Err(err)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match res {
+            .Ok(.Some(cfd)) => {
+                return .Ok(ReachTcpConn {
+                    fd: cfd,
+                    closed: false,
+                    admitted: false,
+                    session_id: 0u64,
+                    peer_id: bm_reach_core.PeerId.from_filled(0u8),
+                    alpn: .Tcp,
+                    via_delegation: false,
+                    max_datagram_bytes: s.max_datagram_bytes,
+                    authorized_service: "",
+                    door_hello_seen: false,
+                    next_seq: 1u64,
+                    last_close_code: .Ok,
+                })
+            },
+            .Ok(.None) => {
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let _ = wait_fd_event(s.fd, false, bounded_ms)?
+            },
+            .Err(_) => return .Err(.NetworkError),
+        }
+    }
+}
+
+priv fn tcp_send_close(
+    mut s: ReachTcpServer,
+    mut conn: ReachTcpConn,
+    seq: u64,
+    code: bm_reach_core.CloseCode,
+    reason: str,
+    timeout_ms: u64,
+) -> Result<(), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.metrics.last_close_code = code.code()
+    conn.last_close_code = code
+    let payload = encode_close_payload(code, reason)?
+    let frame = encode_wire_frame(.Close, conn.session_id, seq, payload.view_of())?
+    tcp_write_all_raw(conn.fd, frame.view_of(), timeout_ms)
+}
+
+/// Processes one `BRCH` v1 frame on an accepted TCP connection.
+/// Enforces `bm_reach_core.AcceptGate.admit()` on the first frame BEFORE reading any protocol payload bytes.
+pub fn ReachTcpServer.serve_conn_step(
+    mut s: ReachTcpServer,
+    mut conn: ReachTcpConn,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<StepOutcome, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.closed || conn.closed {
+        return .Err(.SessionClosed)
+    }
+    let frame = match tcp_recv_wire_frame_raw(conn.fd, timeout_ms) {
+        .Ok(f) => f,
+        .Err(err) => {
+            if err == .CrcMismatch {
+                s.metrics.crc_errors = sat_add_u64(s.metrics.crc_errors, 1u64)
+            } else {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+            }
+            let _ = tcp_send_close(mut s, mut conn, 0u64, .InvalidFrame, err.label(), timeout_ms)
+            conn.close()
+            return .Err(err)
+        },
+    }
+    if !conn.admitted {
+        if frame.kind != .Connect {
+            s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+            let _ = tcp_send_close(mut s, mut conn, frame.seq, .Unpaired, "connect_required", timeout_ms)
+            conn.close()
+            return .Ok(StepOutcome {
+                kind: frame.kind,
+                session_id: 0u64,
+                accepted: false,
+                close_code: .Unpaired,
+                echoed_bytes: 0u64,
+                detail: "connect_required",
+            })
+        }
+        s.metrics.connect_attempts = sat_add_u64(s.metrics.connect_attempts, 1u64)
+        let req = match decode_connect_payload(frame.payload.view_of()) {
+            .Ok(r) => r,
+            .Err(err) => {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, err.label(), timeout_ms)
+                conn.close()
+                return .Err(err)
+            },
+        }
+        // Fail-closed pre-payload AcceptGate check BEFORE admitting TCP connection.
+        let decision = s.gate.admit(req.peer_id, req.alpn, req.delegated, now_ms)
+        if !decision.admitted {
+            s.metrics.sessions_denied = sat_add_u64(s.metrics.sessions_denied, 1u64)
+            let _ = tcp_send_close(mut s, mut conn, frame.seq, decision.close_code, decision.reason, timeout_ms)
+            conn.close()
+            return .Ok(StepOutcome {
+                kind: .Connect,
+                session_id: 0u64,
+                accepted: false,
+                close_code: decision.close_code,
+                echoed_bytes: 0u64,
+                detail: decision.reason,
+            })
+        }
+        let sid = s.next_session_id
+        s.next_session_id = sat_add_u64(s.next_session_id, 1u64)
+        s.metrics.sessions_admitted = sat_add_u64(s.metrics.sessions_admitted, 1u64)
+        conn.admitted = true
+        conn.session_id = sid
+        conn.peer_id = req.peer_id
+        conn.alpn = req.alpn
+        conn.via_delegation = decision.via_delegation
+        conn.max_datagram_bytes = s.max_datagram_bytes
+        let rep_payload = encode_admit_payload(AdmitReply {
+            session_id: sid,
+            alpn: req.alpn,
+            max_datagram_bytes: s.max_datagram_bytes,
+            via_delegation: decision.via_delegation,
+        })
+        let rep_frame = encode_wire_frame(.Admit, sid, frame.seq, rep_payload.view_of())?
+        tcp_write_all_raw(conn.fd, rep_frame.view_of(), timeout_ms)?
+        return .Ok(StepOutcome {
+            kind: .Connect,
+            session_id: sid,
+            accepted: true,
+            close_code: .Ok,
+            echoed_bytes: 0u64,
+            detail: decision.reason,
+        })
+    }
+    if is_peer_currently_revoked(s.gate, conn.peer_id) {
+        s.metrics.revocations_enforced = sat_add_u64(s.metrics.revocations_enforced, 1u64)
+        let _ = tcp_send_close(mut s, mut conn, frame.seq, .Revoked, "revoked", timeout_ms)
+        conn.close()
+        return .Ok(StepOutcome {
+            kind: frame.kind,
+            session_id: conn.session_id,
+            accepted: false,
+            close_code: .Revoked,
+            echoed_bytes: 0u64,
+            detail: "revoked",
+        })
+    }
+    match frame.kind {
+        .ServiceHeader => {
+            let hdr = match decode_service_header_payload(frame.payload.view_of()) {
+                .Ok(h) => h,
+                .Err(err) => {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, err.label(), timeout_ms)
+                    return .Ok(StepOutcome {
+                        kind: .ServiceHeader,
+                        session_id: conn.session_id,
+                        accepted: false,
+                        close_code: .InvalidFrame,
+                        echoed_bytes: 0u64,
+                        detail: err.label(),
+                    })
+                },
+            }
+            let code = s.gate.check_service(conn.peer_id, hdr.service_name)
+            if code != .Ok {
+                s.metrics.services_denied = sat_add_u64(s.metrics.services_denied, 1u64)
+                let _ = tcp_send_close(mut s, mut conn, frame.seq, code, code.as_str(), timeout_ms)
+                return .Ok(StepOutcome {
+                    kind: .ServiceHeader,
+                    session_id: conn.session_id,
+                    accepted: false,
+                    close_code: code,
+                    echoed_bytes: 0u64,
+                    detail: code.as_str(),
+                })
+            }
+            conn.authorized_service = hdr.service_name.clone()
+            s.metrics.services_authorized = sat_add_u64(s.metrics.services_authorized, 1u64)
+            let ack_payload = str_to_vec_u8(hdr.service_name)
+            let ack = encode_wire_frame(.ServiceAck, conn.session_id, frame.seq, ack_payload.view_of())?
+            tcp_write_all_raw(conn.fd, ack.view_of(), timeout_ms)?
+            .Ok(StepOutcome {
+                kind: .ServiceHeader,
+                session_id: conn.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: 0u64,
+                detail: hdr.service_name,
+            })
+        },
+        .DoorHello => {
+            let hello = match decode_door_hello_payload(frame.payload.view_of()) {
+                .Ok(h) => h,
+                .Err(err) => {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, err.label(), timeout_ms)
+                    return .Ok(StepOutcome {
+                        kind: .DoorHello,
+                        session_id: conn.session_id,
+                        accepted: false,
+                        close_code: .InvalidFrame,
+                        echoed_bytes: 0u64,
+                        detail: err.label(),
+                    })
+                },
+            }
+            if hello.alpn != conn.alpn || !str_eq(hello.peer_tag, conn.peer_id.tag()) {
+                let _ = tcp_send_close(mut s, mut conn, frame.seq, .RoleDenied, "door_hello_mismatch", timeout_ms)
+                return .Ok(StepOutcome {
+                    kind: .DoorHello,
+                    session_id: conn.session_id,
+                    accepted: false,
+                    close_code: .RoleDenied,
+                    echoed_bytes: 0u64,
+                    detail: "door_hello_mismatch",
+                })
+            }
+            conn.door_hello_seen = true
+            s.metrics.door_hellos_accepted = sat_add_u64(s.metrics.door_hellos_accepted, 1u64)
+            let ack_payload = str_to_vec_u8(hello.peer_tag)
+            let ack = encode_wire_frame(.DoorAck, conn.session_id, frame.seq, ack_payload.view_of())?
+            tcp_write_all_raw(conn.fd, ack.view_of(), timeout_ms)?
+            .Ok(StepOutcome {
+                kind: .DoorHello,
+                session_id: conn.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: 0u64,
+                detail: "door_hello_accepted",
+            })
+        },
+        .Datagram => {
+            let dlen = frame.payload.len()
+            if dlen > conn.max_datagram_bytes || dlen > MAX_DATAGRAM_BYTES {
+                s.metrics.datagram_cap_rejections = sat_add_u64(s.metrics.datagram_cap_rejections, 1u64)
+                let _ = tcp_send_close(mut s, mut conn, frame.seq, .DatagramCap, "datagram_cap", timeout_ms)
+                return .Ok(StepOutcome {
+                    kind: .Datagram,
+                    session_id: conn.session_id,
+                    accepted: false,
+                    close_code: .DatagramCap,
+                    echoed_bytes: 0u64,
+                    detail: "datagram_cap",
+                })
+            }
+            let echo = encode_datagram_frame(conn.session_id, frame.seq, frame.payload.view_of())?
+            tcp_write_all_raw(conn.fd, echo.view_of(), timeout_ms)?
+            s.metrics.datagrams_echoed = sat_add_u64(s.metrics.datagrams_echoed, 1u64)
+            s.metrics.bytes_echoed = sat_add_u64(s.metrics.bytes_echoed, dlen)
+            .Ok(StepOutcome {
+                kind: .Datagram,
+                session_id: conn.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: dlen,
+                detail: "echoed",
+            })
+        },
+        .Close => {
+            conn.close()
+            .Ok(StepOutcome {
+                kind: .Close,
+                session_id: conn.session_id,
+                accepted: true,
+                close_code: .Ok,
+                echoed_bytes: 0u64,
+                detail: "closed",
+            })
+        },
+        _ => {
+            s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+            let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "unexpected_frame_kind", timeout_ms)
+            .Ok(StepOutcome {
+                kind: frame.kind,
+                session_id: conn.session_id,
+                accepted: false,
+                close_code: .InvalidFrame,
+                echoed_bytes: 0u64,
+                detail: "unexpected_frame_kind",
+            })
+        },
+    }
+}
+
+/// Formats `ReachTcpServer` telemetry and gate state as deterministic canonical JSON with `"framing_only":true`.
+pub fn ReachTcpServer.snapshot_json(s: ReachTcpServer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"adapter\":\"bs_reach_udp_live\",\"transport\":\"tcp_loopback\",\"wire_magic\":\"BRCH\",\"wire_version\":")
+    out.push_u64(WIRE_VERSION.to_u64())
+    out.push_str(",\"framing_only\":true,\"local_port\":")
+    out.push_u64(s.port.to_u64())
+    out.push_str(",\"max_datagram_bytes\":")
+    out.push_u64(s.max_datagram_bytes)
+    out.push_str(",\"metrics\":")
+    push_metrics_json(mut out, s.metrics)
+    out.push_str(",\"gate\":")
+    out.push_str(bm_reach_core.snapshot_json(s.gate))
+    out.push_byte(B_RBRACE)
+    bytes_to_str_safe(out)
+}
+
+/// Connects a non-blocking TCP Reach client to `127.0.0.1:port`.
+pub fn ReachTcpConn.connect_loopback(
+    port: u16,
+    timeout_ms: u64,
+) -> Result<ReachTcpConn, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if port == 0u16 {
+        return .Err(.InvalidParameter)
+    }
+    let started = try {
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let raw_fd = match started {
+        .Connected { fd } => {
+            let ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            std.os.into_raw(move fd)
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            match wait_fd_event(raw, true, timeout_ms) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            let f = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let raw_after = std.os.into_raw(move f)
+            if !ok {
+                close_raw_fd(raw_after)
+                return .Err(.NetworkError)
+            }
+            raw_after
+        },
+    }
+    .Ok(ReachTcpConn {
+        fd: raw_fd,
+        closed: false,
+        admitted: false,
+        session_id: 0u64,
+        peer_id: bm_reach_core.PeerId.from_filled(0u8),
+        alpn: .Tcp,
+        via_delegation: false,
+        max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        authorized_service: "",
+        door_hello_seen: false,
+        next_seq: 1u64,
+        last_close_code: .Ok,
+    })
+}
+
+/// Closes a `ReachTcpConn`.
+pub fn ReachTcpConn.close(mut c: ReachTcpConn) needs { std.sys.Net } {
+    if !c.closed {
+        close_raw_fd(c.fd)
+        c.fd = -1i32
+        c.closed = true
+    }
+}
+
+/// Sends a `BRCH` v1 `Connect` frame on a TCP client connection.
+pub fn ReachTcpConn.send_connect(
+    mut c: ReachTcpConn,
+    peer_id: bm_reach_core.PeerId,
+    alpn: bm_reach_core.Alpn,
+    delegated: Option<bm_reach_core.DelegatedAdmission>,
+    timeout_ms: u64,
+) -> Result<(), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let payload = encode_connect_payload(ConnectRequest {
+        peer_id: peer_id,
+        alpn: alpn,
+        delegated: clone_opt_delegated(delegated),
+    })?
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_wire_frame(.Connect, 0u64, seq, payload.view_of())?
+    tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)
+}
+
+/// Receives an `Admit` or `Close` reply on a TCP client connection.
+pub fn ReachTcpConn.recv_connect_reply(
+    mut c: ReachTcpConn,
+    timeout_ms: u64,
+) -> Result<AdmitReply, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let frame = tcp_recv_wire_frame_raw(c.fd, timeout_ms)?
+    match frame.kind {
+        .Admit => {
+            let rep = decode_admit_payload(frame.payload.view_of(), frame.session_id)?
+            c.admitted = true
+            c.session_id = rep.session_id
+            c.alpn = rep.alpn
+            c.max_datagram_bytes = rep.max_datagram_bytes
+            c.via_delegation = rep.via_delegation
+            c.last_close_code = .Ok
+            .Ok(rep)
+        },
+        .Close => {
+            let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
+            c.admitted = false
+            c.last_close_code = cl.close_code
+            .Err(.ClosedByPeer { code: cl.close_code.code() })
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `bm_reach_core.ServiceHeader` frame on an admitted TCP connection.
+pub fn ReachTcpConn.send_service_header(
+    mut c: ReachTcpConn,
+    hdr: bm_reach_core.ServiceHeader,
+    timeout_ms: u64,
+) -> Result<(), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed || !c.admitted {
+        return .Err(.SessionClosed)
+    }
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_service_header_frame(c.session_id, seq, hdr)?
+    tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)
+}
+
+/// Receives a `ServiceAck` or `Close` reply on a TCP connection.
+pub fn ReachTcpConn.recv_service_ack(
+    mut c: ReachTcpConn,
+    timeout_ms: u64,
+) -> Result<str, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let frame = tcp_recv_wire_frame_raw(c.fd, timeout_ms)?
+    match frame.kind {
+        .ServiceAck => vec_u8_to_str(frame.payload.view_of()),
+        .Close => {
+            let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
+            c.last_close_code = cl.close_code
+            .Err(.ClosedByPeer { code: cl.close_code.code() })
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `Datagram` frame capped at `MAX_DATAGRAM_BYTES` (`1200`) on an admitted TCP connection.
+pub fn ReachTcpConn.send_datagram(
+    mut c: ReachTcpConn,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Result<(), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed || !c.admitted {
+        return .Err(.SessionClosed)
+    }
+    if payload.len() > c.max_datagram_bytes || payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_datagram_frame(c.session_id, seq, payload)?
+    tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)
+}
+
+/// Receives an echoed `Datagram` or `Close` frame on a TCP connection.
+pub fn ReachTcpConn.recv_datagram(
+    mut c: ReachTcpConn,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    let frame = tcp_recv_wire_frame_raw(c.fd, timeout_ms)?
+    match frame.kind {
+        .Datagram => .Ok(frame.payload),
+        .Close => {
+            let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
+            c.last_close_code = cl.close_code
+            if cl.close_code == .Revoked {
+                c.admitted = false
+            }
+            .Err(.ClosedByPeer { code: cl.close_code.code() })
+        },
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `bm_reach_kit.ConformanceSuite` verification & conformance receipt JSON
+// ---------------------------------------------------------------------------
+
+/// Runs the canonical 7-rule `bm_reach_kit.ConformanceSuite` against a `MemCarrier` configured
+/// with `MAX_DATAGRAM_BYTES` (`1200`).
+pub fn run_kit_conformance(carrier_name: str) -> Result<bm_reach_kit.ConformanceReport, ReachLiveError> {
+    let carrier = match bm_reach_kit.MemCarrier.new(
+        carrier_name,
+        bm_reach_kit.DEFAULT_MAX_PEERS,
+        MAX_DATAGRAM_BYTES,
+    ) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.KitError(e.kind)),
+    }
+    .Ok(bm_reach_kit.ConformanceSuite.run_all(mut carrier))
+}
+
+/// Builds a combined JSON conformance receipt containing `"framing_only":true`, live server
+/// snapshot JSON, and `bm_reach_kit.ConformanceReport` JSON.
+pub fn conformance_receipt_json(
+    server_snapshot: str,
+    kit_report: bm_reach_kit.ConformanceReport,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"adapter\":\"bs_reach_udp_live\",\"framing_only\":true,\"wire_magic\":\"BRCH\",\"wire_version\":")
+    out.push_u64(WIRE_VERSION.to_u64())
+    out.push_str(",\"kit_all_passed\":")
+    out.push_str(if kit_report.all_passed() { "true" } else { "false" })
+    out.push_str(",\"kit_report\":")
+    out.push_str(kit_report.snapshot_json())
+    out.push_str(",\"live_server\":")
+    out.push_str(server_snapshot)
+    out.push_byte(B_RBRACE)
+    bytes_to_str_safe(out)
+}

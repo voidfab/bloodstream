@@ -1,0 +1,1623 @@
+namespace bs_reach_dnssd_live
+
+/// Standard DNS-SD service type advertised by Reach gateways on `.local`.
+pub const REACH_SERVICE_TYPE: str = "_reach._udp.local"
+/// Supported Reach DNS-SD TXT schema version (`ver=1`).
+pub const REACH_TXT_VER: u64 = 1u64
+/// Default DNS resource record TTL in seconds for gateway advertisements.
+pub const DEFAULT_TTL_S: u32 = 120u32
+/// Default UDP exchange timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted timeout for any live UDP operation in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Maximum byte length allowed for a DNS-SD UDP datagram buffer.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 4096u64
+/// Default maximum number of discovered gateways kept by a `ReachBrowser`.
+pub const DEFAULT_MAX_GATEWAYS: u64 = 64u64
+/// Maximum number of candidate route hints retained per discovered gateway.
+pub const DEFAULT_MAX_HINTS_PER_GATEWAY: u64 = 16u64
+/// Maximum number of services registered on a single `ReachAdvertiser`.
+pub const MAX_ADVERTISE_SERVICES: u64 = 32u64
+
+priv const DEFAULT_MAX_PENDING_RECORDS: u64 = 128u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const B_DOT: u8 = 46u8
+priv const B_EQ: u8 = 61u8
+priv const B_COLON: u8 = 58u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_COMMA: u8 = 44u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+
+/// Errors returned by live Reach DNS-SD advertising, browsing, and client planning.
+@derive(Copy)
+pub enum ReachDnssdError {
+    TimedOut,
+    DatagramTooLarge,
+    InvalidTimeout,
+    InvalidInput,
+    InvalidTxtRecord,
+    UnsupportedVersion,
+    MissingRequiredTxtKey,
+    DuplicateTxtKey,
+    GatewayCapExceeded,
+    ConnectionRefused,
+    NetworkError,
+    DnsError(bm_dns_wire.DnsError),
+    ClientError(bm_reach_client.ClientError),
+    TransactionIdMismatch,
+    InvalidUtf8,
+}
+
+/// Returns a short stable diagnostic label for a `ReachDnssdError`.
+pub fn ReachDnssdError.label(err: ReachDnssdError) -> str {
+    match err {
+        .TimedOut => "timed_out",
+        .DatagramTooLarge => "datagram_too_large",
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidInput => "invalid_input",
+        .InvalidTxtRecord => "invalid_txt_record",
+        .UnsupportedVersion => "unsupported_version",
+        .MissingRequiredTxtKey => "missing_required_txt_key",
+        .DuplicateTxtKey => "duplicate_txt_key",
+        .GatewayCapExceeded => "gateway_cap_exceeded",
+        .ConnectionRefused => "connection_refused",
+        .NetworkError => "network_error",
+        .DnsError(e) => e.label(),
+        .ClientError(e) => e.as_str(),
+        .TransactionIdMismatch => "tx_id_mismatch",
+        .InvalidUtf8 => "invalid_utf8",
+    }
+}
+
+/// Parsed Reach DNS-SD TXT record fields (`tag`, `route`, `ver`).
+pub struct ReachTxtFields {
+    pub peer_tag: str,
+    pub route_word: str,
+    pub ver: u64,
+}
+
+/// IPv4 or IPv6 host address carried in DNS A/AAAA records for a gateway.
+@derive(Copy)
+pub enum GatewayIp {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+/// Reach gateway service advertisement published over DNS-SD (`PTR`/`SRV`/`A`|`AAAA`/`TXT`).
+pub struct GatewayAdvertisement {
+    pub instance_label: str,
+    pub host_name: str,
+    pub port: u16,
+    pub ip: GatewayIp,
+    pub peer_tag: str,
+    pub route_word: str,
+    pub priority: u16,
+    pub weight: u16,
+    pub ttl_s: u32,
+}
+
+priv struct PendingSrv {
+    instance_name: str,
+    target_host: str,
+    port: u16,
+}
+
+priv struct PendingTxt {
+    instance_name: str,
+    peer_tag: str,
+    route_word: str,
+}
+
+priv struct PendingHost {
+    host_name: str,
+    ip_text: str,
+    is_v6: bool,
+}
+
+/// Live OS UDP DNS-SD/mDNS responder advertising Reach gateways on `_reach._udp.local`.
+pub struct ReachAdvertiser {
+    pub raw_fd: i32,
+    pub bound_port: u16,
+    pub service_type: str,
+    pub services: Vec<GatewayAdvertisement>,
+    pub queries_served: u64,
+    pub rejected_packets: u64,
+}
+
+/// Live OS UDP DNS-SD/mDNS browser building unsigned `bm_reach_client.FoundGateway` entries.
+pub struct ReachBrowser {
+    pub raw_fd: i32,
+    pub bound_port: u16,
+    pub service_type: str,
+    pub max_gateways: u64,
+    pub next_tx_id: u16,
+    pub gateways: Vec<bm_reach_client.FoundGateway>,
+    pub queries_sent: u64,
+    pub responses_received: u64,
+    pub rejected_packets: u64,
+    pub rejected_records: u64,
+    pub dropped_by_cap: u64,
+    pending_instances: Vec<str>,
+    pending_srvs: Vec<PendingSrv>,
+    pending_txts: Vec<PendingTxt>,
+    pending_hosts: Vec<PendingHost>,
+    dropped_instances: Vec<str>,
+}
+
+/// Raw UDP datagram received on a live socket.
+pub struct RawDatagram {
+    pub peer: std.sys.SocketAddr,
+    pub bytes: Vec<u8>,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= B_UPPER_A && b <= B_UPPER_Z { b.wrapping_add(32u8) } else { b }
+}
+
+priv fn trimmed_dns_len(s: str) -> u64 {
+    let n = s.len()
+    if n > 0u64 && s.byte(n.wrapping_sub(1u64)) == B_DOT { n.wrapping_sub(1u64) } else { n }
+}
+
+priv fn dns_name_eq(a: str, b: str) -> bool {
+    let la = trimmed_dns_len(a)
+    let lb = trimmed_dns_len(b)
+    if la != lb {
+        return false
+    }
+    for i in 0u64..la {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn bytes_to_str_strict(b: std.bytes.Bytes) -> Result<str, ReachDnssdError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> Result<str, ReachDnssdError> {
+    if start > end || end > s.len() {
+        return .Err(.InvalidInput)
+    }
+    let out = std.bytes.Bytes.with_capacity(end.wrapping_sub(start))
+    let i = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i = i.wrapping_add(1u64)
+    }
+    bytes_to_str_strict(out)
+}
+
+priv fn is_valid_txt_token(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 33u8 || b > 126u8 || b == B_EQ {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_instance_label(label: str) -> bool {
+    let n = label.len()
+    if n == 0u64 || n > bm_dns_wire.DNS_MAX_LABEL_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b = label.byte(i)
+        if b < 33u8 || b > 126u8 || b == B_DOT {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_strict(s: str) -> Result<u64, ReachDnssdError> {
+    if s.len() == 0u64 || s.len() > 20u64 {
+        return .Err(.InvalidTxtRecord)
+    }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < B_ZERO || b > B_NINE {
+            return .Err(.InvalidTxtRecord)
+        }
+        let d = (b - B_ZERO).to_u64()
+        if acc > 1844674407370955161u64 {
+            return .Err(.InvalidTxtRecord)
+        }
+        let next = acc.wrapping_mul(10u64)
+        if next > 0xffffffffffffffffu64.wrapping_sub(d) {
+            return .Err(.InvalidTxtRecord)
+        }
+        acc = next.wrapping_add(d)
+    }
+    .Ok(acc)
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, ReachDnssdError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied => false,
+        .Other(code) => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn is_instance_of_service(name: str, service_type: str) -> bool {
+    let ln = trimmed_dns_len(name)
+    let ls = trimmed_dns_len(service_type)
+    if ln <= ls.wrapping_add(1u64) {
+        return false
+    }
+    let dot_pos = ln.wrapping_sub(ls).wrapping_sub(1u64)
+    if name.byte(dot_pos) != B_DOT {
+        return false
+    }
+    let suffix_start = dot_pos.wrapping_add(1u64)
+    for i in 0u64..ls {
+        if ascii_lower_byte(name.byte(suffix_start.wrapping_add(i)))
+            != ascii_lower_byte(service_type.byte(i))
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_instance_label(instance_name: str, service_type: str) -> Result<str, ReachDnssdError> {
+    if !is_instance_of_service(instance_name, service_type) {
+        return .Err(.InvalidInput)
+    }
+    let ln = trimmed_dns_len(instance_name)
+    let ls = trimmed_dns_len(service_type)
+    let dot_pos = ln.wrapping_sub(ls).wrapping_sub(1u64)
+    slice_str(instance_name, 0u64, dot_pos)
+}
+
+priv fn format_instance_name(instance_label: str, service_type: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(instance_label.len() + service_type.len() + 1u64)
+    out.push_str(instance_label)
+    out.push_byte(B_DOT)
+    out.push_str(service_type)
+    bytes_to_str_lossless(out)
+}
+
+priv fn format_host_port(ip_text: str, is_v6: bool, port: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(ip_text.len() + 8u64)
+    if is_v6 {
+        out.push_byte(B_LBRACKET)
+        out.push_str(ip_text)
+        out.push_byte(B_RBRACKET)
+    } else {
+        out.push_str(ip_text)
+    }
+    out.push_byte(B_COLON)
+    out.push_u64(port.to_u64())
+    bytes_to_str_lossless(out)
+}
+
+/// Encodes Reach DNS-SD TXT character strings (`tag=<peer_tag>`, `route=<word>`, `ver=1`).
+pub fn encode_reach_txt(
+    peer_tag: str,
+    route_word: str,
+    ver: u64,
+) -> Result<Vec<str>, ReachDnssdError> {
+    if !is_valid_txt_token(peer_tag) || !is_valid_txt_token(route_word) {
+        return .Err(.InvalidTxtRecord)
+    }
+    if ver != REACH_TXT_VER {
+        return .Err(.UnsupportedVersion)
+    }
+    let tag_buf = std.bytes.Bytes.with_capacity(4u64 + peer_tag.len())
+    tag_buf.push_str("tag=")
+    tag_buf.push_str(peer_tag)
+    let tag_s = bytes_to_str_strict(tag_buf)?
+    if tag_s.len() > bm_dns_wire.DNS_MAX_TXT_STRING_LEN {
+        return .Err(.InvalidTxtRecord)
+    }
+    let route_buf = std.bytes.Bytes.with_capacity(6u64 + route_word.len())
+    route_buf.push_str("route=")
+    route_buf.push_str(route_word)
+    let route_s = bytes_to_str_strict(route_buf)?
+    if route_s.len() > bm_dns_wire.DNS_MAX_TXT_STRING_LEN {
+        return .Err(.InvalidTxtRecord)
+    }
+    let ver_buf = std.bytes.Bytes.with_capacity(8u64)
+    ver_buf.push_str("ver=")
+    ver_buf.push_u64(ver)
+    let ver_s = bytes_to_str_strict(ver_buf)?
+    .Ok([tag_s, route_s, ver_s])
+}
+
+/// Parses and strictly validates Reach DNS-SD TXT character strings (`tag`, `route`, `ver=1`).
+pub fn parse_reach_txt(strings: [str]) -> Result<ReachTxtFields, ReachDnssdError> {
+    if strings.len() == 0u64 {
+        return .Err(.InvalidTxtRecord)
+    }
+    let seen_tag = false
+    let seen_route = false
+    let seen_ver = false
+    let peer_tag = ""
+    let route_word = ""
+    let ver = 0u64
+    for i in 0u64..strings.len() {
+        let entry = strings[i]
+        let n = entry.len()
+        if n == 0u64 || n > bm_dns_wire.DNS_MAX_TXT_STRING_LEN {
+            return .Err(.InvalidTxtRecord)
+        }
+        let eq_pos: Option<u64> = .None
+        for j in 0u64..n {
+            let b = entry.byte(j)
+            if b < 32u8 || b > 126u8 {
+                return .Err(.InvalidTxtRecord)
+            }
+            if b == B_EQ {
+                match eq_pos {
+                    .None => { eq_pos = .Some(j) },
+                    .Some(_) => {},
+                }
+            }
+        }
+        let split_idx = match eq_pos {
+            .Some(idx) => idx,
+            .None => { return .Err(.InvalidTxtRecord) },
+        }
+        if split_idx == 0u64 || split_idx.wrapping_add(1u64) >= n {
+            return .Err(.InvalidTxtRecord)
+        }
+        let key = slice_str(entry, 0u64, split_idx)?
+        let val = slice_str(entry, split_idx.wrapping_add(1u64), n)?
+        if !is_valid_txt_token(val) {
+            return .Err(.InvalidTxtRecord)
+        }
+        if str_eq(key, "tag") {
+            if seen_tag {
+                return .Err(.DuplicateTxtKey)
+            }
+            seen_tag = true
+            peer_tag = val
+        } else if str_eq(key, "route") {
+            if seen_route {
+                return .Err(.DuplicateTxtKey)
+            }
+            seen_route = true
+            route_word = val
+        } else if str_eq(key, "ver") {
+            if seen_ver {
+                return .Err(.DuplicateTxtKey)
+            }
+            let parsed_ver = parse_u64_strict(val)?
+            if parsed_ver != REACH_TXT_VER {
+                return .Err(.UnsupportedVersion)
+            }
+            seen_ver = true
+            ver = parsed_ver
+        } else if !is_valid_txt_token(key) {
+            return .Err(.InvalidTxtRecord)
+        }
+    }
+    if !seen_tag || !seen_route || !seen_ver {
+        return .Err(.MissingRequiredTxtKey)
+    }
+    .Ok(ReachTxtFields {
+        peer_tag: peer_tag,
+        route_word: route_word,
+        ver: ver,
+    })
+}
+
+/// Validates and constructs an IPv4 Reach `GatewayAdvertisement`.
+pub fn GatewayAdvertisement.new_v4(
+    instance_label: str,
+    host_name: str,
+    port: u16,
+    octets: [u8; 4],
+    peer_tag: str,
+    route_word: str,
+    ttl_s: u32,
+) -> Result<GatewayAdvertisement, ReachDnssdError> {
+    if !is_valid_instance_label(instance_label)
+        || !bm_dns_wire.is_mdns_local_name(host_name)
+        || port == 0u16
+        || ttl_s == 0u32
+    {
+        return .Err(.InvalidInput)
+    }
+    let _ = encode_reach_txt(peer_tag, route_word, REACH_TXT_VER)?
+    .Ok(GatewayAdvertisement {
+        instance_label: instance_label.clone(),
+        host_name: host_name.clone(),
+        port: port,
+        ip: .V4(octets),
+        peer_tag: peer_tag.clone(),
+        route_word: route_word.clone(),
+        priority: 0u16,
+        weight: 0u16,
+        ttl_s: ttl_s,
+    })
+}
+
+/// Validates and constructs an IPv6 Reach `GatewayAdvertisement`.
+pub fn GatewayAdvertisement.new_v6(
+    instance_label: str,
+    host_name: str,
+    port: u16,
+    octets: [u8; 16],
+    peer_tag: str,
+    route_word: str,
+    ttl_s: u32,
+) -> Result<GatewayAdvertisement, ReachDnssdError> {
+    if !is_valid_instance_label(instance_label)
+        || !bm_dns_wire.is_mdns_local_name(host_name)
+        || port == 0u16
+        || ttl_s == 0u32
+    {
+        return .Err(.InvalidInput)
+    }
+    let _ = encode_reach_txt(peer_tag, route_word, REACH_TXT_VER)?
+    .Ok(GatewayAdvertisement {
+        instance_label: instance_label.clone(),
+        host_name: host_name.clone(),
+        port: port,
+        ip: .V6(octets),
+        peer_tag: peer_tag.clone(),
+        route_word: route_word.clone(),
+        priority: 0u16,
+        weight: 0u16,
+        ttl_s: ttl_s,
+    })
+}
+
+/// Returns the fully qualified DNS-SD service instance name (`<label>._reach._udp.local`).
+pub fn GatewayAdvertisement.instance_name(ad: GatewayAdvertisement) -> str {
+    format_instance_name(ad.instance_label, REACH_SERVICE_TYPE)
+}
+
+/// Serializes `GatewayAdvertisement` into deterministic JSON without leaking raw IP or port.
+pub fn GatewayAdvertisement.snapshot_json(ad: GatewayAdvertisement) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"instance_label\":")
+    push_json_str(mut out, ad.instance_label)
+    out.push_str(",\"peer_tag\":")
+    push_json_str(mut out, ad.peer_tag)
+    out.push_str(",\"route_word\":")
+    push_json_str(mut out, ad.route_word)
+    out.push_str(",\"ver\":")
+    out.push_u64(REACH_TXT_VER)
+    out.push_str(",\"ttl_s\":")
+    out.push_u64(ad.ttl_s.to_u64())
+    out.push_str(",\"redacted\":true}")
+    bytes_to_str_lossless(out)
+}
+
+priv fn clone_ad(ad: GatewayAdvertisement) -> GatewayAdvertisement {
+    GatewayAdvertisement {
+        instance_label: ad.instance_label.clone(),
+        host_name: ad.host_name.clone(),
+        port: ad.port,
+        ip: ad.ip,
+        peer_tag: ad.peer_tag.clone(),
+        route_word: ad.route_word.clone(),
+        priority: ad.priority,
+        weight: ad.weight,
+        ttl_s: ad.ttl_s,
+    }
+}
+
+/// Closes a raw socket file descriptor via `std.sys.Net`.
+pub fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw < 0i32 {
+        return
+    }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Binds a non-blocking OS UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(
+    addr: std.sys.SocketAddr,
+) -> Result<(i32, u16), ReachDnssdError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, ReachDnssdError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(e) },
+    }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, ReachDnssdError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+/// Waits until raw socket `raw` satisfies `interest` or `timeout_ms` elapses.
+pub fn wait_fd_ready(
+    raw: i32,
+    interest: std.sys.Interest,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, ReachDnssdError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => { return .Err(.NetworkError) },
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, ReachDnssdError> = loop {
+        events.clear()
+        let now_ns = std.sys.Clock.now()
+        let rem_ns = remaining_ns(deadline_ns, now_ns)
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Sends a bounded UDP payload to `target` from raw socket `raw`.
+pub fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, ReachDnssdError> needs { std.sys.Net } {
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, ReachDnssdError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        err => {
+            if is_refused(err) { .Err(.ConnectionRefused) } else { .Err(.NetworkError) }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one bounded UDP datagram on `raw`, waiting up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<RawDatagram, ReachDnssdError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_bytes == 0u64 || max_bytes > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let probe_cap = max_bytes.wrapping_add(1u64)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.DatagramTooLarge)
+                }
+                return .Ok(RawDatagram {
+                    peer: info.addr,
+                    bytes: copy_bytes_to_vec(buf, info.len),
+                })
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError })
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_ready(raw, std.sys.Interest.of(.Readable), bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Encodes and sends a `bm_dns_wire.DnsMessage` over UDP socket `raw`.
+pub fn send_dns_message(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    msg: bm_dns_wire.DnsMessage,
+) -> Result<u64, ReachDnssdError> needs { std.sys.Net } {
+    let wire = match bm_dns_wire.encode_message(msg) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.DnsError(e)) },
+    }
+    if wire.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    send_udp_bytes(raw, target, wire)
+}
+
+/// Builds an RFC 6762/6763 DNS-SD PTR query for `service_type` (e.g. `_reach._udp.local`).
+pub fn build_ptr_query(
+    tx_id: u16,
+    service_type: str,
+    unicast_response: bool,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> {
+    match bm_dns_wire.build_mdns_query(tx_id, service_type, bm_dns_wire.DNS_TYPE_PTR, unicast_response) {
+        .Ok(m) => .Ok(m),
+        .Err(e) => .Err(.DnsError(e)),
+    }
+}
+
+/// Builds an RFC 6762/6763 DNS-SD SRV query for `instance_name`.
+pub fn build_srv_query(
+    tx_id: u16,
+    instance_name: str,
+    unicast_response: bool,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> {
+    match bm_dns_wire.build_mdns_query(tx_id, instance_name, bm_dns_wire.DNS_TYPE_SRV, unicast_response) {
+        .Ok(m) => .Ok(m),
+        .Err(e) => .Err(.DnsError(e)),
+    }
+}
+
+/// Builds an RFC 6762/6763 DNS-SD TXT query for `instance_name`.
+pub fn build_txt_query(
+    tx_id: u16,
+    instance_name: str,
+    unicast_response: bool,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> {
+    match bm_dns_wire.build_mdns_query(tx_id, instance_name, bm_dns_wire.DNS_TYPE_TXT, unicast_response) {
+        .Ok(m) => .Ok(m),
+        .Err(e) => .Err(.DnsError(e)),
+    }
+}
+
+/// Builds an mDNS A or AAAA host query for `host_name`.
+pub fn build_host_query(
+    tx_id: u16,
+    host_name: str,
+    qtype: u16,
+    unicast_response: bool,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> {
+    if qtype != bm_dns_wire.DNS_TYPE_A && qtype != bm_dns_wire.DNS_TYPE_AAAA {
+        return .Err(.InvalidInput)
+    }
+    match bm_dns_wire.build_mdns_query(tx_id, host_name, qtype, unicast_response) {
+        .Ok(m) => .Ok(m),
+        .Err(e) => .Err(.DnsError(e)),
+    }
+}
+
+priv fn make_ptr_record(service_type: str, ad: GatewayAdvertisement) -> bm_dns_wire.DnsRecord {
+    bm_dns_wire.DnsRecord {
+        name: service_type.clone(),
+        rtype: bm_dns_wire.DNS_TYPE_PTR,
+        rclass: bm_dns_wire.DNS_CLASS_IN,
+        ttl: ad.ttl_s,
+        rdata: bm_dns_wire.DnsRData.Ptr(format_instance_name(ad.instance_label, service_type)),
+    }
+}
+
+priv fn make_srv_record(service_type: str, ad: GatewayAdvertisement) -> bm_dns_wire.DnsRecord {
+    bm_dns_wire.DnsRecord {
+        name: format_instance_name(ad.instance_label, service_type),
+        rtype: bm_dns_wire.DNS_TYPE_SRV,
+        rclass: bm_dns_wire.DNS_CLASS_IN | bm_dns_wire.DNS_MDNS_CACHE_FLUSH,
+        ttl: ad.ttl_s,
+        rdata: bm_dns_wire.DnsRData.Srv(bm_dns_wire.SrvData {
+            priority: ad.priority,
+            weight: ad.weight,
+            port: ad.port,
+            target: ad.host_name.clone(),
+        }),
+    }
+}
+
+priv fn make_txt_record(
+    service_type: str,
+    ad: GatewayAdvertisement,
+) -> Result<bm_dns_wire.DnsRecord, ReachDnssdError> {
+    let txts = encode_reach_txt(ad.peer_tag, ad.route_word, REACH_TXT_VER)?
+    .Ok(bm_dns_wire.DnsRecord {
+        name: format_instance_name(ad.instance_label, service_type),
+        rtype: bm_dns_wire.DNS_TYPE_TXT,
+        rclass: bm_dns_wire.DNS_CLASS_IN | bm_dns_wire.DNS_MDNS_CACHE_FLUSH,
+        ttl: ad.ttl_s,
+        rdata: bm_dns_wire.DnsRData.Txt(move txts),
+    })
+}
+
+priv fn make_addr_record(ad: GatewayAdvertisement) -> bm_dns_wire.DnsRecord {
+    match ad.ip {
+        .V4(octets) => bm_dns_wire.DnsRecord {
+            name: ad.host_name.clone(),
+            rtype: bm_dns_wire.DNS_TYPE_A,
+            rclass: bm_dns_wire.DNS_CLASS_IN | bm_dns_wire.DNS_MDNS_CACHE_FLUSH,
+            ttl: ad.ttl_s,
+            rdata: bm_dns_wire.DnsRData.A(octets),
+        },
+        .V6(octets) => bm_dns_wire.DnsRecord {
+            name: ad.host_name.clone(),
+            rtype: bm_dns_wire.DNS_TYPE_AAAA,
+            rclass: bm_dns_wire.DNS_CLASS_IN | bm_dns_wire.DNS_MDNS_CACHE_FLUSH,
+            ttl: ad.ttl_s,
+            rdata: bm_dns_wire.DnsRData.Aaaa(octets),
+        },
+    }
+}
+
+/// Binds a live `ReachAdvertiser` UDP socket on `addr` (e.g., `127.0.0.1:0`).
+pub fn ReachAdvertiser.bind(
+    addr: std.sys.SocketAddr,
+) -> Result<ReachAdvertiser, ReachDnssdError> needs { std.sys.Net } {
+    let (raw, port) = bind_udp_nonblocking(addr)?
+    .Ok(ReachAdvertiser {
+        raw_fd: raw,
+        bound_port: port,
+        service_type: REACH_SERVICE_TYPE,
+        services: [],
+        queries_served: 0u64,
+        rejected_packets: 0u64,
+    })
+}
+
+/// Registers or updates a `GatewayAdvertisement` on the advertiser (bounded by `MAX_ADVERTISE_SERVICES`).
+pub fn ReachAdvertiser.register(
+    mut adv: ReachAdvertiser,
+    ad: GatewayAdvertisement,
+) -> Result<(), ReachDnssdError> {
+    if !is_valid_instance_label(ad.instance_label)
+        || !bm_dns_wire.is_mdns_local_name(ad.host_name)
+        || ad.port == 0u16
+        || ad.ttl_s == 0u32
+    {
+        return .Err(.InvalidInput)
+    }
+    let _ = encode_reach_txt(ad.peer_tag, ad.route_word, REACH_TXT_VER)?
+    for i in 0u64..adv.services.len() {
+        if dns_name_eq(adv.services[i].instance_label, ad.instance_label) {
+            adv.services[i] = clone_ad(ad)
+            return .Ok(())
+        }
+    }
+    if adv.services.len() >= MAX_ADVERTISE_SERVICES {
+        return .Err(.GatewayCapExceeded)
+    }
+    adv.services.push(clone_ad(ad))
+    .Ok(())
+}
+
+priv fn build_advertiser_response(
+    adv: ReachAdvertiser,
+    query: bm_dns_wire.DnsMessage,
+    include_additionals: bool,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> {
+    let copied_questions: Vec<bm_dns_wire.DnsQuestion> = []
+    let answers: Vec<bm_dns_wire.DnsRecord> = []
+    let additionals: Vec<bm_dns_wire.DnsRecord> = []
+    for i in 0u64..query.questions.len() {
+        let q = query.questions[i]
+        copied_questions.push(bm_dns_wire.DnsQuestion {
+            name: q.name.clone(),
+            qtype: q.qtype,
+            qclass: q.qclass,
+        })
+        if dns_name_eq(q.name, adv.service_type)
+            && (q.qtype == bm_dns_wire.DNS_TYPE_PTR || q.qtype == bm_dns_wire.DNS_CLASS_ANY)
+        {
+            for j in 0u64..adv.services.len() {
+                let ad = adv.services[j]
+                answers.push(make_ptr_record(adv.service_type, ad))
+                if include_additionals {
+                    additionals.push(make_srv_record(adv.service_type, ad))
+                    additionals.push(make_txt_record(adv.service_type, ad)?)
+                    additionals.push(make_addr_record(ad))
+                }
+            }
+        } else {
+            for j in 0u64..adv.services.len() {
+                let ad = adv.services[j]
+                let inst = format_instance_name(ad.instance_label, adv.service_type)
+                if dns_name_eq(q.name, inst) {
+                    if q.qtype == bm_dns_wire.DNS_TYPE_SRV || q.qtype == bm_dns_wire.DNS_CLASS_ANY {
+                        answers.push(make_srv_record(adv.service_type, ad))
+                        if include_additionals {
+                            additionals.push(make_addr_record(ad))
+                            additionals.push(make_txt_record(adv.service_type, ad)?)
+                        }
+                    }
+                    if q.qtype == bm_dns_wire.DNS_TYPE_TXT || q.qtype == bm_dns_wire.DNS_CLASS_ANY {
+                        answers.push(make_txt_record(adv.service_type, ad)?)
+                    }
+                } else if dns_name_eq(q.name, ad.host_name) {
+                    match ad.ip {
+                        .V4(_) => {
+                            if q.qtype == bm_dns_wire.DNS_TYPE_A || q.qtype == bm_dns_wire.DNS_CLASS_ANY {
+                                answers.push(make_addr_record(ad))
+                            }
+                        },
+                        .V6(_) => {
+                            if q.qtype == bm_dns_wire.DNS_TYPE_AAAA || q.qtype == bm_dns_wire.DNS_CLASS_ANY {
+                                answers.push(make_addr_record(ad))
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+    let hdr = bm_dns_wire.DnsHeader {
+        id: query.header.id,
+        qr: true,
+        opcode: query.header.opcode,
+        aa: true,
+        tc: false,
+        rd: query.header.rd,
+        ra: false,
+        ad: false,
+        cd: false,
+        rcode: 0u8,
+        qdcount: copied_questions.len().to_u16(),
+        ancount: answers.len().to_u16(),
+        nscount: 0u16,
+        arcount: additionals.len().to_u16(),
+    }
+    .Ok(bm_dns_wire.DnsMessage {
+        header: hdr,
+        questions: move copied_questions,
+        answers: move answers,
+        authorities: [],
+        additionals: move additionals,
+    })
+}
+
+/// Builds a full DNS-SD response message (answers plus SRV/TXT/A/AAAA additionals) for `query`.
+pub fn ReachAdvertiser.build_response(
+    adv: ReachAdvertiser,
+    query: bm_dns_wire.DnsMessage,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> {
+    build_advertiser_response(adv, query, true)
+}
+
+/// Builds a minimal DNS-SD response containing only directly queried answer records.
+pub fn ReachAdvertiser.build_response_minimal(
+    adv: ReachAdvertiser,
+    query: bm_dns_wire.DnsMessage,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> {
+    build_advertiser_response(adv, query, false)
+}
+
+priv fn serve_advertiser_once(
+    mut adv: ReachAdvertiser,
+    timeout_ms: u64,
+    include_additionals: bool,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw_dg = recv_udp_bytes(adv.raw_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let req = match bm_dns_wire.decode_message(raw_dg.bytes) {
+        .Ok(m) => m,
+        .Err(e) => {
+            adv.rejected_packets = adv.rejected_packets.wrapping_add(1u64)
+            return .Err(.DnsError(e))
+        },
+    }
+    let resp = build_advertiser_response(adv, req, include_additionals)?
+    let _ = send_dns_message(adv.raw_fd, raw_dg.peer, resp)?
+    adv.queries_served = adv.queries_served.wrapping_add(1u64)
+    .Ok(req)
+}
+
+/// Receives one DNS-SD query over OS UDP, validates it via `bm_dns_wire`, and replies with PTR/SRV/TXT/A/AAAA records.
+pub fn ReachAdvertiser.serve_once(
+    mut adv: ReachAdvertiser,
+    timeout_ms: u64,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    serve_advertiser_once(mut adv, timeout_ms, true)
+}
+
+/// Receives one DNS-SD query over OS UDP and replies with only the directly queried record type.
+pub fn ReachAdvertiser.serve_once_minimal(
+    mut adv: ReachAdvertiser,
+    timeout_ms: u64,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    serve_advertiser_once(mut adv, timeout_ms, false)
+}
+
+/// Closes the advertiser's underlying OS UDP socket.
+pub fn ReachAdvertiser.close(mut adv: ReachAdvertiser) needs { std.sys.Net } {
+    if adv.raw_fd >= 0i32 {
+        close_raw_fd(adv.raw_fd)
+        adv.raw_fd = -1i32
+    }
+}
+
+/// Serializes `ReachAdvertiser` state into deterministic JSON without leaking raw IPs or ports.
+pub fn ReachAdvertiser.snapshot_json(adv: ReachAdvertiser) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"service_type\":")
+    push_json_str(mut out, adv.service_type)
+    out.push_str(",\"service_count\":")
+    out.push_u64(adv.services.len())
+    out.push_str(",\"queries_served\":")
+    out.push_u64(adv.queries_served)
+    out.push_str(",\"rejected_packets\":")
+    out.push_u64(adv.rejected_packets)
+    out.push_str(",\"redacted\":true,\"services\":[")
+    for i in 0u64..adv.services.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_str(adv.services[i].snapshot_json())
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
+
+/// Binds a live `ReachBrowser` UDP socket on `addr` with a bounded gateway table cap.
+pub fn ReachBrowser.bind(
+    addr: std.sys.SocketAddr,
+    max_gateways: u64,
+) -> Result<ReachBrowser, ReachDnssdError> needs { std.sys.Net } {
+    if max_gateways == 0u64 || max_gateways > DEFAULT_MAX_GATEWAYS {
+        return .Err(.InvalidInput)
+    }
+    let (raw, port) = bind_udp_nonblocking(addr)?
+    .Ok(ReachBrowser {
+        raw_fd: raw,
+        bound_port: port,
+        service_type: REACH_SERVICE_TYPE,
+        max_gateways: max_gateways,
+        next_tx_id: 1u16,
+        gateways: [],
+        queries_sent: 0u64,
+        responses_received: 0u64,
+        rejected_packets: 0u64,
+        rejected_records: 0u64,
+        dropped_by_cap: 0u64,
+        pending_instances: [],
+        pending_srvs: [],
+        pending_txts: [],
+        pending_hosts: [],
+        dropped_instances: [],
+    })
+}
+
+priv fn alloc_tx_id(mut b: ReachBrowser) -> u16 {
+    let id = b.next_tx_id
+    let next = id.wrapping_add(1u16)
+    b.next_tx_id = if next == 0u16 { 1u16 } else { next }
+    id
+}
+
+/// Sends a live DNS-SD PTR query for `_reach._udp.local` to `target`, returning the transaction ID.
+pub fn ReachBrowser.send_ptr_query(
+    mut b: ReachBrowser,
+    target: std.sys.SocketAddr,
+) -> Result<u16, ReachDnssdError> needs { std.sys.Net } {
+    let tx_id = alloc_tx_id(mut b)
+    let q = build_ptr_query(tx_id, b.service_type, true)?
+    let _ = send_dns_message(b.raw_fd, target, q)?
+    b.queries_sent = b.queries_sent.wrapping_add(1u64)
+    .Ok(tx_id)
+}
+
+/// Sends a live DNS-SD SRV query for `instance_name` to `target`, returning the transaction ID.
+pub fn ReachBrowser.send_srv_query(
+    mut b: ReachBrowser,
+    target: std.sys.SocketAddr,
+    instance_name: str,
+) -> Result<u16, ReachDnssdError> needs { std.sys.Net } {
+    let tx_id = alloc_tx_id(mut b)
+    let q = build_srv_query(tx_id, instance_name, true)?
+    let _ = send_dns_message(b.raw_fd, target, q)?
+    b.queries_sent = b.queries_sent.wrapping_add(1u64)
+    .Ok(tx_id)
+}
+
+/// Sends a live DNS-SD TXT query for `instance_name` to `target`, returning the transaction ID.
+pub fn ReachBrowser.send_txt_query(
+    mut b: ReachBrowser,
+    target: std.sys.SocketAddr,
+    instance_name: str,
+) -> Result<u16, ReachDnssdError> needs { std.sys.Net } {
+    let tx_id = alloc_tx_id(mut b)
+    let q = build_txt_query(tx_id, instance_name, true)?
+    let _ = send_dns_message(b.raw_fd, target, q)?
+    b.queries_sent = b.queries_sent.wrapping_add(1u64)
+    .Ok(tx_id)
+}
+
+/// Sends a live mDNS A or AAAA host query for `host_name` to `target`, returning the transaction ID.
+pub fn ReachBrowser.send_host_query(
+    mut b: ReachBrowser,
+    target: std.sys.SocketAddr,
+    host_name: str,
+    qtype: u16,
+) -> Result<u16, ReachDnssdError> needs { std.sys.Net } {
+    let tx_id = alloc_tx_id(mut b)
+    let q = build_host_query(tx_id, host_name, qtype, true)?
+    let _ = send_dns_message(b.raw_fd, target, q)?
+    b.queries_sent = b.queries_sent.wrapping_add(1u64)
+    .Ok(tx_id)
+}
+
+/// Receives and decodes one DNS-SD response via `bm_dns_wire` (enforcing pointer-loop and truncation guards).
+pub fn ReachBrowser.recv_response(
+    mut b: ReachBrowser,
+    expected_tx_id: Option<u16>,
+    timeout_ms: u64,
+) -> Result<bm_dns_wire.DnsMessage, ReachDnssdError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw_dg = recv_udp_bytes(b.raw_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let msg = match bm_dns_wire.decode_message(raw_dg.bytes) {
+        .Ok(m) => m,
+        .Err(e) => {
+            b.rejected_packets = b.rejected_packets.wrapping_add(1u64)
+            return .Err(.DnsError(e))
+        },
+    }
+    match expected_tx_id {
+        .Some(want) => {
+            if msg.header.id != want {
+                b.rejected_packets = b.rejected_packets.wrapping_add(1u64)
+                return .Err(.TransactionIdMismatch)
+            }
+        },
+        .None => {},
+    }
+    b.responses_received = b.responses_received.wrapping_add(1u64)
+    .Ok(msg)
+}
+
+priv fn add_pending_instance(mut b: ReachBrowser, inst: str) {
+    if !is_instance_of_service(inst, b.service_type) {
+        return
+    }
+    for i in 0u64..b.pending_instances.len() {
+        if dns_name_eq(b.pending_instances[i], inst) {
+            return
+        }
+    }
+    if b.pending_instances.len() < DEFAULT_MAX_PENDING_RECORDS {
+        b.pending_instances.push(inst.clone())
+    }
+}
+
+priv fn upsert_pending_srv(mut b: ReachBrowser, inst: str, target_host: str, port: u16) {
+    if port == 0u16 || target_host.len() == 0u64 {
+        b.rejected_records = b.rejected_records.wrapping_add(1u64)
+        return
+    }
+    add_pending_instance(mut b, inst)
+    for i in 0u64..b.pending_srvs.len() {
+        if dns_name_eq(b.pending_srvs[i].instance_name, inst) {
+            b.pending_srvs[i].target_host = target_host.clone()
+            b.pending_srvs[i].port = port
+            return
+        }
+    }
+    if b.pending_srvs.len() < DEFAULT_MAX_PENDING_RECORDS {
+        b.pending_srvs.push(PendingSrv {
+            instance_name: inst.clone(),
+            target_host: target_host.clone(),
+            port: port,
+        })
+    }
+}
+
+priv fn upsert_pending_txt(mut b: ReachBrowser, inst: str, fields: ReachTxtFields) {
+    add_pending_instance(mut b, inst)
+    for i in 0u64..b.pending_txts.len() {
+        if dns_name_eq(b.pending_txts[i].instance_name, inst) {
+            b.pending_txts[i].peer_tag = fields.peer_tag.clone()
+            b.pending_txts[i].route_word = fields.route_word.clone()
+            return
+        }
+    }
+    if b.pending_txts.len() < DEFAULT_MAX_PENDING_RECORDS {
+        b.pending_txts.push(PendingTxt {
+            instance_name: inst.clone(),
+            peer_tag: fields.peer_tag.clone(),
+            route_word: fields.route_word.clone(),
+        })
+    }
+}
+
+priv fn upsert_pending_host(mut b: ReachBrowser, host_name: str, ip_text: str, is_v6: bool) {
+    if host_name.len() == 0u64 || ip_text.len() == 0u64 {
+        return
+    }
+    for i in 0u64..b.pending_hosts.len() {
+        if dns_name_eq(b.pending_hosts[i].host_name, host_name)
+            && str_eq(b.pending_hosts[i].ip_text, ip_text)
+        {
+            return
+        }
+    }
+    if b.pending_hosts.len() < DEFAULT_MAX_PENDING_RECORDS {
+        b.pending_hosts.push(PendingHost {
+            host_name: host_name.clone(),
+            ip_text: ip_text.clone(),
+            is_v6: is_v6,
+        })
+    }
+}
+
+priv fn ingest_record_slice(mut b: ReachBrowser, records: [bm_dns_wire.DnsRecord]) {
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        match rec.rdata {
+            .Ptr(target) => {
+                if dns_name_eq(rec.name, b.service_type) {
+                    add_pending_instance(mut b, target)
+                }
+            },
+            .Srv(srv) => {
+                if is_instance_of_service(rec.name, b.service_type) {
+                    upsert_pending_srv(mut b, rec.name, srv.target, srv.port)
+                }
+            },
+            .Txt(strings) => {
+                if is_instance_of_service(rec.name, b.service_type) {
+                    match parse_reach_txt(strings) {
+                        .Ok(fields) => upsert_pending_txt(mut b, rec.name, fields),
+                        .Err(_) => {
+                            b.rejected_records = b.rejected_records.wrapping_add(1u64)
+                        },
+                    }
+                }
+            },
+            .A(octets) => {
+                upsert_pending_host(mut b, rec.name, bm_dns_wire.format_ipv4(octets), false)
+            },
+            .Aaaa(octets) => {
+                upsert_pending_host(mut b, rec.name, bm_dns_wire.format_ipv6(octets), true)
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn gateway_has_hint(gw: bm_reach_client.FoundGateway, route_word: str, address: str) -> bool {
+    for i in 0u64..gw.hints.len() {
+        if str_eq(gw.hints[i].route_word, route_word) && str_eq(gw.hints[i].address, address) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mark_dropped_instance(mut b: ReachBrowser, inst: str) -> bool {
+    for i in 0u64..b.dropped_instances.len() {
+        if dns_name_eq(b.dropped_instances[i], inst) {
+            return false
+        }
+    }
+    if b.dropped_instances.len() < DEFAULT_MAX_PENDING_RECORDS {
+        b.dropped_instances.push(inst.clone())
+    }
+    b.dropped_by_cap = b.dropped_by_cap.wrapping_add(1u64)
+    true
+}
+
+priv fn reconcile_gateways(mut b: ReachBrowser) -> u64 {
+    let added = 0u64
+    for i in 0u64..b.pending_instances.len() {
+        let inst = b.pending_instances[i]
+        let srv_idx: Option<u64> = .None
+        for s in 0u64..b.pending_srvs.len() {
+            if dns_name_eq(b.pending_srvs[s].instance_name, inst) {
+                srv_idx = .Some(s)
+                break
+            }
+        }
+        let s_i = match srv_idx {
+            .Some(idx) => idx,
+            .None => { continue },
+        }
+        let txt_idx: Option<u64> = .None
+        for t in 0u64..b.pending_txts.len() {
+            if dns_name_eq(b.pending_txts[t].instance_name, inst) {
+                txt_idx = .Some(t)
+                break
+            }
+        }
+        let t_i = match txt_idx {
+            .Some(idx) => idx,
+            .None => { continue },
+        }
+        let label = match extract_instance_label(inst, b.service_type) {
+            .Ok(l) => l,
+            .Err(_) => { continue },
+        }
+        let srv = b.pending_srvs[s_i]
+        let txt = b.pending_txts[t_i]
+        let new_hints: Vec<bm_reach_client.RouteHint> = []
+        for h in 0u64..b.pending_hosts.len() {
+            let host = b.pending_hosts[h]
+            if dns_name_eq(host.host_name, srv.target_host) {
+                let addr = format_host_port(host.ip_text, host.is_v6, srv.port)
+                match bm_reach_client.RouteHint.new(txt.route_word, addr) {
+                    .Ok(hint) => {
+                        if new_hints.len() < DEFAULT_MAX_HINTS_PER_GATEWAY {
+                            new_hints.push(move hint)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+        if new_hints.len() == 0u64 {
+            continue
+        }
+        let existing: Option<u64> = .None
+        for g in 0u64..b.gateways.len() {
+            if dns_name_eq(b.gateways[g].label, label)
+                && str_eq(b.gateways[g].peer_tag, txt.peer_tag)
+            {
+                existing = .Some(g)
+                break
+            }
+        }
+        match existing {
+            .Some(g_i) => {
+                for k in 0u64..new_hints.len() {
+                    let h = new_hints[k]
+                    if !gateway_has_hint(b.gateways[g_i], h.route_word, h.address)
+                        && b.gateways[g_i].hints.len() < DEFAULT_MAX_HINTS_PER_GATEWAY
+                    {
+                        b.gateways[g_i].hints.push(h.clone_hint())
+                    }
+                }
+            },
+            .None => {
+                if b.gateways.len() >= b.max_gateways {
+                    let _ = mark_dropped_instance(mut b, inst)
+                } else {
+                    b.gateways.push(bm_reach_client.FoundGateway.new(
+                        label,
+                        txt.peer_tag,
+                        move new_hints,
+                    ))
+                    added = added.wrapping_add(1u64)
+                }
+            },
+        }
+    }
+    added
+}
+
+/// Ingests a decoded DNS-SD response into the browser's bounded gateway table, returning newly completed gateways.
+pub fn ReachBrowser.ingest_message(mut b: ReachBrowser, msg: bm_dns_wire.DnsMessage) -> u64 {
+    ingest_record_slice(mut b, msg.answers)
+    ingest_record_slice(mut b, msg.additionals)
+    reconcile_gateways(mut b)
+}
+
+/// Receives one DNS-SD response over OS UDP, validates it, and ingests it into the browser's gateway table.
+pub fn ReachBrowser.recv_and_ingest(
+    mut b: ReachBrowser,
+    expected_tx_id: Option<u16>,
+    timeout_ms: u64,
+) -> Result<u64, ReachDnssdError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = b.recv_response(expected_tx_id, timeout_ms)?
+    .Ok(b.ingest_message(msg))
+}
+
+/// Sends a PTR query to `target`, receives the response within `timeout_ms`, and ingests discovered gateways.
+pub fn ReachBrowser.browse_once(
+    mut b: ReachBrowser,
+    target: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> Result<u64, ReachDnssdError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx_id = b.send_ptr_query(target)?
+    b.recv_and_ingest(.Some(tx_id), timeout_ms)
+}
+
+/// Returns a deep clone of all unsigned `bm_reach_client.FoundGateway` entries discovered so far.
+pub fn ReachBrowser.found_gateways(b: ReachBrowser) -> Vec<bm_reach_client.FoundGateway> {
+    let out: Vec<bm_reach_client.FoundGateway> = []
+    for i in 0u64..b.gateways.len() {
+        let g = b.gateways[i]
+        let hints: Vec<bm_reach_client.RouteHint> = []
+        for j in 0u64..g.hints.len() {
+            hints.push(g.hints[j].clone_hint())
+        }
+        out.push(bm_reach_client.FoundGateway.new(g.label, g.peer_tag, move hints))
+    }
+    out
+}
+
+/// Matches discovered unsigned gateways against an exact `target_peer_tag` via `bm_reach_client.match_discovery_hints`.
+pub fn ReachBrowser.match_hints(
+    b: ReachBrowser,
+    target_peer_tag: str,
+    allowed_route_words: Vec<str>,
+) -> Result<Vec<bm_reach_client.MatchedHint>, ReachDnssdError> {
+    match bm_reach_client.match_discovery_hints(
+        b.found_gateways(),
+        target_peer_tag,
+        allowed_route_words,
+    ) {
+        .Ok(h) => .Ok(move h),
+        .Err(e) => .Err(.ClientError(e)),
+    }
+}
+
+/// Closes the browser's underlying OS UDP socket.
+pub fn ReachBrowser.close(mut b: ReachBrowser) needs { std.sys.Net } {
+    if b.raw_fd >= 0i32 {
+        close_raw_fd(b.raw_fd)
+        b.raw_fd = -1i32
+    }
+}
+
+/// Formats a redacted human-readable summary of discovered gateways (labels, peer_tags, route_words only; never IP/port).
+pub fn ReachBrowser.format_redacted(b: ReachBrowser) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("dnssd[")
+    out.push_str(b.service_type)
+    out.push_str("]:")
+    for i in 0u64..b.gateways.len() {
+        if i > 0u64 {
+            out.push_str(";")
+        }
+        let g = b.gateways[i]
+        out.push_str(g.label)
+        out.push_str("(tag=")
+        out.push_str(g.peer_tag)
+        out.push_str(",routes=")
+        for j in 0u64..g.hints.len() {
+            if j > 0u64 {
+                out.push_byte(B_COMMA)
+            }
+            out.push_str(g.hints[j].format_redacted())
+        }
+        out.push_str(")")
+    }
+    bytes_to_str_lossless(out)
+}
+
+/// Serializes `ReachBrowser` into deterministic JSON strictly redacting all discovered IP and port addresses.
+pub fn ReachBrowser.snapshot_json(b: ReachBrowser) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"service_type\":")
+    push_json_str(mut out, b.service_type)
+    out.push_str(",\"trust_model\":\"untrusted_hint_dial_proves_key\",\"redacted\":true,\"max_gateways\":")
+    out.push_u64(b.max_gateways)
+    out.push_str(",\"gateway_count\":")
+    out.push_u64(b.gateways.len())
+    out.push_str(",\"queries_sent\":")
+    out.push_u64(b.queries_sent)
+    out.push_str(",\"responses_received\":")
+    out.push_u64(b.responses_received)
+    out.push_str(",\"rejected_packets\":")
+    out.push_u64(b.rejected_packets)
+    out.push_str(",\"rejected_records\":")
+    out.push_u64(b.rejected_records)
+    out.push_str(",\"dropped_by_cap\":")
+    out.push_u64(b.dropped_by_cap)
+    out.push_str(",\"gateways\":[")
+    for i in 0u64..b.gateways.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_str(b.gateways[i].snapshot_json())
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(out)
+}
+
+/// Matches unsigned discovery hints for `target_peer_tag` and appends them strictly after `static_routes` as secondary fallbacks.
+pub fn build_fallback_routes(
+    static_routes: Vec<bm_reach_client.RouteSpec>,
+    browser: ReachBrowser,
+    target_peer_tag: str,
+    allowed_route_words: Vec<str>,
+    fallback_stagger_step_ms: u64,
+) -> Result<(Vec<bm_reach_client.RouteSpec>, Vec<bm_reach_client.MatchedHint>), ReachDnssdError> {
+    let hints = browser.match_hints(target_peer_tag, allowed_route_words)?
+    let combined = match bm_reach_client.append_fallback_hints(
+        static_routes,
+        hints,
+        fallback_stagger_step_ms,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => { return .Err(.ClientError(e)) },
+    }
+    .Ok((move combined, move hints))
+}
+
+/// Builds an untrusted-hint `ConnectRace` by filtering discovery hints by exact `target_peer_tag`,
+/// appending them strictly after `static_routes`, applying `RouteMemory` promotion, and starting the race.
+/// Discovery never grants trust: settlement still requires `ConnectRace.on_exchange_verified`.
+pub fn plan_race_with_discovery(
+    static_routes: Vec<bm_reach_client.RouteSpec>,
+    browser: ReachBrowser,
+    target_peer_tag: str,
+    allowed_route_words: Vec<str>,
+    mut memory: bm_reach_client.RouteMemory,
+    net_id: str,
+    now_ms: u64,
+    fallback_stagger_step_ms: u64,
+    global_timeout_ms: u64,
+) -> Result<(bm_reach_client.ConnectRace, Vec<bm_reach_client.MatchedHint>), ReachDnssdError> {
+    let (combined, hints) = build_fallback_routes(
+        static_routes,
+        browser,
+        target_peer_tag,
+        allowed_route_words,
+        fallback_stagger_step_ms,
+    )?
+    let planned = match bm_reach_client.plan_remembered_race(
+        combined,
+        mut memory,
+        net_id,
+        now_ms,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => { return .Err(.ClientError(e)) },
+    }
+    let race = match bm_reach_client.ConnectRace.new(planned, now_ms, global_timeout_ms) {
+        .Ok(r) => r,
+        .Err(e) => { return .Err(.ClientError(e)) },
+    }
+    .Ok((move race, move hints))
+}
+
+/// Serializes combined browser and Reach client state to deterministic JSON with zero raw IP or port leakage.
+pub fn snapshot_session_json(
+    browser: ReachBrowser,
+    race: bm_reach_client.ConnectRace,
+    memory: bm_reach_client.RouteMemory,
+    reconnect: bm_reach_client.ReconnectState,
+    hints: Vec<bm_reach_client.MatchedHint>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"browser\":")
+    out.push_str(browser.snapshot_json())
+    out.push_str(",\"client\":")
+    out.push_str(bm_reach_client.snapshot_json(race, memory, reconnect, hints))
+    out.push_str("}")
+    bytes_to_str_lossless(out)
+}

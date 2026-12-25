@@ -75,6 +75,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_matrix_io_live` | `[.Fs, .Clock]` | `bm_linalg_dense` | Real on-disk Matrix Market (`.mtx` coordinate/array) & CSV dense matrix I/O (`O_NOFOLLOW`, atomic write) executing LU, Cholesky, QR lstsq, Jacobi eig, SVD, `pinv` & `cond2` |
 | `libs/bs_opt_job_live` | `[.Fs, .Clock]` | `bm_opt_solver` | Real on-disk declarative `.optjob` LP & nonlinear job runner (`O_NOFOLLOW`, atomic write) solving 2-phase Simplex LP, BFGS, Nelder-Mead, PGD box, Brent & Golden-section + JSON/JSONL receipts |
 | `libs/bs_ode_trace_live` | `[.Fs, .Clock]` | `bm_ode_sim` | Real on-disk `.odesim` config runner & CSV/JSONL trajectory recorder (`O_NOFOLLOW`, atomic write) with RK4, adaptive RK45, symplectic Velocity-Verlet, stiff implicit solvers & event detection |
+| `libs/bs_reach_udp_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_reach_core`, `bm_reach_kit` | Real OS UDP/TCP Reach session carrier (`BRCH` v1 CRC32C) & atomic fail-closed paired-peer registry enforcing pre-payload `AcceptGate` (`4001..4009`) & live revocation (`"framing_only":true`) |
+| `libs/bs_reach_dnssd_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_reach_client`, `bm_dns_wire` | Real OS UDP DNS-SD/mDNS `_reach._udp.local` PTR/SRV/TXT gateway advertiser & browser feeding untrusted fallback hints into `ConnectRace`/`RouteMemory` (redacted addresses) |
+| `libs/bs_reach_relay_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_reach_core` | Real OS UDP/TCP Reach Door Relay & Hop Forwarder enforcing stand-alone attested `Door` grants, `hop:<label>` allowlists & 1200B datagram cap over opaque payloads (`"framing_only":true`) |
+| `libs/bs_reach_media_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_reach_media` | Real OS UDP AES67-style L24/L16 RTP audio (mod-65536 wrap, RFC 3550 jitter, ReceiverReport) & chunked video-frame streamer + atomic `.sdp` file I/O |
 
 ## Runnable CLI Examples
 
@@ -168,6 +172,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_cv_cli`, `bs_qr_cli`, `bs_pdf_cli`, and `bs_color_cli` exercise end-to-end PGM/PPM CV overlay pipelines, V3-M QR + RS/BCH recovery + EAN-13/Code-128B label sheets, multi-page `%PDF-1.4` generation + tampered `xref` directory audits, and `.cube` 3D LUT grading + PostIndustrial WCAG/APCA/DeltaE2000 audits.
 - Automated tests in `bs_stats_csv_live`, `bs_matrix_io_live`, `bs_opt_job_live`, and `bs_ode_trace_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, CSV statistical inference, Matrix Market LU/Cholesky/QR/Eig/SVD solvers, `.optjob` LP/nonlinear batch runs, and `.odesim` RK45/Verlet/stiff CSV/JSONL trajectory reloads & invariant conservation.
 - Automated tests in `bs_stats_cli`, `bs_matrix_cli`, `bs_opt_cli`, and `bs_ode_cli` exercise end-to-end CSV stats/OLS/bootstrap JSON+MD reports, `.mtx` LU/Cholesky/QR/Eig/SVD decompositions, `.optjob` LP/BFGS/PGD/Brent batch runs, and `.odesim` Kepler Velocity-Verlet/Lorenz Hermite/stiff Dahlquist/event traces.
+- Automated tests in `bs_reach_udp_live`, `bs_reach_dnssd_live`, `bs_reach_relay_live`, and `bs_reach_media_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files cleaned via `defer` verifying fail-closed `AcceptGate` (`4001..4009`, `"framing_only":true`), redacted DNS-SD `_reach._udp.local` discovery, stand-alone `Door`/`Hop` opaque relay, and AES67 L24/L16 RTP + chunked video + `.sdp` I/O.
 
 ## License
 

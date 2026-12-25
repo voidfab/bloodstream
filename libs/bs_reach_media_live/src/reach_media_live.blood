@@ -1,0 +1,1459 @@
+namespace bs_reach_media_live
+
+/// Default UDP poll timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted UDP poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default maximum video chunk UDP datagram payload size in bytes.
+pub const DEFAULT_MAX_DATAGRAM_BYTES: u64 = 1200u64
+/// Maximum IPv4 UDP datagram payload size in bytes.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 65507u64
+/// Default maximum SDP file size in bytes.
+pub const DEFAULT_MAX_SDP_BYTES: u64 = 16384u64
+/// Default maximum JSON receipt size in bytes (1 MiB).
+pub const DEFAULT_MAX_RECEIPT_BYTES: u64 = 1048576u64
+
+priv const CRC32C_POLY: u32 = 0x82F63B78u32
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Errors returned by `bs_reach_media_live` UDP sessions, SDP/receipt I/O, and clock helpers.
+@derive(Copy, Eq)
+pub enum ReachMediaLiveError {
+    EmptyInput,
+    InvalidParameter,
+    InvalidTimeout,
+    TimedOut,
+    SessionClosed,
+    RemoteNotSet,
+    NetworkError,
+    PacketTooLarge,
+    EmptyPath,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    FileTooLarge,
+    NotFound,
+    Denied,
+    NotFile,
+    InvalidUtf8,
+    InvalidJson,
+    IoFailed { code: i32 },
+    MediaFailure(bm_reach_media.ReachMediaError),
+}
+
+/// Returns a stable snake_case label for `err`.
+pub fn ReachMediaLiveError.label(err: ReachMediaLiveError) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SessionClosed => "session_closed",
+        .RemoteNotSet => "remote_not_set",
+        .NetworkError => "network_error",
+        .PacketTooLarge => "packet_too_large",
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .FileTooLarge => "file_too_large",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotFile => "not_file",
+        .InvalidUtf8 => "invalid_utf8",
+        .InvalidJson => "invalid_json",
+        .IoFailed { code: _ } => "io_failed",
+        .MediaFailure(e) => bm_reach_media.ReachMediaError.label(e),
+    }
+}
+
+/// Summary returned after an atomic on-disk `.sdp` or JSON receipt export.
+pub struct FileExportReport {
+    pub path: str,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+}
+
+/// Decoded RTP audio packet with RFC 3550 receiver outcome and sender peer address.
+pub struct ReceivedAudioPacket {
+    pub peer: std.sys.SocketAddr,
+    pub packet: bm_reach_media.RtpAudioPacket,
+    pub outcome: bm_reach_media.ReceiveOutcome,
+    pub arrival_rtp_ts: u32,
+    pub wire_bytes: u64,
+}
+
+/// Live non-blocking OS UDP session for AES67-style L16/L24 RTP audio streaming and RFC 3550 reception.
+pub struct ReachAudioUdp {
+    fd: i32,
+    port: u16,
+    closed: bool,
+    has_remote: bool,
+    remote_addr: std.sys.SocketAddr,
+    format: bm_reach_media.AudioFormat,
+    payload_type: u8,
+    ssrc: u32,
+    next_seq: u16,
+    rx: bm_reach_media.AudioReceiver,
+    tx_packets: u64,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    rx_rejected: u64,
+}
+
+/// Outcome returned when a single video chunk datagram arrives on `ReachVideoUdp`.
+pub struct ReceivedVideoChunk {
+    pub peer: std.sys.SocketAddr,
+    pub wire_bytes: u64,
+    pub completed: Option<bm_reach_media.ReassembledFrame>,
+}
+
+/// Live non-blocking OS UDP session for chunked video-frame streaming and capped reassembly.
+pub struct ReachVideoUdp {
+    fd: i32,
+    port: u16,
+    closed: bool,
+    has_remote: bool,
+    remote_addr: std.sys.SocketAddr,
+    max_datagram_bytes: u64,
+    reassembler: bm_reach_media.VideoReassembler,
+    tx_chunks: u64,
+    tx_frames: u64,
+    tx_bytes: u64,
+    rx_chunks: u64,
+    rx_bytes: u64,
+    rx_rejected: u64,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_CR || b == B_LF
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b < B_SPACE {
+            out.push_byte(B_SPACE)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn vec_u8_to_str(raw: [u8]) -> Result<str, ReachMediaLiveError> {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        buf.push_byte(raw[i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    let crc = 0xffffffffu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32C_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+/// Validates a filesystem path, rejecting empty strings, control bytes, Windows drives, and `..` traversal.
+pub fn validate_path(path: str) -> Result<str, ReachMediaLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> ReachMediaLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .IsDir => .NotFile,
+        .Other { code } => .IoFailed { code: code },
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".brm_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    nonce: u32,
+) -> Result<(), ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    let tmp_path = make_tmp_path(valid_path, std.sys.Clock.now(), nonce)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), ReachMediaLiveError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), ReachMediaLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, valid_path)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_regular_file_bounded(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<Vec<u8>, ReachMediaLiveError> needs { std.sys.Fs } {
+    if max_file_bytes == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let valid_path = validate_path(path)?
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        _ => return .Err(.NotFile),
+    }
+    if st.len > max_file_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+priv fn validate_json_object_envelope(text: str) -> Result<(), ReachMediaLiveError> {
+    let start = 0u64
+    let end = text.len()
+    while start < end && is_json_ws(text.byte(start)) {
+        start += 1u64
+    }
+    while end > start && is_json_ws(text.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if end - start < 2u64 || text.byte(start) != B_LBRACE || text.byte(end - 1u64) != B_RBRACE {
+        return .Err(.InvalidJson)
+    }
+    .Ok(())
+}
+
+priv fn write_sdp_text_atomic(
+    path: str,
+    text: str,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(path)?
+    let raw = str_to_vec_u8(text)
+    let bytes_len = raw.len()
+    let checksum = crc32c(raw.view_of())
+    write_file_atomic(valid_path, raw, checksum)?
+    .Ok(FileExportReport {
+        path: valid_path,
+        bytes_written: bytes_len,
+        crc32c: checksum,
+    })
+}
+
+/// Atomically writes a validated `.sdp` media description file (`.tmp` + `sync` + `rename`).
+pub fn write_sdp_file_atomic(
+    path: str,
+    desc: bm_reach_media.MediaSdpDesc,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = match bm_reach_media.generate_media_sdp(desc) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    write_sdp_text_atomic(path, text)
+}
+
+/// Atomically writes a validated AES67 audio `.sdp` file to `path`.
+pub fn write_aes67_sdp_atomic(
+    path: str,
+    desc: bm_reach_media.Aes67AudioSdp,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = match bm_reach_media.generate_aes67_sdp(desc) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    write_sdp_text_atomic(path, text)
+}
+
+/// Atomically writes a validated Reach video `.sdp` file to `path`.
+pub fn write_video_sdp_atomic(
+    path: str,
+    desc: bm_reach_media.ReachVideoSdp,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let text = match bm_reach_media.generate_video_sdp(desc) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    write_sdp_text_atomic(path, text)
+}
+
+/// Safely reads and strictly parses a `.sdp` media description file using `O_NOFOLLOW` and byte caps.
+pub fn read_sdp_file(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<bm_reach_media.MediaSdpDesc, ReachMediaLiveError> needs { std.sys.Fs } {
+    if max_file_bytes == 0u64 || max_file_bytes > bm_reach_media.SDP_MAX_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    let raw = read_regular_file_bounded(path, max_file_bytes)?
+    let text = vec_u8_to_str(raw.view_of())?
+    match bm_reach_media.parse_media_sdp(text) {
+        .Ok(d) => .Ok(d),
+        .Err(e) => .Err(.MediaFailure(e)),
+    }
+}
+
+/// Safely reads and strictly parses an AES67 audio `.sdp` file using `O_NOFOLLOW` and byte caps.
+pub fn read_aes67_sdp_file(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<bm_reach_media.Aes67AudioSdp, ReachMediaLiveError> needs { std.sys.Fs } {
+    if max_file_bytes == 0u64 || max_file_bytes > bm_reach_media.SDP_MAX_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    let raw = read_regular_file_bounded(path, max_file_bytes)?
+    let text = vec_u8_to_str(raw.view_of())?
+    match bm_reach_media.parse_aes67_sdp(text) {
+        .Ok(d) => .Ok(d),
+        .Err(e) => .Err(.MediaFailure(e)),
+    }
+}
+
+/// Safely reads and strictly parses a Reach video `.sdp` file using `O_NOFOLLOW` and byte caps.
+pub fn read_video_sdp_file(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<bm_reach_media.ReachVideoSdp, ReachMediaLiveError> needs { std.sys.Fs } {
+    if max_file_bytes == 0u64 || max_file_bytes > bm_reach_media.SDP_MAX_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    let raw = read_regular_file_bounded(path, max_file_bytes)?
+    let text = vec_u8_to_str(raw.view_of())?
+    match bm_reach_media.parse_video_sdp(text) {
+        .Ok(d) => .Ok(d),
+        .Err(e) => .Err(.MediaFailure(e)),
+    }
+}
+
+/// Atomically writes a JSON telemetry receipt to `out_path` (`.tmp` + `sync` + `rename`).
+pub fn export_receipt_json_atomic(
+    json: str,
+    out_path: str,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_path(out_path)?
+    validate_json_object_envelope(json)?
+    let raw = str_to_vec_u8(json)
+    let bytes_len = raw.len()
+    let checksum = crc32c(raw.view_of())
+    write_file_atomic(valid_path, raw, checksum)?
+    .Ok(FileExportReport {
+        path: valid_path,
+        bytes_written: bytes_len,
+        crc32c: checksum,
+    })
+}
+
+/// Safely reloads a JSON telemetry receipt from `path` with path validation, `O_NOFOLLOW`, and envelope checks.
+pub fn read_receipt_json_safe(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<str, ReachMediaLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, max_file_bytes)?
+    if raw.len() < 2u64 {
+        return .Err(.InvalidJson)
+    }
+    let text = vec_u8_to_str(raw.view_of())?
+    validate_json_object_envelope(text)?
+    .Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking OS UDP Socket Primitives
+// ---------------------------------------------------------------------------
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, ReachMediaLiveError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_nonblocking(
+    addr: std.sys.SocketAddr,
+) -> Result<(i32, u16), ReachMediaLiveError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, ReachMediaLiveError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, ReachMediaLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, ReachMediaLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, ReachMediaLiveError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+priv fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, ReachMediaLiveError> needs { std.sys.Net } {
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, ReachMediaLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), ReachMediaLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = if max_bytes < MAX_UDP_DATAGRAM_BYTES {
+        max_bytes.wrapping_add(1u64)
+    } else {
+        max_bytes
+    }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.PacketTooLarge)
+                }
+                return .Ok((info.addr, copy_bytes_to_vec(buf, info.len)))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(raw, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PTP-to-RTP Clock Sync Helpers
+// ---------------------------------------------------------------------------
+
+/// Converts a PTP nanosecond timestamp into an RTP timestamp at `clock_rate_hz`.
+pub fn ptp_to_rtp_ts(ptp_ns: u64, clock_rate_hz: u32) -> Result<u32, ReachMediaLiveError> {
+    match bm_reach_media.ptp_ns_to_rtp_ts(ptp_ns, clock_rate_hz) {
+        .Ok(ts) => .Ok(ts),
+        .Err(e) => .Err(.MediaFailure(e)),
+    }
+}
+
+/// Computes the signed nanosecond delta between two mod-2^32 RTP timestamps at `clock_rate_hz`.
+pub fn rtp_delta_ns(ts_a: u32, ts_b: u32, clock_rate_hz: u32) -> Result<i64, ReachMediaLiveError> {
+    match bm_reach_media.rtp_ts_delta_ns(ts_a, ts_b, clock_rate_hz) {
+        .Ok(ns) => .Ok(ns),
+        .Err(e) => .Err(.MediaFailure(e)),
+    }
+}
+
+/// Computes `(audio_rtp_ts, video_pts_90k)` for a shared PTP nanosecond instant and validates clock rates.
+pub fn ptp_av_timestamps(
+    ptp_ns: u64,
+    audio_sample_rate: u32,
+) -> Result<(u32, u32), ReachMediaLiveError> {
+    let audio_ts = ptp_to_rtp_ts(ptp_ns, audio_sample_rate)?
+    let video_pts = ptp_to_rtp_ts(ptp_ns, bm_reach_media.VIDEO_CLOCK_HZ)?
+    .Ok((audio_ts, video_pts))
+}
+
+// ---------------------------------------------------------------------------
+// Live Audio UDP Session (`ReachAudioUdp`)
+// ---------------------------------------------------------------------------
+
+/// Binds a non-blocking OS UDP loopback (`127.0.0.1:0`) AES67 L16/L24 RTP audio session.
+pub fn ReachAudioUdp.bind_loopback(
+    format: bm_reach_media.AudioFormat,
+    payload_type: u8,
+    ssrc: u32,
+) -> Result<ReachAudioUdp, ReachMediaLiveError> needs { std.sys.Net } {
+    let validated = match bm_reach_media.AudioFormat.new(format.encoding, format.sample_rate, format.channels) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    if payload_type > 127u8 {
+        return .Err(.MediaFailure(.InvalidPayloadType))
+    }
+    let (fd, port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    .Ok(ReachAudioUdp {
+        fd: fd,
+        port: port,
+        closed: false,
+        has_remote: false,
+        remote_addr: std.sys.SocketAddr.localhost(0u16),
+        format: validated,
+        payload_type: payload_type,
+        ssrc: ssrc,
+        next_seq: 0u16,
+        rx: bm_reach_media.AudioReceiver.new(ssrc),
+        tx_packets: 0u64,
+        tx_bytes: 0u64,
+        rx_bytes: 0u64,
+        rx_rejected: 0u64,
+    })
+}
+
+/// Returns the bound local loopback socket address of `sess`.
+pub fn ReachAudioUdp.local_addr(sess: ReachAudioUdp) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(sess.port)
+}
+
+/// Returns the bound local UDP port of `sess`.
+pub fn ReachAudioUdp.local_port(sess: ReachAudioUdp) -> u16 {
+    sess.port
+}
+
+/// Configures the remote peer UDP address for transmitting RTP audio packets.
+pub fn ReachAudioUdp.set_remote(mut sess: ReachAudioUdp, addr: std.sys.SocketAddr) {
+    sess.has_remote = true
+    sess.remote_addr = addr
+}
+
+/// Sets the next outgoing RTP sequence number (useful for sequence-wrap boundary testing).
+pub fn ReachAudioUdp.set_next_seq(mut sess: ReachAudioUdp, seq: u16) {
+    sess.next_seq = seq
+}
+
+/// Returns the next outgoing RTP sequence number.
+pub fn ReachAudioUdp.next_seq(sess: ReachAudioUdp) -> u16 {
+    sess.next_seq
+}
+
+/// Returns the session's configured `AudioFormat`.
+pub fn ReachAudioUdp.format(sess: ReachAudioUdp) -> bm_reach_media.AudioFormat {
+    sess.format
+}
+
+/// Closes the underlying OS UDP socket.
+pub fn ReachAudioUdp.close(mut sess: ReachAudioUdp) needs { std.sys.Net } {
+    if !sess.closed {
+        close_raw_fd(sess.fd)
+        sess.fd = -1i32
+        sess.closed = true
+    }
+}
+
+/// Converts a PTP nanosecond timestamp into an RTP timestamp at this session's audio sample rate.
+pub fn ReachAudioUdp.ptp_to_rtp_ts(
+    sess: ReachAudioUdp,
+    ptp_ns: u64,
+) -> Result<u32, ReachMediaLiveError> {
+    bs_reach_media_live.ptp_to_rtp_ts(ptp_ns, sess.format.sample_rate)
+}
+
+/// Converts the current host clock reading into an RTP timestamp at this session's audio sample rate.
+pub fn ReachAudioUdp.now_rtp_ts(
+    sess: ReachAudioUdp,
+) -> Result<u32, ReachMediaLiveError> needs { std.sys.Clock } {
+    bs_reach_media_live.ptp_to_rtp_ts(std.sys.Clock.now(), sess.format.sample_rate)
+}
+
+/// Encodes and transmits an explicit `RtpAudioPacket` over UDP to the configured remote peer.
+pub fn ReachAudioUdp.send_packet(
+    mut sess: ReachAudioUdp,
+    pkt: bm_reach_media.RtpAudioPacket,
+) -> Result<u64, ReachMediaLiveError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let wire = match bm_reach_media.encode_rtp_audio(pkt) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    let sent = send_udp_bytes(sess.fd, sess.remote_addr, wire.view_of())?
+    sess.tx_packets += 1u64
+    sess.tx_bytes += sent
+    .Ok(sent)
+}
+
+/// Transmits interleaved PCM samples as an RTP audio packet, auto-incrementing `next_seq` mod 65536.
+pub fn ReachAudioUdp.send_samples(
+    mut sess: ReachAudioUdp,
+    timestamp: u32,
+    marker: bool,
+    samples: Vec<i32>,
+) -> Result<u16, ReachMediaLiveError> needs { std.sys.Net } {
+    let seq = sess.next_seq
+    let pkt = bm_reach_media.RtpAudioPacket {
+        payload_type: sess.payload_type,
+        marker: marker,
+        seq: seq,
+        timestamp: timestamp,
+        ssrc: sess.ssrc,
+        format: sess.format,
+        samples: samples.clone(),
+    }
+    let _ = ReachAudioUdp.send_packet(mut sess, pkt)?
+    sess.next_seq = seq.wrapping_add(1u16)
+    .Ok(seq)
+}
+
+/// Transmits interleaved PCM samples stamped from a PTP nanosecond clock reading, returning `(seq, rtp_ts)`.
+pub fn ReachAudioUdp.send_samples_at_ptp(
+    mut sess: ReachAudioUdp,
+    ptp_ns: u64,
+    marker: bool,
+    samples: Vec<i32>,
+) -> Result<(u16, u32), ReachMediaLiveError> needs { std.sys.Net } {
+    let rtp_ts = ReachAudioUdp.ptp_to_rtp_ts(sess, ptp_ns)?
+    let seq = ReachAudioUdp.send_samples(mut sess, rtp_ts, marker, samples)?
+    .Ok((seq, rtp_ts))
+}
+
+/// Transmits raw UDP payload bytes directly to the configured remote peer (for negative-path testing).
+pub fn ReachAudioUdp.send_raw(
+    mut sess: ReachAudioUdp,
+    raw: [u8],
+) -> Result<u64, ReachMediaLiveError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let sent = send_udp_bytes(sess.fd, sess.remote_addr, raw)?
+    sess.tx_packets += 1u64
+    sess.tx_bytes += sent
+    .Ok(sent)
+}
+
+/// Receives and decodes one RTP audio datagram within `timeout_ms`, recording RFC 3550 state at `arrival_rtp_ts`.
+pub fn ReachAudioUdp.recv_packet_at(
+    mut sess: ReachAudioUdp,
+    arrival_rtp_ts: u32,
+    timeout_ms: u64,
+) -> Result<ReceivedAudioPacket, ReachMediaLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    let (peer, raw) = match recv_udp_bytes(sess.fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            match e {
+                .TimedOut => {},
+                _ => { sess.rx_rejected += 1u64 },
+            }
+            return .Err(e)
+        },
+    }
+    let wire_len = raw.len()
+    let pkt = match bm_reach_media.decode_rtp_audio(raw.view_of(), sess.format) {
+        .Ok(p) => p,
+        .Err(e) => {
+            sess.rx_rejected += 1u64
+            return .Err(.MediaFailure(e))
+        },
+    }
+    let outcome = bm_reach_media.AudioReceiver.receive_packet(mut sess.rx, pkt, arrival_rtp_ts)
+    sess.rx_bytes += wire_len
+    .Ok(ReceivedAudioPacket {
+        peer: peer,
+        packet: pkt,
+        outcome: outcome,
+        arrival_rtp_ts: arrival_rtp_ts,
+        wire_bytes: wire_len,
+    })
+}
+
+/// Receives and decodes one RTP audio datagram within `timeout_ms`, stamping arrival from the host clock.
+pub fn ReachAudioUdp.recv_packet(
+    mut sess: ReachAudioUdp,
+    timeout_ms: u64,
+) -> Result<ReceivedAudioPacket, ReachMediaLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let arrival_ts = ReachAudioUdp.now_rtp_ts(sess)?
+    ReachAudioUdp.recv_packet_at(mut sess, arrival_ts, timeout_ms)
+}
+
+/// Returns the current RFC 3550 interarrival jitter estimate in RTP clock ticks.
+pub fn ReachAudioUdp.jitter_ticks(sess: ReachAudioUdp) -> u32 {
+    bm_reach_media.AudioReceiver.jitter_ticks(sess.rx)
+}
+
+/// Returns an RFC 3550 `ReceiverReport` without advancing interval loss priors.
+pub fn ReachAudioUdp.peek_report(sess: ReachAudioUdp) -> bm_reach_media.ReceiverReport {
+    bm_reach_media.AudioReceiver.peek_report(sess.rx)
+}
+
+/// Generates an RFC 3550 `ReceiverReport` and advances interval loss priors.
+pub fn ReachAudioUdp.receiver_report(mut sess: ReachAudioUdp) -> bm_reach_media.ReceiverReport {
+    bm_reach_media.AudioReceiver.receiver_report(mut sess.rx)
+}
+
+/// Returns the receiver's accumulated 32-bit sequence cycle counter.
+pub fn ReachAudioUdp.cycles(sess: ReachAudioUdp) -> u32 {
+    sess.rx.cycles
+}
+
+/// Returns the number of rejected incoming UDP datagrams on this audio session.
+pub fn ReachAudioUdp.rx_rejected(sess: ReachAudioUdp) -> u64 {
+    sess.rx_rejected
+}
+
+/// Returns the number of UDP packets transmitted by this audio session.
+pub fn ReachAudioUdp.tx_packets(sess: ReachAudioUdp) -> u64 {
+    sess.tx_packets
+}
+
+/// Returns the number of UDP payload bytes transmitted by this audio session.
+pub fn ReachAudioUdp.tx_bytes(sess: ReachAudioUdp) -> u64 {
+    sess.tx_bytes
+}
+
+/// Returns the number of valid UDP payload bytes received by this audio session.
+pub fn ReachAudioUdp.rx_bytes(sess: ReachAudioUdp) -> u64 {
+    sess.rx_bytes
+}
+
+/// Builds an `Aes67AudioSdp` media description bound to this session's UDP port and audio format.
+pub fn ReachAudioUdp.to_aes67_sdp(
+    sess: ReachAudioUdp,
+    ptime_ms: u32,
+    ptp_clock_id: str,
+    ptp_domain: u8,
+    mediaclk_offset: u64,
+) -> Result<bm_reach_media.Aes67AudioSdp, ReachMediaLiveError> {
+    let desc = bm_reach_media.Aes67AudioSdp {
+        port: sess.port,
+        payload_type: sess.payload_type,
+        format: sess.format,
+        ptime_ms: ptime_ms,
+        ptp_clock_id: ptp_clock_id.clone(),
+        ptp_domain: ptp_domain,
+        mediaclk_offset: mediaclk_offset,
+    }
+    match bm_reach_media.generate_aes67_sdp(desc) {
+        .Ok(_) => .Ok(desc),
+        .Err(e) => .Err(.MediaFailure(e)),
+    }
+}
+
+/// Emits a deterministic canonical JSON telemetry snapshot of `ReachAudioUdp`.
+pub fn ReachAudioUdp.snapshot_json(sess: ReachAudioUdp) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"schema\":\"bs_reach_media_live.audio.v1\",\"port\":")
+    push_u64_dec(mut out, sess.port.to_u64())
+    out.push_str(",\"payload_type\":")
+    push_u64_dec(mut out, sess.payload_type.to_u64())
+    out.push_str(",\"encoding\":")
+    push_json_str(mut out, bm_reach_media.SampleEncoding.label(sess.format.encoding))
+    out.push_str(",\"sample_rate\":")
+    push_u64_dec(mut out, sess.format.sample_rate.to_u64())
+    out.push_str(",\"channels\":")
+    push_u64_dec(mut out, sess.format.channels.to_u64())
+    out.push_str(",\"tx_packets\":")
+    push_u64_dec(mut out, sess.tx_packets)
+    out.push_str(",\"tx_bytes\":")
+    push_u64_dec(mut out, sess.tx_bytes)
+    out.push_str(",\"rx_bytes\":")
+    push_u64_dec(mut out, sess.rx_bytes)
+    out.push_str(",\"rx_rejected\":")
+    push_u64_dec(mut out, sess.rx_rejected)
+    out.push_str(",\"receiver\":")
+    out.push_str(bm_reach_media.AudioReceiver.snapshot_json(sess.rx))
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Atomically exports `ReachAudioUdp.snapshot_json` as a JSON receipt to `out_path`.
+pub fn ReachAudioUdp.export_receipt_atomic(
+    sess: ReachAudioUdp,
+    out_path: str,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    export_receipt_json_atomic(ReachAudioUdp.snapshot_json(sess), out_path)
+}
+
+// ---------------------------------------------------------------------------
+// Live Video UDP Session (`ReachVideoUdp`)
+// ---------------------------------------------------------------------------
+
+/// Binds a non-blocking OS UDP loopback (`127.0.0.1:0`) chunked video-frame session.
+pub fn ReachVideoUdp.bind_loopback(
+    max_datagram_bytes: u64,
+    max_active_frames: u64,
+    max_frame_bytes: u64,
+) -> Result<ReachVideoUdp, ReachMediaLiveError> needs { std.sys.Net } {
+    if max_datagram_bytes <= bm_reach_media.VIDEO_CHUNK_HEADER_BYTES
+        || max_datagram_bytes > MAX_UDP_DATAGRAM_BYTES
+    {
+        return .Err(.MediaFailure(.InvalidDatagramLimit))
+    }
+    if max_active_frames == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    if max_frame_bytes == 0u64 || max_frame_bytes > bm_reach_media.MAX_FRAME_BYTES {
+        return .Err(.MediaFailure(.FrameTooLarge))
+    }
+    let (fd, port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    .Ok(ReachVideoUdp {
+        fd: fd,
+        port: port,
+        closed: false,
+        has_remote: false,
+        remote_addr: std.sys.SocketAddr.localhost(0u16),
+        max_datagram_bytes: max_datagram_bytes,
+        reassembler: bm_reach_media.VideoReassembler.new(max_active_frames, max_frame_bytes),
+        tx_chunks: 0u64,
+        tx_frames: 0u64,
+        tx_bytes: 0u64,
+        rx_chunks: 0u64,
+        rx_bytes: 0u64,
+        rx_rejected: 0u64,
+    })
+}
+
+/// Binds a non-blocking OS UDP loopback video session with default datagram, window, and frame caps.
+pub fn ReachVideoUdp.bind_loopback_default() -> Result<ReachVideoUdp, ReachMediaLiveError> needs { std.sys.Net } {
+    ReachVideoUdp.bind_loopback(
+        DEFAULT_MAX_DATAGRAM_BYTES,
+        bm_reach_media.DEFAULT_MAX_ACTIVE_FRAMES,
+        bm_reach_media.MAX_FRAME_BYTES,
+    )
+}
+
+/// Returns the bound local loopback socket address of `sess`.
+pub fn ReachVideoUdp.local_addr(sess: ReachVideoUdp) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(sess.port)
+}
+
+/// Returns the bound local UDP port of `sess`.
+pub fn ReachVideoUdp.local_port(sess: ReachVideoUdp) -> u16 {
+    sess.port
+}
+
+/// Configures the remote peer UDP address for transmitting video chunks.
+pub fn ReachVideoUdp.set_remote(mut sess: ReachVideoUdp, addr: std.sys.SocketAddr) {
+    sess.has_remote = true
+    sess.remote_addr = addr
+}
+
+/// Closes the underlying OS UDP socket.
+pub fn ReachVideoUdp.close(mut sess: ReachVideoUdp) needs { std.sys.Net } {
+    if !sess.closed {
+        close_raw_fd(sess.fd)
+        sess.fd = -1i32
+        sess.closed = true
+    }
+}
+
+/// Converts a PTP nanosecond timestamp into a 90 kHz RTP video PTS.
+pub fn ReachVideoUdp.ptp_to_pts_90k(ptp_ns: u64) -> Result<u32, ReachMediaLiveError> {
+    ptp_to_rtp_ts(ptp_ns, bm_reach_media.VIDEO_CLOCK_HZ)
+}
+
+/// Encodes and transmits a single `VideoChunk` over UDP, enforcing `max_datagram_bytes`.
+pub fn ReachVideoUdp.send_chunk(
+    mut sess: ReachVideoUdp,
+    chunk: bm_reach_media.VideoChunk,
+) -> Result<u64, ReachMediaLiveError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let wire = match bm_reach_media.encode_video_chunk(chunk) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    if wire.len() > sess.max_datagram_bytes {
+        return .Err(.PacketTooLarge)
+    }
+    let sent = send_udp_bytes(sess.fd, sess.remote_addr, wire.view_of())?
+    sess.tx_chunks += 1u64
+    sess.tx_bytes += sent
+    .Ok(sent)
+}
+
+/// Chunks a whole video frame under `max_datagram_bytes` and transmits all chunks in order over UDP.
+/// Returns the number of chunks sent.
+pub fn ReachVideoUdp.send_frame(
+    mut sess: ReachVideoUdp,
+    frame_id: u32,
+    pts_90k: u32,
+    keyframe: bool,
+    frame_bytes: [u8],
+) -> Result<u64, ReachMediaLiveError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let chunks = match bm_reach_media.chunk_video_frame(
+        frame_id,
+        pts_90k,
+        keyframe,
+        frame_bytes,
+        sess.max_datagram_bytes,
+    ) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    let count = chunks.len()
+    for i in 0u64..count {
+        let _ = ReachVideoUdp.send_chunk(mut sess, chunks[i])?
+    }
+    sess.tx_frames += 1u64
+    .Ok(count)
+}
+
+/// Chunks a whole video frame and transmits the chunks listed in `send_order` (allowing deliberate
+/// out-of-order, partial, or duplicate transmission over live UDP). Returns the number of datagrams sent.
+pub fn ReachVideoUdp.send_frame_reordered(
+    mut sess: ReachVideoUdp,
+    frame_id: u32,
+    pts_90k: u32,
+    keyframe: bool,
+    frame_bytes: [u8],
+    send_order: [u16],
+) -> Result<u64, ReachMediaLiveError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    if send_order.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    let chunks = match bm_reach_media.chunk_video_frame(
+        frame_id,
+        pts_90k,
+        keyframe,
+        frame_bytes,
+        sess.max_datagram_bytes,
+    ) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.MediaFailure(e)),
+    }
+    let n_chunks = chunks.len()
+    for i in 0u64..send_order.len() {
+        let idx = send_order[i].to_u64()
+        if idx >= n_chunks {
+            return .Err(.MediaFailure(.ChunkIndexOutOfRange))
+        }
+    }
+    for i in 0u64..send_order.len() {
+        let idx = send_order[i].to_u64()
+        let _ = ReachVideoUdp.send_chunk(mut sess, chunks[idx])?
+    }
+    sess.tx_frames += 1u64
+    .Ok(send_order.len())
+}
+
+/// Transmits raw UDP payload bytes directly to the configured remote peer (for negative-path testing).
+pub fn ReachVideoUdp.send_raw(
+    mut sess: ReachVideoUdp,
+    raw: [u8],
+) -> Result<u64, ReachMediaLiveError> needs { std.sys.Net } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    if !sess.has_remote {
+        return .Err(.RemoteNotSet)
+    }
+    let sent = send_udp_bytes(sess.fd, sess.remote_addr, raw)?
+    sess.tx_chunks += 1u64
+    sess.tx_bytes += sent
+    .Ok(sent)
+}
+
+/// Receives one UDP video chunk datagram within `timeout_ms` and feeds it into `VideoReassembler`.
+pub fn ReachVideoUdp.recv_chunk(
+    mut sess: ReachVideoUdp,
+    timeout_ms: u64,
+) -> Result<ReceivedVideoChunk, ReachMediaLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sess.closed {
+        return .Err(.SessionClosed)
+    }
+    let (peer, raw) = match recv_udp_bytes(sess.fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            match e {
+                .TimedOut => {},
+                _ => { sess.rx_rejected += 1u64 },
+            }
+            return .Err(e)
+        },
+    }
+    let wire_len = raw.len()
+    if wire_len > sess.max_datagram_bytes {
+        sess.rx_rejected += 1u64
+        sess.reassembler.rejected_chunks = sess.reassembler.rejected_chunks.wrapping_add(1u64)
+        return .Err(.PacketTooLarge)
+    }
+    let completed = match bm_reach_media.VideoReassembler.push_wire(mut sess.reassembler, raw.view_of()) {
+        .Ok(opt) => opt,
+        .Err(e) => {
+            sess.rx_rejected += 1u64
+            return .Err(.MediaFailure(e))
+        },
+    }
+    sess.rx_chunks += 1u64
+    sess.rx_bytes += wire_len
+    .Ok(ReceivedVideoChunk {
+        peer: peer,
+        wire_bytes: wire_len,
+        completed: completed,
+    })
+}
+
+/// Receives up to `max_datagrams` video chunk datagrams until a complete `ReassembledFrame` is emitted.
+pub fn ReachVideoUdp.recv_frame(
+    mut sess: ReachVideoUdp,
+    max_datagrams: u64,
+    timeout_ms: u64,
+) -> Result<bm_reach_media.ReassembledFrame, ReachMediaLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if max_datagrams == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    for _i in 0u64..max_datagrams {
+        let got = ReachVideoUdp.recv_chunk(mut sess, timeout_ms)?
+        match got.completed {
+            .Some(frame) => return .Ok(frame),
+            .None => {},
+        }
+    }
+    .Err(.TimedOut)
+}
+
+/// Evicts any incomplete pending video frames at least `max_age_ops` operations old.
+pub fn ReachVideoUdp.evict_stale(mut sess: ReachVideoUdp, max_age_ops: u64) -> u64 {
+    bm_reach_media.VideoReassembler.evict_stale(mut sess.reassembler, max_age_ops)
+}
+
+/// Returns the number of currently active incomplete video frames held by the reassembler.
+pub fn ReachVideoUdp.active_frame_count(sess: ReachVideoUdp) -> u64 {
+    bm_reach_media.VideoReassembler.active_frame_count(sess.reassembler)
+}
+
+/// Returns the total number of video frames completed by the reassembler.
+pub fn ReachVideoUdp.frames_completed(sess: ReachVideoUdp) -> u64 {
+    sess.reassembler.frames_completed
+}
+
+/// Returns the total number of incomplete video frames evicted by the reassembler.
+pub fn ReachVideoUdp.frames_evicted(sess: ReachVideoUdp) -> u64 {
+    sess.reassembler.frames_evicted
+}
+
+/// Returns the total number of duplicate video chunks ignored by the reassembler.
+pub fn ReachVideoUdp.duplicate_chunks(sess: ReachVideoUdp) -> u64 {
+    sess.reassembler.duplicate_chunks
+}
+
+/// Returns the total number of rejected video chunks recorded by the reassembler.
+pub fn ReachVideoUdp.rejected_chunks(sess: ReachVideoUdp) -> u64 {
+    sess.reassembler.rejected_chunks
+}
+
+/// Returns the total number of rejected incoming datagrams on this video session.
+pub fn ReachVideoUdp.rx_rejected(sess: ReachVideoUdp) -> u64 {
+    sess.rx_rejected
+}
+
+/// Builds a `ReachVideoSdp` media description bound to this session's UDP port and `max_datagram_bytes`.
+pub fn ReachVideoUdp.to_video_sdp(
+    sess: ReachVideoUdp,
+    payload_type: u8,
+    codec: str,
+    ptp_clock_id: str,
+    ptp_domain: u8,
+    mediaclk_offset: u64,
+) -> Result<bm_reach_media.ReachVideoSdp, ReachMediaLiveError> {
+    let desc = bm_reach_media.ReachVideoSdp {
+        port: sess.port,
+        payload_type: payload_type,
+        codec: codec.clone(),
+        clock_rate: bm_reach_media.VIDEO_CLOCK_HZ,
+        max_datagram_bytes: sess.max_datagram_bytes,
+        ptp_clock_id: ptp_clock_id.clone(),
+        ptp_domain: ptp_domain,
+        mediaclk_offset: mediaclk_offset,
+    }
+    match bm_reach_media.generate_video_sdp(desc) {
+        .Ok(_) => .Ok(desc),
+        .Err(e) => .Err(.MediaFailure(e)),
+    }
+}
+
+/// Emits a deterministic canonical JSON telemetry snapshot of `ReachVideoUdp`.
+pub fn ReachVideoUdp.snapshot_json(sess: ReachVideoUdp) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"schema\":\"bs_reach_media_live.video.v1\",\"port\":")
+    push_u64_dec(mut out, sess.port.to_u64())
+    out.push_str(",\"max_datagram_bytes\":")
+    push_u64_dec(mut out, sess.max_datagram_bytes)
+    out.push_str(",\"tx_chunks\":")
+    push_u64_dec(mut out, sess.tx_chunks)
+    out.push_str(",\"tx_frames\":")
+    push_u64_dec(mut out, sess.tx_frames)
+    out.push_str(",\"tx_bytes\":")
+    push_u64_dec(mut out, sess.tx_bytes)
+    out.push_str(",\"rx_chunks\":")
+    push_u64_dec(mut out, sess.rx_chunks)
+    out.push_str(",\"rx_bytes\":")
+    push_u64_dec(mut out, sess.rx_bytes)
+    out.push_str(",\"rx_rejected\":")
+    push_u64_dec(mut out, sess.rx_rejected)
+    out.push_str(",\"reassembler\":")
+    out.push_str(bm_reach_media.VideoReassembler.snapshot_json(sess.reassembler))
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Atomically exports `ReachVideoUdp.snapshot_json` as a JSON receipt to `out_path`.
+pub fn ReachVideoUdp.export_receipt_atomic(
+    sess: ReachVideoUdp,
+    out_path: str,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    export_receipt_json_atomic(ReachVideoUdp.snapshot_json(sess), out_path)
+}
+
+// ---------------------------------------------------------------------------
+// Combined Telemetry Snapshot & Receipt Export
+// ---------------------------------------------------------------------------
+
+/// Emits a combined deterministic canonical JSON telemetry snapshot for live audio and video sessions.
+pub fn snapshot_json(audio: ReachAudioUdp, video: ReachVideoUdp) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"schema\":\"bs_reach_media_live.telemetry.v1\",\"audio\":")
+    out.push_str(ReachAudioUdp.snapshot_json(audio))
+    out.push_str(",\"video\":")
+    out.push_str(ReachVideoUdp.snapshot_json(video))
+    out.push_str(",\"core\":")
+    out.push_str(bm_reach_media.snapshot_json(audio.rx, video.reassembler))
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Atomically exports a combined live media JSON telemetry receipt to `out_path`.
+pub fn export_media_receipt_atomic(
+    audio: ReachAudioUdp,
+    video: ReachVideoUdp,
+    out_path: str,
+) -> Result<FileExportReport, ReachMediaLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    export_receipt_json_atomic(snapshot_json(audio, video), out_path)
+}

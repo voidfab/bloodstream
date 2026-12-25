@@ -1,0 +1,1615 @@
+/// `bs_reach_relay_live`: real OS loopback (`127.0.0.1:0`) UDP/TCP Door Relay and Hop Forwarder
+/// wired to `bm_reach_core`.
+///
+/// Framing-only (`"framing_only":true`): forwards opaque caller-sealed `HopEnvelope` and
+/// outer-framed datagrams without inspecting or terminating end-to-end encryption.
+/// Callers supply end-to-end sealing and cryptographic verification.
+namespace bs_reach_relay_live
+
+/// Maximum opaque sealed payload size in bytes (`1200`, matching `bm_reach_core.MAX_DATAGRAM_BYTES`).
+pub const MAX_DATAGRAM_BYTES: u64 = 1200u64
+/// Four-byte outer wire magic for CRC32C-framed Door Relay packets (`"RDF1"`).
+pub const DOOR_FRAME_MAGIC: [u8; 4] = [0x52u8, 0x44u8, 0x46u8, 0x31u8]
+/// Wire framing version for outer Door Relay frames (`1`, matching `bm_reach_core.WIRE_VERSION`).
+pub const DOOR_FRAME_VERSION: u8 = 1u8
+/// Fixed header size in bytes of an outer Door Relay frame (`4` magic + `1` version + `2` length).
+pub const DOOR_FRAME_HEADER_BYTES: u64 = 7u64
+/// Castagnoli CRC32C trailer size in bytes (`4`).
+pub const DOOR_FRAME_CRC_BYTES: u64 = 4u64
+/// Maximum wire size of a complete CRC32C-framed Door Relay packet (`1211` bytes).
+pub const MAX_DOOR_WIRE_BYTES: u64 = DOOR_FRAME_HEADER_BYTES + MAX_DATAGRAM_BYTES + DOOR_FRAME_CRC_BYTES
+/// Maximum wire size of a `bm_reach_core.HopEnvelope` (`4+1+1+64+2+1200 = 1272` bytes).
+pub const MAX_HOP_WIRE_BYTES: u64 = 4u64 + 1u64 + 1u64 + bm_reach_core.MAX_LABEL_LEN + 2u64 + MAX_DATAGRAM_BYTES
+/// Default bounded route table capacity for `HopForwarder`.
+pub const DEFAULT_MAX_ROUTES: u64 = 64u64
+/// Hard ceiling on `HopForwarder` route table capacity.
+pub const MAX_ROUTES_CAP: u64 = 256u64
+/// Default live I/O poll timeout in milliseconds.
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted live I/O poll timeout in milliseconds.
+pub const MAX_IO_TIMEOUT_MS: u64 = 60000u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const U32_MASK: u64 = 0xffffffffu64
+priv const CRC32C_POLY: u64 = 0x82f63b78u64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 64i32
+
+/// Transport mode used for live loopback sockets.
+@derive(Copy, Eq)
+pub enum TransportMode {
+    Udp,
+    Tcp,
+}
+
+/// Returns the canonical lowercase label for a `TransportMode`.
+pub fn TransportMode.as_str(m: TransportMode) -> str {
+    match m {
+        .Udp => "udp",
+        .Tcp => "tcp",
+    }
+}
+
+/// Errors returned by `bs_reach_relay_live` framing, admission, routing, and live socket operations.
+@derive(Copy, Eq)
+pub enum RelayError {
+    InvalidInput,
+    NonLoopbackAddress,
+    InsecureAttestPolicy,
+    DoorMustStandAlone,
+    AdmissionDenied(bm_reach_core.CloseCode),
+    DatagramCapExceeded,
+    CrcMismatch,
+    InvalidFrame,
+    UnknownTarget,
+    DuplicateRoute,
+    RouteTableFull,
+    SocketClosed,
+    InvalidTimeout,
+    TimedOut,
+    NetworkError,
+}
+
+/// Returns the `bm_reach_core.CloseCode` associated with a `RelayError`.
+pub fn RelayError.close_code(err: RelayError) -> bm_reach_core.CloseCode {
+    match err {
+        .AdmissionDenied(code) => code,
+        .DoorMustStandAlone => .RoleDenied,
+        .DatagramCapExceeded => .DatagramCap,
+        .CrcMismatch => .InvalidFrame,
+        .InvalidFrame => .InvalidFrame,
+        .UnknownTarget => .HopPeerDenied,
+        _ => .InvalidFrame,
+    }
+}
+
+/// Returns a stable lowercase diagnostic token for a `RelayError`.
+pub fn RelayError.as_str(err: RelayError) -> str {
+    match err {
+        .InvalidInput => "invalid_input",
+        .NonLoopbackAddress => "non_loopback_address",
+        .InsecureAttestPolicy => "insecure_attest_policy",
+        .DoorMustStandAlone => "door_must_stand_alone",
+        .AdmissionDenied(code) => code.as_str(),
+        .DatagramCapExceeded => "datagram_cap_exceeded",
+        .CrcMismatch => "crc_mismatch",
+        .InvalidFrame => "invalid_frame",
+        .UnknownTarget => "unknown_target",
+        .DuplicateRoute => "duplicate_route",
+        .RouteTableFull => "route_table_full",
+        .SocketClosed => "socket_closed",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .NetworkError => "network_error",
+    }
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    crc32c_range(data, data.len())
+}
+
+priv fn crc32c_range(data: [u8], len: u64) -> u32 {
+    let n = data.len()
+    let hi = if len <= n { len } else { n }
+    let crc = U32_MASK
+    for i in 0u64..hi {
+        crc = (crc ^ data[i].to_u64()) & U32_MASK
+        for _bit in 0u64..8u64 {
+            let mask = 0u64.wrapping_sub(crc & 1u64) & U32_MASK
+            crc = ((crc >> 1u64) ^ (CRC32C_POLY & mask)) & U32_MASK
+        }
+    }
+    ((crc ^ U32_MASK) & U32_MASK).to_u32()
+}
+
+/// Encodes an opaque caller-sealed payload into a CRC32C outer-framed Door Relay packet (`RDF1`).
+/// Rejects payloads larger than `MAX_DATAGRAM_BYTES` (`1200`) with `.DatagramCapExceeded`.
+pub fn encode_door_frame(sealed_payload: [u8]) -> Result<Vec<u8>, RelayError> {
+    if sealed_payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    let body_len = DOOR_FRAME_HEADER_BYTES + sealed_payload.len()
+    let out: Vec<u8> = Vec.with_capacity(body_len + DOOR_FRAME_CRC_BYTES)
+    out.push(DOOR_FRAME_MAGIC[0u64])
+    out.push(DOOR_FRAME_MAGIC[1u64])
+    out.push(DOOR_FRAME_MAGIC[2u64])
+    out.push(DOOR_FRAME_MAGIC[3u64])
+    out.push(DOOR_FRAME_VERSION)
+    let plen = sealed_payload.len().to_u16()
+    out.push(((plen >> 8u16) & 0xffu16).to_u8())
+    out.push((plen & 0xffu16).to_u8())
+    for i in 0u64..sealed_payload.len() {
+        out.push(sealed_payload[i])
+    }
+    let crc = crc32c(out)
+    out.push(((crc >> 24u32) & 0xffu32).to_u8())
+    out.push(((crc >> 16u32) & 0xffu32).to_u8())
+    out.push(((crc >> 8u32) & 0xffu32).to_u8())
+    out.push((crc & 0xffu32).to_u8())
+    .Ok(out)
+}
+
+/// Decodes and verifies a CRC32C outer-framed Door Relay packet (`RDF1`), returning the opaque payload bytes unchanged.
+pub fn decode_door_frame(frame: [u8]) -> Result<Vec<u8>, RelayError> {
+    if frame.len() < DOOR_FRAME_HEADER_BYTES + DOOR_FRAME_CRC_BYTES {
+        return .Err(.InvalidFrame)
+    }
+    if frame.len() > MAX_DOOR_WIRE_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    if frame[0u64] != DOOR_FRAME_MAGIC[0u64]
+        || frame[1u64] != DOOR_FRAME_MAGIC[1u64]
+        || frame[2u64] != DOOR_FRAME_MAGIC[2u64]
+        || frame[3u64] != DOOR_FRAME_MAGIC[3u64]
+    {
+        return .Err(.InvalidFrame)
+    }
+    if frame[4u64] != DOOR_FRAME_VERSION {
+        return .Err(.InvalidFrame)
+    }
+    let plen = ((frame[5u64].to_u16() << 8u16) | frame[6u64].to_u16()).to_u64()
+    if plen > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    let body_len = DOOR_FRAME_HEADER_BYTES + plen
+    let expected_len = body_len + DOOR_FRAME_CRC_BYTES
+    if frame.len() != expected_len {
+        return .Err(.InvalidFrame)
+    }
+    let expected_crc = read_u32_be_slice(frame, body_len)
+    let actual_crc = crc32c_range(frame, body_len)
+    if actual_crc != expected_crc {
+        return .Err(.CrcMismatch)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0u64..plen {
+        payload.push(frame[DOOR_FRAME_HEADER_BYTES + i])
+    }
+    .Ok(payload)
+}
+
+/// Builds a standalone `Door` grant (`ALPN_BIT_DOOR` only, no other ALPNs, services, hop peers, or delegations).
+pub fn standalone_door_grants() -> bm_reach_core.Grants {
+    bm_reach_core.Grants {
+        alpn_mask: bm_reach_core.ALPN_BIT_DOOR,
+        tcp_services: [],
+        hop_peers: [],
+        may_delegate_mask: 0u32,
+    }
+}
+
+/// Builds a `Hop` grant from allowlist tokens (`"home-gw"`, `"*"`, or prefixed `"hop:home-gw"` / `"hop:*"`).
+pub fn hop_grants(targets: Vec<str>) -> Result<bm_reach_core.Grants, RelayError> {
+    if targets.len() == 0u64 {
+        return .Err(.InvalidInput)
+    }
+    let cleaned: Vec<str> = Vec.with_capacity(targets.len())
+    for i in 0u64..targets.len() {
+        let norm = strip_hop_prefix(targets[i])
+        if !str_eq(norm, "*") && !is_valid_ascii_ident(norm, bm_reach_core.MAX_LABEL_LEN) {
+            return .Err(.InvalidInput)
+        }
+        cleaned.push(norm)
+    }
+    let g = bm_reach_core.Grants {
+        alpn_mask: bm_reach_core.ALPN_BIT_HOP,
+        tcp_services: [],
+        hop_peers: cleaned,
+        may_delegate_mask: 0u32,
+    }
+    match g.validate(.Client) {
+        .Ok(_) => .Ok(g),
+        .Err(_) => .Err(.InvalidInput),
+    }
+}
+
+/// Encodes a `bm_reach_core.HopEnvelope` into wire bytes for UDP or TCP transmission.
+/// Rejects payloads larger than `MAX_DATAGRAM_BYTES` (`1200`) with `.DatagramCapExceeded`.
+pub fn encode_hop_envelope_wire(target_label: str, sealed_payload: [u8]) -> Result<Vec<u8>, RelayError> {
+    if sealed_payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    let buf = vec_to_bytes(sealed_payload)
+    let env = match bm_reach_core.HopEnvelope.new(target_label, buf) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(map_reach_err(err)),
+    }
+    let wire = match env.encode() {
+        .Ok(b) => b,
+        .Err(err) => return .Err(map_reach_err(err)),
+    }
+    .Ok(bytes_to_vec(wire))
+}
+
+/// Receipt emitted after `DoorRelay` forwards one opaque sealed packet.
+pub struct DoorForwardReceipt {
+    pub peer_tag: str,
+    pub payload_len: u64,
+    pub crc32c: u32,
+    pub transport: TransportMode,
+}
+
+/// Receipt emitted after `HopForwarder` routes one opaque `HopEnvelope` payload.
+pub struct HopForwardReceipt {
+    pub peer_tag: str,
+    pub target_label: str,
+    pub payload_len: u64,
+    pub transport: TransportMode,
+}
+
+/// Real OS loopback UDP/TCP Door Relay enforcing stand-alone `Door` grants,
+/// `AttestPolicy.Sensitive`, `MAX_DATAGRAM_BYTES` (`1200`), and CRC32C outer framing.
+/// Framing-only (`"framing_only":true`): never inspects or terminates end-to-end encryption.
+pub struct DoorRelay {
+    pub gate: bm_reach_core.AcceptGate,
+    pub transport: TransportMode,
+    pub frontend_port: u16,
+    pub backend_local_port: u16,
+    pub forwarded_packets: u64,
+    pub forwarded_bytes: u64,
+    pub dropped_packets: u64,
+    pub cap_rejected_packets: u64,
+    pub crc_rejected_packets: u64,
+    pub auth_rejected_packets: u64,
+    priv frontend_fd: i32,
+    priv backend_fd: i32,
+    priv backend_target: std.sys.SocketAddr,
+    priv closed: bool,
+}
+
+/// Binds a live `DoorRelay` on `127.0.0.1:0` frontend & backend sockets forwarding to `127.0.0.1:backend_port`.
+/// Always enforces `AttestPolicy.Sensitive` so unattested `Door` rows are rejected (`4004`).
+pub fn DoorRelay.bind_loopback(
+    move registry: bm_reach_core.PairedRegistry,
+    transport: TransportMode,
+    backend_port: u16,
+) -> Result<DoorRelay, RelayError> needs { std.sys.Net } {
+    let gate = bm_reach_core.AcceptGate.new(move registry, .Sensitive)
+    DoorRelay.bind_loopback_with_gate(move gate, transport, std.sys.SocketAddr.localhost(backend_port))
+}
+
+/// Binds a live `DoorRelay` using an existing `AcceptGate` and loopback `backend_target`.
+/// Fails closed with `.InsecureAttestPolicy` if `gate.attest_policy` is `.Off`.
+pub fn DoorRelay.bind_loopback_with_gate(
+    move gate: bm_reach_core.AcceptGate,
+    transport: TransportMode,
+    backend_target: std.sys.SocketAddr,
+) -> Result<DoorRelay, RelayError> needs { std.sys.Net } {
+    if gate.attest_policy == .Off {
+        return .Err(.InsecureAttestPolicy)
+    }
+    if !is_valid_loopback_target(backend_target) {
+        return .Err(.NonLoopbackAddress)
+    }
+    let (front_fd, front_port) = match transport {
+        .Udp => bind_udp_loopback(0u16)?,
+        .Tcp => listen_tcp_loopback(0u16)?,
+    }
+    let back_res = bind_udp_loopback(0u16)
+    let (back_fd, back_port) = match back_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(front_fd)
+            return .Err(e)
+        },
+    }
+    .Ok(DoorRelay {
+        gate: gate,
+        transport: transport,
+        frontend_port: front_port,
+        backend_local_port: back_port,
+        forwarded_packets: 0u64,
+        forwarded_bytes: 0u64,
+        dropped_packets: 0u64,
+        cap_rejected_packets: 0u64,
+        crc_rejected_packets: 0u64,
+        auth_rejected_packets: 0u64,
+        frontend_fd: front_fd,
+        backend_fd: back_fd,
+        backend_target: backend_target,
+        closed: false,
+    })
+}
+
+/// Closes the live OS sockets owned by `relay`.
+pub fn DoorRelay.close(mut relay: DoorRelay) needs { std.sys.Net } {
+    if !relay.closed {
+        close_raw_fd(relay.frontend_fd)
+        close_raw_fd(relay.backend_fd)
+        relay.frontend_fd = -1i32
+        relay.backend_fd = -1i32
+        relay.closed = true
+    }
+}
+
+/// Revokes `peer_id` inside `relay`'s registry so subsequent relays fail closed (`4003`).
+pub fn DoorRelay.revoke_peer(mut relay: DoorRelay, peer_id: bm_reach_core.PeerId) -> bool {
+    relay.gate.registry.revoke(peer_id)
+}
+
+/// Authenticates `relay_peer_id` for `Alpn.Door`, enforcing the stand-alone `Door` grant
+/// invariant and `AttestPolicy.Sensitive` before any packet payload is read.
+pub fn DoorRelay.authenticate_relay(
+    mut relay: DoorRelay,
+    relay_peer_id: bm_reach_core.PeerId,
+    now_ms: u64,
+) -> Result<bm_reach_core.AdmitDecision, RelayError> {
+    if relay.gate.attest_policy == .Off {
+        return .Err(.InsecureAttestPolicy)
+    }
+    let row_opt = relay.gate.registry.lookup(relay_peer_id)
+    match row_opt {
+        .None => {
+            let dec = relay.gate.admit(relay_peer_id, .Door, .None, now_ms)
+            relay.auth_rejected_packets += 1u64
+            relay.dropped_packets += 1u64
+            return .Err(.AdmissionDenied(dec.close_code))
+        },
+        .Some(row) => {
+            if row.revoked {
+                let dec = relay.gate.admit(relay_peer_id, .Door, .None, now_ms)
+                relay.auth_rejected_packets += 1u64
+                relay.dropped_packets += 1u64
+                return .Err(.AdmissionDenied(dec.close_code))
+            }
+            if !is_standalone_door_grant(row.grants) {
+                relay.gate.denied_count += 1u64
+                relay.auth_rejected_packets += 1u64
+                relay.dropped_packets += 1u64
+                return .Err(.DoorMustStandAlone)
+            }
+        },
+    }
+    let dec = relay.gate.admit(relay_peer_id, .Door, .None, now_ms)
+    if !dec.admitted {
+        relay.auth_rejected_packets += 1u64
+        relay.dropped_packets += 1u64
+        return .Err(.AdmissionDenied(dec.close_code))
+    }
+    .Ok(dec)
+}
+
+/// Validates an incoming `bm_reach_core.DoorHello` framing header for `relay_peer_id`.
+pub fn DoorRelay.handle_door_hello(
+    mut relay: DoorRelay,
+    relay_peer_id: bm_reach_core.PeerId,
+    hello_wire: [u8],
+    now_ms: u64,
+) -> Result<bm_reach_core.DoorHello, RelayError> {
+    let _ = DoorRelay.authenticate_relay(mut relay, relay_peer_id, now_ms)?
+    let hello = match bm_reach_core.DoorHello.decode(vec_to_bytes(hello_wire)) {
+        .Ok(h) => h,
+        .Err(err) => {
+            relay.dropped_packets += 1u64
+            return .Err(map_reach_err(err))
+        },
+    }
+    if hello.alpn != .Door || !str_eq(hello.peer_tag, relay_peer_id.tag()) {
+        relay.dropped_packets += 1u64
+        return .Err(.InvalidFrame)
+    }
+    if hello.client_cap_bytes.to_u64() > MAX_DATAGRAM_BYTES {
+        relay.cap_rejected_packets += 1u64
+        relay.dropped_packets += 1u64
+        return .Err(.DatagramCapExceeded)
+    }
+    .Ok(hello)
+}
+
+/// Authenticates `relay_peer_id`, reads one CRC32C outer-framed sealed packet from the frontend socket,
+/// enforces `MAX_DATAGRAM_BYTES` (`1200`) and CRC32C integrity, and forwards the opaque payload unchanged
+/// to the configured loopback backend socket.
+pub fn DoorRelay.forward_once(
+    mut relay: DoorRelay,
+    relay_peer_id: bm_reach_core.PeerId,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<DoorForwardReceipt, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if relay.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let dec = DoorRelay.authenticate_relay(mut relay, relay_peer_id, now_ms)?
+
+    let frame_res = match relay.transport {
+        .Udp => recv_udp_payload_bounded(relay.frontend_fd, MAX_DOOR_WIRE_BYTES, timeout_ms),
+        .Tcp => recv_tcp_door_frame(relay.frontend_fd, timeout_ms),
+    }
+    let frame = match frame_res {
+        .Ok(bytes) => bytes.clone(),
+        .Err(.DatagramCapExceeded) => {
+            relay.cap_rejected_packets += 1u64
+            relay.dropped_packets += 1u64
+            return .Err(.DatagramCapExceeded)
+        },
+        .Err(.InvalidFrame) => {
+            relay.dropped_packets += 1u64
+            return .Err(.InvalidFrame)
+        },
+        .Err(e) => return .Err(e),
+    }
+
+    let payload = match decode_door_frame(frame) {
+        .Ok(p) => p,
+        .Err(.DatagramCapExceeded) => {
+            relay.cap_rejected_packets += 1u64
+            relay.dropped_packets += 1u64
+            return .Err(.DatagramCapExceeded)
+        },
+        .Err(.CrcMismatch) => {
+            relay.crc_rejected_packets += 1u64
+            relay.dropped_packets += 1u64
+            return .Err(.CrcMismatch)
+        },
+        .Err(e) => {
+            relay.dropped_packets += 1u64
+            return .Err(e)
+        },
+    }
+
+    let crc = read_u32_be_slice(frame, DOOR_FRAME_HEADER_BYTES + payload.len())
+    match relay.transport {
+        .Udp => {
+            let _ = send_udp_raw(relay.backend_fd, relay.backend_target, payload)?
+        },
+        .Tcp => {
+            send_tcp_opaque_once(relay.backend_target, payload, timeout_ms)?
+        },
+    }
+
+    relay.forwarded_packets += 1u64
+    relay.forwarded_bytes += payload.len()
+    .Ok(DoorForwardReceipt {
+        peer_tag: dec.peer_tag,
+        payload_len: payload.len(),
+        crc32c: crc,
+        transport: relay.transport,
+    })
+}
+
+/// Deterministic canonical JSON snapshot of `DoorRelay` state.
+/// Emits `"framing_only":true` and NEVER includes target/local addresses, ports, or payload contents.
+pub fn DoorRelay.snapshot_json(relay: DoorRelay) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"component\":\"door_relay\",\"framing_only\":true,\"protocol_version\":")
+    out.push_u64(DOOR_FRAME_VERSION.to_u64())
+    out.push_str(",\"transport\":")
+    push_json_str(mut out, relay.transport.as_str())
+    out.push_str(",\"attest_policy\":")
+    push_json_str(mut out, relay.gate.attest_policy.as_str())
+    out.push_str(",\"max_datagram_bytes\":")
+    out.push_u64(MAX_DATAGRAM_BYTES)
+    out.push_str(",\"forwarded_packets\":")
+    out.push_u64(relay.forwarded_packets)
+    out.push_str(",\"forwarded_bytes\":")
+    out.push_u64(relay.forwarded_bytes)
+    out.push_str(",\"dropped_packets\":")
+    out.push_u64(relay.dropped_packets)
+    out.push_str(",\"cap_rejected_packets\":")
+    out.push_u64(relay.cap_rejected_packets)
+    out.push_str(",\"crc_rejected_packets\":")
+    out.push_u64(relay.crc_rejected_packets)
+    out.push_str(",\"auth_rejected_packets\":")
+    out.push_u64(relay.auth_rejected_packets)
+    out.push_str(",\"gate_admitted\":")
+    out.push_u64(relay.gate.admitted_count)
+    out.push_str(",\"gate_denied\":")
+    out.push_u64(relay.gate.denied_count)
+    out.push_str(",\"peers\":")
+    push_redacted_peers_json(mut out, relay.gate.registry.rows)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Top-level helper returning `DoorRelay.snapshot_json(relay)`.
+pub fn door_relay_snapshot_json(relay: DoorRelay) -> str {
+    DoorRelay.snapshot_json(relay)
+}
+
+/// Registered backend route entry inside `HopForwarder`.
+/// Target address is private and never emitted in snapshots.
+pub struct HopRoute {
+    pub target_label: str,
+    pub transport: TransportMode,
+    pub forwarded_packets: u64,
+    pub forwarded_bytes: u64,
+    priv target_addr: std.sys.SocketAddr,
+}
+
+/// Real OS loopback UDP/TCP Hop Forwarder enforcing `Hop` grants, `check_hop_peer`,
+/// `bm_reach_core.HopEnvelope` unpacking, opaque payload forwarding, and bounded routes.
+/// Framing-only (`"framing_only":true`): never inspects or alters `sealed_payload`.
+pub struct HopForwarder {
+    pub gate: bm_reach_core.AcceptGate,
+    pub transport: TransportMode,
+    pub frontend_port: u16,
+    pub backend_local_port: u16,
+    pub max_routes: u64,
+    pub routes: Vec<HopRoute>,
+    pub forwarded_packets: u64,
+    pub forwarded_bytes: u64,
+    pub dropped_packets: u64,
+    pub cap_rejected_packets: u64,
+    pub auth_rejected_packets: u64,
+    pub hop_denied_packets: u64,
+    pub unknown_target_packets: u64,
+    priv frontend_fd: i32,
+    priv backend_fd: i32,
+    priv closed: bool,
+}
+
+/// Binds a live `HopForwarder` on `127.0.0.1:0` frontend & backend sockets with `AttestPolicy.Sensitive`
+/// and a bounded route table (`1..=MAX_ROUTES_CAP`).
+pub fn HopForwarder.bind_loopback(
+    move registry: bm_reach_core.PairedRegistry,
+    transport: TransportMode,
+    max_routes: u64,
+) -> Result<HopForwarder, RelayError> needs { std.sys.Net } {
+    let gate = bm_reach_core.AcceptGate.new(move registry, .Sensitive)
+    HopForwarder.bind_loopback_with_gate(move gate, transport, max_routes)
+}
+
+/// Binds a live `HopForwarder` using an existing `AcceptGate`.
+/// Fails closed if `gate.attest_policy` is `.Off` or `max_routes` is outside `1..=MAX_ROUTES_CAP`.
+pub fn HopForwarder.bind_loopback_with_gate(
+    move gate: bm_reach_core.AcceptGate,
+    transport: TransportMode,
+    max_routes: u64,
+) -> Result<HopForwarder, RelayError> needs { std.sys.Net } {
+    if gate.attest_policy == .Off {
+        return .Err(.InsecureAttestPolicy)
+    }
+    if max_routes == 0u64 || max_routes > MAX_ROUTES_CAP {
+        return .Err(.InvalidInput)
+    }
+    let (front_fd, front_port) = match transport {
+        .Udp => bind_udp_loopback(0u16)?,
+        .Tcp => listen_tcp_loopback(0u16)?,
+    }
+    let back_res = bind_udp_loopback(0u16)
+    let (back_fd, back_port) = match back_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(front_fd)
+            return .Err(e)
+        },
+    }
+    .Ok(HopForwarder {
+        gate: gate,
+        transport: transport,
+        frontend_port: front_port,
+        backend_local_port: back_port,
+        max_routes: max_routes,
+        routes: [],
+        forwarded_packets: 0u64,
+        forwarded_bytes: 0u64,
+        dropped_packets: 0u64,
+        cap_rejected_packets: 0u64,
+        auth_rejected_packets: 0u64,
+        hop_denied_packets: 0u64,
+        unknown_target_packets: 0u64,
+        frontend_fd: front_fd,
+        backend_fd: back_fd,
+        closed: false,
+    })
+}
+
+/// Closes the live OS sockets owned by `fwd`.
+pub fn HopForwarder.close(mut fwd: HopForwarder) needs { std.sys.Net } {
+    if !fwd.closed {
+        close_raw_fd(fwd.frontend_fd)
+        close_raw_fd(fwd.backend_fd)
+        fwd.frontend_fd = -1i32
+        fwd.backend_fd = -1i32
+        fwd.closed = true
+    }
+}
+
+/// Registers a bounded loopback backend route for `target_label`.
+pub fn HopForwarder.register_route(
+    mut fwd: HopForwarder,
+    target_label: str,
+    transport: TransportMode,
+    target_addr: std.sys.SocketAddr,
+) -> Result<(), RelayError> {
+    if !is_valid_ascii_ident(target_label, bm_reach_core.MAX_LABEL_LEN) {
+        return .Err(.InvalidInput)
+    }
+    if !is_valid_loopback_target(target_addr) {
+        return .Err(.NonLoopbackAddress)
+    }
+    for i in 0u64..fwd.routes.len() {
+        if str_eq(fwd.routes[i].target_label, target_label) {
+            return .Err(.DuplicateRoute)
+        }
+    }
+    if fwd.routes.len() >= fwd.max_routes {
+        return .Err(.RouteTableFull)
+    }
+    fwd.routes.push(HopRoute {
+        target_label: target_label.clone(),
+        transport: transport,
+        forwarded_packets: 0u64,
+        forwarded_bytes: 0u64,
+        target_addr: target_addr,
+    })
+    .Ok(())
+}
+
+/// Convenience helper registering a `127.0.0.1:port` backend route for `target_label`.
+pub fn HopForwarder.register_loopback_route(
+    mut fwd: HopForwarder,
+    target_label: str,
+    transport: TransportMode,
+    port: u16,
+) -> Result<(), RelayError> {
+    HopForwarder.register_route(mut fwd, target_label, transport, std.sys.SocketAddr.localhost(port))
+}
+
+/// Revokes `peer_id` mid-session so subsequent hop attempts fail closed with `CloseCode.Revoked` (`4003`).
+pub fn HopForwarder.revoke_peer(mut fwd: HopForwarder, peer_id: bm_reach_core.PeerId) -> bool {
+    fwd.gate.registry.revoke(peer_id)
+}
+
+/// Receives one `bm_reach_core.HopEnvelope` from the frontend socket, enforces `Hop` admission,
+/// `check_hop_peer(forwarder_peer_id, target_label)`, and `MAX_DATAGRAM_BYTES` (`1200`),
+/// and routes `sealed_payload` unchanged to the registered backend UDP/TCP address.
+pub fn HopForwarder.forward_once(
+    mut fwd: HopForwarder,
+    forwarder_peer_id: bm_reach_core.PeerId,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<HopForwardReceipt, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fwd.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let dec = fwd.gate.admit(forwarder_peer_id, .Hop, .None, now_ms)
+    if !dec.admitted {
+        fwd.auth_rejected_packets += 1u64
+        fwd.dropped_packets += 1u64
+        return .Err(.AdmissionDenied(dec.close_code))
+    }
+
+    let wire_res = match fwd.transport {
+        .Udp => recv_udp_payload_bounded(fwd.frontend_fd, MAX_HOP_WIRE_BYTES, timeout_ms),
+        .Tcp => recv_tcp_hop_frame(fwd.frontend_fd, timeout_ms),
+    }
+    let wire = match wire_res {
+        .Ok(bytes) => bytes.clone(),
+        .Err(.DatagramCapExceeded) => {
+            fwd.cap_rejected_packets += 1u64
+            fwd.dropped_packets += 1u64
+            return .Err(.DatagramCapExceeded)
+        },
+        .Err(.InvalidFrame) => {
+            fwd.dropped_packets += 1u64
+            return .Err(.InvalidFrame)
+        },
+        .Err(e) => return .Err(e),
+    }
+
+    let env = match bm_reach_core.HopEnvelope.decode(vec_to_bytes(wire)) {
+        .Ok(e) => e,
+        .Err(err) => {
+            if err.close_code == .DatagramCap {
+                fwd.cap_rejected_packets += 1u64
+                fwd.dropped_packets += 1u64
+                return .Err(.DatagramCapExceeded)
+            }
+            fwd.dropped_packets += 1u64
+            return .Err(.InvalidFrame)
+        },
+    }
+
+    let hop_code = fwd.gate.check_hop_peer(forwarder_peer_id, env.target_label)
+    if hop_code != .Ok {
+        fwd.auth_rejected_packets += 1u64
+        fwd.dropped_packets += 1u64
+        if hop_code == .HopPeerDenied {
+            fwd.hop_denied_packets += 1u64
+        }
+        return .Err(.AdmissionDenied(hop_code))
+    }
+
+    let route_idx = find_route_index(fwd.routes, env.target_label)
+    let idx = match route_idx {
+        .Some(i) => i,
+        .None => {
+            fwd.unknown_target_packets += 1u64
+            fwd.dropped_packets += 1u64
+            return .Err(.UnknownTarget)
+        },
+    }
+
+    let payload = bytes_to_vec(env.sealed_payload)
+    let target_transport = fwd.routes[idx].transport
+    let target_addr = fwd.routes[idx].target_addr
+    match target_transport {
+        .Udp => {
+            let _ = send_udp_raw(fwd.backend_fd, target_addr, payload)?
+        },
+        .Tcp => {
+            send_tcp_opaque_once(target_addr, payload, timeout_ms)?
+        },
+    }
+
+    fwd.routes[idx].forwarded_packets += 1u64
+    fwd.routes[idx].forwarded_bytes += payload.len()
+    fwd.forwarded_packets += 1u64
+    fwd.forwarded_bytes += payload.len()
+    .Ok(HopForwardReceipt {
+        peer_tag: dec.peer_tag,
+        target_label: env.target_label.clone(),
+        payload_len: payload.len(),
+        transport: target_transport,
+    })
+}
+
+/// Deterministic canonical JSON snapshot of `HopForwarder` state.
+/// Emits `"framing_only":true` and NEVER leaks target IP addresses, ports, or payload bytes.
+pub fn HopForwarder.snapshot_json(fwd: HopForwarder) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"component\":\"hop_forwarder\",\"framing_only\":true,\"protocol_version\":")
+    out.push_u64(bm_reach_core.WIRE_VERSION.to_u64())
+    out.push_str(",\"transport\":")
+    push_json_str(mut out, fwd.transport.as_str())
+    out.push_str(",\"attest_policy\":")
+    push_json_str(mut out, fwd.gate.attest_policy.as_str())
+    out.push_str(",\"max_datagram_bytes\":")
+    out.push_u64(MAX_DATAGRAM_BYTES)
+    out.push_str(",\"max_routes\":")
+    out.push_u64(fwd.max_routes)
+    out.push_str(",\"route_count\":")
+    out.push_u64(fwd.routes.len())
+    out.push_str(",\"forwarded_packets\":")
+    out.push_u64(fwd.forwarded_packets)
+    out.push_str(",\"forwarded_bytes\":")
+    out.push_u64(fwd.forwarded_bytes)
+    out.push_str(",\"dropped_packets\":")
+    out.push_u64(fwd.dropped_packets)
+    out.push_str(",\"cap_rejected_packets\":")
+    out.push_u64(fwd.cap_rejected_packets)
+    out.push_str(",\"auth_rejected_packets\":")
+    out.push_u64(fwd.auth_rejected_packets)
+    out.push_str(",\"hop_denied_packets\":")
+    out.push_u64(fwd.hop_denied_packets)
+    out.push_str(",\"unknown_target_packets\":")
+    out.push_u64(fwd.unknown_target_packets)
+    out.push_str(",\"routes\":[")
+    let order = sorted_route_indices(fwd.routes)
+    for i in 0u64..order.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let r = fwd.routes[order[i]]
+        out.push_str("{\"target_label\":")
+        push_json_str(mut out, r.target_label)
+        out.push_str(",\"transport\":")
+        push_json_str(mut out, r.transport.as_str())
+        out.push_str(",\"forwarded_packets\":")
+        out.push_u64(r.forwarded_packets)
+        out.push_str(",\"forwarded_bytes\":")
+        out.push_u64(r.forwarded_bytes)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"peers\":")
+    push_redacted_peers_json(mut out, fwd.gate.registry.rows)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Top-level helper returning `HopForwarder.snapshot_json(fwd)`.
+pub fn hop_forwarder_snapshot_json(fwd: HopForwarder) -> str {
+    HopForwarder.snapshot_json(fwd)
+}
+
+/// Live loopback UDP client/backend socket helper for sending and receiving bounded datagrams.
+@derive(Copy)
+pub struct LoopbackUdpSocket {
+    pub port: u16,
+    priv fd: i32,
+    priv closed: bool,
+}
+
+/// Binds a non-blocking UDP socket on `127.0.0.1:0`.
+pub fn LoopbackUdpSocket.bind() -> Result<LoopbackUdpSocket, RelayError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_loopback(0u16)?
+    .Ok(LoopbackUdpSocket { port: port, fd: fd, closed: false })
+}
+
+/// Closes `sock`.
+pub fn LoopbackUdpSocket.close(mut sock: LoopbackUdpSocket) needs { std.sys.Net } {
+    if !sock.closed {
+        close_raw_fd(sock.fd)
+        sock.fd = -1i32
+        sock.closed = true
+    }
+}
+
+/// Sends `bytes` to `127.0.0.1:port` over UDP.
+pub fn LoopbackUdpSocket.send_to_port(
+    sock: LoopbackUdpSocket,
+    port: u16,
+    bytes: [u8],
+) -> Result<u64, RelayError> needs { std.sys.Net } {
+    if sock.closed {
+        return .Err(.SocketClosed)
+    }
+    send_udp_raw(sock.fd, std.sys.SocketAddr.localhost(port), bytes)
+}
+
+/// Receives one bounded UDP datagram up to `max_bytes` within `timeout_ms`.
+pub fn LoopbackUdpSocket.recv_once(
+    sock: LoopbackUdpSocket,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sock.closed {
+        return .Err(.SocketClosed)
+    }
+    let (_, data) = recv_udp_bounded(sock.fd, max_bytes, timeout_ms)?
+    .Ok(data)
+}
+
+/// Live loopback TCP backend listener helper for receiving opaque forwarded payloads.
+@derive(Copy)
+pub struct LoopbackTcpServer {
+    pub port: u16,
+    priv fd: i32,
+    priv closed: bool,
+}
+
+/// Binds a non-blocking TCP listener on `127.0.0.1:0`.
+pub fn LoopbackTcpServer.bind() -> Result<LoopbackTcpServer, RelayError> needs { std.sys.Net } {
+    let (fd, port) = listen_tcp_loopback(0u16)?
+    .Ok(LoopbackTcpServer { port: port, fd: fd, closed: false })
+}
+
+/// Closes `srv`.
+pub fn LoopbackTcpServer.close(mut srv: LoopbackTcpServer) needs { std.sys.Net } {
+    if !srv.closed {
+        close_raw_fd(srv.fd)
+        srv.fd = -1i32
+        srv.closed = true
+    }
+}
+
+/// Accepts one loopback TCP connection and reads all bytes until EOF (capped at `max_bytes`).
+pub fn LoopbackTcpServer.accept_read_all(
+    srv: LoopbackTcpServer,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if srv.closed {
+        return .Err(.SocketClosed)
+    }
+    let conn_fd = accept_tcp_wait(srv.fd, timeout_ms)?
+    let res = read_tcp_until_eof(conn_fd, max_bytes, timeout_ms)
+    close_raw_fd(conn_fd)
+    res
+}
+
+/// Connects to `127.0.0.1:port` over TCP, writes `bytes`, and closes the connection cleanly.
+pub fn tcp_send_loopback_once(
+    port: u16,
+    bytes: [u8],
+    timeout_ms: u64,
+) -> Result<(), RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if port == 0u16 {
+        return .Err(.InvalidInput)
+    }
+    send_tcp_opaque_once(std.sys.SocketAddr.localhost(port), bytes, timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_standalone_door_grant(g: bm_reach_core.Grants) -> bool {
+    g.alpn_mask == bm_reach_core.ALPN_BIT_DOOR
+        && g.tcp_services.len() == 0u64
+        && g.hop_peers.len() == 0u64
+        && g.may_delegate_mask == 0u32
+}
+
+priv fn strip_hop_prefix(s: str) -> str {
+    if s.len() > 4u64
+        && s.byte(0u64) == 104u8
+        && s.byte(1u64) == 111u8
+        && s.byte(2u64) == 112u8
+        && s.byte(3u64) == 58u8
+    {
+        let out = std.bytes.Bytes.with_capacity(s.len() - 4u64)
+        for i in 4u64..s.len() {
+            out.push_byte(s.byte(i))
+        }
+        return bytes_to_str_lossy(out)
+    }
+    s.clone()
+}
+
+priv fn map_reach_err(err: bm_reach_core.ReachError) -> RelayError {
+    if err.close_code == .DatagramCap {
+        .DatagramCapExceeded
+    } else if err.kind == .DoorMustStandAlone {
+        .DoorMustStandAlone
+    } else {
+        .InvalidFrame
+    }
+}
+
+priv fn is_valid_loopback_target(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, port } => {
+            let oct = std.sys.Ipv4Addr.octets(ip)
+            oct[0u64] == 127u8 && port != 0u16
+        },
+        .V6 { ip, port, scope_id: _ } => ip.hi == 0u64 && ip.lo == 1u64 && port != 0u16,
+    }
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, RelayError> {
+    if timeout_ms == 0u64 || timeout_ms > MAX_IO_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    sat_add_u64(now, delta)
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns - now_ns }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_loopback(port: u16) -> Result<(i32, u16), RelayError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd_res: Result<std.os.Fd, RelayError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, RelayError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(bound_port) => .Ok((raw, bound_port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn listen_tcp_loopback(port: u16) -> Result<(i32, u16), RelayError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, RelayError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(bound_port) => .Ok((std.os.into_raw(move listener), bound_port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+priv fn poll_fd_ready(
+    raw: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<bool, RelayError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, RelayError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_retryable(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let matched = for i in 0u64..events.len() {
+            if events[i].token.raw == POLL_TOKEN {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            break .Ok(true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Ok(false)
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn send_udp_raw(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, RelayError> needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, RelayError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_payload_bounded(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (_, data) = recv_udp_bounded(raw, max_bytes, timeout_ms)?
+    .Ok(data)
+}
+
+priv fn recv_udp_bounded(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let probe_cap = max_bytes + 1u64
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.DatagramCapExceeded)
+                }
+                return .Ok((info.addr, bytes_to_vec_prefix(buf, info.len)))
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(raw, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+}
+
+priv fn accept_tcp_wait(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<i32, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<Option<i32>, RelayError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move client)
+                .Err(.NetworkError)
+            } else {
+                .Ok(.Some(std.os.into_raw(move client)))
+            }
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .Ok(.None)
+                } else {
+                    .Err(.NetworkError)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(cfd)) => return .Ok(cfd),
+            .Ok(.None) => {
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(listener_fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn connect_tcp_loopback(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> Result<i32, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let raw_after = std.os.into_raw(move f)
+            if !ok {
+                close_raw_fd(raw_after)
+                return .Err(.NetworkError)
+            }
+            .Ok(raw_after)
+        },
+    }
+}
+
+priv fn write_tcp_all(
+    fd: i32,
+    data: [u8],
+    timeout_ms: u64,
+) -> Result<(), RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = vec_to_bytes(data)
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.NetworkError)
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, true, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_tcp_until_eof(
+    fd: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let out: Vec<u8> = []
+    loop {
+        let remaining_cap = if out.len() <= max_bytes {
+            (max_bytes - out.len()) + 1u64
+        } else {
+            return .Err(.DatagramCapExceeded)
+        }
+        let chunk = std.bytes.Bytes.with_capacity(remaining_cap)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, remaining_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Ok(out)
+                }
+                if out.len() + chunk.len() > max_bytes {
+                    return .Err(.DatagramCapExceeded)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+}
+
+priv fn recv_tcp_door_frame(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cfd = accept_tcp_wait(listener_fd, timeout_ms)?
+    let res = read_tcp_until_eof(cfd, MAX_DOOR_WIRE_BYTES, timeout_ms)
+    close_raw_fd(cfd)
+    res
+}
+
+priv fn recv_tcp_hop_frame(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cfd = accept_tcp_wait(listener_fd, timeout_ms)?
+    let res = read_tcp_until_eof(cfd, MAX_HOP_WIRE_BYTES, timeout_ms)
+    close_raw_fd(cfd)
+    res
+}
+
+priv fn send_tcp_opaque_once(
+    target: std.sys.SocketAddr,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Result<(), RelayError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cfd = connect_tcp_loopback(target, timeout_ms)?
+    let res = write_tcp_all(cfd, payload, timeout_ms)
+    close_raw_fd(cfd)
+    res
+}
+
+priv fn find_route_index(routes: Vec<HopRoute>, target_label: str) -> Option<u64> {
+    for i in 0u64..routes.len() {
+        if str_eq(routes[i].target_label, target_label) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_u32_be_slice(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn vec_to_bytes(v: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        b.push_byte(v[i])
+    }
+    b
+}
+
+priv fn bytes_to_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    bytes_to_vec_prefix(b, b.len())
+}
+
+priv fn bytes_to_vec_prefix(b: std.bytes.Bytes, len: u64) -> Vec<u8> {
+    let n = if len < b.len() { len } else { b.len() }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(b.byte(i))
+    }
+    out
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i64 }
+        if ca > cb { return 1i64 }
+    }
+    if a.len() < b.len() {
+        -1i64
+    } else if a.len() > b.len() {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn is_valid_ascii_ident(s: str, max_len: u64) -> bool {
+    if s.len() == 0u64 || s.len() > max_len {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !is_lower && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sorted_route_indices(routes: Vec<HopRoute>) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(routes.len())
+    for i in 0u64..routes.len() {
+        idx.push(i)
+    }
+    let i = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && str_cmp(routes[idx[j - 1u64]].target_label, routes[cur].target_label) > 0i64 {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    idx
+}
+
+priv fn sorted_row_indices(rows: Vec<bm_reach_core.PairedRow>) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        idx.push(i)
+    }
+    let i = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && str_cmp(rows[idx[j - 1u64]].label, rows[cur].label) > 0i64 {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    idx
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_redacted_peers_json(mut out: std.bytes.Bytes, rows: Vec<bm_reach_core.PairedRow>) {
+    out.push_byte(91u8)
+    let order = sorted_row_indices(rows)
+    for i in 0u64..order.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let r = rows[order[i]]
+        out.push_str("{\"label\":")
+        push_json_str(mut out, r.label)
+        out.push_str(",\"peer_tag\":")
+        push_json_str(mut out, r.peer_id.tag())
+        out.push_str(",\"role\":")
+        push_json_str(mut out, r.role.as_str())
+        out.push_str(",\"attested\":")
+        out.push_str(if r.attested { "true" } else { "false" })
+        out.push_str(",\"revoked\":")
+        out.push_str(if r.revoked { "true" } else { "false" })
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+}
