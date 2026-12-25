@@ -1,0 +1,1360 @@
+/// `bs_osc_dmx_live`: live OS loopback (`127.0.0.1:0`) UDP show-control bridge
+/// for OSC 1.0/1.1, Art-Net 4 (`ArtDmx`), and ANSI E1.31 sACN wired to `bm_osc_dmx`.
+///
+/// Framing-only (`"framing_only":true`): callers supply network transport security.
+/// All snapshots redact sACN CIDs, source names, and raw IP/port numbers.
+namespace bs_osc_dmx_live
+
+/// Canonical protocol identifier emitted in live show-control snapshots.
+pub const BRIDGE_PROTOCOL: str = "bs_osc_dmx_live.v1"
+/// Explicit framing-only disclaimer included in every JSON snapshot.
+pub const FRAMING_ONLY_DISCLAIMER: str = "Wire framing & loopback UDP show-control bridge only; caller supplies network security."
+/// Default UDP exchange timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted timeout for live UDP operations in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Maximum bounded UDP datagram length accepted or transmitted (within macOS loopback MTU).
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 8192u64
+/// Maximum number of interpolated frames emitted in a single `crossfade_cues_udp` call.
+pub const MAX_CROSSFADE_STEPS: u64 = 512u64
+/// Default Art-Net 4 DMX channel count emitted per frame (`512`, even).
+pub const DEFAULT_ARTNET_CHANNELS: u16 = 512u16
+/// Default ANSI E1.31 sACN priority (`100`).
+pub const DEFAULT_SACN_PRIORITY: u8 = bm_osc_dmx.SACN_DEFAULT_PRIORITY
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const B_QUOTE: u8 = 34u8
+priv const ARTNET_ID: [u8; 8] = [0x41u8, 0x72u8, 0x74u8, 0x2du8, 0x4eu8, 0x65u8, 0x74u8, 0x00u8]
+priv const SACN_PID: [u8; 12] = [
+    0x41u8, 0x53u8, 0x43u8, 0x2du8, 0x45u8, 0x31u8,
+    0x2eu8, 0x31u8, 0x37u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+/// Error categories returned by live loopback UDP OSC, Art-Net 4, and sACN operations.
+@derive(Copy, Eq)
+pub enum ShowLiveError {
+    TimedOut,
+    DatagramTooLarge,
+    InvalidTimeout,
+    InvalidInput,
+    OutputNotConfigured,
+    SocketClosed,
+    ConnectionRefused,
+    NetworkError,
+    ShowError(bm_osc_dmx.ShowErrorKind),
+}
+
+/// Returns a stable lowercase snake_case diagnostic label for a `ShowLiveError`.
+pub fn ShowLiveError.label(err: ShowLiveError) -> str {
+    match err {
+        .TimedOut => "timed_out",
+        .DatagramTooLarge => "datagram_too_large",
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidInput => "invalid_input",
+        .OutputNotConfigured => "output_not_configured",
+        .SocketClosed => "socket_closed",
+        .ConnectionRefused => "connection_refused",
+        .NetworkError => "network_error",
+        .ShowError(k) => k.label(),
+    }
+}
+
+/// Wire output protocol(s) transmitted by `ShowBridgeDaemon` on DMX updates.
+@derive(Copy, Eq)
+pub enum DmxOutputMode {
+    ArtNet4,
+    SacnE131,
+    Both,
+}
+
+/// Returns a stable lowercase label for a `DmxOutputMode`.
+pub fn DmxOutputMode.label(mode: DmxOutputMode) -> str {
+    match mode {
+        .ArtNet4 => "artnet4",
+        .SacnE131 => "sacn_e131",
+        .Both => "both",
+    }
+}
+
+/// Raw UDP datagram received on a live OS socket.
+pub struct RawDatagram {
+    pub peer: std.sys.SocketAddr,
+    pub bytes: Vec<u8>,
+}
+
+/// Decoded DMX frame received by `DmxUdpSink` over loopback UDP.
+pub enum ReceivedDmxFrame {
+    ArtNet(bm_osc_dmx.ArtDmxPacket),
+    Sacn(bm_osc_dmx.SacnPacket),
+}
+
+/// Byte counts emitted by a single DMX universe transmission over UDP.
+@derive(Copy, Eq)
+pub struct DmxEmitReceipt {
+    pub artnet_bytes_sent: u64,
+    pub sacn_bytes_sent: u64,
+    pub artnet_sequence: u8,
+    pub sacn_sequence: u8,
+    pub universe_checksum: u32,
+}
+
+/// Outcome returned after `ShowBridgeDaemon.serve_osc_once` decodes and routes an OSC UDP datagram.
+@derive(Copy, Eq)
+pub struct OscServeResult {
+    pub messages_processed: u64,
+    pub matched_targets: u64,
+    pub bundles_seen: u64,
+    pub blackout_triggered: bool,
+    pub artnet_bytes_sent: u64,
+    pub sacn_bytes_sent: u64,
+    pub universe_checksum: u32,
+}
+
+/// Outcome returned after `ShowBridgeDaemon.serve_sacn_once` arbitrates an sACN UDP datagram.
+@derive(Copy, Eq)
+pub struct SacnServeResult {
+    pub outcome: bm_osc_dmx.SacnArbitrationOutcome,
+    pub active_sources: u64,
+    pub winning_priority: u8,
+    pub artnet_bytes_sent: u64,
+    pub sacn_bytes_sent: u64,
+    pub universe_checksum: u32,
+}
+
+/// Summary returned after `ShowBridgeDaemon.crossfade_cues_udp` emits interpolated DMX frames.
+@derive(Copy, Eq)
+pub struct CrossfadeUdpResult {
+    pub steps_emitted: u64,
+    pub curve: bm_osc_dmx.CrossfadeCurve,
+    pub total_artnet_bytes: u64,
+    pub total_sacn_bytes: u64,
+    pub final_checksum: u32,
+}
+
+/// Live OS loopback UDP client sending OSC 1.0/1.1 packets, sACN E1.31 frames, and Art-Net 4 frames.
+pub struct OscUdpClient {
+    pub raw_fd: i32,
+    pub bound_port: u16,
+    pub protocol: str,
+    pub osc_messages_sent: u64,
+    pub osc_bundles_sent: u64,
+    pub sacn_packets_sent: u64,
+    pub artnet_packets_sent: u64,
+    pub raw_datagrams_sent: u64,
+}
+
+/// Live OS loopback UDP receiver validating incoming Art-Net 4 `ArtDmx` and ANSI E1.31 sACN frames.
+pub struct DmxUdpSink {
+    pub raw_fd: i32,
+    pub bound_port: u16,
+    pub artnet_received: u64,
+    pub sacn_received: u64,
+    pub packets_rejected: u64,
+    pub last_universe: bm_osc_dmx.DmxUniverse,
+    pub last_universe_id: u16,
+    pub last_sequence: u8,
+}
+
+/// Live OS loopback UDP show-control bridge binding separate OSC input, sACN input, and
+/// Art-Net 4 / sACN output sockets with a validated `LightingPatch` and `SacnArbiter`.
+pub struct ShowBridgeDaemon {
+    pub osc_fd: i32,
+    pub osc_port: u16,
+    pub sacn_fd: i32,
+    pub sacn_port: u16,
+    pub out_fd: i32,
+    pub out_port: u16,
+    pub universe: u16,
+    pub artnet_universe: u16,
+    pub output_mode: DmxOutputMode,
+    pub artnet_target_port: u16,
+    pub sacn_target_port: u16,
+    pub artnet_channel_count: u16,
+    pub artnet_physical: u8,
+    pub artnet_sequence: u8,
+    pub sacn_priority: u8,
+    pub sacn_sequence: u8,
+    pub patch: bm_osc_dmx.LightingPatch,
+    pub arbiter: bm_osc_dmx.SacnArbiter,
+    pub dmx: bm_osc_dmx.DmxUniverse,
+    pub osc_stats: bm_osc_dmx.OscStats,
+    pub artnet_frames_sent: u64,
+    pub sacn_frames_sent: u64,
+    pub sacn_packets_accepted: u64,
+    pub sacn_packets_dropped_order: u64,
+    pub sacn_packets_dropped_universe: u64,
+    pub sacn_packets_dropped_limit: u64,
+    pub sacn_sources_terminated: u64,
+    pub sacn_decode_errors: u64,
+    pub crossfade_frames_sent: u64,
+    pub blackouts_triggered: u64,
+    sacn_cid: [u8; 16],
+    sacn_source_name: str,
+}
+
+@derive(Copy)
+priv struct OscWalkAcc {
+    messages_processed: u64,
+    matched_targets: u64,
+    bundles_seen: u64,
+    blackout_triggered: bool,
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    for i in 0u64..8u64 {
+        let shift = ((7u64 - i) * 4u64).to_u32()
+        push_hex_digit(mut out, ((v >> shift) & 0x0fu32).to_u8())
+    }
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    move out
+}
+
+priv fn vec_to_bytes(v: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        out.push_byte(v[i])
+    }
+    move out
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, ShowLiveError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied => false,
+        .Other(code) => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw < 0i32 {
+        return
+    }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn validate_sacn_source_name(name: str) -> Result<(), ShowLiveError> {
+    if name.len() > 63u64 {
+        return .Err(.ShowError(.InvalidSacnHeader))
+    }
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0u8 {
+            return .Err(.ShowError(.InvalidSacnHeader))
+        }
+    }
+    .Ok(())
+}
+
+priv fn next_artnet_seq(cur: u8) -> u8 {
+    if cur == 255u8 { 1u8 } else { cur.wrapping_add(1u8) }
+}
+
+priv fn is_artnet_prefix(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 {
+        return false
+    }
+    for i in 0u64..8u64 {
+        if bytes[i] != ARTNET_ID[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_sacn_prefix(bytes: [u8]) -> bool {
+    if bytes.len() < 16u64 {
+        return false
+    }
+    if bytes[0u64] != 0x00u8 || bytes[1u64] != 0x10u8 || bytes[2u64] != 0x00u8 || bytes[3u64] != 0x00u8 {
+        return false
+    }
+    for i in 0u64..12u64 {
+        if bytes[4u64 + i] != SACN_PID[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_blackout_osc_message(msg: bm_osc_dmx.OscMessage) -> bool {
+    if msg.address != "/blackout" && msg.address != "/dmx/blackout" && msg.address != "/cue/blackout" {
+        return false
+    }
+    if msg.args.len() == 0u64 {
+        return true
+    }
+    match msg.args[0u64] {
+        .True => true,
+        .Impulse => true,
+        .Int32(v) => v != 0i32,
+        .Int64(v) => v != 0i64,
+        .Float32(f) => f > 0.0f32,
+        _ => false,
+    }
+}
+
+/// Binds a non-blocking OS UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(
+    addr: std.sys.SocketAddr,
+) -> Result<(i32, u16), ShowLiveError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, ShowLiveError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(e) },
+    }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, ShowLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+/// Waits until raw socket `raw` satisfies `interest` or `timeout_ms` elapses.
+pub fn wait_fd_ready(
+    raw: i32,
+    interest: std.sys.Interest,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, ShowLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => { return .Err(.NetworkError) },
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, ShowLiveError> = loop {
+        events.clear()
+        let now_ns = std.sys.Clock.now()
+        let rem_ns = remaining_ns(deadline_ns, now_ns)
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Sends a bounded UDP payload to `target` from raw socket `raw`.
+pub fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, ShowLiveError> needs { std.sys.Net } {
+    if raw < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, ShowLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        err => {
+            if is_refused(err) { .Err(.ConnectionRefused) } else { .Err(.NetworkError) }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one bounded UDP datagram on `raw`, waiting up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<RawDatagram, ShowLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if max_bytes == 0u64 || max_bytes > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let probe_cap = max_bytes.wrapping_add(1u64)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.DatagramTooLarge)
+                }
+                return .Ok(RawDatagram {
+                    peer: info.addr,
+                    bytes: copy_bytes_to_vec(buf, info.len),
+                })
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError })
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_ready(raw, std.sys.Interest.of(.Readable), bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Binds a live `OscUdpClient` UDP socket on `127.0.0.1:0`.
+pub fn OscUdpClient.bind_loopback() -> Result<OscUdpClient, ShowLiveError> needs { std.sys.Net } {
+    OscUdpClient.bind(std.sys.SocketAddr.localhost(0u16))
+}
+
+/// Binds a live `OscUdpClient` UDP socket on `addr`.
+pub fn OscUdpClient.bind(
+    addr: std.sys.SocketAddr,
+) -> Result<OscUdpClient, ShowLiveError> needs { std.sys.Net } {
+    let (raw, port) = bind_udp_nonblocking(addr)?
+    .Ok(OscUdpClient {
+        raw_fd: raw,
+        bound_port: port,
+        protocol: BRIDGE_PROTOCOL,
+        osc_messages_sent: 0u64,
+        osc_bundles_sent: 0u64,
+        sacn_packets_sent: 0u64,
+        artnet_packets_sent: 0u64,
+        raw_datagrams_sent: 0u64,
+    })
+}
+
+/// Encodes and transmits an OSC 1.0/1.1 `OscMessage` over live UDP to `target`.
+pub fn OscUdpClient.send_osc_message(
+    mut client: OscUdpClient,
+    target: std.sys.SocketAddr,
+    msg: bm_osc_dmx.OscMessage,
+) -> Result<u64, ShowLiveError> needs { std.sys.Net } {
+    let wire = match msg.encode() {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.ShowError(e.kind)) },
+    }
+    let payload = copy_bytes_to_vec(wire, wire.len())
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.osc_messages_sent = client.osc_messages_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Encodes and transmits an OSC 1.0/1.1 `#bundle` over live UDP to `target`.
+pub fn OscUdpClient.send_osc_bundle(
+    mut client: OscUdpClient,
+    target: std.sys.SocketAddr,
+    bundle: bm_osc_dmx.OscBundle,
+) -> Result<u64, ShowLiveError> needs { std.sys.Net } {
+    let wire = match bundle.encode() {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.ShowError(e.kind)) },
+    }
+    let payload = copy_bytes_to_vec(wire, wire.len())
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.osc_bundles_sent = client.osc_bundles_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Encodes and transmits an `OscPacket` (`Message` or `Bundle`) over live UDP to `target`.
+pub fn OscUdpClient.send_osc_packet(
+    mut client: OscUdpClient,
+    target: std.sys.SocketAddr,
+    pkt: bm_osc_dmx.OscPacket,
+) -> Result<u64, ShowLiveError> needs { std.sys.Net } {
+    match pkt {
+        .Message(m) => client.send_osc_message(target, m),
+        .Bundle(b) => client.send_osc_bundle(target, b),
+    }
+}
+
+/// Encodes and transmits an ANSI E1.31 `SacnPacket` over live UDP to `target`.
+pub fn OscUdpClient.send_sacn_packet(
+    mut client: OscUdpClient,
+    target: std.sys.SocketAddr,
+    pkt: bm_osc_dmx.SacnPacket,
+) -> Result<u64, ShowLiveError> needs { std.sys.Net } {
+    let wire = match pkt.encode() {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.ShowError(e.kind)) },
+    }
+    let payload = copy_bytes_to_vec(wire, wire.len())
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.sacn_packets_sent = client.sacn_packets_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Encodes and transmits an Art-Net 4 `ArtDmxPacket` over live UDP to `target`.
+pub fn OscUdpClient.send_artnet_packet(
+    mut client: OscUdpClient,
+    target: std.sys.SocketAddr,
+    pkt: bm_osc_dmx.ArtDmxPacket,
+) -> Result<u64, ShowLiveError> needs { std.sys.Net } {
+    let wire = match pkt.encode() {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.ShowError(e.kind)) },
+    }
+    let payload = copy_bytes_to_vec(wire, wire.len())
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.artnet_packets_sent = client.artnet_packets_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Sends a raw bounded UDP datagram from `client` to `target`.
+pub fn OscUdpClient.send_raw_bytes(
+    mut client: OscUdpClient,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, ShowLiveError> needs { std.sys.Net } {
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.raw_datagrams_sent = client.raw_datagrams_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Closes the client's OS UDP socket idempotently.
+pub fn OscUdpClient.close(mut client: OscUdpClient) needs { std.sys.Net } {
+    if client.raw_fd >= 0i32 {
+        close_raw_fd(client.raw_fd)
+        client.raw_fd = -1i32
+    }
+}
+
+/// Serializes `OscUdpClient` into deterministic JSON with `"framing_only":true` and zero IP/port leakage.
+pub fn OscUdpClient.snapshot_json(client: OscUdpClient) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"redacted\":true,\"endpoints_redacted\":true,\"socket_open\":")
+    push_bool(mut out, client.raw_fd >= 0i32)
+    out.push_str(",\"osc_messages_sent\":")
+    out.push_u64(client.osc_messages_sent)
+    out.push_str(",\"osc_bundles_sent\":")
+    out.push_u64(client.osc_bundles_sent)
+    out.push_str(",\"sacn_packets_sent\":")
+    out.push_u64(client.sacn_packets_sent)
+    out.push_str(",\"artnet_packets_sent\":")
+    out.push_u64(client.artnet_packets_sent)
+    out.push_str(",\"raw_datagrams_sent\":")
+    out.push_u64(client.raw_datagrams_sent)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Binds a live `DmxUdpSink` UDP socket on `127.0.0.1:0`.
+pub fn DmxUdpSink.bind_loopback() -> Result<DmxUdpSink, ShowLiveError> needs { std.sys.Net } {
+    DmxUdpSink.bind(std.sys.SocketAddr.localhost(0u16))
+}
+
+/// Binds a live `DmxUdpSink` UDP socket on `addr`.
+pub fn DmxUdpSink.bind(
+    addr: std.sys.SocketAddr,
+) -> Result<DmxUdpSink, ShowLiveError> needs { std.sys.Net } {
+    let (raw, port) = bind_udp_nonblocking(addr)?
+    .Ok(DmxUdpSink {
+        raw_fd: raw,
+        bound_port: port,
+        artnet_received: 0u64,
+        sacn_received: 0u64,
+        packets_rejected: 0u64,
+        last_universe: bm_osc_dmx.DmxUniverse.new(),
+        last_universe_id: 0u16,
+        last_sequence: 0u8,
+    })
+}
+
+/// Receives and strictly decodes one Art-Net 4 `ArtDmxPacket` over live UDP within `timeout_ms`.
+pub fn DmxUdpSink.recv_artnet(
+    mut sink: DmxUdpSink,
+    timeout_ms: u64,
+) -> Result<bm_osc_dmx.ArtDmxPacket, ShowLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(sink.raw_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let pkt = match bm_osc_dmx.ArtDmxPacket.decode(vec_to_bytes(dg.bytes)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            sink.packets_rejected = sink.packets_rejected.wrapping_add(1u64)
+            return .Err(.ShowError(e.kind))
+        },
+    }
+    sink.artnet_received = sink.artnet_received.wrapping_add(1u64)
+    sink.last_universe = pkt.to_universe()
+    sink.last_universe_id = pkt.universe
+    sink.last_sequence = pkt.sequence
+    .Ok(move pkt)
+}
+
+/// Receives and strictly decodes one ANSI E1.31 `SacnPacket` over live UDP within `timeout_ms`.
+pub fn DmxUdpSink.recv_sacn(
+    mut sink: DmxUdpSink,
+    timeout_ms: u64,
+) -> Result<bm_osc_dmx.SacnPacket, ShowLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(sink.raw_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let pkt = match bm_osc_dmx.SacnPacket.decode(vec_to_bytes(dg.bytes)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            sink.packets_rejected = sink.packets_rejected.wrapping_add(1u64)
+            return .Err(.ShowError(e.kind))
+        },
+    }
+    sink.sacn_received = sink.sacn_received.wrapping_add(1u64)
+    sink.last_universe = pkt.to_universe()
+    sink.last_universe_id = pkt.universe
+    sink.last_sequence = pkt.sequence
+    .Ok(move pkt)
+}
+
+/// Receives one live UDP DMX datagram and decodes it as Art-Net 4 or ANSI E1.31 sACN by wire magic.
+pub fn DmxUdpSink.recv_dmx_frame(
+    mut sink: DmxUdpSink,
+    timeout_ms: u64,
+) -> Result<ReceivedDmxFrame, ShowLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(sink.raw_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    if is_artnet_prefix(dg.bytes) {
+        let pkt = match bm_osc_dmx.ArtDmxPacket.decode(vec_to_bytes(dg.bytes)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                sink.packets_rejected = sink.packets_rejected.wrapping_add(1u64)
+                return .Err(.ShowError(e.kind))
+            },
+        }
+        sink.artnet_received = sink.artnet_received.wrapping_add(1u64)
+        sink.last_universe = pkt.to_universe()
+        sink.last_universe_id = pkt.universe
+        sink.last_sequence = pkt.sequence
+        return .Ok(.ArtNet(move pkt))
+    }
+    if is_sacn_prefix(dg.bytes) {
+        let pkt = match bm_osc_dmx.SacnPacket.decode(vec_to_bytes(dg.bytes)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                sink.packets_rejected = sink.packets_rejected.wrapping_add(1u64)
+                return .Err(.ShowError(e.kind))
+            },
+        }
+        sink.sacn_received = sink.sacn_received.wrapping_add(1u64)
+        sink.last_universe = pkt.to_universe()
+        sink.last_universe_id = pkt.universe
+        sink.last_sequence = pkt.sequence
+        return .Ok(.Sacn(move pkt))
+    }
+    sink.packets_rejected = sink.packets_rejected.wrapping_add(1u64)
+    .Err(.ShowError(.InvalidArtNetHeader))
+}
+
+/// Closes the sink's OS UDP socket idempotently.
+pub fn DmxUdpSink.close(mut sink: DmxUdpSink) needs { std.sys.Net } {
+    if sink.raw_fd >= 0i32 {
+        close_raw_fd(sink.raw_fd)
+        sink.raw_fd = -1i32
+    }
+}
+
+/// Serializes `DmxUdpSink` into deterministic JSON with `"framing_only":true` and zero CID/source/IP/port leakage.
+pub fn DmxUdpSink.snapshot_json(sink: DmxUdpSink) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"redacted\":true,\"cid_redacted\":true,\"source_name_redacted\":true,\"endpoints_redacted\":true,\"socket_open\":")
+    push_bool(mut out, sink.raw_fd >= 0i32)
+    out.push_str(",\"artnet_received\":")
+    out.push_u64(sink.artnet_received)
+    out.push_str(",\"sacn_received\":")
+    out.push_u64(sink.sacn_received)
+    out.push_str(",\"packets_rejected\":")
+    out.push_u64(sink.packets_rejected)
+    out.push_str(",\"last_universe_id\":")
+    out.push_u64(sink.last_universe_id.to_u64())
+    out.push_str(",\"last_sequence\":")
+    out.push_u64(sink.last_sequence.to_u64())
+    out.push_str(",\"active_channels\":")
+    out.push_u64(sink.last_universe.active_channels().to_u64())
+    out.push_str(",\"universe_checksum_hex\":\"")
+    push_u32_hex(mut out, sink.last_universe.checksum())
+    out.push_str("\"}")
+    bytes_to_str_lossy(out)
+}
+
+/// Binds a live `ShowBridgeDaemon` on `127.0.0.1:0` (OSC input, sACN input, and DMX output sockets)
+/// with an empty `LightingPatch` and `SacnArbiter` for `universe`.
+pub fn ShowBridgeDaemon.bind_loopback(
+    universe: u16,
+    output_mode: DmxOutputMode,
+    cid: [u8; 16],
+    source_name: str,
+) -> Result<ShowBridgeDaemon, ShowLiveError> needs { std.sys.Net } {
+    ShowBridgeDaemon.bind_loopback_with_patch(
+        universe,
+        output_mode,
+        cid,
+        source_name,
+        bm_osc_dmx.LightingPatch.new(),
+    )
+}
+
+/// Binds a live `ShowBridgeDaemon` on `127.0.0.1:0` using a caller-supplied `LightingPatch`.
+pub fn ShowBridgeDaemon.bind_loopback_with_patch(
+    universe: u16,
+    output_mode: DmxOutputMode,
+    cid: [u8; 16],
+    source_name: str,
+    move patch: bm_osc_dmx.LightingPatch,
+) -> Result<ShowBridgeDaemon, ShowLiveError> needs { std.sys.Net } {
+    validate_sacn_source_name(source_name)?
+    let arbiter = match bm_osc_dmx.SacnArbiter.new(universe) {
+        .Ok(a) => a,
+        .Err(e) => { return .Err(.ShowError(e.kind)) },
+    }
+    let (osc_fd, osc_port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    let (sacn_fd, sacn_port) = match bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16)) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(osc_fd)
+            return .Err(e)
+        },
+    }
+    let (out_fd, out_port) = match bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16)) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(sacn_fd)
+            close_raw_fd(osc_fd)
+            return .Err(e)
+        },
+    }
+    let artnet_univ = if universe <= bm_osc_dmx.ARTNET_MAX_UNIVERSE { universe } else { 0u16 }
+    let initial_dmx = patch.render_universe(universe)
+    .Ok(ShowBridgeDaemon {
+        osc_fd: osc_fd,
+        osc_port: osc_port,
+        sacn_fd: sacn_fd,
+        sacn_port: sacn_port,
+        out_fd: out_fd,
+        out_port: out_port,
+        universe: universe,
+        artnet_universe: artnet_univ,
+        output_mode: output_mode,
+        artnet_target_port: 0u16,
+        sacn_target_port: 0u16,
+        artnet_channel_count: DEFAULT_ARTNET_CHANNELS,
+        artnet_physical: 0u8,
+        artnet_sequence: 0u8,
+        sacn_priority: DEFAULT_SACN_PRIORITY,
+        sacn_sequence: 0u8,
+        patch: move patch,
+        arbiter: move arbiter,
+        dmx: move initial_dmx,
+        osc_stats: bm_osc_dmx.OscStats.new(),
+        artnet_frames_sent: 0u64,
+        sacn_frames_sent: 0u64,
+        sacn_packets_accepted: 0u64,
+        sacn_packets_dropped_order: 0u64,
+        sacn_packets_dropped_universe: 0u64,
+        sacn_packets_dropped_limit: 0u64,
+        sacn_sources_terminated: 0u64,
+        sacn_decode_errors: 0u64,
+        crossfade_frames_sent: 0u64,
+        blackouts_triggered: 0u64,
+        sacn_cid: cid,
+        sacn_source_name: source_name.clone(),
+    })
+}
+
+/// Configures the loopback destination UDP port for Art-Net 4 `ArtDmx` output frames.
+pub fn ShowBridgeDaemon.set_artnet_target_port(
+    mut d: ShowBridgeDaemon,
+    port: u16,
+) -> Result<(), ShowLiveError> {
+    if port == 0u16 {
+        return .Err(.InvalidInput)
+    }
+    d.artnet_target_port = port
+    .Ok(())
+}
+
+/// Configures the loopback destination UDP port for ANSI E1.31 sACN output frames.
+pub fn ShowBridgeDaemon.set_sacn_target_port(
+    mut d: ShowBridgeDaemon,
+    port: u16,
+) -> Result<(), ShowLiveError> {
+    if port == 0u16 {
+        return .Err(.InvalidInput)
+    }
+    d.sacn_target_port = port
+    .Ok(())
+}
+
+/// Changes the daemon's active `DmxOutputMode`.
+pub fn ShowBridgeDaemon.set_output_mode(mut d: ShowBridgeDaemon, mode: DmxOutputMode) {
+    d.output_mode = mode
+}
+
+/// Configures the 15-bit Art-Net 4 Port-Address universe (`0..=32767`).
+pub fn ShowBridgeDaemon.set_artnet_universe(
+    mut d: ShowBridgeDaemon,
+    artnet_universe: u16,
+) -> Result<(), ShowLiveError> {
+    if artnet_universe > bm_osc_dmx.ARTNET_MAX_UNIVERSE {
+        return .Err(.ShowError(.InvalidArtNetUniverse))
+    }
+    d.artnet_universe = artnet_universe
+    .Ok(())
+}
+
+/// Configures the even Art-Net 4 DMX channel count (`2..=512`).
+pub fn ShowBridgeDaemon.set_artnet_channel_count(
+    mut d: ShowBridgeDaemon,
+    channel_count: u16,
+) -> Result<(), ShowLiveError> {
+    let n = channel_count.to_u64()
+    if n < 2u64 || n > bm_osc_dmx.DMX_CHANNELS || (n & 1u64) != 0u64 {
+        return .Err(.ShowError(.InvalidArtNetLength))
+    }
+    d.artnet_channel_count = channel_count
+    .Ok(())
+}
+
+/// Configures the sACN priority (`0..=200`) used when transmitting sACN frames.
+pub fn ShowBridgeDaemon.set_sacn_priority(
+    mut d: ShowBridgeDaemon,
+    priority: u8,
+) -> Result<(), ShowLiveError> {
+    if priority > bm_osc_dmx.SACN_MAX_PRIORITY {
+        return .Err(.ShowError(.InvalidSacnPriority))
+    }
+    d.sacn_priority = priority
+    .Ok(())
+}
+
+/// Adds a validated non-overlapping fixture on the daemon's universe.
+pub fn ShowBridgeDaemon.add_fixture(
+    mut d: ShowBridgeDaemon,
+    id: str,
+    start_channel: u16,
+    kind: bm_osc_dmx.FixtureKind,
+) -> Result<(), ShowLiveError> {
+    match d.patch.add_fixture(id, d.universe, start_channel, kind) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(.ShowError(e.kind)),
+    }
+}
+
+/// Sets the global master dimmer (`0..=255`) and re-renders patched fixtures into `d.dmx`.
+pub fn ShowBridgeDaemon.set_master_dimmer(mut d: ShowBridgeDaemon, level: u8) {
+    d.patch.set_master_dimmer(level)
+    d.dmx = d.patch.render_universe(d.universe)
+}
+
+priv fn has_required_targets(d: ShowBridgeDaemon) -> bool {
+    match d.output_mode {
+        .ArtNet4 => d.artnet_target_port != 0u16,
+        .SacnE131 => d.sacn_target_port != 0u16,
+        .Both => d.artnet_target_port != 0u16 && d.sacn_target_port != 0u16,
+    }
+}
+
+priv fn emit_dmx_if_configured(
+    mut d: ShowBridgeDaemon,
+    require_target: bool,
+) -> Result<DmxEmitReceipt, ShowLiveError> needs { std.sys.Net } {
+    if d.out_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if require_target && !has_required_targets(d) {
+        return .Err(.OutputNotConfigured)
+    }
+    let want_artnet = match d.output_mode {
+        .ArtNet4 => true,
+        .SacnE131 => false,
+        .Both => true,
+    }
+    let want_sacn = match d.output_mode {
+        .ArtNet4 => false,
+        .SacnE131 => true,
+        .Both => true,
+    }
+    let artnet_bytes = 0u64
+    let sacn_bytes = 0u64
+    if want_artnet && d.artnet_target_port != 0u16 {
+        let next_seq = next_artnet_seq(d.artnet_sequence)
+        let pkt = match bm_osc_dmx.ArtDmxPacket.from_universe(
+            d.artnet_universe,
+            next_seq,
+            d.artnet_physical,
+            d.dmx,
+            d.artnet_channel_count,
+        ) {
+            .Ok(p) => p,
+            .Err(e) => { return .Err(.ShowError(e.kind)) },
+        }
+        let wire = match pkt.encode() {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(.ShowError(e.kind)) },
+        }
+        let payload = copy_bytes_to_vec(wire, wire.len())
+        let sent = send_udp_bytes(d.out_fd, std.sys.SocketAddr.localhost(d.artnet_target_port), payload)?
+        d.artnet_sequence = next_seq
+        d.artnet_frames_sent = d.artnet_frames_sent.wrapping_add(1u64)
+        artnet_bytes = sent
+    }
+    if want_sacn && d.sacn_target_port != 0u16 {
+        let next_seq = d.sacn_sequence.wrapping_add(1u8)
+        let pkt = match bm_osc_dmx.SacnPacket.new(
+            d.sacn_cid,
+            d.sacn_source_name,
+            d.sacn_priority,
+            next_seq,
+            d.universe,
+            d.dmx.slots,
+        ) {
+            .Ok(p) => p,
+            .Err(e) => { return .Err(.ShowError(e.kind)) },
+        }
+        let wire = match pkt.encode() {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(.ShowError(e.kind)) },
+        }
+        let payload = copy_bytes_to_vec(wire, wire.len())
+        let sent = send_udp_bytes(d.out_fd, std.sys.SocketAddr.localhost(d.sacn_target_port), payload)?
+        d.sacn_sequence = next_seq
+        d.sacn_frames_sent = d.sacn_frames_sent.wrapping_add(1u64)
+        sacn_bytes = sent
+    }
+    .Ok(DmxEmitReceipt {
+        artnet_bytes_sent: artnet_bytes,
+        sacn_bytes_sent: sacn_bytes,
+        artnet_sequence: d.artnet_sequence,
+        sacn_sequence: d.sacn_sequence,
+        universe_checksum: d.dmx.checksum(),
+    })
+}
+
+/// Immediately encodes and transmits `d.dmx` over loopback UDP according to `d.output_mode`.
+pub fn ShowBridgeDaemon.emit_current_dmx(
+    mut d: ShowBridgeDaemon,
+) -> Result<DmxEmitReceipt, ShowLiveError> needs { std.sys.Net } {
+    emit_dmx_if_configured(mut d, true)
+}
+
+priv fn apply_blackout_state(mut d: ShowBridgeDaemon) -> Result<(), ShowLiveError> {
+    d.dmx.blackout()
+    for i in 0u64..d.patch.fixtures.len() {
+        if d.patch.fixtures[i].universe == d.universe {
+            d.patch.fixtures[i].state = bm_osc_dmx.FixtureState.zero()
+        }
+    }
+    let fresh_arb = match bm_osc_dmx.SacnArbiter.new(d.universe) {
+        .Ok(a) => a,
+        .Err(e) => { return .Err(.ShowError(e.kind)) },
+    }
+    d.arbiter = move fresh_arb
+    d.blackouts_triggered = d.blackouts_triggered.wrapping_add(1u64)
+    .Ok(())
+}
+
+/// Clears all 512 channels, resets fixtures on `d.universe` and `d.arbiter`, and transmits blackout UDP frames.
+pub fn ShowBridgeDaemon.blackout(
+    mut d: ShowBridgeDaemon,
+) -> Result<DmxEmitReceipt, ShowLiveError> needs { std.sys.Net } {
+    apply_blackout_state(mut d)?
+    emit_dmx_if_configured(mut d, false)
+}
+
+priv fn dispatch_osc_packet(
+    mut d: ShowBridgeDaemon,
+    pkt: bm_osc_dmx.OscPacket,
+    mut acc: OscWalkAcc,
+) -> Result<(), ShowLiveError> {
+    match pkt {
+        .Message(msg) => {
+            acc.messages_processed = acc.messages_processed.wrapping_add(1u64)
+            if is_blackout_osc_message(msg) {
+                apply_blackout_state(mut d)?
+                acc.blackout_triggered = true
+                acc.matched_targets = acc.matched_targets.wrapping_add(1u64)
+                d.osc_stats.messages_routed = d.osc_stats.messages_routed.wrapping_add(1u64)
+                return .Ok(())
+            }
+            let matched = match d.patch.route_osc(msg, mut d.dmx, d.universe) {
+                .Ok(n) => n,
+                .Err(e) => {
+                    d.osc_stats.decode_errors = d.osc_stats.decode_errors.wrapping_add(1u64)
+                    return .Err(.ShowError(e.kind))
+                },
+            }
+            if matched > 0u64 {
+                acc.matched_targets = acc.matched_targets.wrapping_add(matched)
+                d.osc_stats.messages_routed = d.osc_stats.messages_routed.wrapping_add(1u64)
+            } else {
+                d.osc_stats.messages_unmatched = d.osc_stats.messages_unmatched.wrapping_add(1u64)
+            }
+            .Ok(())
+        },
+        .Bundle(bundle) => {
+            acc.bundles_seen = acc.bundles_seen.wrapping_add(1u64)
+            d.osc_stats.bundles_decoded = d.osc_stats.bundles_decoded.wrapping_add(1u64)
+            for i in 0u64..bundle.elements.len() {
+                dispatch_osc_packet(mut d, bundle.elements[i], mut acc)?
+            }
+            .Ok(())
+        },
+    }
+}
+
+/// Receives one OSC 1.0/1.1 message or `#bundle` over live UDP, routes it through `LightingPatch`,
+/// and immediately transmits byte-exact Art-Net 4 and/or sACN E1.31 UDP frames when updated.
+pub fn ShowBridgeDaemon.serve_osc_once(
+    mut d: ShowBridgeDaemon,
+    timeout_ms: u64,
+) -> Result<OscServeResult, ShowLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(d.osc_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let pkt = match bm_osc_dmx.decode_osc_packet(vec_to_bytes(dg.bytes)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            d.osc_stats.decode_errors = d.osc_stats.decode_errors.wrapping_add(1u64)
+            return .Err(.ShowError(e.kind))
+        },
+    }
+    d.osc_stats.packets_decoded = d.osc_stats.packets_decoded.wrapping_add(1u64)
+    let acc = OscWalkAcc {
+        messages_processed: 0u64,
+        matched_targets: 0u64,
+        bundles_seen: 0u64,
+        blackout_triggered: false,
+    }
+    dispatch_osc_packet(mut d, pkt, mut acc)?
+    let artnet_bytes = 0u64
+    let sacn_bytes = 0u64
+    if acc.matched_targets > 0u64 || acc.blackout_triggered {
+        let receipt = emit_dmx_if_configured(mut d, false)?
+        artnet_bytes = receipt.artnet_bytes_sent
+        sacn_bytes = receipt.sacn_bytes_sent
+    }
+    .Ok(OscServeResult {
+        messages_processed: acc.messages_processed,
+        matched_targets: acc.matched_targets,
+        bundles_seen: acc.bundles_seen,
+        blackout_triggered: acc.blackout_triggered,
+        artnet_bytes_sent: artnet_bytes,
+        sacn_bytes_sent: sacn_bytes,
+        universe_checksum: d.dmx.checksum(),
+    })
+}
+
+/// Receives one ANSI E1.31 sACN datagram over live UDP, runs multi-source priority/sequence
+/// arbitration in `SacnArbiter`, and transmits updated DMX frames on acceptance or termination.
+pub fn ShowBridgeDaemon.serve_sacn_once(
+    mut d: ShowBridgeDaemon,
+    timeout_ms: u64,
+) -> Result<SacnServeResult, ShowLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(d.sacn_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let pkt = match bm_osc_dmx.SacnPacket.decode(vec_to_bytes(dg.bytes)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            d.sacn_decode_errors = d.sacn_decode_errors.wrapping_add(1u64)
+            return .Err(.ShowError(e.kind))
+        },
+    }
+    let outcome = d.arbiter.ingest(pkt)
+    let should_emit = match outcome {
+        .Accepted => {
+            d.sacn_packets_accepted = d.sacn_packets_accepted.wrapping_add(1u64)
+            true
+        },
+        .SourceTerminated => {
+            d.sacn_sources_terminated = d.sacn_sources_terminated.wrapping_add(1u64)
+            true
+        },
+        .DroppedOutOfOrder => {
+            d.sacn_packets_dropped_order = d.sacn_packets_dropped_order.wrapping_add(1u64)
+            false
+        },
+        .DroppedWrongUniverse => {
+            d.sacn_packets_dropped_universe = d.sacn_packets_dropped_universe.wrapping_add(1u64)
+            false
+        },
+        .DroppedSourceLimit => {
+            d.sacn_packets_dropped_limit = d.sacn_packets_dropped_limit.wrapping_add(1u64)
+            false
+        },
+    }
+    let artnet_bytes = 0u64
+    let sacn_bytes = 0u64
+    if should_emit {
+        d.dmx = d.arbiter.resolved_universe()
+        let receipt = emit_dmx_if_configured(mut d, false)?
+        artnet_bytes = receipt.artnet_bytes_sent
+        sacn_bytes = receipt.sacn_bytes_sent
+    }
+    .Ok(SacnServeResult {
+        outcome: outcome,
+        active_sources: d.arbiter.active_sources(),
+        winning_priority: d.arbiter.winning_priority(),
+        artnet_bytes_sent: artnet_bytes,
+        sacn_bytes_sent: sacn_bytes,
+        universe_checksum: d.dmx.checksum(),
+    })
+}
+
+/// Crossfades from `from_cue` to `to_cue` over `steps` frames using `bm_osc_dmx.crossfade_cues`
+/// (linear or S-curve) and transmits each interpolated Art-Net 4 / sACN frame over loopback UDP.
+pub fn ShowBridgeDaemon.crossfade_cues_udp(
+    mut d: ShowBridgeDaemon,
+    from_cue: bm_osc_dmx.CueScene,
+    to_cue: bm_osc_dmx.CueScene,
+    steps: u64,
+) -> Result<CrossfadeUdpResult, ShowLiveError> needs { std.sys.Net } {
+    if steps == 0u64 || steps > MAX_CROSSFADE_STEPS {
+        return .Err(.InvalidInput)
+    }
+    if from_cue.universe != d.universe || to_cue.universe != d.universe {
+        return .Err(.ShowError(.InvalidCue))
+    }
+    if !has_required_targets(d) {
+        return .Err(.OutputNotConfigured)
+    }
+    let total_artnet = 0u64
+    let total_sacn = 0u64
+    for step in 1u64..(steps + 1u64) {
+        let elapsed_ms = if to_cue.fade_ms == 0u32 || step == steps {
+            to_cue.fade_ms
+        } else {
+            ((to_cue.fade_ms.to_u64() * step) / steps).to_u32()
+        }
+        let frame_dmx = match bm_osc_dmx.crossfade_cues(from_cue, to_cue, elapsed_ms) {
+            .Ok(u) => u,
+            .Err(e) => { return .Err(.ShowError(e.kind)) },
+        }
+        d.dmx = move frame_dmx
+        let receipt = emit_dmx_if_configured(mut d, true)?
+        total_artnet = total_artnet.wrapping_add(receipt.artnet_bytes_sent)
+        total_sacn = total_sacn.wrapping_add(receipt.sacn_bytes_sent)
+        d.crossfade_frames_sent = d.crossfade_frames_sent.wrapping_add(1u64)
+    }
+    .Ok(CrossfadeUdpResult {
+        steps_emitted: steps,
+        curve: to_cue.curve,
+        total_artnet_bytes: total_artnet,
+        total_sacn_bytes: total_sacn,
+        final_checksum: d.dmx.checksum(),
+    })
+}
+
+/// Closes all three OS UDP sockets of `ShowBridgeDaemon` idempotently.
+pub fn ShowBridgeDaemon.close(mut d: ShowBridgeDaemon) needs { std.sys.Net } {
+    if d.osc_fd >= 0i32 {
+        close_raw_fd(d.osc_fd)
+        d.osc_fd = -1i32
+    }
+    if d.sacn_fd >= 0i32 {
+        close_raw_fd(d.sacn_fd)
+        d.sacn_fd = -1i32
+    }
+    if d.out_fd >= 0i32 {
+        close_raw_fd(d.out_fd)
+        d.out_fd = -1i32
+    }
+}
+
+/// Serializes `ShowBridgeDaemon` into deterministic JSON with `"framing_only":true`,
+/// explicit disclaimer, and strict redaction of CID, source names, and raw IP/port numbers.
+pub fn ShowBridgeDaemon.snapshot_json(d: ShowBridgeDaemon) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, BRIDGE_PROTOCOL)
+    out.push_str(",\"redacted\":true,\"cid_redacted\":true,\"source_name_redacted\":true,\"endpoints_redacted\":true,\"osc_socket_open\":")
+    push_bool(mut out, d.osc_fd >= 0i32)
+    out.push_str(",\"sacn_socket_open\":")
+    push_bool(mut out, d.sacn_fd >= 0i32)
+    out.push_str(",\"out_socket_open\":")
+    push_bool(mut out, d.out_fd >= 0i32)
+    out.push_str(",\"output_mode\":")
+    push_json_str(mut out, d.output_mode.label())
+    out.push_str(",\"universe\":")
+    out.push_u64(d.universe.to_u64())
+    out.push_str(",\"artnet_universe\":")
+    out.push_u64(d.artnet_universe.to_u64())
+    out.push_str(",\"active_sacn_sources\":")
+    out.push_u64(d.arbiter.active_sources())
+    out.push_str(",\"winning_sacn_priority\":")
+    out.push_u64(d.arbiter.winning_priority().to_u64())
+    out.push_str(",\"artnet_frames_sent\":")
+    out.push_u64(d.artnet_frames_sent)
+    out.push_str(",\"sacn_frames_sent\":")
+    out.push_u64(d.sacn_frames_sent)
+    out.push_str(",\"sacn_packets_accepted\":")
+    out.push_u64(d.sacn_packets_accepted)
+    out.push_str(",\"sacn_packets_dropped_order\":")
+    out.push_u64(d.sacn_packets_dropped_order)
+    out.push_str(",\"sacn_packets_dropped_universe\":")
+    out.push_u64(d.sacn_packets_dropped_universe)
+    out.push_str(",\"sacn_packets_dropped_limit\":")
+    out.push_u64(d.sacn_packets_dropped_limit)
+    out.push_str(",\"sacn_sources_terminated\":")
+    out.push_u64(d.sacn_sources_terminated)
+    out.push_str(",\"sacn_decode_errors\":")
+    out.push_u64(d.sacn_decode_errors)
+    out.push_str(",\"crossfade_frames_sent\":")
+    out.push_u64(d.crossfade_frames_sent)
+    out.push_str(",\"blackouts_triggered\":")
+    out.push_u64(d.blackouts_triggered)
+    out.push_str(",\"core\":")
+    out.push_str(bm_osc_dmx.snapshot_json(d.universe, d.dmx, d.patch, d.osc_stats))
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Serializes combined `ShowBridgeDaemon`, `OscUdpClient`, and `DmxUdpSink` state into
+/// deterministic redacted JSON with `"framing_only":true` and zero CID/source/IP/port leakage.
+pub fn snapshot_json(
+    daemon: ShowBridgeDaemon,
+    client: OscUdpClient,
+    sink: DmxUdpSink,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"redacted\":true,\"cid_redacted\":true,\"source_name_redacted\":true,\"endpoints_redacted\":true,\"daemon\":")
+    out.push_str(daemon.snapshot_json())
+    out.push_str(",\"client\":")
+    out.push_str(client.snapshot_json())
+    out.push_str(",\"sink\":")
+    out.push_str(sink.snapshot_json())
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}

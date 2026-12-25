@@ -87,6 +87,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_motion_export_live` | `[.Fs, .Clock]` | `bm_motion_spring` | Real on-disk `.motion` spec loader/evaluator (`O_NOFOLLOW`, atomic rename) exporting spring CSV, stagger JSON, PostIndustrial Catmull-Rom SVG & trauma-shake JSONL with cold-start reload |
 | `libs/bs_frame_pipe_live` | `[.Fs, .Process, .Clock]` | `bm_frame_render` | Real on-disk PPM `P6` frame-sequence emitter/loader (`O_NOFOLLOW`, atomic rename), `FNV-1a` regression-lock manifest (1-px tamper detection) & live `ffmpeg` H.264 `.mp4` -> `ffprobe` pipeline |
 | `libs/bs_caption_burn_live` | `[.Fs, .Clock]` | `bm_subtitle_caption` | Real on-disk `.srt`/`.vtt`/`.ass` converter (`O_NOFOLLOW`, atomic rename), `23.976<->25fps` conformer, CPS/collision broadcast QC auditor & karaoke cue-sheet exporter |
+| `libs/bs_mp4_mux_live` | `[.Fs, .Clock]` | `bm_mp4_isobmff` | Real on-disk CMAF init (`.mp4`) & fragmented `.m4s` writer/loader (`O_NOFOLLOW`, atomic rename), structural/nesting/CRC32C auditor, sample seek & batch directory scan |
+| `libs/bs_mpeg_ts_live` | `[.Net, .Fs, .Clock]` | `bm_mpeg_ts` | Real OS UDP 7x188B (`1316 B` MTU) MPEG-2 TS streamer/demuxer (PAT/PMT CRC-32, 33-bit PTS wrap, 42-bit PCR, CC drop/dup fault audit) & atomic `.ts` disk recording |
+| `libs/bs_abr_http_live` | `[.Net, .Fs, .Clock]` | `bm_dash_hls` | Real OS loopback TCP HTTP HLS/LL-HLS & DASH MPD origin (`400` traversal / `<!DOCTYPE` XXE guards), atomic disk manifest converter & live BOLA+EWMA ABR client |
+| `libs/bs_osc_dmx_live` | `[.Net, .Clock]` | `bm_osc_dmx` | Real OS loopback UDP OSC 1.0/1.1 (`#bundle`/globs) -> Art-Net 4 & sACN E1.31 lighting bridge with multi-source sACN priority arbitration & S-curve crossfade (`"framing_only":true`, redacted) |
 
 ## Runnable CLI Examples
 
@@ -198,6 +202,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_reach_pairing_cli`, `bs_reach_doors_cli`, `bs_reach_wake_cli`, and `bs_reach_blobs_cli` exercise end-to-end redacted pairing/custody (`0600` reload), WebTransport/WebRTC door seats & `RelayDoorWindow` recovery, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 blob transfer receipts (`"framing_only":true`).
 - Automated tests in `bs_film_ffmpeg_live`, `bs_motion_export_live`, `bs_frame_pipe_live`, and `bs_caption_burn_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`/traversal guards, atomic EDL/OTIO/JSONL/`.motion`/SVG/PPM/SRT/VTT/ASS roundtrips, `FNV-1a` 1-px tamper detection, and live `ffmpeg` H.264 `.mp4` -> `ffprobe` verification.
 - Automated tests in `bs_film_cli`, `bs_motion_cli`, `bs_frame_pipe_cli`, and `bs_caption_cli` exercise end-to-end 29.97 DF/60fps EDL/OTIO/`ffmpeg` renders, `.motion`/CSV/SVG/shake exports, 12-frame PostIndustrial PPM `FNV-1a` tamper-lock + H.264 `.mp4` pipelines, and VTT/SRT/ASS conform + CPS/collision QC receipts.
+- Automated tests in `bs_mp4_mux_live`, `bs_mpeg_ts_live`, `bs_abr_http_live`, and `bs_osc_dmx_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying CMAF `.mp4`/`.m4s` box/seek/tamper audits, 7x188B UDP MPEG-2 TS PAT/PMT/PES/CC streaming, loopback HTTP HLS/DASH ABR (`<!DOCTYPE` XXE guard), and UDP OSC -> Art-Net 4 / sACN E1.31 arbitration (`"framing_only":true`, redacted).
 
 ## License
 

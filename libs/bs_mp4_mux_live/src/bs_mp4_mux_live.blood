@@ -1,0 +1,1706 @@
+namespace bs_mp4_mux_live
+
+/// Adapter receipt and audit report schema version.
+pub const FORMAT_VERSION: u16 = 1u16
+/// Default maximum MP4/CMAF file size read or written in bytes (64 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 67108864u64
+/// Default maximum serialized JSON/JSONL receipt size in bytes (64 MiB).
+pub const DEFAULT_MAX_EXPORT_BYTES: u64 = 67108864u64
+/// Default maximum number of media files processed in a single batch audit.
+pub const DEFAULT_MAX_BATCH_FILES: u64 = 4096u64
+/// Maximum host filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const EEXIST_POSIX: i32 = 17i32
+priv const U64_MAX: u64 = 0xffffffffffffffffu64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DEL: u8 = 127u8
+
+/// File I/O and batch audit bounds enforced across all live MP4 operations.
+@derive(Copy, Eq)
+pub struct Mp4MuxLimits {
+    pub max_file_bytes: u64,
+    pub max_export_bytes: u64,
+    pub max_batch_files: u64,
+}
+
+/// Returns conservative default bounds for live MP4 muxing and auditing.
+pub fn Mp4MuxLimits.defaults() -> Mp4MuxLimits {
+    Mp4MuxLimits {
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+        max_batch_files: DEFAULT_MAX_BATCH_FILES,
+    }
+}
+
+/// Constructs custom file, export, and batch bounds.
+pub fn Mp4MuxLimits.custom(
+    max_file_bytes: u64,
+    max_export_bytes: u64,
+    max_batch_files: u64,
+) -> Mp4MuxLimits {
+    Mp4MuxLimits {
+        max_file_bytes: max_file_bytes,
+        max_export_bytes: max_export_bytes,
+        max_batch_files: max_batch_files,
+    }
+}
+
+/// Controls path visibility in exported JSON receipts to prevent temporary-path leakage.
+@derive(Copy, Eq)
+pub struct JsonExportOptions {
+    pub include_paths: bool,
+    pub redact_temp_paths: bool,
+}
+
+/// Omits filesystem paths from JSON exports (emits `null` for full paths and keeps only basenames).
+pub fn JsonExportOptions.sanitized() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: false,
+        redact_temp_paths: true,
+    }
+}
+
+/// Replaces directory prefixes with basenames and redacts directory roots so zero temp paths leak.
+pub fn JsonExportOptions.basename_only() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: true,
+    }
+}
+
+/// Emits unmodified validated paths in exported JSON receipts.
+pub fn JsonExportOptions.full_paths() -> JsonExportOptions {
+    JsonExportOptions {
+        include_paths: true,
+        redact_temp_paths: false,
+    }
+}
+
+/// Error returned by path validation, bounded file I/O, symlink checks, muxing, seeking, and auditing.
+@derive(Copy, Eq)
+pub enum Mp4MuxError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    MaxFileBytesExceeded,
+    MaxBatchFilesExceeded,
+    InvalidUtf8,
+    NotRegularFile,
+    SymlinkRejected,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+    EmptyFragmentList,
+    NonMonotonicSequenceNumber,
+    SampleNotFound,
+    ChecksumMismatch,
+    Mp4 { kind: bm_mp4_isobmff.Mp4ErrorKind, offset: u64 },
+}
+
+/// Returns a stable lowercase label describing `err`.
+pub fn Mp4MuxError.label(err: Mp4MuxError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .MaxFileBytesExceeded => "max_file_bytes_exceeded",
+        .MaxBatchFilesExceeded => "max_batch_files_exceeded",
+        .InvalidUtf8 => "invalid_utf8",
+        .NotRegularFile => "not_regular_file",
+        .SymlinkRejected => "symlink_rejected",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+        .EmptyFragmentList => "empty_fragment_list",
+        .NonMonotonicSequenceNumber => "non_monotonic_sequence_number",
+        .SampleNotFound => "sample_not_found",
+        .ChecksumMismatch => "checksum_mismatch",
+        .Mp4 { kind, offset: _ } => mp4_error_kind_label(kind),
+    }
+}
+
+/// Returns a stable lowercase label for a `bm_mp4_isobmff.Mp4ErrorKind`.
+pub fn mp4_error_kind_label(kind: bm_mp4_isobmff.Mp4ErrorKind) -> str {
+    match kind {
+        .TruncatedHeader => "truncated_header",
+        .TruncatedPayload => "truncated_payload",
+        .InvalidBoxSize => "invalid_box_size",
+        .IntegerOverflow => "integer_overflow",
+        .MaxDepthExceeded => "max_depth_exceeded",
+        .MaxBoxCountExceeded => "max_box_count_exceeded",
+        .InvalidFourCC => "invalid_fourcc",
+        .InvalidVersion => "invalid_version",
+        .InvalidFlags => "invalid_flags",
+        .MissingRequiredBox => "missing_required_box",
+        .InvalidBoxStructure => "invalid_box_structure",
+        .DataOffsetOutOfBounds => "data_offset_out_of_bounds",
+        .MdatSizeMismatch => "mdat_size_mismatch",
+        .NonMonotonicDecodeTime => "non_monotonic_decode_time",
+        .InvalidConfig => "invalid_config",
+    }
+}
+
+/// Receipt returned by atomic init, fragment, and combined fMP4 write operations.
+pub struct Mp4WriteReceipt {
+    pub path: str,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+    pub audit: bm_mp4_isobmff.Mp4AuditReport,
+}
+
+/// Loaded and structurally verified CMAF initialization segment (`ftyp` + `moov`).
+pub struct LoadedInitSegment {
+    pub path: str,
+    pub file_bytes: u64,
+    pub crc32c: u32,
+    pub segment: bm_mp4_isobmff.InitSegment,
+    pub audit: bm_mp4_isobmff.Mp4AuditReport,
+}
+
+/// Loaded and structurally verified CMAF media fragment (`styp` + `moof` + `mdat`).
+pub struct LoadedMediaFragment {
+    pub path: str,
+    pub file_bytes: u64,
+    pub crc32c: u32,
+    pub fragment: bm_mp4_isobmff.MediaFragment,
+    pub audit: bm_mp4_isobmff.Mp4AuditReport,
+}
+
+/// Resolved sample location inside a single- or multi-fragment MP4 file on disk.
+@derive(Eq)
+pub struct CombinedSampleLocation {
+    pub fragment_index: u64,
+    pub sequence_number: u32,
+    pub track_id: u32,
+    pub file_byte_offset: u64,
+    pub location: bm_mp4_isobmff.SampleLocation,
+}
+
+/// Full on-disk structural audit result combining `parse_box_tree`, nesting rules, and `verify_mp4_bytes`.
+pub struct Mp4FileAudit {
+    pub path: str,
+    pub file_bytes: u64,
+    pub crc32c: u32,
+    pub tree_ok: bool,
+    pub nesting_ok: bool,
+    pub top_level_boxes: Vec<str>,
+    pub report: bm_mp4_isobmff.Mp4AuditReport,
+}
+
+/// Per-file outcome captured in a batch CMAF directory audit.
+pub struct Mp4AuditRecord {
+    pub path: str,
+    pub file_bytes: u64,
+    pub crc32c: u32,
+    pub io_ok: bool,
+    pub io_error: Option<Mp4MuxError>,
+    pub valid: bool,
+    pub audit: Option<Mp4FileAudit>,
+}
+
+/// Aggregated report produced by `audit_cmaf_dir` or `audit_cmaf_files`.
+pub struct BatchMp4AuditReport {
+    pub dir_path: str,
+    pub total_files: u64,
+    pub valid_files: u64,
+    pub invalid_files: u64,
+    pub io_failed_files: u64,
+    pub total_bytes: u64,
+    pub total_boxes: u64,
+    pub total_fragments: u64,
+    pub total_samples: u64,
+    pub valid_paths: Vec<str>,
+    pub invalid_paths: Vec<str>,
+    pub records: Vec<Mp4AuditRecord>,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= B_UPPER_A && b <= B_UPPER_Z {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn has_cmaf_extension(name: str) -> bool {
+    if name.len() < 4u64 {
+        return false
+    }
+    let off = name.len() - 4u64
+    if name.byte(off) != B_DOT {
+        return false
+    }
+    let c1 = ascii_lower(name.byte(off + 1u64))
+    let c2 = ascii_lower(name.byte(off + 2u64))
+    let c3 = ascii_lower(name.byte(off + 3u64))
+    let is_mp4 = c1 == 109u8 && c2 == 112u8 && c3 == 52u8
+    let is_m4s = c1 == 109u8 && c2 == 52u8 && c3 == 115u8
+    is_mp4 || is_m4s
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_lt(key, xs[j - 1u64]) {
+            xs[j] = xs[j - 1u64].clone()
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return ""
+    }
+    let start = 0u64
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_SLASH || b == B_BSLASH {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        out.push_byte(path.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> Mp4MuxError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn bytes_to_vec_u8(b: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        out.push(b.byte(i))
+    }
+    out
+}
+
+priv fn vec_u8_to_bytes(v: Vec<u8>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        out.push_byte(v[i])
+    }
+    out
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn append_bytes(mut dst: std.bytes.Bytes, src: std.bytes.Bytes) {
+    for i in 0u64..src.len() {
+        dst.push_byte(src.byte(i))
+    }
+}
+
+priv fn slice_bytes(src: std.bytes.Bytes, offset: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte(src.byte(offset + i))
+    }
+    move out
+}
+
+/// Validates a host filesystem path against empty input, excessive length, NUL/control
+/// bytes, trailing separators, drive prefixes, and `..` traversal segments.
+pub fn validate_safe_path(path: str) -> Result<str, Mp4MuxError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(n - 1u64) == B_SLASH || path.byte(n - 1u64) == B_BSLASH {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.InvalidPathByte)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+/// Safely reads raw bytes from a regular file using `lstat`, `O_NOFOLLOW`, `stat_fd`, and `max_bytes`.
+pub fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, Mp4MuxError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(out)
+}
+
+/// Safely reads a UTF-8 regular file with `lstat`, `O_NOFOLLOW`, `stat_fd`, and `max_bytes`.
+pub fn read_text_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<str, Mp4MuxError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, max_bytes)?
+    let buf = vec_u8_to_bytes(raw)
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u32, attempt: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 56u64)
+    b.push_str(target)
+    b.push_str(".mp4_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b.to_u64())
+    if attempt > 0u64 {
+        b.push_str(".")
+        b.push_u64(attempt)
+    }
+    b.into_str_lossy()
+}
+
+priv fn check_write_target_not_symlink(valid_path: str) -> Result<(), Mp4MuxError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            .Dir => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 3i32 {
+        return .Err(.IsDir)
+    }
+    if status == 4i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: Vec<u8>,
+    max_bytes: u64,
+) -> Result<(u64, u32), Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    check_write_target_not_symlink(valid_path)?
+    let len = bytes.len()
+    if len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let crc = std.hash.crc32c(bytes[0u64..len])
+    let now = std.sys.Clock.now()
+    let attempt = 0u64
+    while attempt < 8u64 {
+        let tmp_path = make_tmp_path(valid_path, now, crc, attempt)
+        let opened: Result<std.os.Fd, Mp4MuxError> = try {
+            .Ok(std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(map_io_err(e)),
+        }
+        match opened {
+            .Err(err) => {
+                match err {
+                    .IoFailed { code } => {
+                        if code == EEXIST_POSIX && attempt + 1u64 < 8u64 {
+                            attempt += 1u64
+                            continue
+                        }
+                        return .Err(err)
+                    }
+                    _ => return .Err(err),
+                }
+            }
+            .Ok(fd) => {
+                let write_res: Result<(), Mp4MuxError> = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                let close_res: Result<(), Mp4MuxError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_io_err(e)),
+                }
+                match write_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                match close_res {
+                    .Err(e) => {
+                        remove_quiet(tmp_path)
+                        return .Err(e)
+                    }
+                    .Ok(()) => {}
+                }
+                try {
+                    std.sys.Fs.rename(tmp_path, valid_path)?
+                } catch {
+                    e => {
+                        remove_quiet(tmp_path)
+                        return .Err(map_io_err(e))
+                    }
+                }
+                return .Ok((len, crc))
+            }
+        }
+    }
+    .Err(.IoFailed { code: EEXIST_POSIX })
+}
+
+// ===========================================================================
+// Atomic CMAF Init, Media Fragment, and Multi-Fragment fMP4 Writer / Loader
+// ===========================================================================
+
+priv fn unwrap_audit_error_kind(opt: Option<bm_mp4_isobmff.Mp4ErrorKind>) -> bm_mp4_isobmff.Mp4ErrorKind {
+    match opt {
+        .Some(k) => k,
+        .None => .InvalidBoxStructure,
+    }
+}
+
+/// Builds, verifies, and atomically writes a CMAF init segment (`ftyp` + `moov`) under `limits`.
+pub fn write_init_segment_atomic_with_limits(
+    path: str,
+    cfg: bm_mp4_isobmff.InitSegmentConfig,
+    limits: Mp4MuxLimits,
+) -> Result<Mp4WriteReceipt, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    let encoded = match bm_mp4_isobmff.build_init_segment(cfg) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+    }
+    if encoded.len() > limits.max_file_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let audit = bm_mp4_isobmff.verify_mp4_bytes(encoded)
+    if !audit.ok {
+        return .Err(.Mp4 { kind: unwrap_audit_error_kind(audit.error_kind), offset: 0u64 })
+    }
+    let raw = bytes_to_vec_u8(encoded)
+    let (written, crc) = write_file_atomic(valid_path, raw, limits.max_file_bytes)?
+    .Ok(Mp4WriteReceipt {
+        path: valid_path,
+        bytes_written: written,
+        crc32c: crc,
+        audit: audit,
+    })
+}
+
+/// Builds, verifies, and atomically writes a CMAF init segment (`ftyp` + `moov`) with default limits.
+pub fn write_init_segment_atomic(
+    path: str,
+    cfg: bm_mp4_isobmff.InitSegmentConfig,
+) -> Result<Mp4WriteReceipt, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    write_init_segment_atomic_with_limits(path, cfg, Mp4MuxLimits.defaults())
+}
+
+/// Safely loads and verifies a CMAF init segment (`ftyp` + `moov`) from disk under `limits`.
+pub fn load_init_segment_safe_with_limits(
+    path: str,
+    limits: Mp4MuxLimits,
+) -> Result<LoadedInitSegment, Mp4MuxError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let raw = read_regular_file_bounded(valid_path, limits.max_file_bytes)?
+    let file_bytes = raw.len()
+    let crc = std.hash.crc32c(raw[0u64..file_bytes])
+    let buf = vec_u8_to_bytes(raw)
+    let audit = bm_mp4_isobmff.verify_mp4_bytes(buf)
+    if !audit.ok {
+        return .Err(.Mp4 { kind: unwrap_audit_error_kind(audit.error_kind), offset: 0u64 })
+    }
+    let seg = match bm_mp4_isobmff.parse_init_segment(buf) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+    }
+    .Ok(LoadedInitSegment {
+        path: valid_path,
+        file_bytes: file_bytes,
+        crc32c: crc,
+        segment: seg,
+        audit: audit,
+    })
+}
+
+/// Safely loads and verifies a CMAF init segment (`ftyp` + `moov`) from disk with default limits.
+pub fn load_init_segment_safe(path: str) -> Result<LoadedInitSegment, Mp4MuxError> needs { std.sys.Fs } {
+    load_init_segment_safe_with_limits(path, Mp4MuxLimits.defaults())
+}
+
+/// Builds, verifies, and atomically writes a CMAF media fragment (`styp` + `moof` + `mdat`) under `limits`.
+pub fn write_media_fragment_atomic_with_limits(
+    path: str,
+    frag: bm_mp4_isobmff.MediaFragment,
+    limits: Mp4MuxLimits,
+) -> Result<Mp4WriteReceipt, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    let encoded = match bm_mp4_isobmff.build_media_fragment(frag) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+    }
+    if encoded.len() > limits.max_file_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let audit = bm_mp4_isobmff.verify_mp4_bytes(encoded)
+    if !audit.ok {
+        return .Err(.Mp4 { kind: unwrap_audit_error_kind(audit.error_kind), offset: 0u64 })
+    }
+    let raw = bytes_to_vec_u8(encoded)
+    let (written, crc) = write_file_atomic(valid_path, raw, limits.max_file_bytes)?
+    .Ok(Mp4WriteReceipt {
+        path: valid_path,
+        bytes_written: written,
+        crc32c: crc,
+        audit: audit,
+    })
+}
+
+/// Builds, verifies, and atomically writes a CMAF media fragment (`styp` + `moof` + `mdat`) with default limits.
+pub fn write_media_fragment_atomic(
+    path: str,
+    frag: bm_mp4_isobmff.MediaFragment,
+) -> Result<Mp4WriteReceipt, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    write_media_fragment_atomic_with_limits(path, frag, Mp4MuxLimits.defaults())
+}
+
+/// Safely loads, parses, and structurally verifies a CMAF media fragment from disk under `limits`.
+pub fn load_media_fragment_safe_with_limits(
+    path: str,
+    limits: Mp4MuxLimits,
+) -> Result<LoadedMediaFragment, Mp4MuxError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let raw = read_regular_file_bounded(valid_path, limits.max_file_bytes)?
+    let file_bytes = raw.len()
+    let crc = std.hash.crc32c(raw[0u64..file_bytes])
+    let buf = vec_u8_to_bytes(raw)
+    let audit = bm_mp4_isobmff.verify_mp4_bytes(buf)
+    if !audit.ok {
+        return .Err(.Mp4 { kind: unwrap_audit_error_kind(audit.error_kind), offset: 0u64 })
+    }
+    let frag = match bm_mp4_isobmff.parse_media_fragment(buf) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+    }
+    .Ok(LoadedMediaFragment {
+        path: valid_path,
+        file_bytes: file_bytes,
+        crc32c: crc,
+        fragment: frag,
+        audit: audit,
+    })
+}
+
+/// Safely loads, parses, and structurally verifies a CMAF media fragment from disk with default limits.
+pub fn load_media_fragment_safe(path: str) -> Result<LoadedMediaFragment, Mp4MuxError> needs { std.sys.Fs } {
+    load_media_fragment_safe_with_limits(path, Mp4MuxLimits.defaults())
+}
+
+@derive(Copy)
+priv struct MuxTrackDtsState {
+    track_id: u32,
+    min_next_dts: u64,
+}
+
+/// Builds and atomically writes a combined multi-fragment `.mp4` (`ftyp` + `moov` followed by N
+/// `styp` + `moof` + `mdat` segments with strictly increasing sequence numbers and monotonic `tfdt`)
+/// under `limits`.
+pub fn write_combined_fmp4_atomic_with_limits(
+    path: str,
+    init_cfg: bm_mp4_isobmff.InitSegmentConfig,
+    frags: Vec<bm_mp4_isobmff.MediaFragment>,
+    limits: Mp4MuxLimits,
+) -> Result<Mp4WriteReceipt, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_safe_path(path)?
+    if frags.len() == 0u64 {
+        return .Err(.EmptyFragmentList)
+    }
+    let init_bytes = match bm_mp4_isobmff.build_init_segment(init_cfg) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+    }
+    if init_bytes.len() > limits.max_file_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+
+    let combined = std.bytes.Bytes.with_capacity(init_bytes.len())
+    append_bytes(mut combined, init_bytes)
+
+    let have_seq = false
+    let prev_seq = 0u32
+    let track_dts: Vec<MuxTrackDtsState> = []
+
+    for i in 0u64..frags.len() {
+        let frag = frags[i]
+        let seq = frag.mfhd.sequence_number
+        if have_seq && seq <= prev_seq {
+            return .Err(.NonMonotonicSequenceNumber)
+        }
+        have_seq = true
+        prev_seq = seq
+
+        let def_dur = match frag.tfhd.default_sample_duration { .Some(v) => v, .None => 0u32 }
+        let frag_dur = match frag.trun.total_duration(def_dur) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+        }
+        let dts = frag.tfdt.base_media_decode_time
+        let next_min = if frag_dur <= U64_MAX - dts { dts + frag_dur } else { U64_MAX }
+        let found = false
+        for ti in 0u64..track_dts.len() {
+            if track_dts[ti].track_id == frag.tfhd.track_id {
+                found = true
+                if dts < track_dts[ti].min_next_dts {
+                    return .Err(.Mp4 { kind: .NonMonotonicDecodeTime, offset: combined.len() })
+                }
+                if next_min > track_dts[ti].min_next_dts {
+                    track_dts[ti].min_next_dts = next_min
+                }
+                break
+            }
+        }
+        if !found {
+            track_dts.push(MuxTrackDtsState {
+                track_id: frag.tfhd.track_id,
+                min_next_dts: next_min,
+            })
+        }
+
+        let frag_bytes = match bm_mp4_isobmff.build_media_fragment(frag) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: combined.len() }),
+        }
+        if frag_bytes.len() > limits.max_file_bytes - combined.len() {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        append_bytes(mut combined, frag_bytes)
+    }
+
+    let audit = bm_mp4_isobmff.verify_mp4_bytes(combined)
+    if !audit.ok {
+        return .Err(.Mp4 { kind: unwrap_audit_error_kind(audit.error_kind), offset: 0u64 })
+    }
+    let raw = bytes_to_vec_u8(combined)
+    let (written, crc) = write_file_atomic(valid_path, raw, limits.max_file_bytes)?
+    .Ok(Mp4WriteReceipt {
+        path: valid_path,
+        bytes_written: written,
+        crc32c: crc,
+        audit: audit,
+    })
+}
+
+/// Builds and atomically writes a combined multi-fragment `.mp4` with default limits.
+pub fn write_combined_fmp4_atomic(
+    path: str,
+    init_cfg: bm_mp4_isobmff.InitSegmentConfig,
+    frags: Vec<bm_mp4_isobmff.MediaFragment>,
+) -> Result<Mp4WriteReceipt, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    write_combined_fmp4_atomic_with_limits(path, init_cfg, frags, Mp4MuxLimits.defaults())
+}
+
+// ===========================================================================
+// On-Disk Structural Auditor, Nesting Check, and Sample Seek Verifier
+// ===========================================================================
+
+priv fn is_allowed_root_box(btype: u32) -> bool {
+    btype == bm_mp4_isobmff.FOURCC_FTYP
+        || btype == bm_mp4_isobmff.FOURCC_STYP
+        || btype == bm_mp4_isobmff.FOURCC_MOOV
+        || btype == bm_mp4_isobmff.FOURCC_MOOF
+        || btype == bm_mp4_isobmff.FOURCC_MDAT
+        || btype == bm_mp4_isobmff.FOURCC_FREE
+        || btype == bm_mp4_isobmff.FOURCC_SKIP
+        || btype == bm_mp4_isobmff.FOURCC_UUID
+}
+
+priv fn check_box_tree_nesting(tree: bm_mp4_isobmff.BoxTree) -> Option<str> {
+    for i in 0u64..tree.nodes.len() {
+        let node = tree.nodes[i]
+        let btype = node.header.box_type.raw
+        match node.parent {
+            .None => {
+                if !is_allowed_root_box(btype) {
+                    return .Some("disallowed top-level box type in ISO BMFF stream")
+                }
+            }
+            .Some(p_idx) => {
+                let ptype = tree.nodes[p_idx].header.box_type.raw
+                if ptype == bm_mp4_isobmff.FOURCC_MOOV {
+                    if btype == bm_mp4_isobmff.FOURCC_FTYP
+                        || btype == bm_mp4_isobmff.FOURCC_STYP
+                        || btype == bm_mp4_isobmff.FOURCC_MOOV
+                        || btype == bm_mp4_isobmff.FOURCC_MOOF
+                        || btype == bm_mp4_isobmff.FOURCC_MDAT
+                        || btype == bm_mp4_isobmff.FOURCC_TRAF
+                        || btype == bm_mp4_isobmff.FOURCC_MFHD
+                        || btype == bm_mp4_isobmff.FOURCC_TFHD
+                        || btype == bm_mp4_isobmff.FOURCC_TFDT
+                        || btype == bm_mp4_isobmff.FOURCC_TRUN
+                    {
+                        return .Some("invalid child box nested inside moov")
+                    }
+                } else if ptype == bm_mp4_isobmff.FOURCC_MOOF {
+                    if btype == bm_mp4_isobmff.FOURCC_FTYP
+                        || btype == bm_mp4_isobmff.FOURCC_STYP
+                        || btype == bm_mp4_isobmff.FOURCC_MOOV
+                        || btype == bm_mp4_isobmff.FOURCC_MOOF
+                        || btype == bm_mp4_isobmff.FOURCC_MDAT
+                        || btype == bm_mp4_isobmff.FOURCC_TRAK
+                        || btype == bm_mp4_isobmff.FOURCC_MVHD
+                    {
+                        return .Some("invalid child box nested inside moof")
+                    }
+                } else if ptype == bm_mp4_isobmff.FOURCC_TRAF {
+                    if btype == bm_mp4_isobmff.FOURCC_FTYP
+                        || btype == bm_mp4_isobmff.FOURCC_STYP
+                        || btype == bm_mp4_isobmff.FOURCC_MOOV
+                        || btype == bm_mp4_isobmff.FOURCC_MOOF
+                        || btype == bm_mp4_isobmff.FOURCC_TRAF
+                        || btype == bm_mp4_isobmff.FOURCC_MDAT
+                        || btype == bm_mp4_isobmff.FOURCC_MFHD
+                    {
+                        return .Some("invalid child box nested inside traf")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Runs `parse_box_tree`, nesting validation, and `verify_mp4_bytes` on an on-disk `.mp4`/`.m4s`
+/// file under `limits`, returning a full structural audit report.
+pub fn audit_mp4_file_with_limits(
+    path: str,
+    limits: Mp4MuxLimits,
+) -> Result<Mp4FileAudit, Mp4MuxError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let raw = read_regular_file_bounded(valid_path, limits.max_file_bytes)?
+    let file_bytes = raw.len()
+    let crc = std.hash.crc32c(raw[0u64..file_bytes])
+    let buf = vec_u8_to_bytes(raw)
+
+    let tree_ok = false
+    let nesting_ok = false
+    let nesting_err: Option<str> = .None
+    let top_level_boxes: Vec<str> = []
+
+    match bm_mp4_isobmff.parse_box_tree(buf) {
+        .Ok(tree) => {
+            tree_ok = true
+            let roots = tree.top_level_nodes()
+            for i in 0u64..roots.len() {
+                let r_idx = roots[i]
+                top_level_boxes.push(tree.nodes[r_idx].header.box_type.to_str())
+            }
+            nesting_err = check_box_tree_nesting(tree)
+            nesting_ok = match nesting_err {
+                .None => true,
+                .Some(_) => false,
+            }
+        }
+        .Err(_) => {
+            tree_ok = false
+            nesting_ok = false
+        }
+    }
+
+    let report = bm_mp4_isobmff.verify_mp4_bytes(buf)
+    let final_report = match nesting_err {
+        .Some(msg) => {
+            let ek: Option<bm_mp4_isobmff.Mp4ErrorKind> = .Some(unwrap_audit_error_kind(report.error_kind))
+            let em = if report.error_message.len() > 0u64 {
+                report.error_message.clone()
+            } else {
+                msg
+            }
+            bm_mp4_isobmff.Mp4AuditReport {
+                ok: false,
+                total_bytes: report.total_bytes,
+                box_count: report.box_count,
+                max_depth: report.max_depth,
+                major_brand: report.major_brand.clone(),
+                has_ftyp: report.has_ftyp,
+                has_styp: report.has_styp,
+                has_moov: report.has_moov,
+                track_count: report.track_count,
+                fragment_count: report.fragment_count,
+                total_samples: report.total_samples,
+                last_base_decode_time: report.last_base_decode_time,
+                box_coverage_ok: report.box_coverage_ok,
+                structure_pairing_ok: false,
+                monotonic_tfdt_ok: report.monotonic_tfdt_ok,
+                trun_mdat_match_ok: report.trun_mdat_match_ok,
+                error_kind: ek,
+                error_message: em,
+            }
+        }
+        .None => report,
+    }
+
+    .Ok(Mp4FileAudit {
+        path: valid_path,
+        file_bytes: file_bytes,
+        crc32c: crc,
+        tree_ok: tree_ok,
+        nesting_ok: nesting_ok,
+        top_level_boxes: top_level_boxes,
+        report: final_report,
+    })
+}
+
+/// Runs `parse_box_tree`, nesting validation, and `verify_mp4_bytes` on an on-disk `.mp4`/`.m4s`
+/// file with default limits.
+pub fn audit_mp4_file(path: str) -> Result<Mp4FileAudit, Mp4MuxError> needs { std.sys.Fs } {
+    audit_mp4_file_with_limits(path, Mp4MuxLimits.defaults())
+}
+
+/// Audits `path` and also verifies its CRC32C matches `expected_crc32c` (detecting raw `mdat` bit-flips).
+pub fn verify_mp4_file_checksum(
+    path: str,
+    expected_crc32c: u32,
+) -> Result<Mp4FileAudit, Mp4MuxError> needs { std.sys.Fs } {
+    let audit = audit_mp4_file(path)?
+    if !audit.report.ok {
+        return .Err(.Mp4 { kind: unwrap_audit_error_kind(audit.report.error_kind), offset: 0u64 })
+    }
+    if audit.crc32c != expected_crc32c {
+        return .Err(.ChecksumMismatch)
+    }
+    .Ok(audit)
+}
+
+priv fn parse_indexed_fragment_pair(
+    raw: std.bytes.Bytes,
+    tree: bm_mp4_isobmff.BoxTree,
+    moof_idx: u64,
+    mdat_idx: u64,
+) -> Result<bm_mp4_isobmff.MediaFragment, bm_mp4_isobmff.Mp4Error> {
+    let moof_hdr = tree.nodes[moof_idx].header
+    let mdat_hdr = tree.nodes[mdat_idx].header
+
+    let mfhd_idx = match tree.find_child(moof_idx, bm_mp4_isobmff.FourCC.from_u32(bm_mp4_isobmff.FOURCC_MFHD)) {
+        .Some(i) => i,
+        .None => return .Err(bm_mp4_isobmff.Mp4Error.new(.MissingRequiredBox, moof_hdr.offset, "missing mfhd")),
+    }
+    let traf_idx = match tree.find_child(moof_idx, bm_mp4_isobmff.FourCC.from_u32(bm_mp4_isobmff.FOURCC_TRAF)) {
+        .Some(i) => i,
+        .None => return .Err(bm_mp4_isobmff.Mp4Error.new(.MissingRequiredBox, moof_hdr.offset, "missing traf")),
+    }
+    let tfhd_idx = match tree.find_child(traf_idx, bm_mp4_isobmff.FourCC.from_u32(bm_mp4_isobmff.FOURCC_TFHD)) {
+        .Some(i) => i,
+        .None => return .Err(bm_mp4_isobmff.Mp4Error.new(.MissingRequiredBox, tree.nodes[traf_idx].header.offset, "missing tfhd")),
+    }
+    let tfdt_idx = match tree.find_child(traf_idx, bm_mp4_isobmff.FourCC.from_u32(bm_mp4_isobmff.FOURCC_TFDT)) {
+        .Some(i) => i,
+        .None => return .Err(bm_mp4_isobmff.Mp4Error.new(.MissingRequiredBox, tree.nodes[traf_idx].header.offset, "missing tfdt")),
+    }
+    let trun_idx = match tree.find_child(traf_idx, bm_mp4_isobmff.FourCC.from_u32(bm_mp4_isobmff.FOURCC_TRUN)) {
+        .Some(i) => i,
+        .None => return .Err(bm_mp4_isobmff.Mp4Error.new(.MissingRequiredBox, tree.nodes[traf_idx].header.offset, "missing trun")),
+    }
+
+    let mfhd = bm_mp4_isobmff.parse_mfhd_payload(raw, tree.nodes[mfhd_idx].header)?
+    let tfhd = bm_mp4_isobmff.parse_tfhd_payload(raw, tree.nodes[tfhd_idx].header)?
+    let tfdt = bm_mp4_isobmff.parse_tfdt_payload(raw, tree.nodes[tfdt_idx].header)?
+    let trun = bm_mp4_isobmff.parse_trun_payload(raw, tree.nodes[trun_idx].header, tfhd)?
+    let mdat_payload = slice_bytes(raw, mdat_hdr.payload_offset, mdat_hdr.payload_size)
+
+    .Ok(bm_mp4_isobmff.MediaFragment {
+        styp: .None,
+        mfhd: mfhd,
+        tfhd: tfhd,
+        tfdt: tfdt,
+        trun: trun,
+        mdat_payload: move mdat_payload,
+        moof_offset: moof_hdr.offset,
+        moof_size: moof_hdr.total_size,
+        mdat_offset: mdat_hdr.offset,
+        mdat_payload_offset: mdat_hdr.payload_offset,
+    })
+}
+
+/// Seeks across all verified `(moof, mdat)` fragments in an on-disk `.m4s` or combined `.mp4`
+/// file to find the sample covering `pts`, returning fragment metadata and exact file byte offset.
+pub fn seek_combined_file_with_limits(
+    path: str,
+    pts: u64,
+    limits: Mp4MuxLimits,
+) -> Result<CombinedSampleLocation, Mp4MuxError> needs { std.sys.Fs } {
+    let valid_path = validate_safe_path(path)?
+    let raw = read_regular_file_bounded(valid_path, limits.max_file_bytes)?
+    let buf = vec_u8_to_bytes(raw)
+    let report = bm_mp4_isobmff.verify_mp4_bytes(buf)
+    if !report.ok {
+        return .Err(.Mp4 { kind: unwrap_audit_error_kind(report.error_kind), offset: 0u64 })
+    }
+    let tree = match bm_mp4_isobmff.parse_box_tree(buf) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+    }
+    let roots = tree.top_level_nodes()
+    let pending_moof: Option<u64> = .None
+    let frag_idx = 0u64
+
+    for i in 0u64..roots.len() {
+        let idx = roots[i]
+        let btype = tree.nodes[idx].header.box_type.raw
+        if btype == bm_mp4_isobmff.FOURCC_MOOF {
+            pending_moof = .Some(idx)
+        } else if btype == bm_mp4_isobmff.FOURCC_MDAT {
+            match pending_moof {
+                .Some(moof_idx) => {
+                    pending_moof = .None
+                    let frag = match parse_indexed_fragment_pair(buf, tree, moof_idx, idx) {
+                        .Ok(f) => f,
+                        .Err(e) => return .Err(.Mp4 { kind: e.kind, offset: e.offset }),
+                    }
+                    let seq = frag.mfhd.sequence_number
+                    let tid = frag.tfhd.track_id
+                    let mdat_base = frag.mdat_payload_offset
+                    match bm_mp4_isobmff.locate_sample_at_time(frag, pts) {
+                        .Some(loc) => {
+                            return .Ok(CombinedSampleLocation {
+                                fragment_index: frag_idx,
+                                sequence_number: seq,
+                                track_id: tid,
+                                file_byte_offset: mdat_base + loc.byte_offset,
+                                location: loc,
+                            })
+                        }
+                        .None => {}
+                    }
+                    frag_idx += 1u64
+                }
+                .None => {}
+            }
+        }
+    }
+    .Err(.SampleNotFound)
+}
+
+/// Seeks across all verified fragments in `path` using default limits, returning `CombinedSampleLocation`.
+pub fn seek_combined_file(
+    path: str,
+    pts: u64,
+) -> Result<CombinedSampleLocation, Mp4MuxError> needs { std.sys.Fs } {
+    seek_combined_file_with_limits(path, pts, Mp4MuxLimits.defaults())
+}
+
+/// Seeks a verified on-disk `.m4s` or multi-fragment `.mp4` file for `pts`, returning `SampleLocation`.
+pub fn seek_fragment_file_with_limits(
+    path: str,
+    pts: u64,
+    limits: Mp4MuxLimits,
+) -> Result<bm_mp4_isobmff.SampleLocation, Mp4MuxError> needs { std.sys.Fs } {
+    let found = seek_combined_file_with_limits(path, pts, limits)?
+    .Ok(found.location)
+}
+
+/// Seeks a verified on-disk `.m4s` or multi-fragment `.mp4` file for `pts` with default limits.
+pub fn seek_fragment_file(
+    path: str,
+    pts: u64,
+) -> Result<bm_mp4_isobmff.SampleLocation, Mp4MuxError> needs { std.sys.Fs } {
+    seek_fragment_file_with_limits(path, pts, Mp4MuxLimits.defaults())
+}
+
+// ===========================================================================
+// Deterministic Batch CMAF Directory Auditor
+// ===========================================================================
+
+priv fn audit_batch_entry(
+    path: str,
+    limits: Mp4MuxLimits,
+) -> Mp4AuditRecord needs { std.sys.Fs } {
+    let valid_path = match validate_safe_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return Mp4AuditRecord {
+            path: path.clone(),
+            file_bytes: 0u64,
+            crc32c: 0u32,
+            io_ok: false,
+            io_error: .Some(e),
+            valid: false,
+            audit: .None,
+        },
+    }
+    match audit_mp4_file_with_limits(valid_path, limits) {
+        .Ok(fa) => {
+            let bytes = fa.file_bytes
+            let crc = fa.crc32c
+            let ok = fa.report.ok && fa.tree_ok && fa.nesting_ok
+            Mp4AuditRecord {
+                path: valid_path,
+                file_bytes: bytes,
+                crc32c: crc,
+                io_ok: true,
+                io_error: .None,
+                valid: ok,
+                audit: .Some(fa),
+            }
+        }
+        .Err(e) => Mp4AuditRecord {
+            path: valid_path,
+            file_bytes: 0u64,
+            crc32c: 0u32,
+            io_ok: false,
+            io_error: .Some(e),
+            valid: false,
+            audit: .None,
+        },
+    }
+}
+
+/// Audits an explicit list of `.mp4`/`.m4s` file paths under `limits`.
+pub fn audit_cmaf_files(
+    dir_path: str,
+    paths: Vec<str>,
+    limits: Mp4MuxLimits,
+) -> Result<BatchMp4AuditReport, Mp4MuxError> needs { std.sys.Fs } {
+    if paths.len() > limits.max_batch_files {
+        return .Err(.MaxBatchFilesExceeded)
+    }
+    let records: Vec<Mp4AuditRecord> = Vec.with_capacity(paths.len())
+    let valid_paths: Vec<str> = []
+    let invalid_paths: Vec<str> = []
+    let valid_files = 0u64
+    let invalid_files = 0u64
+    let io_failed_files = 0u64
+    let total_bytes = 0u64
+    let total_boxes = 0u64
+    let total_fragments = 0u64
+    let total_samples = 0u64
+
+    for i in 0u64..paths.len() {
+        let rec = audit_batch_entry(paths[i], limits)
+        total_bytes += rec.file_bytes
+        if !rec.io_ok {
+            io_failed_files += 1u64
+            invalid_paths.push(rec.path.clone())
+        } else if rec.valid {
+            valid_files += 1u64
+            valid_paths.push(rec.path.clone())
+            match rec.audit {
+                .Some(fa) => {
+                    total_boxes += fa.report.box_count
+                    total_fragments += fa.report.fragment_count
+                    total_samples += fa.report.total_samples
+                }
+                .None => {}
+            }
+        } else {
+            invalid_files += 1u64
+            invalid_paths.push(rec.path.clone())
+            match rec.audit {
+                .Some(fa) => {
+                    total_boxes += fa.report.box_count
+                    total_fragments += fa.report.fragment_count
+                    total_samples += fa.report.total_samples
+                }
+                .None => {}
+            }
+        }
+        records.push(rec)
+    }
+
+    .Ok(BatchMp4AuditReport {
+        dir_path: dir_path.clone(),
+        total_files: records.len(),
+        valid_files: valid_files,
+        invalid_files: invalid_files,
+        io_failed_files: io_failed_files,
+        total_bytes: total_bytes,
+        total_boxes: total_boxes,
+        total_fragments: total_fragments,
+        total_samples: total_samples,
+        valid_paths: valid_paths,
+        invalid_paths: invalid_paths,
+        records: records,
+    })
+}
+
+/// Deterministically scans `dir_path` for `.mp4` and `.m4s` files in lexicographical order
+/// and audits each file under `limits`.
+pub fn audit_cmaf_dir_with_limits(
+    dir_path: str,
+    limits: Mp4MuxLimits,
+) -> Result<BatchMp4AuditReport, Mp4MuxError> needs { std.sys.Fs } {
+    let valid_dir = validate_safe_path(dir_path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .Dir => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        _ => return .Err(.NotDir),
+    }
+    let listing = try {
+        std.sys.Fs.list(valid_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let names: Vec<str> = []
+    for i in 0u64..listing.len() {
+        let entry = listing[i]
+        if entry.name == "." || entry.name == ".." {
+            continue
+        }
+        match entry.kind {
+            .Dir => continue,
+            _ => {
+                if has_cmaf_extension(entry.name) {
+                    names.push(entry.name.clone())
+                }
+            }
+        }
+    }
+    sort_strings(mut names)
+    if names.len() > limits.max_batch_files {
+        return .Err(.MaxBatchFilesExceeded)
+    }
+    let paths: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        paths.push(join_path(valid_dir, names[i]))
+    }
+    audit_cmaf_files(valid_dir, paths, limits)
+}
+
+/// Deterministically scans `dir_path` for `.mp4` and `.m4s` files and audits them with default limits.
+pub fn audit_cmaf_dir(dir_path: str) -> Result<BatchMp4AuditReport, Mp4MuxError> needs { std.sys.Fs } {
+    audit_cmaf_dir_with_limits(dir_path, Mp4MuxLimits.defaults())
+}
+
+// ===========================================================================
+// Deterministic JSON / JSONL Serialization & Atomic Receipt Exports
+// ===========================================================================
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_crc32_hex_quoted(mut out: std.bytes.Bytes, crc: u32) {
+    out.push_byte(B_QUOTE)
+    let shift = 28u32
+    for _i in 0u64..8u64 {
+        let nib = ((crc >> shift) & 0x0fu32).to_u8()
+        push_hex_digit(mut out, nib)
+        if shift >= 4u32 {
+            shift -= 4u32
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_str_val(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, (b >> 4u8) & 0x0fu8)
+            push_hex_digit(mut out, b & 0x0fu8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    push_json_str_val(mut out, val)
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_str("[")
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_json_str_val(mut out, xs[i])
+    }
+    out.push_str("]")
+}
+
+priv fn push_json_path_field(mut out: std.bytes.Bytes, key: str, raw_path: str, opts: JsonExportOptions) {
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str_val(mut out, path_basename(raw_path))
+    } else {
+        push_json_str_val(mut out, raw_path)
+    }
+}
+
+priv fn push_json_dir_field(mut out: std.bytes.Bytes, raw_dir: str, opts: JsonExportOptions) {
+    out.push_str("\"dir_path\":")
+    if !opts.include_paths {
+        out.push_str("null")
+    } else if opts.redact_temp_paths {
+        push_json_str_val(mut out, "<redacted>")
+    } else {
+        push_json_str_val(mut out, raw_dir)
+    }
+}
+
+priv fn push_json_path_array(mut out: std.bytes.Bytes, xs: Vec<str>, opts: JsonExportOptions) {
+    out.push_str("[")
+    if opts.include_paths {
+        for i in 0u64..xs.len() {
+            if i > 0u64 {
+                out.push_str(",")
+            }
+            if opts.redact_temp_paths {
+                push_json_str_val(mut out, path_basename(xs[i]))
+            } else {
+                push_json_str_val(mut out, xs[i])
+            }
+        }
+    }
+    out.push_str("]")
+}
+
+priv fn write_mp4_report_json_into(mut out: std.bytes.Bytes, rep: bm_mp4_isobmff.Mp4AuditReport) {
+    out.push_str("{")
+    push_json_kv_bool(mut out, "ok", rep.ok)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_bytes", rep.total_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "box_count", rep.box_count)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "max_depth", rep.max_depth)
+    out.push_str(",")
+    push_json_kv_str(mut out, "major_brand", rep.major_brand)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "has_ftyp", rep.has_ftyp)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "has_styp", rep.has_styp)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "has_moov", rep.has_moov)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "track_count", rep.track_count)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "fragment_count", rep.fragment_count)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_samples", rep.total_samples)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "last_base_decode_time", rep.last_base_decode_time)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "box_coverage_ok", rep.box_coverage_ok)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "structure_pairing_ok", rep.structure_pairing_ok)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "monotonic_tfdt_ok", rep.monotonic_tfdt_ok)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "trun_mdat_match_ok", rep.trun_mdat_match_ok)
+    out.push_str(",\"error_kind\":")
+    match rep.error_kind {
+        .Some(k) => push_json_str_val(mut out, mp4_error_kind_label(k)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",")
+    push_json_kv_str(mut out, "error_message", rep.error_message)
+    out.push_str("}")
+}
+
+priv fn write_file_audit_json_into(
+    mut out: std.bytes.Bytes,
+    fa: Mp4FileAudit,
+    opts: JsonExportOptions,
+) {
+    out.push_str("{")
+    push_json_kv_u64(mut out, "version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_kv_str(mut out, "file_name", path_basename(fa.path))
+    out.push_str(",")
+    push_json_path_field(mut out, "path", fa.path, opts)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "file_bytes", fa.file_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "crc32c", fa.crc32c.to_u64())
+    out.push_str(",\"crc32c_hex\":")
+    push_crc32_hex_quoted(mut out, fa.crc32c)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "tree_ok", fa.tree_ok)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "nesting_ok", fa.nesting_ok)
+    out.push_str(",\"top_level_boxes\":")
+    push_json_str_array(mut out, fa.top_level_boxes)
+    out.push_str(",\"report\":")
+    write_mp4_report_json_into(mut out, fa.report)
+    out.push_str("}")
+}
+
+priv fn write_audit_record_json_into(
+    mut out: std.bytes.Bytes,
+    rec: Mp4AuditRecord,
+    opts: JsonExportOptions,
+) {
+    out.push_str("{")
+    push_json_kv_u64(mut out, "version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_kv_str(mut out, "file_name", path_basename(rec.path))
+    out.push_str(",")
+    push_json_path_field(mut out, "path", rec.path, opts)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "file_bytes", rec.file_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "crc32c", rec.crc32c.to_u64())
+    out.push_str(",\"crc32c_hex\":")
+    push_crc32_hex_quoted(mut out, rec.crc32c)
+    out.push_str(",")
+    push_json_kv_bool(mut out, "io_ok", rec.io_ok)
+    out.push_str(",\"io_error\":")
+    match rec.io_error {
+        .Some(e) => push_json_str_val(mut out, Mp4MuxError.label(e)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",")
+    push_json_kv_bool(mut out, "valid", rec.valid)
+    out.push_str(",\"audit\":")
+    match rec.audit {
+        .Some(fa) => write_file_audit_json_into(mut out, fa, opts),
+        .None => out.push_str("null"),
+    }
+    out.push_str("}")
+}
+
+/// Serializes `Mp4WriteReceipt` to deterministic single-line JSON under `opts`.
+pub fn Mp4WriteReceipt.snapshot_json(receipt: Mp4WriteReceipt, opts: JsonExportOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{")
+    push_json_kv_u64(mut out, "version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_kv_str(mut out, "file_name", path_basename(receipt.path))
+    out.push_str(",")
+    push_json_path_field(mut out, "path", receipt.path, opts)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "bytes_written", receipt.bytes_written)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "crc32c", receipt.crc32c.to_u64())
+    out.push_str(",\"crc32c_hex\":")
+    push_crc32_hex_quoted(mut out, receipt.crc32c)
+    out.push_str(",\"audit\":")
+    write_mp4_report_json_into(mut out, receipt.audit)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Serializes `Mp4FileAudit` to deterministic single-line JSON under `opts`.
+pub fn Mp4FileAudit.snapshot_json(fa: Mp4FileAudit, opts: JsonExportOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    write_file_audit_json_into(mut out, fa, opts)
+    out.into_str_lossy()
+}
+
+/// Serializes `Mp4AuditRecord` to deterministic single-line JSON under `opts`.
+pub fn Mp4AuditRecord.snapshot_json(rec: Mp4AuditRecord, opts: JsonExportOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    write_audit_record_json_into(mut out, rec, opts)
+    out.into_str_lossy()
+}
+
+/// Serializes `BatchMp4AuditReport` to deterministic single-line JSON under `opts`.
+pub fn BatchMp4AuditReport.snapshot_json(
+    report: BatchMp4AuditReport,
+    opts: JsonExportOptions,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{")
+    push_json_kv_u64(mut out, "version", FORMAT_VERSION.to_u64())
+    out.push_str(",")
+    push_json_dir_field(mut out, report.dir_path, opts)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_files", report.total_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "valid_files", report.valid_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "invalid_files", report.invalid_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "io_failed_files", report.io_failed_files)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_bytes", report.total_bytes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_boxes", report.total_boxes)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_fragments", report.total_fragments)
+    out.push_str(",")
+    push_json_kv_u64(mut out, "total_samples", report.total_samples)
+    out.push_str(",\"valid_paths\":")
+    push_json_path_array(mut out, report.valid_paths, opts)
+    out.push_str(",\"invalid_paths\":")
+    push_json_path_array(mut out, report.invalid_paths, opts)
+    out.push_str(",\"records\":[")
+    for i in 0u64..report.records.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        write_audit_record_json_into(mut out, report.records[i], opts)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Atomically exports an `Mp4FileAudit` JSON receipt to `path` with zero-temp-path-leakage options.
+pub fn export_mp4_audit_json_atomic(
+    path: str,
+    audit: Mp4FileAudit,
+    opts: JsonExportOptions,
+) -> Result<u64, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = audit.snapshot_json(opts)
+    let (written, _crc) = write_file_atomic(path, str_to_vec_u8(payload), DEFAULT_MAX_EXPORT_BYTES)?
+    .Ok(written)
+}
+
+/// Atomically exports a `BatchMp4AuditReport` JSON receipt to `path` with zero-temp-path-leakage options.
+pub fn export_batch_mp4_audit_json_atomic(
+    path: str,
+    report: BatchMp4AuditReport,
+    opts: JsonExportOptions,
+) -> Result<u64, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = report.snapshot_json(opts)
+    let (written, _crc) = write_file_atomic(path, str_to_vec_u8(payload), DEFAULT_MAX_EXPORT_BYTES)?
+    .Ok(written)
+}
+
+/// Atomically exports streaming JSONL per-file audit records for `report` to `path` under `opts`.
+pub fn export_batch_mp4_audit_jsonl_atomic(
+    path: str,
+    report: BatchMp4AuditReport,
+    opts: JsonExportOptions,
+) -> Result<u64, Mp4MuxError> needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for i in 0u64..report.records.len() {
+        write_audit_record_json_into(mut out, report.records[i], opts)
+        out.push_byte(B_LF)
+    }
+    let text = out.into_str_lossy()
+    let (written, _crc) = write_file_atomic(path, str_to_vec_u8(text), DEFAULT_MAX_EXPORT_BYTES)?
+    .Ok(written)
+}
