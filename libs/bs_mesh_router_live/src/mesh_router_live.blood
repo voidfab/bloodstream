@@ -1,0 +1,1783 @@
+namespace bs_mesh_router_live
+
+/// Default TCP connect timeout in milliseconds.
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 500u64
+/// Default TCP read/write timeout in milliseconds.
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 1000u64
+/// Default active health-probe timeout in milliseconds.
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 300u64
+/// Default maximum request or response payload size in bytes (1 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: u64 = 1048576u64
+/// Hard ceiling on configured payload size caps (4 MiB).
+pub const MAX_PAYLOAD_BYTES_CAP: u64 = 4194304u64
+/// Default cap on actual sleep applied per retry backoff in milliseconds.
+pub const DEFAULT_MAX_RETRY_WAIT_MS: u64 = 500u64
+/// Hard ceiling on configured `max_retry_wait_ms` in milliseconds.
+pub const MAX_RETRY_WAIT_MS_CAP: u64 = 10000u64
+/// Default per-syscall TCP chunk size in bytes.
+pub const DEFAULT_IO_CHUNK_BYTES: u64 = 16384u64
+/// Default listener accept backlog.
+pub const DEFAULT_BACKLOG: i32 = 128i32
+/// Hard ceiling on backend pool size.
+pub const MAX_BACKENDS_CAP: u64 = 1024u64
+
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const B_ZERO: u8 = 48u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_LOWER_E: u8 = 101u8
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn elapsed_ms_since(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns <= start_ns { 0u64 } else { (end_ns - start_ns) / NS_PER_MS }
+}
+
+priv fn elapsed_ms_f64(start_ns: u64, end_ns: u64) -> f64 {
+    if end_ns <= start_ns { 0.0f64 } else { (end_ns - start_ns).to_f64() / NS_PER_MS.to_f64() }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    sat_add_u64(now, delta)
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_starts_with_str(haystack: [u8], prefix: str) -> bool {
+    if prefix.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if haystack[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn io_error_code(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .Other(code) => code,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => -2i32,
+        .BrokenPipe => -3i32,
+        .UnexpectedEof => -4i32,
+        .Denied => -5i32,
+        .NotFound => -6i32,
+        _ => -1i32,
+    }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn is_conn_refused(code: i32) -> bool {
+    code == std.os.ECONNREFUSED
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let oct = std.sys.Ipv4Addr.octets(v4)
+            oct[0u64] == 127u8
+        },
+        .V6(v6) => v6.hi == 0u64 && v6.lo == 1u64,
+    }
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    push_json_escaped(mut out, s)
+    out.push_byte(34u8)
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_json_u64(mut out: std.bytes.Bytes, key: str, value: u64, first: bool) {
+    if !first {
+        out.push_str(",")
+    }
+    push_json_str(mut out, key)
+    out.push_str(":")
+    push_u64_dec(mut out, value)
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        push_u64_dec(mut out, (0i64 - v).to_u64())
+    } else {
+        push_u64_dec(mut out, v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-6f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e6f64).to_u64()
+        let whole = scaled / 1000000u64
+        let frac = scaled % 1000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        push_u64_dec(mut out, whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e6f64).to_u64()
+    push_u64_dec(mut out, scaled / 1000000u64)
+    push_fixed_digits(mut out, scaled % 1000000u64, 6u64)
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+priv fn wait_ms(ms: u64) needs { std.sys.Poll, std.sys.Clock } {
+    if ms == 0u64 {
+        return
+    }
+    let deadline = deadline_from_ms(ms)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return
+        }
+        let rem_ns = deadline - now
+        let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.open()?)
+        } catch {
+            err => .Err(err),
+        }
+        match poll_res {
+            .Ok(poll) => {
+                let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(1u64)
+                let _w: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Poll.wait(mut poll, mut ready, .Some(rem_ns))?)
+                } catch {
+                    err => .Err(err),
+                }
+                std.sys.Poll.close(mut poll) ?? ()
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Errors returned by live mesh router setup, probing, and TCP routing operations.
+pub enum RouterError {
+    InvalidBindHost,
+    InvalidBackendHost,
+    NonLoopbackDenied,
+    InvalidPort,
+    InvalidConfig,
+    EmptyBackends,
+    BackendNotFound,
+    IoFailed { code: i32 },
+    PollFailed,
+    TimedOut,
+    Eof,
+    BufferExceeded,
+    UpstreamRefused { code: i32 },
+    UpstreamFailed { endpoint_id: str },
+    BulkheadSaturated,
+    AllBackendsOpen,
+    RetryBudgetExhausted,
+    Mesh { err: bm_circuit_mesh.MeshError },
+}
+
+/// Converts a `RouterError` variant to its stable lowercase identifier string.
+pub fn RouterError.as_str(err: RouterError) -> str {
+    match err {
+        .InvalidBindHost => "invalid_bind_host",
+        .InvalidBackendHost => "invalid_backend_host",
+        .NonLoopbackDenied => "non_loopback_denied",
+        .InvalidPort => "invalid_port",
+        .InvalidConfig => "invalid_config",
+        .EmptyBackends => "empty_backends",
+        .BackendNotFound => "backend_not_found",
+        .IoFailed { .. } => "io_failed",
+        .PollFailed => "poll_failed",
+        .TimedOut => "timed_out",
+        .Eof => "eof",
+        .BufferExceeded => "buffer_exceeded",
+        .UpstreamRefused { .. } => "upstream_refused",
+        .UpstreamFailed { .. } => "upstream_failed",
+        .BulkheadSaturated => "bulkhead_saturated",
+        .AllBackendsOpen => "all_backends_open",
+        .RetryBudgetExhausted => "retry_budget_exhausted",
+        .Mesh { err: mesh_err } => bm_circuit_mesh.MeshError.as_str(mesh_err),
+    }
+}
+
+/// Outcome classification returned by `LiveMeshRouter.forward_request`.
+@derive(Copy)
+pub enum RouteStatus {
+    Forwarded,
+    Fallback,
+}
+
+/// Returns the lowercase JSON name of a `RouteStatus`.
+pub fn RouteStatus.as_str(s: RouteStatus) -> str {
+    match s {
+        .Forwarded => "forwarded",
+        .Fallback => "fallback",
+    }
+}
+
+/// Result classification of a single active TCP health probe.
+@derive(Copy)
+pub enum ProbeStatus {
+    Healthy,
+    Refused,
+    TimedOut,
+    Failed,
+    BadResponse,
+}
+
+/// Returns the lowercase JSON name of a `ProbeStatus`.
+pub fn ProbeStatus.as_str(s: ProbeStatus) -> str {
+    match s {
+        .Healthy => "healthy",
+        .Refused => "refused",
+        .TimedOut => "timed_out",
+        .Failed => "failed",
+        .BadResponse => "bad_response",
+    }
+}
+
+/// Static configuration for one upstream TCP backend target.
+pub struct BackendTarget {
+    pub id: str,
+    pub host: str,
+    pub port: u16,
+    pub weight: u64,
+    pub is_fallback: bool,
+    pub initial_ewma_ms: f64,
+}
+
+/// Constructs a primary loopback backend target at `127.0.0.1:port`.
+pub fn BackendTarget.loopback(id: str, port: u16, weight: u64) -> BackendTarget {
+    BackendTarget {
+        id: id.clone(),
+        host: "127.0.0.1",
+        port: port,
+        weight: weight,
+        is_fallback: false,
+        initial_ewma_ms: 0.0f64,
+    }
+}
+
+/// Constructs a fallback-tier loopback backend target at `127.0.0.1:port`.
+pub fn BackendTarget.fallback_loopback(id: str, port: u16, weight: u64) -> BackendTarget {
+    BackendTarget {
+        id: id.clone(),
+        host: "127.0.0.1",
+        port: port,
+        weight: weight,
+        is_fallback: true,
+        initial_ewma_ms: 0.0f64,
+    }
+}
+
+/// Snapshot of active health-probe state for one backend.
+pub struct BackendHealth {
+    pub id: str,
+    pub host: str,
+    pub port: u16,
+    pub is_fallback: bool,
+    pub healthy: bool,
+    pub last_probe_ms: u64,
+    pub last_probe_rtt_ms: u64,
+    pub probe_attempts: u64,
+    pub probe_successes: u64,
+    pub probe_failures: u64,
+}
+
+/// Configuration for active TCP health probes against backend sockets.
+pub struct ProbeConfig {
+    pub payload: Vec<u8>,
+    pub expected_prefix: str,
+    pub timeout_ms: u64,
+    pub record_in_circuit: bool,
+}
+
+/// Returns a probe configuration that verifies TCP connect reachability without sending bytes.
+pub fn ProbeConfig.tcp_connect(timeout_ms: u64) -> ProbeConfig {
+    ProbeConfig {
+        payload: [],
+        expected_prefix: "",
+        timeout_ms: timeout_ms,
+        record_in_circuit: true,
+    }
+}
+
+/// Result returned by `LiveMeshRouter.probe_endpoint`.
+pub struct ProbeResult {
+    pub endpoint_id: str,
+    pub status: ProbeStatus,
+    pub rtt_ms: u64,
+    pub circuit_state: bm_circuit_mesh.CircuitState,
+    pub error_code: i32,
+}
+
+/// Configuration for a `LiveMeshRouter`.
+pub struct RouterConfig {
+    pub mesh: bm_circuit_mesh.MeshConfig,
+    pub allow_non_loopback: bool,
+    pub connect_timeout_ms: u64,
+    pub io_timeout_ms: u64,
+    pub max_request_bytes: u64,
+    pub max_response_bytes: u64,
+    pub max_retry_wait_ms: u64,
+    pub half_close_after_send: bool,
+    pub require_non_empty_response: bool,
+    pub error_prefix: str,
+    pub fallback_response: Vec<u8>,
+    pub probe: ProbeConfig,
+}
+
+priv fn clone_mesh_config(c: bm_circuit_mesh.MeshConfig) -> bm_circuit_mesh.MeshConfig {
+    bm_circuit_mesh.MeshConfig {
+        strategy: c.strategy,
+        ewma_alpha: c.ewma_alpha,
+        circuit: c.circuit,
+        bulkhead: c.bulkhead,
+        retry_policy: c.retry_policy,
+        retry_budget: c.retry_budget,
+        allow_fallback: c.allow_fallback,
+        rng_seed: c.rng_seed,
+    }
+}
+
+priv fn clone_probe_config(p: ProbeConfig) -> ProbeConfig {
+    let payload: Vec<u8> = Vec.with_capacity(p.payload.len())
+    for i in 0u64..p.payload.len() {
+        payload.push(p.payload[i])
+    }
+    ProbeConfig {
+        payload: payload,
+        expected_prefix: p.expected_prefix.clone(),
+        timeout_ms: p.timeout_ms,
+        record_in_circuit: p.record_in_circuit,
+    }
+}
+
+priv fn clone_bytes_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn clone_router_config(c: RouterConfig) -> RouterConfig {
+    RouterConfig {
+        mesh: clone_mesh_config(c.mesh),
+        allow_non_loopback: c.allow_non_loopback,
+        connect_timeout_ms: c.connect_timeout_ms,
+        io_timeout_ms: c.io_timeout_ms,
+        max_request_bytes: c.max_request_bytes,
+        max_response_bytes: c.max_response_bytes,
+        max_retry_wait_ms: c.max_retry_wait_ms,
+        half_close_after_send: c.half_close_after_send,
+        require_non_empty_response: c.require_non_empty_response,
+        error_prefix: c.error_prefix.clone(),
+        fallback_response: clone_bytes_vec(c.fallback_response),
+        probe: clone_probe_config(c.probe),
+    }
+}
+
+/// Returns a loopback-safe default `RouterConfig` for the requested load-balance strategy.
+pub fn RouterConfig.default_loopback(strategy: bm_circuit_mesh.LoadBalanceStrategy) -> RouterConfig {
+    RouterConfig {
+        mesh: bm_circuit_mesh.MeshConfig.default(strategy),
+        allow_non_loopback: false,
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+        io_timeout_ms: DEFAULT_IO_TIMEOUT_MS,
+        max_request_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+        max_response_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+        max_retry_wait_ms: DEFAULT_MAX_RETRY_WAIT_MS,
+        half_close_after_send: true,
+        require_non_empty_response: false,
+        error_prefix: "",
+        fallback_response: [],
+        probe: ProbeConfig.tcp_connect(DEFAULT_PROBE_TIMEOUT_MS),
+    }
+}
+
+priv fn parse_host_addr(host: str, port: u16, allow_non_loopback: bool, is_backend: bool) -> Result<std.sys.SocketAddr, RouterError> {
+    if host.len() == 0u64 {
+        return .Err(if is_backend { .InvalidBackendHost } else { .InvalidBindHost })
+    }
+    if host == "localhost" {
+        return .Ok(std.sys.SocketAddr.localhost(port))
+    }
+    let parsed: Result<std.sys.IpAddr, RouterError> = try {
+        .Ok(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .Err(if is_backend { .InvalidBackendHost } else { .InvalidBindHost }),
+    }
+    let ip = parsed?
+    if !allow_non_loopback && !is_loopback_ip(ip) {
+        return .Err(.NonLoopbackDenied)
+    }
+    .Ok(std.sys.SocketAddr.from_ip(ip, port))
+}
+
+/// Validates a `RouterConfig` and its nested `bm_circuit_mesh.MeshConfig`.
+pub fn RouterConfig.validate(cfg: RouterConfig) -> Result<(), RouterError> {
+    match bm_circuit_mesh.MeshConfig.validate(cfg.mesh) {
+        .Ok(()) => (),
+        .Err(err) => return .Err(.Mesh { err: err }),
+    }
+    if cfg.connect_timeout_ms == 0u64 || cfg.io_timeout_ms == 0u64 || cfg.probe.timeout_ms == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_request_bytes == 0u64 || cfg.max_request_bytes > MAX_PAYLOAD_BYTES_CAP {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_response_bytes == 0u64 || cfg.max_response_bytes > MAX_PAYLOAD_BYTES_CAP {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_retry_wait_ms > MAX_RETRY_WAIT_MS_CAP {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// Live aggregate telemetry counters for a `LiveMeshRouter`.
+pub struct RouterStats {
+    pub total_requests: u64,
+    pub total_succeeded: u64,
+    pub total_failed: u64,
+    pub total_fallback_responses: u64,
+    pub total_retries_attempted: u64,
+    pub total_retry_budget_exhausted: u64,
+    pub total_retry_limit_exhausted: u64,
+    pub total_bulkhead_rejections: u64,
+    pub total_all_open: u64,
+    pub total_upstream_refused: u64,
+    pub total_io_errors: u64,
+    pub total_timeouts: u64,
+    pub total_served_connections: u64,
+    pub active_streams: u64,
+}
+
+/// Returns zero-initialized router telemetry counters.
+pub fn RouterStats.zero() -> RouterStats {
+    RouterStats {
+        total_requests: 0u64,
+        total_succeeded: 0u64,
+        total_failed: 0u64,
+        total_fallback_responses: 0u64,
+        total_retries_attempted: 0u64,
+        total_retry_budget_exhausted: 0u64,
+        total_retry_limit_exhausted: 0u64,
+        total_bulkhead_rejections: 0u64,
+        total_all_open: 0u64,
+        total_upstream_refused: 0u64,
+        total_io_errors: 0u64,
+        total_timeouts: 0u64,
+        total_served_connections: 0u64,
+        active_streams: 0u64,
+    }
+}
+
+/// Outcome returned by `LiveMeshRouter.forward_request` or `LiveMeshRouter.serve_one`.
+pub struct RouteOutcome {
+    pub status: RouteStatus,
+    pub endpoint_id: str,
+    pub endpoint_index: u64,
+    pub response: Vec<u8>,
+    pub attempts: u64,
+    pub retries_used: u64,
+    pub used_fallback: bool,
+    pub is_half_open_probe: bool,
+    pub latency_ms: f64,
+    pub circuit_state: bm_circuit_mesh.CircuitState,
+}
+
+/// Non-blocking live OS TCP listener.
+pub linear struct TcpListener {
+    priv fd: i32,
+    pub port: u16,
+}
+
+/// Non-blocking live OS TCP stream connection.
+pub linear struct TcpConn {
+    priv fd: i32,
+}
+
+/// Returns the bound local TCP port assigned by the OS kernel.
+pub fn TcpListener.local_port(listener: TcpListener) -> u16 {
+    listener.port
+}
+
+/// Closes a live `TcpListener` cleanly.
+pub fn TcpListener.close(move listener: TcpListener) needs { std.sys.Net } {
+    let TcpListener { fd: raw, port: _ } = move listener
+    close_raw_fd(raw)
+}
+
+/// Closes a live `TcpConn` cleanly.
+pub fn TcpConn.close(move conn: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd: raw } = move conn
+    close_raw_fd(raw)
+}
+
+/// Shuts down the write half of a live `TcpConn` cleanly.
+pub fn TcpConn.shutdown_write(conn: TcpConn) -> Result<(), RouterError> needs { std.sys.Net } {
+    let f = std.os.from_raw(conn.fd)
+    let res: Result<(), RouterError> = try {
+        std.sys.Net.shutdown_write(f)?
+        .Ok(())
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn poll_fd_ready(fd: i32, want_write: bool, timeout_ms: u64) -> Result<bool, RouterError> needs { std.sys.Poll, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err(.PollFailed),
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    let reg_err: Option<RouterError> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if reg_err is .Some(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.PollFailed)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let out: Result<bool, RouterError> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Ok(false)
+        }
+        let rem_ns = deadline - now
+        ready.clear()
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut ready, .Some(rem_ns))?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(count) => {
+                if count == 0u64 {
+                    break .Ok(false)
+                }
+                let hit = false
+                for i in 0u64..ready.len() {
+                    let ev = ready[i]
+                    if ev.token.raw == token.raw {
+                        if want_write && (ev.writable || ev.hangup || ev.error) {
+                            hit = true
+                        } else if !want_write && (ev.readable || ev.hangup || ev.error) {
+                            hit = true
+                        }
+                    }
+                }
+                if hit {
+                    break .Ok(true)
+                }
+                continue
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    continue
+                }
+                break .Err(.PollFailed)
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn listen_on_addr(addr: std.sys.SocketAddr) -> Result<(i32, u16), RouterError> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: DEFAULT_BACKLOG })?
+    } catch {
+        err => return .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    let nb_err: Option<RouterError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(.IoFailed { code: io_error_code(err) }),
+    }
+    if nb_err is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(e)
+    }
+    let bound_port: Result<u16, RouterError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => .Err(.IoFailed { code: io_error_code(err) }),
+    }
+    match bound_port {
+        .Ok(p) => .Ok((std.os.into_raw(move listener), p)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+/// Opens a non-blocking TCP listener on `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn tcp_listen_loopback(port: u16) -> Result<TcpListener, RouterError> needs { std.sys.Net } {
+    let (fd, bound_port) = listen_on_addr(std.sys.SocketAddr.localhost(port))?
+    .Ok(TcpListener { fd: fd, port: bound_port })
+}
+
+priv fn connect_addr(addr: std.sys.SocketAddr, timeout_ms: u64) -> Result<TcpConn, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => {
+            let code = io_error_code(err)
+            if is_conn_refused(code) {
+                return .Err(.UpstreamRefused { code: code })
+            }
+            return .Err(.IoFailed { code: code })
+        },
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_err: Option<RouterError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                .None
+            } catch {
+                err => .Some(.IoFailed { code: io_error_code(err) }),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: std.os.into_raw(move fd) })
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let finish_err: Option<RouterError> = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                .None
+            } catch {
+                err => {
+                    let code = io_error_code(err)
+                    if is_conn_refused(code) {
+                        .Some(.UpstreamRefused { code: code })
+                    } else {
+                        .Some(.IoFailed { code: code })
+                    }
+                },
+            }
+            let raw_after = std.os.into_raw(move f)
+            if finish_err is .Some(e) {
+                close_raw_fd(raw_after)
+                return .Err(e)
+            }
+            .Ok(TcpConn { fd: raw_after })
+        },
+    }
+}
+
+/// Connects a non-blocking TCP client socket to `127.0.0.1:port`.
+pub fn tcp_connect_loopback(port: u16, timeout_ms: u64) -> Result<TcpConn, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    connect_addr(std.sys.SocketAddr.localhost(port), timeout_ms)
+}
+
+/// Attempts one non-blocking accept on `listener`, returning `None` if no client is queued.
+pub fn tcp_accept_now(listener: TcpListener) -> Result<Option<TcpConn>, RouterError> needs { std.sys.Net } {
+    let raw = accept_raw_fd(listener.fd)?
+    match raw {
+        .Some(fd) => .Ok(.Some(TcpConn { fd: fd })),
+        .None => .Ok(.None),
+    }
+}
+
+priv fn accept_raw_fd(listener_fd: i32) -> Result<Option<i32>, RouterError> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener_fd)
+    let res: Result<Option<i32>, RouterError> = try {
+        let client = std.sys.Net.accept_nonblocking(l)?
+        let nb_err: Option<RouterError> = try {
+            std.sys.Net.set_nonblocking(client, true)?
+            .None
+        } catch {
+            err => .Some(.IoFailed { code: io_error_code(err) }),
+        }
+        if nb_err is .Some(e) {
+            std.sys.Net.close_quiet(move client)
+            .Err(e)
+        } else {
+            .Ok(.Some(std.os.into_raw(move client)))
+        }
+    } catch {
+        err => {
+            if is_retryable(err) {
+                .Ok(.None)
+            } else {
+                .Err(.IoFailed { code: io_error_code(err) })
+            }
+        },
+    }
+    let _ = std.os.into_raw(move l)
+    res
+}
+
+/// Writes all bytes in `data` to `conn` within `timeout_ms`.
+pub fn tcp_write_all(conn: TcpConn, data: [u8], timeout_ms: u64) -> Result<(), RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..total {
+        tx.push_byte(data[i])
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(conn.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                sent = sent + n
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        return .Err(.TimedOut)
+                    }
+                    let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+                    if !poll_fd_ready(conn.fd, true, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Reads up to `max_bytes` from `conn` within `timeout_ms` (empty `Vec` signals clean EOF).
+pub fn tcp_read_some(conn: TcpConn, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cap = if max_bytes == 0u64 { 1u64 } else { max_bytes }
+    let deadline = deadline_from_ms(timeout_ms)
+    let chunk = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        let f = std.os.from_raw(conn.fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                let out: Vec<u8> = Vec.with_capacity(n)
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+                return .Ok(out)
+            },
+            .Err(err) => {
+                if is_retryable(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        return .Err(.TimedOut)
+                    }
+                    let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+                    if !poll_fd_ready(conn.fd, false, rem_ms)? {
+                        return .Err(.TimedOut)
+                    }
+                } else {
+                    return .Err(.IoFailed { code: io_error_code(err) })
+                }
+            },
+        }
+    }
+}
+
+/// Reads bytes from `conn` until EOF, enforcing `max_bytes` and `timeout_ms`.
+pub fn tcp_read_until_eof(conn: TcpConn, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = []
+    let deadline = deadline_from_ms(timeout_ms)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err(.TimedOut)
+        }
+        let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+        let room = if out.len() >= max_bytes { 1u64 } else { max_bytes - out.len() }
+        let step = if room < DEFAULT_IO_CHUNK_BYTES { room } else { DEFAULT_IO_CHUNK_BYTES }
+        let got = tcp_read_some(conn, step, rem_ms)?
+        if got.len() == 0u64 {
+            return .Ok(out)
+        }
+        if out.len() + got.len() > max_bytes {
+            return .Err(.BufferExceeded)
+        }
+        for i in 0u64..got.len() {
+            out.push(got[i])
+        }
+    }
+}
+
+/// Live in-flight backend stream holding an active `MeshRouter` inflight count and bulkhead permit.
+pub linear struct LiveRouteStream {
+    priv conn: TcpConn,
+    pub endpoint_id: str,
+    pub endpoint_index: u64,
+    pub started_ns: u64,
+    pub used_fallback: bool,
+    pub is_half_open_probe: bool,
+}
+
+priv struct BackendEntry {
+    health: BackendHealth,
+    addr: std.sys.SocketAddr,
+}
+
+/// Real OS non-blocking TCP resilience router and active health-prober backed by `bm_circuit_mesh`.
+pub linear struct LiveMeshRouter {
+    priv listener_fd: i32,
+    pub port: u16,
+    pub cfg: RouterConfig,
+    priv backends: Vec<BackendEntry>,
+    priv router: bm_circuit_mesh.MeshRouter,
+    priv stats: RouterStats,
+    priv start_ns: u64,
+    priv last_ms: u64,
+}
+
+priv fn monotonic_now_ms(mut r: LiveMeshRouter) -> u64 needs { std.sys.Clock } {
+    let elapsed = elapsed_ms_since(r.start_ns, std.sys.Clock.now())
+    if elapsed < r.last_ms {
+        r.last_ms
+    } else {
+        r.last_ms = elapsed
+        elapsed
+    }
+}
+
+priv fn build_router_state(
+    backends: Vec<BackendTarget>,
+    cfg: RouterConfig,
+) -> Result<(Vec<BackendEntry>, bm_circuit_mesh.MeshRouter), RouterError> {
+    RouterConfig.validate(cfg)?
+    if backends.len() == 0u64 {
+        return .Err(.EmptyBackends)
+    }
+    if backends.len() > MAX_BACKENDS_CAP {
+        return .Err(.InvalidConfig)
+    }
+    let entries: Vec<BackendEntry> = Vec.with_capacity(backends.len())
+    let ep_cfgs: Vec<bm_circuit_mesh.EndpointConfig> = Vec.with_capacity(backends.len())
+    for i in 0u64..backends.len() {
+        let bt = backends[i]
+        if bt.port == 0u16 {
+            return .Err(.InvalidPort)
+        }
+        if bt.id.len() == 0u64 || bt.weight == 0u64 {
+            return .Err(.InvalidConfig)
+        }
+        let addr = parse_host_addr(bt.host, bt.port, cfg.allow_non_loopback, true)?
+        entries.push(BackendEntry {
+            health: BackendHealth {
+                id: bt.id.clone(),
+                host: bt.host.clone(),
+                port: bt.port,
+                is_fallback: bt.is_fallback,
+                healthy: true,
+                last_probe_ms: 0u64,
+                last_probe_rtt_ms: 0u64,
+                probe_attempts: 0u64,
+                probe_successes: 0u64,
+                probe_failures: 0u64,
+            },
+            addr: addr,
+        })
+        ep_cfgs.push(bm_circuit_mesh.EndpointConfig.new(
+            bt.id,
+            bt.weight,
+            bt.is_fallback,
+            bt.initial_ewma_ms,
+        ))
+    }
+    let mr = match bm_circuit_mesh.MeshRouter.new(ep_cfgs, clone_mesh_config(cfg.mesh)) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(.Mesh { err: err }),
+    }
+    .Ok((entries, mr))
+}
+
+/// Creates a headless `LiveMeshRouter` without binding a listening socket.
+pub fn LiveMeshRouter.new_headless(
+    backends: Vec<BackendTarget>,
+    cfg: RouterConfig,
+) -> Result<LiveMeshRouter, RouterError> needs { std.sys.Clock } {
+    let (entries, mr) = build_router_state(backends, cfg)?
+    .Ok(LiveMeshRouter {
+        listener_fd: -1i32,
+        port: 0u16,
+        cfg: clone_router_config(cfg),
+        backends: entries,
+        router: mr,
+        stats: RouterStats.zero(),
+        start_ns: std.sys.Clock.now(),
+        last_ms: 0u64,
+    })
+}
+
+/// Binds a live resilience router listener to `127.0.0.1:port` (pass `0` for an ephemeral port).
+pub fn LiveMeshRouter.bind_loopback(
+    port: u16,
+    backends: Vec<BackendTarget>,
+    cfg: RouterConfig,
+) -> Result<LiveMeshRouter, RouterError> needs { std.sys.Net, std.sys.Clock } {
+    LiveMeshRouter.bind("127.0.0.1", port, backends, cfg)
+}
+
+/// Binds a live resilience router listener to explicit `bind_host:port` with loopback guards.
+pub fn LiveMeshRouter.bind(
+    bind_host: str,
+    port: u16,
+    backends: Vec<BackendTarget>,
+    cfg: RouterConfig,
+) -> Result<LiveMeshRouter, RouterError> needs { std.sys.Net, std.sys.Clock } {
+    let (entries, mr) = build_router_state(backends, cfg)?
+    let bind_addr = parse_host_addr(bind_host, port, cfg.allow_non_loopback, false)?
+    let (lfd, bound_port) = listen_on_addr(bind_addr)?
+    .Ok(LiveMeshRouter {
+        listener_fd: lfd,
+        port: bound_port,
+        cfg: clone_router_config(cfg),
+        backends: entries,
+        router: mr,
+        stats: RouterStats.zero(),
+        start_ns: std.sys.Clock.now(),
+        last_ms: 0u64,
+    })
+}
+
+/// Returns the local TCP port bound by the router listener (`0` when headless).
+pub fn LiveMeshRouter.local_port(r: LiveMeshRouter) -> u16 {
+    r.port
+}
+
+/// Returns the monotonic elapsed milliseconds since router creation.
+pub fn LiveMeshRouter.now_ms(mut r: LiveMeshRouter) -> u64 needs { std.sys.Clock } {
+    monotonic_now_ms(mut r)
+}
+
+/// Returns a copy of live aggregate router statistics.
+pub fn LiveMeshRouter.stats(r: LiveMeshRouter) -> RouterStats {
+    RouterStats {
+        total_requests: r.stats.total_requests,
+        total_succeeded: r.stats.total_succeeded,
+        total_failed: r.stats.total_failed,
+        total_fallback_responses: r.stats.total_fallback_responses,
+        total_retries_attempted: r.stats.total_retries_attempted,
+        total_retry_budget_exhausted: r.stats.total_retry_budget_exhausted,
+        total_retry_limit_exhausted: r.stats.total_retry_limit_exhausted,
+        total_bulkhead_rejections: r.stats.total_bulkhead_rejections,
+        total_all_open: r.stats.total_all_open,
+        total_upstream_refused: r.stats.total_upstream_refused,
+        total_io_errors: r.stats.total_io_errors,
+        total_timeouts: r.stats.total_timeouts,
+        total_served_connections: r.stats.total_served_connections,
+        active_streams: r.stats.active_streams,
+    }
+}
+
+priv fn find_backend_idx(r: LiveMeshRouter, endpoint_id: str) -> Option<u64> {
+    for i in 0u64..r.backends.len() {
+        if str_eq(r.backends[i].health.id, endpoint_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns the active health-probe snapshot for `endpoint_id`, if registered.
+pub fn LiveMeshRouter.backend_health(r: LiveMeshRouter, endpoint_id: str) -> Option<BackendHealth> {
+    match find_backend_idx(r, endpoint_id) {
+        .Some(idx) => {
+            let h = r.backends[idx].health
+            .Some(BackendHealth {
+                id: h.id.clone(),
+                host: h.host.clone(),
+                port: h.port,
+                is_fallback: h.is_fallback,
+                healthy: h.healthy,
+                last_probe_ms: h.last_probe_ms,
+                last_probe_rtt_ms: h.last_probe_rtt_ms,
+                probe_attempts: h.probe_attempts,
+                probe_successes: h.probe_successes,
+                probe_failures: h.probe_failures,
+            })
+        },
+        .None => .None,
+    }
+}
+
+/// Returns the current `CircuitState` for `endpoint_id`, if registered.
+pub fn LiveMeshRouter.circuit_state(r: LiveMeshRouter, endpoint_id: str) -> Option<bm_circuit_mesh.CircuitState> {
+    match find_backend_idx(r, endpoint_id) {
+        .Some(idx) => .Some(r.router.endpoints[idx].circuit.current_state()),
+        .None => .None,
+    }
+}
+
+/// Returns the current live in-flight request count for `endpoint_id`, if registered.
+pub fn LiveMeshRouter.endpoint_inflight(r: LiveMeshRouter, endpoint_id: str) -> Option<u64> {
+    match find_backend_idx(r, endpoint_id) {
+        .Some(idx) => .Some(r.router.endpoints[idx].inflight),
+        .None => .None,
+    }
+}
+
+/// Returns the current EWMA latency estimate in milliseconds for `endpoint_id`, if registered.
+pub fn LiveMeshRouter.endpoint_ewma_ms(r: LiveMeshRouter, endpoint_id: str) -> Option<f64> {
+    match find_backend_idx(r, endpoint_id) {
+        .Some(idx) => .Some(r.router.endpoints[idx].ewma_latency_ms),
+        .None => .None,
+    }
+}
+
+/// Closes the router's listening socket cleanly.
+pub fn LiveMeshRouter.close(move r: LiveMeshRouter) needs { std.sys.Net } {
+    let LiveMeshRouter {
+        listener_fd,
+        port: _,
+        cfg: _,
+        backends: _,
+        router: _,
+        stats: _,
+        start_ns: _,
+        last_ms: _,
+    } = move r
+    close_raw_fd(listener_fd)
+}
+
+priv fn has_bulkhead_saturated_endpoint(r: LiveMeshRouter) -> bool {
+    let allow_fb = r.cfg.mesh.allow_fallback
+    for i in 0u64..r.router.endpoints.len() {
+        let ep = r.router.endpoints[i]
+        if ep.is_fallback && !allow_fb {
+            continue
+        }
+        let circuit_eligible = match ep.circuit.state {
+            .Open => false,
+            _ => true,
+        }
+        if circuit_eligible && ep.bulkhead.active >= ep.bulkhead.config.max_concurrent {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_router_outcome(
+    mut r: LiveMeshRouter,
+    endpoint_id: str,
+    now_ms: u64,
+    latency_ms: f64,
+    success: bool,
+) -> Result<bm_circuit_mesh.CircuitState, RouterError> {
+    match bm_circuit_mesh.MeshRouter.record_outcome(mut r.router, endpoint_id, now_ms, latency_ms, success) {
+        .Ok(st) => .Ok(st),
+        .Err(err) => .Err(.Mesh { err: err }),
+    }
+}
+
+priv fn select_router_endpoint(
+    mut r: LiveMeshRouter,
+    now_ms: u64,
+) -> Result<bm_circuit_mesh.RouteDecision, RouterError> {
+    match bm_circuit_mesh.MeshRouter.select_endpoint(mut r.router, now_ms) {
+        .Ok(dec) => .Ok(bm_circuit_mesh.RouteDecision {
+            endpoint_id: dec.endpoint_id.clone(),
+            endpoint_index: dec.endpoint_index,
+            used_fallback: dec.used_fallback,
+            is_half_open_probe: dec.is_half_open_probe,
+            inflight_after: dec.inflight_after,
+        }),
+        .Err(.AllEndpointsOpen) => {
+            if has_bulkhead_saturated_endpoint(r) {
+                r.stats.total_bulkhead_rejections = sat_add_u64(r.stats.total_bulkhead_rejections, 1u64)
+                .Err(.BulkheadSaturated)
+            } else {
+                r.stats.total_all_open = sat_add_u64(r.stats.total_all_open, 1u64)
+                .Err(.AllBackendsOpen)
+            }
+        },
+        .Err(.BulkheadFull) => {
+            r.stats.total_bulkhead_rejections = sat_add_u64(r.stats.total_bulkhead_rejections, 1u64)
+            .Err(.BulkheadSaturated)
+        },
+        .Err(err) => .Err(.Mesh { err: err }),
+    }
+}
+
+priv fn build_fallback_outcome(mut r: LiveMeshRouter, attempts: u64, retries_used: u64, start_ns: u64) -> RouteOutcome needs { std.sys.Clock } {
+    r.stats.total_fallback_responses = sat_add_u64(r.stats.total_fallback_responses, 1u64)
+    RouteOutcome {
+        status: .Fallback,
+        endpoint_id: "fallback",
+        endpoint_index: 0u64,
+        response: clone_bytes_vec(r.cfg.fallback_response),
+        attempts: attempts,
+        retries_used: retries_used,
+        used_fallback: true,
+        is_half_open_probe: false,
+        latency_ms: elapsed_ms_f64(start_ns, std.sys.Clock.now()),
+        circuit_state: .Open,
+    }
+}
+
+/// Selects a healthy backend via `MeshRouter`, opens a live OS TCP connection, and holds the permit.
+pub fn LiveMeshRouter.open_stream(mut r: LiveMeshRouter) -> Result<LiveRouteStream, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ms = monotonic_now_ms(mut r)
+    r.stats.total_requests = sat_add_u64(r.stats.total_requests, 1u64)
+    let dec = select_router_endpoint(mut r, now_ms)?
+    let started_ns = std.sys.Clock.now()
+    let addr = r.backends[dec.endpoint_index].addr
+    match connect_addr(addr, r.cfg.connect_timeout_ms) {
+        .Ok(conn) => {
+            r.stats.active_streams = sat_add_u64(r.stats.active_streams, 1u64)
+            .Ok(LiveRouteStream {
+                conn: conn,
+                endpoint_id: dec.endpoint_id.clone(),
+                endpoint_index: dec.endpoint_index,
+                started_ns: started_ns,
+                used_fallback: dec.used_fallback,
+                is_half_open_probe: dec.is_half_open_probe,
+            })
+        },
+        .Err(err) => {
+            let done_ns = std.sys.Clock.now()
+            let done_ms = monotonic_now_ms(mut r)
+            let lat_ms = elapsed_ms_f64(started_ns, done_ns)
+            match err {
+                .UpstreamRefused { .. } => {
+                    r.stats.total_upstream_refused = sat_add_u64(r.stats.total_upstream_refused, 1u64)
+                },
+                .TimedOut => {
+                    r.stats.total_timeouts = sat_add_u64(r.stats.total_timeouts, 1u64)
+                },
+                _ => {
+                    r.stats.total_io_errors = sat_add_u64(r.stats.total_io_errors, 1u64)
+                },
+            }
+            r.stats.total_failed = sat_add_u64(r.stats.total_failed, 1u64)
+            let _ = record_router_outcome(mut r, dec.endpoint_id, done_ms, lat_ms, false)
+            .Err(err)
+        },
+    }
+}
+
+/// Writes all bytes in `data` onto an open `LiveRouteStream`.
+pub fn LiveMeshRouter.stream_write_all(stream: LiveRouteStream, data: [u8], timeout_ms: u64) -> Result<(), RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    tcp_write_all(stream.conn, data, timeout_ms)
+}
+
+/// Shuts down the write half of an open `LiveRouteStream`.
+pub fn LiveMeshRouter.stream_shutdown_write(stream: LiveRouteStream) -> Result<(), RouterError> needs { std.sys.Net } {
+    TcpConn.shutdown_write(stream.conn)
+}
+
+/// Reads up to `max_bytes` from an open `LiveRouteStream`.
+pub fn LiveMeshRouter.stream_read_some(stream: LiveRouteStream, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    tcp_read_some(stream.conn, max_bytes, timeout_ms)
+}
+
+/// Reads bytes from an open `LiveRouteStream` until EOF.
+pub fn LiveMeshRouter.stream_read_until_eof(stream: LiveRouteStream, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    tcp_read_until_eof(stream.conn, max_bytes, timeout_ms)
+}
+
+/// Completes a `LiveRouteStream`, closing the socket and recording outcome in `MeshRouter`.
+pub fn LiveMeshRouter.complete_stream(
+    mut r: LiveMeshRouter,
+    move stream: LiveRouteStream,
+    success: bool,
+) -> Result<bm_circuit_mesh.CircuitState, RouterError> needs { std.sys.Net, std.sys.Clock } {
+    let LiveRouteStream {
+        conn,
+        endpoint_id,
+        endpoint_index: _,
+        started_ns,
+        used_fallback: _,
+        is_half_open_probe: _,
+    } = move stream
+    TcpConn.close(move conn)
+    let done_ns = std.sys.Clock.now()
+    let done_ms = monotonic_now_ms(mut r)
+    let lat_ms = elapsed_ms_f64(started_ns, done_ns)
+    if r.stats.active_streams > 0u64 {
+        r.stats.active_streams -= 1u64
+    }
+    if success {
+        r.stats.total_succeeded = sat_add_u64(r.stats.total_succeeded, 1u64)
+    } else {
+        r.stats.total_failed = sat_add_u64(r.stats.total_failed, 1u64)
+    }
+    record_router_outcome(mut r, endpoint_id, done_ms, lat_ms, success)
+}
+
+priv fn exchange_once(
+    addr: std.sys.SocketAddr,
+    payload: [u8],
+    cfg: RouterConfig,
+) -> Result<Vec<u8>, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = connect_addr(addr, cfg.connect_timeout_ms)?
+    let write_res: Result<(), RouterError> = if payload.len() > 0u64 {
+        tcp_write_all(conn, payload, cfg.io_timeout_ms)
+    } else {
+        .Ok(())
+    }
+    match write_res {
+        .Ok(()) => (),
+        .Err(err) => {
+            TcpConn.close(move conn)
+            return .Err(err)
+        },
+    }
+    if cfg.half_close_after_send {
+        match TcpConn.shutdown_write(conn) {
+            .Ok(()) => (),
+            .Err(err) => {
+                TcpConn.close(move conn)
+                return .Err(err)
+            },
+        }
+    }
+    let read_res = tcp_read_until_eof(conn, cfg.max_response_bytes, cfg.io_timeout_ms)
+    TcpConn.close(move conn)
+    read_res
+}
+
+/// Routes a single request over live TCP sockets with breaker skipping, retries, and fallback.
+pub fn LiveMeshRouter.forward_request(
+    mut r: LiveMeshRouter,
+    payload: [u8],
+) -> Result<RouteOutcome, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if payload.len() > r.cfg.max_request_bytes {
+        return .Err(.BufferExceeded)
+    }
+    let call_start_ns = std.sys.Clock.now()
+    r.stats.total_requests = sat_add_u64(r.stats.total_requests, 1u64)
+    let attempt = 0u64
+    let retries_used = 0u64
+    let prev_delay_ms = 0u64
+    let last_err: RouterError = .AllBackendsOpen
+    loop {
+        let sel_ms = monotonic_now_ms(mut r)
+        let dec = match select_router_endpoint(mut r, sel_ms) {
+            .Ok(d) => d,
+            .Err(.AllBackendsOpen) => {
+                if r.cfg.fallback_response.len() > 0u64 {
+                    return .Ok(build_fallback_outcome(mut r, attempt, retries_used, call_start_ns))
+                }
+                r.stats.total_failed = sat_add_u64(r.stats.total_failed, 1u64)
+                return .Err(.AllBackendsOpen)
+            },
+            .Err(err) => {
+                r.stats.total_failed = sat_add_u64(r.stats.total_failed, 1u64)
+                return .Err(err)
+            },
+        }
+        let att_start_ns = std.sys.Clock.now()
+        let addr = r.backends[dec.endpoint_index].addr
+        let xchg = exchange_once(addr, payload, r.cfg)
+        let done_ns = std.sys.Clock.now()
+        let done_ms = monotonic_now_ms(mut r)
+        let lat_ms = elapsed_ms_f64(att_start_ns, done_ns)
+        let ok = false
+        let resp: Vec<u8> = []
+        let att_err: Option<RouterError> = .None
+        match xchg {
+            .Ok(got) => {
+                let empty_fail = r.cfg.require_non_empty_response && got.len() == 0u64
+                let prefix_fail = r.cfg.error_prefix.len() > 0u64 && bytes_starts_with_str(got, r.cfg.error_prefix)
+                if empty_fail || prefix_fail {
+                    att_err = .Some(.UpstreamFailed { endpoint_id: dec.endpoint_id.clone() })
+                    resp = got
+                } else {
+                    ok = true
+                    resp = got
+                }
+            },
+            .Err(err) => {
+                match err {
+                    .UpstreamRefused { .. } => {
+                        r.stats.total_upstream_refused = sat_add_u64(r.stats.total_upstream_refused, 1u64)
+                    },
+                    .TimedOut => {
+                        r.stats.total_timeouts = sat_add_u64(r.stats.total_timeouts, 1u64)
+                    },
+                    _ => {
+                        r.stats.total_io_errors = sat_add_u64(r.stats.total_io_errors, 1u64)
+                    },
+                }
+                att_err = .Some(err)
+            },
+        }
+        let next_state = record_router_outcome(mut r, dec.endpoint_id, done_ms, lat_ms, ok)?
+        if ok {
+            r.stats.total_succeeded = sat_add_u64(r.stats.total_succeeded, 1u64)
+            return .Ok(RouteOutcome {
+                status: .Forwarded,
+                endpoint_id: dec.endpoint_id.clone(),
+                endpoint_index: dec.endpoint_index,
+                response: resp,
+                attempts: attempt + 1u64,
+                retries_used: retries_used,
+                used_fallback: dec.used_fallback,
+                is_half_open_probe: dec.is_half_open_probe,
+                latency_ms: lat_ms,
+                circuit_state: next_state,
+            })
+        }
+        last_err = match att_err {
+            .Some(e) => e,
+            .None => .UpstreamFailed { endpoint_id: dec.endpoint_id.clone() },
+        }
+        let retry_dec = match bm_circuit_mesh.MeshRouter.decide_retry(mut r.router, attempt, prev_delay_ms, done_ms) {
+            .Ok(rd) => rd,
+            .Err(err) => return .Err(.Mesh { err: err }),
+        }
+        if !retry_dec.allowed {
+            match retry_dec.reason {
+                .BudgetExhausted => {
+                    r.stats.total_retry_budget_exhausted = sat_add_u64(r.stats.total_retry_budget_exhausted, 1u64)
+                    if r.cfg.fallback_response.len() > 0u64 {
+                        return .Ok(build_fallback_outcome(mut r, attempt + 1u64, retries_used, call_start_ns))
+                    }
+                    r.stats.total_failed = sat_add_u64(r.stats.total_failed, 1u64)
+                    return .Err(.RetryBudgetExhausted)
+                },
+                .MaxRetriesReached => {
+                    r.stats.total_retry_limit_exhausted = sat_add_u64(r.stats.total_retry_limit_exhausted, 1u64)
+                },
+                .Allowed => (),
+            }
+            if r.cfg.fallback_response.len() > 0u64 {
+                return .Ok(build_fallback_outcome(mut r, attempt + 1u64, retries_used, call_start_ns))
+            }
+            r.stats.total_failed = sat_add_u64(r.stats.total_failed, 1u64)
+            return .Err(last_err)
+        }
+        retries_used = sat_add_u64(retries_used, 1u64)
+        r.stats.total_retries_attempted = sat_add_u64(r.stats.total_retries_attempted, 1u64)
+        let sleep_ms = if retry_dec.delay_ms > r.cfg.max_retry_wait_ms {
+            r.cfg.max_retry_wait_ms
+        } else {
+            retry_dec.delay_ms
+        }
+        wait_ms(sleep_ms)
+        prev_delay_ms = retry_dec.delay_ms
+        attempt = sat_add_u64(attempt, 1u64)
+    }
+}
+
+priv fn run_probe_at(mut r: LiveMeshRouter, idx: u64) -> ProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = r.backends[idx].addr
+    let ep_id = r.backends[idx].health.id.clone()
+    let start_ns = std.sys.Clock.now()
+    let status: ProbeStatus = .Healthy
+    let err_code = 0i32
+    match connect_addr(addr, r.cfg.probe.timeout_ms) {
+        .Ok(conn) => {
+            if r.cfg.probe.payload.len() > 0u64 {
+                let wr = tcp_write_all(conn, r.cfg.probe.payload, r.cfg.probe.timeout_ms)
+                match wr {
+                    .Ok(()) => {
+                        let _ = TcpConn.shutdown_write(conn)
+                        if r.cfg.probe.expected_prefix.len() > 0u64 {
+                            match tcp_read_until_eof(conn, 4096u64, r.cfg.probe.timeout_ms) {
+                                .Ok(got) => {
+                                    if !bytes_starts_with_str(got, r.cfg.probe.expected_prefix) {
+                                        status = .BadResponse
+                                    }
+                                },
+                                .Err(.TimedOut) => { status = .TimedOut },
+                                .Err(.IoFailed { code }) => {
+                                    status = .Failed
+                                    err_code = code
+                                },
+                                .Err(_) => { status = .Failed },
+                            }
+                        }
+                    },
+                    .Err(.TimedOut) => { status = .TimedOut },
+                    .Err(.IoFailed { code }) => {
+                        status = .Failed
+                        err_code = code
+                    },
+                    .Err(_) => { status = .Failed },
+                }
+            }
+            TcpConn.close(move conn)
+        },
+        .Err(.UpstreamRefused { code }) => {
+            status = .Refused
+            err_code = code
+        },
+        .Err(.TimedOut) => {
+            status = .TimedOut
+        },
+        .Err(.IoFailed { code }) => {
+            status = .Failed
+            err_code = code
+        },
+        .Err(_) => {
+            status = .Failed
+        },
+    }
+    let done_ns = std.sys.Clock.now()
+    let now_ms = monotonic_now_ms(mut r)
+    let rtt_ms = elapsed_ms_since(start_ns, done_ns)
+    let ok = match status { .Healthy => true, _ => false }
+    r.backends[idx].health.healthy = ok
+    r.backends[idx].health.last_probe_ms = now_ms
+    r.backends[idx].health.last_probe_rtt_ms = rtt_ms
+    r.backends[idx].health.probe_attempts = sat_add_u64(r.backends[idx].health.probe_attempts, 1u64)
+    if ok {
+        r.backends[idx].health.probe_successes = sat_add_u64(r.backends[idx].health.probe_successes, 1u64)
+    } else {
+        r.backends[idx].health.probe_failures = sat_add_u64(r.backends[idx].health.probe_failures, 1u64)
+    }
+    if r.cfg.probe.record_in_circuit {
+        let allowed = r.router.endpoints[idx].circuit.allow_request(now_ms)
+        match allowed {
+            .Ok(true) => {
+                if ok {
+                    let _ = r.router.endpoints[idx].circuit.record_success(now_ms)
+                } else {
+                    let _ = r.router.endpoints[idx].circuit.record_failure(now_ms)
+                }
+            },
+            _ => (),
+        }
+    }
+    ProbeResult {
+        endpoint_id: ep_id,
+        status: status,
+        rtt_ms: rtt_ms,
+        circuit_state: r.router.endpoints[idx].circuit.current_state(),
+        error_code: err_code,
+    }
+}
+
+/// Runs one active health probe against `endpoint_id`.
+pub fn LiveMeshRouter.probe_endpoint(
+    mut r: LiveMeshRouter,
+    endpoint_id: str,
+) -> Result<ProbeResult, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match find_backend_idx(r, endpoint_id) {
+        .Some(idx) => .Ok(run_probe_at(mut r, idx)),
+        .None => .Err(.BackendNotFound),
+    }
+}
+
+/// Runs one active health probe against every registered backend.
+pub fn LiveMeshRouter.probe_all(mut r: LiveMeshRouter) -> Vec<ProbeResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<ProbeResult> = Vec.with_capacity(r.backends.len())
+    for i in 0u64..r.backends.len() {
+        out.push(run_probe_at(mut r, i))
+    }
+    out
+}
+
+/// Accepts at most one live client TCP connection within `timeout_ms`, routes it, and replies.
+pub fn LiveMeshRouter.serve_one(
+    mut r: LiveMeshRouter,
+    timeout_ms: u64,
+) -> Result<Option<RouteOutcome>, RouterError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if r.listener_fd < 0i32 {
+        return .Err(.InvalidConfig)
+    }
+    let deadline = deadline_from_ms(timeout_ms)
+    let client_opt: Option<TcpConn> = loop {
+        match accept_raw_fd(r.listener_fd)? {
+            .Some(fd) => break .Some(TcpConn { fd: fd }),
+            .None => (),
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .None
+        }
+        let rem_ms = (deadline - now + NS_PER_MS - 1u64) / NS_PER_MS
+        if !poll_fd_ready(r.listener_fd, false, rem_ms)? {
+            break .None
+        }
+    }
+    let client = match client_opt {
+        .Some(c) => c,
+        .None => return .Ok(.None),
+    }
+    r.stats.total_served_connections = sat_add_u64(r.stats.total_served_connections, 1u64)
+    let req_res = tcp_read_until_eof(client, r.cfg.max_request_bytes, r.cfg.io_timeout_ms)
+    let req = match req_res {
+        .Ok(b) => b,
+        .Err(err) => {
+            TcpConn.close(move client)
+            return .Err(err)
+        },
+    }
+    let routed = LiveMeshRouter.forward_request(mut r, req)
+    match routed {
+        .Ok(outcome) => {
+            let _ = tcp_write_all(client, outcome.response, r.cfg.io_timeout_ms)
+            TcpConn.close(move client)
+            .Ok(.Some(outcome))
+        },
+        .Err(err) => {
+            TcpConn.close(move client)
+            .Err(err)
+        },
+    }
+}
+
+/// Renders a deterministic single-line JSON snapshot of live stats, probe health, and `MeshRouter`.
+pub fn LiveMeshRouter.snapshot_json(r: LiveMeshRouter) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + r.backends.len() * 256u64)
+    out.push_str("{\"port\":")
+    push_u64_dec(mut out, r.port.to_u64())
+    out.push_str(",\"stats\":{")
+    push_json_u64(mut out, "total_requests", r.stats.total_requests, true)
+    push_json_u64(mut out, "total_succeeded", r.stats.total_succeeded, false)
+    push_json_u64(mut out, "total_failed", r.stats.total_failed, false)
+    push_json_u64(mut out, "total_fallback_responses", r.stats.total_fallback_responses, false)
+    push_json_u64(mut out, "total_retries_attempted", r.stats.total_retries_attempted, false)
+    push_json_u64(mut out, "total_retry_budget_exhausted", r.stats.total_retry_budget_exhausted, false)
+    push_json_u64(mut out, "total_retry_limit_exhausted", r.stats.total_retry_limit_exhausted, false)
+    push_json_u64(mut out, "total_bulkhead_rejections", r.stats.total_bulkhead_rejections, false)
+    push_json_u64(mut out, "total_all_open", r.stats.total_all_open, false)
+    push_json_u64(mut out, "total_upstream_refused", r.stats.total_upstream_refused, false)
+    push_json_u64(mut out, "total_io_errors", r.stats.total_io_errors, false)
+    push_json_u64(mut out, "total_timeouts", r.stats.total_timeouts, false)
+    push_json_u64(mut out, "total_served_connections", r.stats.total_served_connections, false)
+    push_json_u64(mut out, "active_streams", r.stats.active_streams, false)
+    out.push_str("},\"backends\":[")
+    for i in 0u64..r.backends.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let h = r.backends[i].health
+        out.push_str("{\"id\":")
+        push_json_str(mut out, h.id)
+        out.push_str(",\"host\":")
+        push_json_str(mut out, h.host)
+        out.push_str(",\"port\":")
+        push_u64_dec(mut out, h.port.to_u64())
+        out.push_str(",\"is_fallback\":")
+        push_bool(mut out, h.is_fallback)
+        out.push_str(",\"healthy\":")
+        push_bool(mut out, h.healthy)
+        out.push_str(",\"last_probe_ms\":")
+        push_u64_dec(mut out, h.last_probe_ms)
+        out.push_str(",\"last_probe_rtt_ms\":")
+        push_u64_dec(mut out, h.last_probe_rtt_ms)
+        out.push_str(",\"probe_attempts\":")
+        push_u64_dec(mut out, h.probe_attempts)
+        out.push_str(",\"probe_successes\":")
+        push_u64_dec(mut out, h.probe_successes)
+        out.push_str(",\"probe_failures\":")
+        push_u64_dec(mut out, h.probe_failures)
+        out.push_str("}")
+    }
+    out.push_str("],\"mesh\":")
+    out.push_str(bm_circuit_mesh.MeshRouter.snapshot_json(r.router))
+    out.push_str("}")
+    bytes_to_str_safe(out)
+}

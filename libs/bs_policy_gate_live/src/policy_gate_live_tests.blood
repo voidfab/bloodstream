@@ -1,0 +1,594 @@
+namespace bs_policy_gate_live
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_policy_gate_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let path = out.into_str_lossy()
+    let _pre = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => true,
+            _ => false,
+        },
+    }
+    let made = try {
+        std.sys.Fs.create_dir(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => kind.message(),
+    }
+    assert made == ""
+    path
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(dir)
+    b.push_str("/")
+    b.push_str(name)
+    b.into_str_lossy()
+}
+
+priv fn vec1(a: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    move v
+}
+
+priv fn make_sample_policy(version: u32) -> bm_policy_eval.PolicySet {
+    let ps = bm_policy_eval.PolicySet.new("edge-gate", version)
+    let r_allow = bm_policy_eval.Rule.new("allow-read", .Allow, vec1("doc:read"), vec1("docs/*"))
+    r_allow.roles = vec1("reader")
+    let c_dept = ps.add_cond(bm_policy_eval.cond_eq("subject.dept", "eng"))
+    r_allow.cond_root = c_dept
+    let _a1 = ps.add_rule(r_allow)
+
+    let r_cidr = bm_policy_eval.Rule.new("allow-admin-lan", .Allow, vec1("admin:*"), vec1("sys/*"))
+    r_cidr.roles = vec1("admin")
+    let c_lan = ps.add_cond(bm_policy_eval.cond_cidr("source_ip", "10.20.0.0/16"))
+    r_cidr.cond_root = c_lan
+    let _a2 = ps.add_rule(r_cidr)
+
+    let r_deny = bm_policy_eval.Rule.new("deny-secret", .Deny, vec1("*"), vec1("docs/secret"))
+    let _a3 = ps.add_rule(r_deny)
+    move ps
+}
+
+priv fn make_v2_policy() -> bm_policy_eval.PolicySet {
+    let ps = make_sample_policy(2u32)
+    let r_ops = bm_policy_eval.Rule.new("allow-ops-write", .Allow, vec1("doc:write"), vec1("ops/*"))
+    r_ops.roles = vec1("ops")
+    let _a = ps.add_rule(r_ops)
+    move ps
+}
+
+priv fn flip_file_byte(path: str, idx: u64, mask: u8) needs { std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => {
+            assert false
+            let empty: Vec<u8> = []
+            empty
+        },
+    }
+    assert idx < raw.len()
+    raw[idx] = raw[idx] ^ mask
+    let wrote = try {
+        std.sys.Fs.write(path, raw)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => kind.message(),
+    }
+    assert wrote == ""
+}
+
+priv fn test_limits() -> GateLimits {
+    let lim = GateLimits.defaults()
+    lim.poll_timeout_ms = 1000u64
+    lim
+}
+
+priv fn unwrap_gate(move r: Result<PolicyGate, GateError>, fallback_dir: str) -> PolicyGate {
+    match r {
+        .Ok(g) => g,
+        .Err(_) => {
+            assert false
+            let ps = bm_policy_eval.PolicySet.new("fallback", 1u32)
+            PolicyGate {
+                policy: ps,
+                policy_path: join_path(fallback_dir, "fallback.bmpe"),
+                audit_path: "",
+                bundle_crc32c: 0u32,
+                bundle_bytes: 0u64,
+                loaded_at_ms: 0u64,
+                limits: test_limits(),
+                stats: GateStats.empty(),
+            }
+        },
+    }
+}
+
+priv fn unwrap_resp(move r: Result<HttpResponseData, GateError>) -> HttpResponseData {
+    match r {
+        .Ok(resp) => resp,
+        .Err(_) => {
+            assert false
+            HttpResponseData { status_code: 0u16, reason: "", content_type: "", body: "" }
+        },
+    }
+}
+
+test "bundle save and load round-trip preserves policy and crc32c" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("roundtrip")
+        let path = join_path(dir, "policy.bmpe")
+        let lim = test_limits()
+        let ps = make_sample_policy(1u32)
+        let saved = match save_policy_bundle(path, ps, lim) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        assert saved.policy_id == "edge-gate"
+        assert saved.version == 1u32
+        assert saved.rule_count == 3u64
+        assert saved.frame_bytes > 12u64
+        assert saved.crc32c != 0u32
+
+        let (loaded, meta) = match load_policy_bundle(path, lim) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        assert loaded.id == "edge-gate"
+        assert loaded.version == 1u32
+        assert loaded.rules.len() == 3u64
+        assert meta.crc32c == saved.crc32c
+        assert meta.frame_bytes == saved.frame_bytes
+        remove_dir_quiet(dir)
+    }
+}
+
+test "bundle load rejects CRC32C bit-flip tamper" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("crc")
+        let path = join_path(dir, "policy.bmpe")
+        let lim = test_limits()
+        let saved = save_policy_bundle(path, make_sample_policy(1u32), lim)
+        assert saved is .Ok(_)
+
+        flip_file_byte(path, 16u64, 0x01u8)
+        let res = load_policy_bundle(path, lim)
+        let is_crc_err = match res {
+            .Err(.PolicyErr { kind: .ChecksumMismatch }) => true,
+            _ => false,
+        }
+        assert is_crc_err
+        remove_dir_quiet(dir)
+    }
+}
+
+test "bundle load rejects bad magic bytes" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("magic")
+        let path = join_path(dir, "policy.bmpe")
+        let lim = test_limits()
+        let saved = save_policy_bundle(path, make_sample_policy(1u32), lim)
+        assert saved is .Ok(_)
+
+        flip_file_byte(path, 0u64, 0xffu8)
+        let res = load_policy_bundle(path, lim)
+        let is_invalid = match res {
+            .Err(.PolicyErr { kind: .InvalidFrame }) => true,
+            _ => false,
+        }
+        assert is_invalid
+        remove_dir_quiet(dir)
+    }
+}
+
+test "bundle save and load reject directory and oversized bundle" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("limits")
+        let lim = test_limits()
+        let dir_res = load_policy_bundle(dir, lim)
+        assert dir_res is .Err(.IsDir)
+
+        let path = join_path(dir, "policy.bmpe")
+        assert save_policy_bundle(path, make_sample_policy(1u32), lim) is .Ok(_)
+        let tiny = test_limits()
+        tiny.max_bundle_bytes = 16u64
+        let too_big = load_policy_bundle(path, tiny)
+        assert too_big is .Err(.BundleTooLarge)
+        remove_dir_quiet(dir)
+    }
+}
+
+test "path validation rejects empty traversal windows drive and control bytes" {
+    assert validate_path("") is .Err(.EmptyPath)
+    assert validate_path("../secret.bmpe") is .Err(.PathTraversal)
+    assert validate_path("/tmp/ok/../escape.bmpe") is .Err(.PathTraversal)
+    assert validate_path("a\\..\\b.bmpe") is .Err(.PathTraversal)
+    assert validate_path("C:\\policy.bmpe") is .Err(.WindowsDrivePath)
+    assert validate_path("bad\npath.bmpe") is .Err(.InvalidPathByte)
+    assert validate_path("bad\0path.bmpe") is .Err(.InvalidPathByte)
+    assert validate_path("/tmp/valid_policy.bmpe") is .Ok(_)
+}
+
+test "policy gate reload swaps atomically and preserves active policy on failure" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("reload")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let lim = test_limits()
+        assert save_policy_bundle(pol_path, make_sample_policy(1u32), lim) is .Ok(_)
+
+        let gate = unwrap_gate(PolicyGate.load(pol_path, aud_path, lim), dir)
+        assert gate.policy.version == 1u32
+        assert gate.stats.reload_count == 0u64
+
+        assert save_policy_bundle(pol_path, make_v2_policy(), lim) is .Ok(_)
+        let meta = match PolicyGate.reload(mut gate) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        assert meta.version == 2u32
+        assert gate.policy.version == 2u32
+        assert gate.policy.rules.len() == 4u64
+        assert gate.stats.reload_count == 1u64
+
+        flip_file_byte(pol_path, 14u64, 0x80u8)
+        let bad_reload = PolicyGate.reload(mut gate)
+        assert bad_reload is .Err(.PolicyErr { kind: .ChecksumMismatch })
+        assert gate.policy.version == 2u32
+        assert gate.policy.rules.len() == 4u64
+        assert gate.stats.reload_count == 1u64
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP POST /v1/decide returns 200 allow with DecisionTrace JSON" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_allow")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        assert PolicyGateServer.local_port(srv) > 0u16
+        let body = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/plan.txt\"}"
+        let resp = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", body)))
+        assert resp.status_code == 200u16
+        assert str_contains(resp.body, "\"allowed\":true")
+        assert str_contains(resp.body, "\"effect\":\"allow\"")
+        assert str_contains(resp.body, "\"winning_rule_id\":\"allow-read\"")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP POST /v1/decide returns 403 on explicit deny override" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_exp_deny")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let body = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/secret\"}"
+        let resp = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", body)))
+        assert resp.status_code == 403u16
+        assert str_contains(resp.body, "\"allowed\":false")
+        assert str_contains(resp.body, "\"winning_rule_id\":\"deny-secret\"")
+        assert str_contains(resp.body, "\"matched_allow\":[\"allow-read\"]")
+        assert str_contains(resp.body, "\"matched_deny\":[\"deny-secret\"]")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP POST /v1/decide returns 403 on default deny" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_def_deny")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let body = "{\"subject_id\":\"bob\",\"roles\":[\"guest\"],\"action\":\"doc:delete\",\"resource\":\"docs/plan.txt\"}"
+        let resp = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", body)))
+        assert resp.status_code == 403u16
+        assert str_contains(resp.body, "\"allowed\":false")
+        assert str_contains(resp.body, "\"winning_rule_id\":\"\"")
+        assert str_contains(resp.body, "default deny")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP POST /v1/decide enforces IPv4 CIDR rules" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_cidr")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let ok_body = "{\"subject_id\":\"root\",\"roles\":[\"admin\"],\"action\":\"admin:sync\",\"resource\":\"sys/cfg\",\"source_ip\":\"10.20.5.42\"}"
+        let r_ok = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", ok_body)))
+        assert r_ok.status_code == 200u16
+        assert str_contains(r_ok.body, "\"winning_rule_id\":\"allow-admin-lan\"")
+
+        let out_body = "{\"subject_id\":\"root\",\"roles\":[\"admin\"],\"action\":\"admin:sync\",\"resource\":\"sys/cfg\",\"source_ip\":\"192.168.1.10\"}"
+        let r_out = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", out_body)))
+        assert r_out.status_code == 403u16
+        assert str_contains(r_out.body, "\"allowed\":false")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP POST /v1/decide rejects malformed IPv4 with 400" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_bad_ip")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let body = "{\"subject_id\":\"root\",\"roles\":[\"admin\"],\"action\":\"admin:sync\",\"resource\":\"sys/cfg\",\"source_ip\":\"999.0.0.1\"}"
+        let resp = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", body)))
+        assert resp.status_code == 400u16
+        assert str_contains(resp.body, "malformed_ip")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP POST /v1/reload activates new bundle version" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_reload")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let lim = test_limits()
+        assert save_policy_bundle(pol_path, make_sample_policy(1u32), lim) is .Ok(_)
+        let gate = unwrap_gate(PolicyGate.load(pol_path, aud_path, lim), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let ops_body = "{\"subject_id\":\"carol\",\"roles\":[\"ops\"],\"action\":\"doc:write\",\"resource\":\"ops/runbook\"}"
+        let before = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", ops_body)))
+        assert before.status_code == 403u16
+
+        assert save_policy_bundle(pol_path, make_v2_policy(), lim) is .Ok(_)
+        let reloaded = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/reload", "")))
+        assert reloaded.status_code == 200u16
+        assert str_contains(reloaded.body, "\"version\":2")
+
+        let after = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", ops_body)))
+        assert after.status_code == 200u16
+        assert str_contains(after.body, "\"winning_rule_id\":\"allow-ops-write\"")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "audit log appends atomically and reads back JSONL records" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("audit")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let lim = test_limits()
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, lim), dir)
+
+        let s1 = bm_policy_eval.Subject.new("alice")
+        s1.add_role("reader")
+        s1.set_attr("dept", "eng")
+        let r1 = bm_policy_eval.Request.new(move s1, "doc:read", "docs/readme.md")
+        assert PolicyGate.evaluate_request(mut gate, r1) is .Ok(_)
+
+        let s2 = bm_policy_eval.Subject.new("alice")
+        s2.add_role("reader")
+        s2.set_attr("dept", "eng")
+        let r2 = bm_policy_eval.Request.new(move s2, "doc:read", "docs/secret")
+        assert PolicyGate.evaluate_request(mut gate, r2) is .Ok(_)
+
+        let lines = match read_audit_log(aud_path, lim) {
+            .Ok(ls) => ls,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        assert lines.len() == 2u64
+        assert str_contains(lines[0u64], "\"allowed\":true")
+        assert str_contains(lines[0u64], "\"winning_rule_id\":\"allow-read\"")
+        assert str_contains(lines[1u64], "\"allowed\":false")
+        assert str_contains(lines[1u64], "\"winning_rule_id\":\"deny-secret\"")
+        assert gate.stats.audit_written == 2u64
+        assert gate.stats.audit_failures == 0u64
+        remove_dir_quiet(dir)
+    }
+}
+
+test "audit log rejects path traversal and enforces max_audit_bytes" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("audit_bounds")
+        let lim = test_limits()
+        let rec = AuditRecord {
+            ts_ms: 100u64,
+            policy_id: "p",
+            policy_version: 1u32,
+            subject_id: "alice",
+            action: "doc:read",
+            resource: "docs/a",
+            source_ip: "",
+            allowed: true,
+            effect: "allow",
+            winning_rule_id: "r1",
+            reason: "ok",
+            matched_count: 1u64,
+            evaluated_count: 1u64,
+        }
+        assert append_audit_record("../evil.jsonl", rec, lim) is .Err(.PathTraversal)
+        lim.max_audit_bytes = 32u64
+        assert append_audit_record(join_path(dir, "audit.jsonl"), rec, lim) is .Err(.AuditTooLarge)
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP rejects malformed JSON missing fields and unknown keys" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("bad_json")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let r1 = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", "{not-json")))
+        assert r1.status_code == 400u16
+        assert str_contains(r1.body, "malformed_json")
+
+        let r2 = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", "{\"subject_id\":\"alice\",\"action\":\"doc:read\"}")))
+        assert r2.status_code == 400u16
+        assert str_contains(r2.body, "invalid_field")
+
+        let r3 = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", "{\"subject_id\":\"a\",\"action\":\"x\",\"resource\":\"y\",\"extra\":\"z\"}")))
+        assert r3.status_code == 400u16
+        assert str_contains(r3.body, "invalid_field")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "live TCP rejects transfer-encoding smuggling bad content-length and unknown routes" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("bad_http")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let te_req = "POST /v1/decide HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        let r_te = unwrap_resp(send_raw_http_loopback(mut srv, te_req))
+        assert r_te.status_code == 400u16
+
+        let cl_req = "POST /v1/decide HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n1234567890"
+        let r_cl = unwrap_resp(send_raw_http_loopback(mut srv, cl_req))
+        assert r_cl.status_code == 400u16
+
+        let r_404 = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/nope", "")))
+        assert r_404.status_code == 404u16
+
+        let r_405 = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/v1/decide", "")))
+        assert r_405.status_code == 405u16
+        remove_dir_quiet(dir)
+    }
+}
+
+test "snapshot_json and live GET /v1/snapshot and GET /healthz report accurate stats" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("snapshot")
+        let pol_path = join_path(dir, "policy.bmpe")
+        let aud_path = join_path(dir, "audit.jsonl")
+        let gate = unwrap_gate(PolicyGate.new(make_sample_policy(1u32), pol_path, aud_path, test_limits()), dir)
+        let local_snap = match snapshot_json(gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        assert str_contains(local_snap, "\"policy_id\":\"edge-gate\"")
+        assert str_contains(local_snap, "\"rule_count\":3")
+        assert str_contains(local_snap, "\"total_decisions\":0")
+
+        let srv = match PolicyGateServer.bind_loopback(0u16, move gate) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; remove_dir_quiet(dir); return },
+        }
+        defer PolicyGateServer.close(move srv)
+        let allow_b = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/a\"}"
+        let deny_b = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/secret\"}"
+        let def_b = "{\"subject_id\":\"bob\",\"action\":\"x:y\",\"resource\":\"z\"}"
+        assert unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", allow_b))).status_code == 200u16
+        assert unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", deny_b))).status_code == 403u16
+        assert unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("POST", "/v1/decide", def_b))).status_code == 403u16
+
+        let snap_resp = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/v1/snapshot", "")))
+        assert snap_resp.status_code == 200u16
+        assert str_contains(snap_resp.body, "\"total_decisions\":3")
+        assert str_contains(snap_resp.body, "\"allowed_count\":1")
+        assert str_contains(snap_resp.body, "\"denied_count\":2")
+        assert str_contains(snap_resp.body, "\"explicit_deny_count\":1")
+        assert str_contains(snap_resp.body, "\"default_deny_count\":1")
+        assert str_contains(snap_resp.body, "\"audit_written\":3")
+
+        let hz = unwrap_resp(send_raw_http_loopback(mut srv, build_http_request("GET", "/healthz", "")))
+        assert hz.status_code == 200u16
+        assert str_contains(hz.body, "\"status\":\"ok\"")
+        assert str_contains(hz.body, "\"policy_id\":\"edge-gate\"")
+        remove_dir_quiet(dir)
+    }
+}
+
+test "parse_decide_request_json handles escapes and context attributes" {
+    let body = "{\"subject_id\":\"svc-a\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\",\"tier\":\"gold\"},\"action\":\"doc:read\",\"resource\":\"docs/a\\\"b\",\"context\":{\"env\":\"prod\"}}"
+    let req = match parse_decide_request_json(body, test_limits()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert req.subject.id == "svc-a"
+    assert req.subject.has_role("reader")
+    assert req.resource == "docs/a\"b"
+    assert req.context.len() == 1u64
+}

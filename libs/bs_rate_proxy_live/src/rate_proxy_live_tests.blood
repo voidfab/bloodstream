@@ -1,0 +1,602 @@
+namespace bs_rate_proxy_live
+
+priv fn s2v(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn v2s(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        b.push_byte(bytes[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let i = 0u64
+    while i + needle.len() <= haystack.len() {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bind_is_err(move r: Result<RateGateway, RateProxyError>) -> bool needs { std.sys.Net } {
+    match move r {
+        .Ok(gw) => {
+            RateGateway.close(move gw)
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+priv fn send_and_serve(
+    mut gw: RateGateway,
+    raw_req: str
+) -> Result<str, RateProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = tcp_connect_loopback(RateGateway.local_port(gw), 1000u64)?
+    let wres = tcp_write_all(conn, s2v(raw_req), 1000u64)
+    match wres {
+        .Ok(()) => (),
+        .Err(e) => {
+            TcpConn.close(move conn)
+            return .Err(e)
+        },
+    }
+    match RateGateway.serve_once(mut gw, 1000u64) {
+        .Ok(_) => (),
+        .Err(e) => {
+            TcpConn.close(move conn)
+            return .Err(e)
+        },
+    }
+    let resp_res = tcp_read_until_eof(conn, 65536u64, 1000u64)
+    TcpConn.close(move conn)
+    match resp_res {
+        .Ok(bytes) => .Ok(v2s(bytes)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn wait_ms(duration_ms: u64) needs { std.sys.Clock } {
+    let target = std.sys.Clock.now() + duration_ms * 1000000u64
+    while std.sys.Clock.now() < target {
+        let _ = std.sys.Clock.now()
+    }
+}
+
+priv fn mk_get(path: str, tenant: str) -> str {
+    "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: ${tenant}\r\nConnection: close\r\n\r\n"
+}
+
+priv fn mk_get_cost(path: str, tenant: str, cost: str) -> str {
+    "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: ${tenant}\r\nX-Rate-Cost: ${cost}\r\nConnection: close\r\n\r\n"
+}
+
+test "ephemeral loopback bind reports non-zero port" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(10.0f64, 5.0f64, 16u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+        assert RateGateway.local_port(gw) > 0u16
+        assert RateGateway.tenant_count(gw) == 0u64
+        assert RateGateway.evicted_count(gw) == 0u64
+    }
+}
+
+test "token bucket 200 to 429 transition emits rate headers and Retry-After" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(2.0f64, 2.0f64, 16u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let r1 = match send_and_serve(mut gw, mk_get("/api/v1/items", "alpha")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r1, "X-RateLimit-Mode: token_bucket\r\n")
+        assert str_contains(r1, "X-RateLimit-Limit: 2\r\n")
+        assert str_contains(r1, "X-RateLimit-Remaining: 1\r\n")
+        assert str_contains(r1, "X-RateLimit-Tenant: alpha\r\n")
+
+        let r2 = match send_and_serve(mut gw, mk_get("/api/v1/items", "alpha")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r2, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r2, "X-RateLimit-Remaining: 0\r\n")
+
+        let r3 = match send_and_serve(mut gw, mk_get("/api/v1/items", "alpha")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r3, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(r3, "Retry-After: ")
+        assert str_contains(r3, "X-RateLimit-Retry-After-Ms: ")
+        assert str_contains(r3, "\"error\":\"rate_limited\"")
+        let st = RateGateway.stats(gw)
+        assert st.allowed_total == 2u64
+        assert st.rate_limited_total == 1u64
+    }
+}
+
+test "per-tenant isolation prevents noisy neighbor from starving other tenants" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(0.5f64, 1.0f64, 16u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let a1 = match send_and_serve(mut gw, mk_get("/ping", "tenant-a")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let a2 = match send_and_serve(mut gw, mk_get("/ping", "tenant-a")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let b1 = match send_and_serve(mut gw, mk_get("/ping", "tenant-b")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        assert str_contains(a1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(a2, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(b1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(b1, "X-RateLimit-Tenant: tenant-b\r\n")
+        assert RateGateway.tenant_count(gw) == 2u64
+    }
+}
+
+test "bounded tenant table enforces max_tenants cap with LRU eviction" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(10.0f64, 5.0f64, 2u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let _ = match send_and_serve(mut gw, mk_get("/x", "t1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let _ = match send_and_serve(mut gw, mk_get("/x", "t2")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        // Touch t1 so t2 becomes least-recently-used.
+        let _ = match send_and_serve(mut gw, mk_get("/x", "t1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let _ = match send_and_serve(mut gw, mk_get("/x", "t3")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        assert RateGateway.tenant_count(gw) == 2u64
+        assert RateGateway.evicted_count(gw) == 1u64
+        assert RateGateway.contains_tenant(gw, "t1")
+        assert !RateGateway.contains_tenant(gw, "t2")
+        assert RateGateway.contains_tenant(gw, "t3")
+    }
+}
+
+test "leaky bucket mode enforces capacity and emits leaky_bucket header" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.default_with_mode(
+            .LeakyBucket { drain_rate_per_sec: 1.0f64, capacity: 2.0f64 },
+            8u64
+        )
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let r1 = match send_and_serve(mut gw, mk_get("/lb", "acct1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r2 = match send_and_serve(mut gw, mk_get("/lb", "acct1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r3 = match send_and_serve(mut gw, mk_get("/lb", "acct1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        assert str_contains(r1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r1, "X-RateLimit-Mode: leaky_bucket\r\n")
+        assert str_contains(r2, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r3, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(r3, "Retry-After: ")
+    }
+}
+
+test "sliding window counter mode limits burst and reports sliding_window_counter" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.default_with_mode(
+            .SlidingWindowCounter { limit: 2.0f64, window_ms: 5000u64 },
+            8u64
+        )
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let r1 = match send_and_serve(mut gw, mk_get("/sw", "u1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r2 = match send_and_serve(mut gw, mk_get("/sw", "u1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r3 = match send_and_serve(mut gw, mk_get("/sw", "u1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        assert str_contains(r1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r1, "X-RateLimit-Mode: sliding_window_counter\r\n")
+        assert str_contains(r2, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r3, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(r3, "Retry-After: ")
+    }
+}
+
+test "GCRA mode enforces smooth emission rate and burst tolerance" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.default_with_mode(
+            .GcraLimiter { rate_per_sec: 1.0f64, burst: 2.0f64 },
+            8u64
+        )
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let r1 = match send_and_serve(mut gw, mk_get("/gcra", "g1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r2 = match send_and_serve(mut gw, mk_get("/gcra", "g1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r3 = match send_and_serve(mut gw, mk_get("/gcra", "g1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        assert str_contains(r1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r1, "X-RateLimit-Mode: gcra\r\n")
+        assert str_contains(r2, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r3, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(r3, "Retry-After: ")
+    }
+}
+
+test "adaptive concurrency sheds excess requests with 503 Service Unavailable" {
+    provide { std.sys.Host } {
+        let base = GatewayConfig.loopback_token_bucket(100.0f64, 100.0f64, 8u64)
+        let cfg = GatewayConfig.with_adaptive(base, 1u64, 4u64, 2u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        assert RateGateway.hold_inflight(mut gw)
+        assert RateGateway.hold_inflight(mut gw)
+        assert RateGateway.inflight_count(gw) == 2u64
+
+        let resp = match send_and_serve(mut gw, mk_get("/heavy", "t1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(resp, "HTTP/1.1 503 Service Unavailable\r\n")
+        assert str_contains(resp, "Retry-After: 1\r\n")
+        assert str_contains(resp, "X-RateLimit-Shed-Reason: concurrency_limit\r\n")
+        assert str_contains(resp, "X-RateLimit-Concurrency-Limit: 2\r\n")
+        assert RateGateway.stats(gw).shed_total == 1u64
+    }
+}
+
+test "adaptive concurrency backs off on high RTT and error spikes then sheds with 503" {
+    provide { std.sys.Host } {
+        let base = GatewayConfig.loopback_token_bucket(100.0f64, 100.0f64, 8u64)
+        let cfg = GatewayConfig.with_adaptive(base, 1u64, 16u64, 10u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        // Establish low baseline RTT, then inject high RTT queue buildup and error.
+        let _ = match RateGateway.observe_backend(mut gw, 5.0f64, false) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let after_rtt = match RateGateway.observe_backend(mut gw, 500.0f64, false) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert after_rtt < 11u64
+        let after_err = match RateGateway.observe_backend(mut gw, 500.0f64, true) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert after_err < after_rtt
+
+        let cur = RateGateway.concurrency_limit(gw)
+        for _i in 0u64..cur {
+            assert RateGateway.hold_inflight(mut gw)
+        }
+        let resp = match send_and_serve(mut gw, mk_get("/slow", "t1")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(resp, "HTTP/1.1 503 Service Unavailable\r\n")
+        assert RateGateway.stats(gw).shed_total == 1u64
+    }
+}
+
+test "malformed request line and bare LF CRLF smuggling are rejected with 400" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(50.0f64, 50.0f64, 8u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let bare_lf = "GET /smuggle HTTP/1.1\nHost: 127.0.0.1\r\n\r\n"
+        let r1 = match send_and_serve(mut gw, bare_lf) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(r1, "HTTP/1.1 400 Bad Request\r\n")
+        assert str_contains(r1, "crlf_injection")
+
+        let obs_fold = "GET /fold HTTP/1.1\r\nHost: 127.0.0.1\r\n continued\r\n\r\n"
+        let r2 = match send_and_serve(mut gw, obs_fold) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(r2, "HTTP/1.1 400 Bad Request\r\n")
+
+        let bad_ver = "GET /v HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n"
+        let r3 = match send_and_serve(mut gw, bad_ver) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(r3, "HTTP/1.1 400 Bad Request\r\n")
+
+        assert RateGateway.stats(gw).malformed_rejected_total == 3u64
+    }
+}
+
+test "CL TE smuggling and duplicate conflicting Content-Length are rejected with 400" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(50.0f64, 50.0f64, 8u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let cl_te = "POST /smug HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\ntest"
+        let r1 = match send_and_serve(mut gw, cl_te) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(r1, "HTTP/1.1 400 Bad Request\r\n")
+
+        let dup_cl = "POST /dup HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 9\r\n\r\ntest"
+        let r2 = match send_and_serve(mut gw, dup_cl) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(r2, "HTTP/1.1 400 Bad Request\r\n")
+
+        assert RateGateway.stats(gw).malformed_rejected_total == 2u64
+    }
+}
+
+test "oversized cost guard rejects cost exceeding burst and max_cost_per_request" {
+    provide { std.sys.Host } {
+        let base = GatewayConfig.loopback_token_bucket(5.0f64, 5.0f64, 8u64)
+        let cfg = GatewayConfig {
+            mode: base.mode,
+            max_tenants: base.max_tenants,
+            default_tenant: base.default_tenant,
+            tenant_header: base.tenant_header,
+            cost_header: base.cost_header,
+            max_cost_per_request: 100.0f64,
+            max_line_bytes: base.max_line_bytes,
+            max_header_bytes: base.max_header_bytes,
+            max_headers: base.max_headers,
+            max_body_bytes: base.max_body_bytes,
+            max_tenant_key_bytes: base.max_tenant_key_bytes,
+            poll_timeout_ms: base.poll_timeout_ms,
+            io_chunk_bytes: base.io_chunk_bytes,
+            enable_adaptive: base.enable_adaptive,
+            adaptive_min_limit: base.adaptive_min_limit,
+            adaptive_max_limit: base.adaptive_max_limit,
+            adaptive_initial_limit: base.adaptive_initial_limit,
+            upstream_port: base.upstream_port,
+        }
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        // Exceeds burst (5) while under max_cost_per_request (100): caught by bm_rate_governor.
+        let r1 = match send_and_serve(mut gw, mk_get_cost("/big", "c1", "20")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r1, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(r1, "X-RateLimit-Oversized: true\r\n")
+        assert str_contains(r1, "oversized_cost")
+
+        // Exceeds max_cost_per_request (100): caught by gateway guard.
+        let r2 = match send_and_serve(mut gw, mk_get_cost("/huge", "c1", "500")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r2, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(r2, "X-RateLimit-Oversized: true\r\n")
+
+        // Invalid negative/non-numeric cost rejected with 400.
+        let r3 = match send_and_serve(mut gw, mk_get_cost("/bad", "c1", "-5")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r3, "HTTP/1.1 400 Bad Request\r\n")
+        assert str_contains(r3, "invalid_cost")
+
+        let st = RateGateway.stats(gw)
+        assert st.oversized_rejected_total == 2u64
+        assert st.malformed_rejected_total == 1u64
+    }
+}
+
+test "snapshot_json includes mode, counters, governor, and adaptive state" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(2.0f64, 1.0f64, 4u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let _ = match send_and_serve(mut gw, mk_get("/s", "snap-a")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let _ = match send_and_serve(mut gw, mk_get("/s", "snap-a")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let snap = RateGateway.snapshot_json(gw)
+
+        assert str_contains(snap, "\"mode\":\"token_bucket\"")
+        assert str_contains(snap, "\"requests_total\":2")
+        assert str_contains(snap, "\"allowed_total\":1")
+        assert str_contains(snap, "\"rate_limited_total\":1")
+        assert str_contains(snap, "\"governor\":{")
+        assert str_contains(snap, "\"key\":\"snap-a\"")
+        assert str_contains(snap, "\"adaptive\":{")
+        assert str_contains(snap, "\"max_tenants\":4")
+    }
+}
+
+test "default tenant fallback applies when X-Tenant-Id header is omitted" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(10.0f64, 5.0f64, 8u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let raw = "GET /anon HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        let resp = match send_and_serve(mut gw, raw) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(resp, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(resp, "X-RateLimit-Tenant: default\r\n")
+        assert RateGateway.contains_tenant(gw, "default")
+    }
+}
+
+test "token bucket refills over real OS clock time and recovers from 429" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(20.0f64, 1.0f64, 8u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let r1 = match send_and_serve(mut gw, mk_get("/r", "refill")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let r2 = match send_and_serve(mut gw, mk_get("/r", "refill")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(r1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r2, "HTTP/1.1 429 Too Many Requests\r\n")
+
+        wait_ms(80u64)
+        let r3 = match send_and_serve(mut gw, mk_get("/r", "refill")) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(r3, "HTTP/1.1 200 OK\r\n")
+    }
+}
+
+test "non-loopback bind host and invalid configs are rejected" {
+    provide { std.sys.Host } {
+        let good = GatewayConfig.loopback_token_bucket(5.0f64, 5.0f64, 8u64)
+        assert bind_is_err(RateGateway.bind("0.0.0.0", 0u16, good))
+        assert bind_is_err(RateGateway.bind("", 0u16, good))
+
+        let bad_tenants = GatewayConfig.loopback_token_bucket(5.0f64, 5.0f64, 0u64)
+        assert bind_is_err(RateGateway.bind_loopback(0u16, bad_tenants))
+
+        let bad_rate = GatewayConfig.loopback_token_bucket(0.0f64, 5.0f64, 8u64)
+        assert bind_is_err(RateGateway.bind_loopback(0u16, bad_rate))
+
+        let bad_win = GatewayConfig.default_with_mode(
+            .SlidingWindowCounter { limit: 5.0f64, window_ms: 0u64 },
+            8u64
+        )
+        assert bind_is_err(RateGateway.bind_loopback(0u16, bad_win))
+
+        let bad_adapt = GatewayConfig.with_adaptive(good, 5u64, 2u64, 3u64)
+        assert bind_is_err(RateGateway.bind_loopback(0u16, bad_adapt))
+    }
+}
+
+test "tenant key containing quote or control character is rejected with 400" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(10.0f64, 5.0f64, 8u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let bad_tenant = "GET /t HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: evil\"inj\r\n\r\n"
+        let resp = match send_and_serve(mut gw, bad_tenant) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert str_contains(resp, "HTTP/1.1 400 Bad Request\r\n")
+        assert str_contains(resp, "invalid_tenant")
+    }
+}
+
+test "poll_once with zero timeout returns NoClient when no connection is waiting" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(10.0f64, 5.0f64, 8u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let got_no_client = match RateGateway.poll_once(mut gw, 0u64) {
+            .Ok(.NoClient) => true,
+            _ => false,
+        }
+        assert got_no_client
+    }
+}
+
+test "weighted cost consumes multiple tokens in a single HTTP request" {
+    provide { std.sys.Host } {
+        let cfg = GatewayConfig.loopback_token_bucket(1.0f64, 5.0f64, 8u64)
+        let gw = match RateGateway.bind_loopback(0u16, cfg) {
+            .Ok(g) => g,
+            .Err(_) => { assert false; return },
+        }
+        defer RateGateway.close(move gw)
+
+        let r1 = match send_and_serve(mut gw, mk_get_cost("/bulk", "w1", "3")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r1, "HTTP/1.1 200 OK\r\n")
+        assert str_contains(r1, "X-RateLimit-Remaining: 2\r\n")
+
+        let r2 = match send_and_serve(mut gw, mk_get_cost("/bulk", "w1", "3")) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert str_contains(r2, "HTTP/1.1 429 Too Many Requests\r\n")
+        assert str_contains(r2, "X-RateLimit-Remaining: 2\r\n")
+    }
+}
+
+test "parse_http_request parses valid POST body and rejects oversized body" {
+    let cfg = GatewayConfig.loopback_token_bucket(10.0f64, 5.0f64, 8u64)
+    let ok_raw = "POST /submit HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: org1\r\nContent-Length: 5\r\n\r\nhello"
+    match parse_http_request(s2v(ok_raw), cfg) {
+        .Ok(req) => {
+            assert req.method == "POST"
+            assert req.target == "/submit"
+            assert req.tenant == "org1"
+            assert req.content_length == 5u64
+            assert v2s(req.body) == "hello"
+        },
+        .Err(_) => assert false,
+    }
+    let tiny = GatewayConfig {
+        mode: cfg.mode,
+        max_tenants: cfg.max_tenants,
+        default_tenant: cfg.default_tenant,
+        tenant_header: cfg.tenant_header,
+        cost_header: cfg.cost_header,
+        max_cost_per_request: cfg.max_cost_per_request,
+        max_line_bytes: cfg.max_line_bytes,
+        max_header_bytes: cfg.max_header_bytes,
+        max_headers: cfg.max_headers,
+        max_body_bytes: 3u64,
+        max_tenant_key_bytes: cfg.max_tenant_key_bytes,
+        poll_timeout_ms: cfg.poll_timeout_ms,
+        io_chunk_bytes: cfg.io_chunk_bytes,
+        enable_adaptive: cfg.enable_adaptive,
+        adaptive_min_limit: cfg.adaptive_min_limit,
+        adaptive_max_limit: cfg.adaptive_max_limit,
+        adaptive_initial_limit: cfg.adaptive_initial_limit,
+        upstream_port: cfg.upstream_port,
+    }
+    match parse_http_request(s2v(ok_raw), tiny) {
+        .Err(.BodyTooLarge) => (),
+        _ => assert false,
+    }
+}

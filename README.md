@@ -55,6 +55,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_master_chain_live` | `[.Fs, .Clock]` | `bm_dynamics_master`, `bm_audio_io` | Real on-disk stereo WAV mastering chain (3-band LR4 multiband comp -> M/S width -> soft clipper -> 4x true-peak limiter) + atomic WAV & JSON receipts |
 | `libs/bs_pitch_shift_live` | `[.Fs, .Clock]` | `bm_pitch_time` | Real on-disk WAV phase-vocoder stretcher, WSOLA stretcher & duration-preserving pitch shifter (`-24..+24` st) + atomic WAV & spectrum JSON receipts |
 | `libs/bs_granular_render_live` | `[.Fs, .Clock]` | `bm_granular_synth`, `bm_audio_io` | Real on-disk WAV granular cloud, freeze-scrub, shimmer diffuser & comb resonator offline renderer + atomic stereo WAV & JSON receipts |
+| `libs/bs_policy_gate_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_policy_eval` | Real OS loopback HTTP policy decision service (`/v1/decide`, `/v1/snapshot`, `/v1/reload`, `/healthz`), atomic CRC32C policy bundle storage & JSONL audit log |
+| `libs/bs_token_audit_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_token_claims` | Real OS loopback HTTP/file JWS token framing & claims auditor (explicitly non-cryptographic framing/claims inspection only, caller supplies signature verification; redacts raw tokens & signatures) |
+| `libs/bs_rate_proxy_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_rate_governor` | Real OS loopback HTTP rate-limiting reverse proxy (`TokenBucket`/`LeakyBucket`/`SlidingWindow`/`GCRA`, `429 Retry-After`, AIMD adaptive shedding, per-tenant eviction) |
+| `libs/bs_mesh_router_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_circuit_mesh` | Real OS loopback TCP L4 mesh router (`RoundRobin`/`Weighted`/`LeastInflight`/`EWMA`, circuit breaker, bulkhead, retry budget, active health prober & fallback tier) |
 
 ## Runnable CLI Examples
 
@@ -118,6 +122,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_ctrl_cli`, `bs_nav_cli`, `bs_arm_cli`, and `bs_slam_cli` exercise end-to-end UDP closed-loop control, PGM A*/Dijkstra/Theta* LOS planning receipts, UDP 6-DOF FK/IK/E-Stop telemetry, and UDP 2D SLAM drift relaxation + atomic PGM roundtrips.
 - Automated tests in `bs_spatial_audio_live`, `bs_master_chain_live`, `bs_pitch_shift_live`, and `bs_granular_render_live` process real on-disk `/tmp/` WAV files (cleaned via `defer`) verifying HRTF ITD/ILD/FOA/IR, 4x true-peak ceilings, pitch-shift dominant frequencies, granular stereo width, `O_NOFOLLOW`, and atomic receipt writes.
 - Automated tests in `bs_spatial_cli`, `bs_master_cli`, `bs_pitch_cli`, and `bs_granular_cli` exercise end-to-end binaural/FOA/IR WAV renders, 4x true-peak mastering receipts (`<= -1.0 dBTP`), `+12` st / `1.5x` PV & WSOLA renders, and granular cloud/shimmer stereo renders.
+- Automated tests in `bs_policy_gate_live`, `bs_token_audit_live`, `bs_rate_proxy_live`, and `bs_mesh_router_live` bind real OS loopback sockets (`127.0.0.1:0`) and use `/tmp/` files cleaned up via `defer`; `bs_token_audit_live` performs non-cryptographic framing/claims inspection only and redacts raw tokens and signatures.
 
 ## License
 

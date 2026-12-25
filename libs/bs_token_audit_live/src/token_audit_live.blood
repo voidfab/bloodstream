@@ -1,0 +1,732 @@
+//! On-disk newline-delimited JWT/JWS batch claims auditor and strictly redacted
+//! atomic JSON receipt exporter backed by `bm_token_claims`.
+//!
+//! IMPORTANT: Signature verification and asymmetric/symmetric cryptography are
+//! caller-supplied. This crate inspects compact token structure, Base64URL
+//! encoding, JSON header/payload validity, `alg` policy, and claims ONLY — it
+//! does NOT verify cryptographic signatures, MACs, or keys. Raw compact tokens,
+//! signing inputs, and signature bytes are never written to receipts or JSON.
+
+namespace bs_token_audit_live
+
+/// Default maximum input or receipt file size in bytes (4 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 4_194_304u64
+/// Default maximum number of lines scanned from a batch token file.
+pub const DEFAULT_MAX_LINES: u64 = 4096u64
+/// Default maximum byte length permitted for a single input line.
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 16_384u64
+/// Hard upper bound on accepted filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Schema identifier emitted in serialized audit receipts.
+pub const RECEIPT_SCHEMA: str = "bs_token_audit_live.v1"
+
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const NS_PER_SEC: i64 = 1_000_000_000i64
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_HASH: u8 = 35u8
+priv const B_COMMA: u8 = 44u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Errors returned by path validation, bounded I/O, config checks, and atomic receipt writes.
+@derive(Copy, Eq)
+pub enum TokenAuditError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    WindowsDrivePath,
+    PathTraversal,
+    InvalidConfig,
+    FileTooLarge,
+    TooManyLines,
+    LineTooLong,
+    InvalidUtf8,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    NotRegularFile,
+    IoFailed { code: i32 },
+}
+
+/// Returns a stable lowercase label for `err`.
+pub fn TokenAuditError.label(err: TokenAuditError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .WindowsDrivePath => "windows_drive_path",
+        .PathTraversal => "path_traversal",
+        .InvalidConfig => "invalid_config",
+        .FileTooLarge => "file_too_large",
+        .TooManyLines => "too_many_lines",
+        .LineTooLong => "line_too_long",
+        .InvalidUtf8 => "invalid_utf8",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .NotRegularFile => "not_regular_file",
+        .IoFailed { code: _ } => "io_failed",
+    }
+}
+
+/// Per-token audit disposition (structure, encoding, `alg` policy, and claims only).
+@derive(Copy, Eq)
+pub enum TokenAuditOutcome {
+    Valid,
+    Rejected,
+}
+
+/// Returns a stable lowercase label for `outcome`.
+pub fn TokenAuditOutcome.label(outcome: TokenAuditOutcome) -> str {
+    match outcome {
+        .Valid => "valid",
+        .Rejected => "rejected",
+    }
+}
+
+/// Bounds and parsing options for auditing a newline-delimited token file.
+pub struct AuditConfig {
+    pub max_file_bytes: u64,
+    pub max_lines: u64,
+    pub max_line_bytes: u64,
+    pub token_opts: bm_token_claims.TokenOptions,
+    pub skip_blank_and_comments: bool,
+}
+
+/// Returns conservative default audit limits and `bm_token_claims` options.
+pub fn AuditConfig.defaults() -> AuditConfig {
+    AuditConfig {
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        max_lines: DEFAULT_MAX_LINES,
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        token_opts: bm_token_claims.TokenOptions.default_opts(),
+        skip_blank_and_comments: true,
+    }
+}
+
+/// Strictly redacted audit record for a single input line.
+/// Never stores raw compact tokens, signing inputs, or signature bytes.
+pub struct TokenAuditEntry {
+    pub line_no: u64,
+    pub token_len: u64,
+    pub outcome: TokenAuditOutcome,
+    pub error: Option<bm_token_claims.TokenError>,
+    pub violations: Vec<bm_token_claims.ClaimViolation>,
+    pub alg: Option<str>,
+    pub typ: Option<str>,
+    pub kid: Option<str>,
+    pub iss: Option<str>,
+    pub sub: Option<str>,
+    pub aud: Vec<str>,
+    pub jti: Option<str>,
+    pub exp: Option<i64>,
+    pub nbf: Option<i64>,
+    pub iat: Option<i64>,
+    pub scopes: Vec<str>,
+    pub signing_input_len: u64,
+    pub signature_len: u64,
+    pub warnings: Vec<bm_token_claims.HeaderWarning>,
+}
+
+/// Summary receipt produced by a batch token audit.
+pub struct TokenAuditReceipt {
+    pub schema: str,
+    pub source_path: str,
+    pub evaluated_at_epoch_s: i64,
+    pub bytes_read: u64,
+    pub lines_scanned: u64,
+    pub blank_or_comment_lines: u64,
+    pub total_tokens: u64,
+    pub valid_count: u64,
+    pub rejected_count: u64,
+    pub alg_none_count: u64,
+    pub duplicate_key_count: u64,
+    pub non_canonical_count: u64,
+    pub warning_count: u64,
+    pub entries: Vec<TokenAuditEntry>,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> TokenAuditError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => .IoFailed { code: code },
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _rm = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn bytes_slice_to_str(src: [u8], start: u64, end: u64) -> Result<str, TokenAuditError> {
+    let n = end - start
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in start..end {
+        buf.push_byte(src[i])
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_CR
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_opt_str(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => push_json_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_json_opt_i64(mut out: std.bytes.Bytes, opt: Option<i64>) {
+    match opt {
+        .Some(n) => out.push_i64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, vals: [str]) {
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..vals.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_json_str(mut out, vals[i])
+    }
+    out.push_byte(B_RBRACKET)
+}
+
+priv fn push_entry_json(mut out: std.bytes.Bytes, e: TokenAuditEntry) {
+    out.push_str("{\"line_no\":")
+    out.push_u64(e.line_no)
+    out.push_str(",\"token_len\":")
+    out.push_u64(e.token_len)
+    out.push_str(",\"outcome\":")
+    push_json_str(mut out, e.outcome.label())
+    out.push_str(",\"error\":")
+    match e.error {
+        .Some(err) => push_json_str(mut out, err.label()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"raw_token\":\"[REDACTED]\",\"signature\":\"[REDACTED]\",\"signing_input_len\":")
+    out.push_u64(e.signing_input_len)
+    out.push_str(",\"signature_len\":")
+    out.push_u64(e.signature_len)
+    out.push_str(",\"alg\":")
+    push_json_opt_str(mut out, e.alg)
+    out.push_str(",\"typ\":")
+    push_json_opt_str(mut out, e.typ)
+    out.push_str(",\"kid\":")
+    push_json_opt_str(mut out, e.kid)
+    out.push_str(",\"iss\":")
+    push_json_opt_str(mut out, e.iss)
+    out.push_str(",\"sub\":")
+    push_json_opt_str(mut out, e.sub)
+    out.push_str(",\"aud\":")
+    push_json_str_array(mut out, e.aud)
+    out.push_str(",\"jti\":")
+    push_json_opt_str(mut out, e.jti)
+    out.push_str(",\"exp\":")
+    push_json_opt_i64(mut out, e.exp)
+    out.push_str(",\"nbf\":")
+    push_json_opt_i64(mut out, e.nbf)
+    out.push_str(",\"iat\":")
+    push_json_opt_i64(mut out, e.iat)
+    out.push_str(",\"scopes\":")
+    push_json_str_array(mut out, e.scopes)
+    out.push_str(",\"warnings\":[")
+    for i in 0u64..e.warnings.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_json_str(mut out, e.warnings[i].label())
+    }
+    out.push_str("],\"violations\":[")
+    for i in 0u64..e.violations.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_str(e.violations[i].snapshot_json())
+    }
+    out.push_str("]}")
+}
+
+/// Emits a deterministic strictly redacted JSON snapshot of a single audit entry.
+pub fn TokenAuditEntry.snapshot_json(e: TokenAuditEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    push_entry_json(mut out, e)
+    out.into_str_lossy()
+}
+
+/// Emits a deterministic strictly redacted JSON snapshot of the full batch audit receipt.
+pub fn TokenAuditReceipt.snapshot_json(r: TokenAuditReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + r.entries.len() * 256u64)
+    out.push_str("{\"schema\":")
+    push_json_str(mut out, r.schema)
+    out.push_str(",\"crypto_verified\":false,\"verification_scope\":\"structure_encoding_alg_and_claims_only_signature_caller_supplied\",\"raw_token_redacted\":true,\"signature_redacted\":true,\"source_path\":")
+    push_json_str(mut out, r.source_path)
+    out.push_str(",\"evaluated_at_epoch_s\":")
+    out.push_i64(r.evaluated_at_epoch_s)
+    out.push_str(",\"bytes_read\":")
+    out.push_u64(r.bytes_read)
+    out.push_str(",\"lines_scanned\":")
+    out.push_u64(r.lines_scanned)
+    out.push_str(",\"blank_or_comment_lines\":")
+    out.push_u64(r.blank_or_comment_lines)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(r.total_tokens)
+    out.push_str(",\"valid_count\":")
+    out.push_u64(r.valid_count)
+    out.push_str(",\"rejected_count\":")
+    out.push_u64(r.rejected_count)
+    out.push_str(",\"alg_none_count\":")
+    out.push_u64(r.alg_none_count)
+    out.push_str(",\"duplicate_key_count\":")
+    out.push_u64(r.duplicate_key_count)
+    out.push_str(",\"non_canonical_count\":")
+    out.push_u64(r.non_canonical_count)
+    out.push_str(",\"warning_count\":")
+    out.push_u64(r.warning_count)
+    out.push_str(",\"entries\":[")
+    for i in 0u64..r.entries.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_entry_json(mut out, r.entries[i])
+    }
+    out.push_byte(B_RBRACKET)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Validates a filesystem path before opening or writing.
+/// Rejects empty paths, excessive length, NUL/CR/LF bytes, Windows drive prefixes, and `..` segments.
+pub fn validate_file_path(path: str) -> Result<str, TokenAuditError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+/// Returns current wall-clock Unix epoch time in seconds.
+pub fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / NS_PER_SEC
+}
+
+priv fn read_range_fd(fd: std.os.Fd, start: u64, want: u64) -> Result<Vec<u8>, TokenAuditError> needs { std.sys.Fs } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(want)
+    if want == 0u64 {
+        return .Ok(out)
+    }
+    let pos = start
+    let rem = want
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+priv fn read_regular_file_bounded(path: str, max_bytes: u64) -> Result<Vec<u8>, TokenAuditError> needs { std.sys.Fs } {
+    let clean = validate_file_path(path)?
+    let fd = try {
+        std.sys.Fs.open(clean, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.FileTooLarge)
+    }
+    read_range_fd(fd, 0u64, st.len)
+}
+
+priv fn make_tmp_path(target: str, nonce_a: u64, nonce_b: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".bs_tka_tmp.")
+    b.push_u64(nonce_a)
+    b.push_str(".")
+    b.push_u64(nonce_b)
+    b.into_str_lossy()
+}
+
+/// Atomically writes `bytes` to `out_path` via `CreateNew` (`O_CREAT | O_EXCL`),
+/// `sync(Stable)`, explicit `close`, and `rename`.
+pub fn write_bytes_atomic(out_path: str, bytes: Vec<u8>) -> Result<u64, TokenAuditError> needs { std.sys.Fs, std.sys.Clock } {
+    let clean = validate_file_path(out_path)?
+    let written = bytes.len()
+    let tmp_path = make_tmp_path(clean, std.sys.Clock.now(), written)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), TokenAuditError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), TokenAuditError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, clean)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok(written)
+}
+
+priv fn validate_config(cfg: AuditConfig) -> Result<(), TokenAuditError> {
+    if cfg.max_file_bytes == 0u64 || cfg.max_lines == 0u64 || cfg.max_line_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.token_opts.max_token_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+priv fn rejected_parse_entry(line_no: u64, token_len: u64, err: bm_token_claims.TokenError) -> TokenAuditEntry {
+    TokenAuditEntry {
+        line_no: line_no,
+        token_len: token_len,
+        outcome: .Rejected,
+        error: .Some(err),
+        violations: [],
+        alg: .None,
+        typ: .None,
+        kid: .None,
+        iss: .None,
+        sub: .None,
+        aud: [],
+        jti: .None,
+        exp: .None,
+        nbf: .None,
+        iat: .None,
+        scopes: [],
+        signing_input_len: 0u64,
+        signature_len: 0u64,
+        warnings: [],
+    }
+}
+
+priv fn entry_from_parsed(
+    line_no: u64,
+    token_len: u64,
+    parsed: bm_token_claims.ParsedToken,
+    violations: Vec<bm_token_claims.ClaimViolation>,
+) -> TokenAuditEntry {
+    let outcome = if violations.len() == 0u64 { TokenAuditOutcome.Valid } else { TokenAuditOutcome.Rejected }
+    let first_err: Option<bm_token_claims.TokenError> = if violations.len() == 0u64 {
+        .None
+    } else {
+        .Some(violations[0u64].kind)
+    }
+    TokenAuditEntry {
+        line_no: line_no,
+        token_len: token_len,
+        outcome: outcome,
+        error: first_err,
+        violations: violations.clone(),
+        alg: .Some(parsed.header.alg.clone()),
+        typ: parsed.header.typ.clone(),
+        kid: parsed.header.kid.clone(),
+        iss: parsed.claims.iss.clone(),
+        sub: parsed.claims.sub.clone(),
+        aud: parsed.claims.aud.clone(),
+        jti: parsed.claims.jti.clone(),
+        exp: parsed.claims.exp,
+        nbf: parsed.claims.nbf,
+        iat: parsed.claims.iat,
+        scopes: parsed.claims.scopes.clone(),
+        signing_input_len: parsed.signing_input.len(),
+        signature_len: parsed.signature.len(),
+        warnings: parsed.header.warnings.clone(),
+    }
+}
+
+/// Audits newline-delimited tokens already loaded into `raw_bytes` against `policy` and `cfg`.
+/// Returns a strictly redacted `TokenAuditReceipt` (signature verification is caller-supplied).
+pub fn audit_lines(
+    source_label: str,
+    raw_bytes: [u8],
+    policy: bm_token_claims.ClaimsPolicy,
+    cfg: AuditConfig,
+) -> Result<TokenAuditReceipt, TokenAuditError> {
+    validate_config(cfg)?
+    if raw_bytes.len() > cfg.max_file_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let receipt = TokenAuditReceipt {
+        schema: RECEIPT_SCHEMA,
+        source_path: source_label.clone(),
+        evaluated_at_epoch_s: policy.now_epoch_s,
+        bytes_read: raw_bytes.len(),
+        lines_scanned: 0u64,
+        blank_or_comment_lines: 0u64,
+        total_tokens: 0u64,
+        valid_count: 0u64,
+        rejected_count: 0u64,
+        alg_none_count: 0u64,
+        duplicate_key_count: 0u64,
+        non_canonical_count: 0u64,
+        warning_count: 0u64,
+        entries: [],
+    }
+    let n = raw_bytes.len()
+    let pos = 0u64
+    let line_no = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && raw_bytes[end] != B_LF {
+            end = end + 1u64
+        }
+        let line_end = if end > pos && raw_bytes[end - 1u64] == B_CR {
+            end - 1u64
+        } else {
+            end
+        }
+        let raw_line_len = line_end - pos
+        line_no = line_no + 1u64
+        if line_no > cfg.max_lines {
+            return .Err(.TooManyLines)
+        }
+        if raw_line_len > cfg.max_line_bytes {
+            return .Err(.LineTooLong)
+        }
+        receipt.lines_scanned = receipt.lines_scanned + 1u64
+        let trim_start = pos
+        while trim_start < line_end && is_ws_byte(raw_bytes[trim_start]) {
+            trim_start = trim_start + 1u64
+        }
+        let trim_end = line_end
+        while trim_end > trim_start && is_ws_byte(raw_bytes[trim_end - 1u64]) {
+            trim_end = trim_end - 1u64
+        }
+        let trimmed_len = trim_end - trim_start
+        if cfg.skip_blank_and_comments && (trimmed_len == 0u64 || raw_bytes[trim_start] == B_HASH) {
+            receipt.blank_or_comment_lines = receipt.blank_or_comment_lines + 1u64
+        } else {
+            let line = bytes_slice_to_str(raw_bytes, trim_start, trim_end)?
+            receipt.total_tokens = receipt.total_tokens + 1u64
+            let entry = match bm_token_claims.parse_compact_token(line, cfg.token_opts) {
+                .Ok(parsed) => {
+                    let violations = bm_token_claims.check_claims(parsed.claims, policy)
+                    receipt.warning_count = receipt.warning_count + parsed.header.warnings.len()
+                    entry_from_parsed(line_no, trimmed_len, parsed, violations)
+                }
+                .Err(err) => {
+                    match err {
+                        .AlgNoneRejected => { receipt.alg_none_count = receipt.alg_none_count + 1u64 }
+                        .DuplicateJsonKey => { receipt.duplicate_key_count = receipt.duplicate_key_count + 1u64 }
+                        .NonCanonicalBase64Url | .Base64PaddingRejected => {
+                            receipt.non_canonical_count = receipt.non_canonical_count + 1u64
+                        }
+                        _ => {}
+                    }
+                    rejected_parse_entry(line_no, trimmed_len, err)
+                }
+            }
+            match entry.outcome {
+                .Valid => { receipt.valid_count = receipt.valid_count + 1u64 }
+                .Rejected => { receipt.rejected_count = receipt.rejected_count + 1u64 }
+            }
+            receipt.entries.push(entry)
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .Ok(receipt)
+}
+
+/// Safely reads a newline-delimited token file (`O_NOFOLLOW`, regular-file check, size/line caps)
+/// and audits every token against `policy`. Signature verification remains caller-supplied.
+pub fn audit_token_file(
+    path: str,
+    policy: bm_token_claims.ClaimsPolicy,
+    cfg: AuditConfig,
+) -> Result<TokenAuditReceipt, TokenAuditError> needs { std.sys.Fs } {
+    validate_config(cfg)?
+    let clean = validate_file_path(path)?
+    let raw = read_regular_file_bounded(clean, cfg.max_file_bytes)?
+    audit_lines(clean, raw, policy, cfg)
+}
+
+/// Safely reads and audits a newline-delimited token file using the current wall-clock Unix time.
+pub fn audit_token_file_now(
+    path: str,
+    policy_template: bm_token_claims.ClaimsPolicy,
+    cfg: AuditConfig,
+) -> Result<TokenAuditReceipt, TokenAuditError> needs { std.sys.Fs, std.sys.Clock } {
+    let policy = bm_token_claims.ClaimsPolicy {
+        expected_iss: policy_template.expected_iss.clone(),
+        expected_aud: policy_template.expected_aud.clone(),
+        required_scopes: policy_template.required_scopes.clone(),
+        now_epoch_s: now_epoch_s(),
+        max_clock_skew_s: policy_template.max_clock_skew_s,
+        max_ttl_s: policy_template.max_ttl_s,
+        require_exp: policy_template.require_exp,
+    }
+    audit_token_file(path, policy, cfg)
+}
+
+/// Atomically writes a strictly redacted JSON audit receipt to `out_path`.
+pub fn write_receipt_atomic(
+    out_path: str,
+    receipt: TokenAuditReceipt,
+) -> Result<u64, TokenAuditError> needs { std.sys.Fs, std.sys.Clock } {
+    write_bytes_atomic(out_path, str_to_vec(receipt.snapshot_json()))
+}
+
+/// Safely reads a JSON receipt file from disk with path, `O_NOFOLLOW`, regular-file, and size guards.
+pub fn read_receipt_json(path: str, max_file_bytes: u64) -> Result<str, TokenAuditError> needs { std.sys.Fs } {
+    if max_file_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    let raw = read_regular_file_bounded(path, max_file_bytes)?
+    bytes_slice_to_str(raw, 0u64, raw.len())
+}
+
+/// Audits `input_path` against `policy` and atomically writes the redacted receipt JSON to `receipt_path`.
+pub fn audit_and_write_receipt(
+    input_path: str,
+    receipt_path: str,
+    policy: bm_token_claims.ClaimsPolicy,
+    cfg: AuditConfig,
+) -> Result<TokenAuditReceipt, TokenAuditError> needs { std.sys.Fs, std.sys.Clock } {
+    let receipt = audit_token_file(input_path, policy, cfg)?
+    write_receipt_atomic(receipt_path, receipt)?
+    .Ok(receipt)
+}
