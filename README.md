@@ -67,6 +67,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_fec_stream_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_fec_codec` | Real on-disk `BFEC` v1 container & loopback UDP FEC streamer recovering live 16-byte bursts (`RS(255,223)`), 1-bit flips (`SECDED`), and channel errors (`K=7` Viterbi) |
 | `libs/bs_ble_scan_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_ble_gatt` | Real on-disk `BBLE`/`.pcap` (DLT 256) BLE capture I/O, UDP BLE-over-IP beacon tracker & TCP ATT/GATT proxy (`"framing_only":true` — no radio hardware or SMP crypto) |
 | `libs/bs_can_log_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_can_bus` | Real on-disk SocketCAN `candump` classic & CAN-FD (`##1`) log I/O & `BCAN` v1 CRC32C UDP bridge with live DBC Intel/Motorola decoding, ISO-TP reassembly & bus-load receipts |
+| `libs/bs_image_cv_live` | `[.Fs, .Clock]` | `bm_image_cv` | Real on-disk Netpbm PGM (`P2`/`P5`) & PPM (`P6`) image pipeline (`O_NOFOLLOW`, atomic write) running Canny, Otsu, morphology, connected components, FAST corners & annotated RGB overlays |
+| `libs/bs_qr_code_live` | `[.Fs, .Clock]` | `bm_qr_barcode` | Real on-disk QR (V1–V4) & EAN-13/Code-128 Netpbm (`P1`/`P5`) + standalone SVG emitter/decoder (`O_NOFOLLOW`, atomic write) with BCH/RS disk error recovery & batch label sheets |
+| `libs/bs_pdf_export_live` | `[.Fs, .Clock]` | `bm_pdf_mini` | Real on-disk `%PDF-1.4` report writer, exact `xref`/EOF structural verifier, text extractor & batch PDF directory auditor (`O_NOFOLLOW`, atomic write, JSON/JSONL receipts) |
+| `libs/bs_color_lut_live` | `[.Fs, .Clock]` | `bm_color_profile` | Real on-disk Adobe `.cube` 3D LUT generator/parser/trilinear evaluator (P3/Rec.2020->sRGB OKLCH gamut map + HDR tone curves), PPM `P6` grading & WCAG/APCA/DeltaE2000 palette auditor |
 
 ## Runnable CLI Examples
 
@@ -148,6 +152,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_peg_cli`, `bs_graph_cli`, `bs_cron_cli`, and `bs_schema_cli` exercise end-to-end batch PEG parsing + JSON/JSONL export, DOT/edge-list graph analysis roundtrips, loopback HTTP cron scheduling + atomic reload, and loopback HTTP JSON Schema validation (`200`/`422`/`400`/`413`) + `$ref` cycle guards.
 - Automated tests in `bs_rf_iq_live`, `bs_fec_stream_live`, `bs_ble_scan_live`, and `bs_can_log_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback UDP/TCP sockets verifying `.cf32`/`.cu8` IQ + `BRFQ` PSD/demod, live `RS(255,223)`/`SECDED`/`Viterbi` corruption healing, framing-only `BBLE`/`.pcap` DLT 256 & ATT/GATT roundtrips (`"framing_only":true`), and `candump`/CAN-FD DBC + ISO-TP reassembly.
 - Automated tests in `bs_rf_cli`, `bs_fec_cli`, `bs_ble_cli`, and `bs_can_cli` exercise end-to-end `.cf32`/`.cu8` + `BRFQ` UDP RF pipelines, disk & UDP `RS(255,223)`/`SECDED`/`Viterbi` healing, framing-only BLE capture + UDP/TCP ATT receipts (`"framing_only":true`), and `candump`/CAN-FD + ISO-TP SN-wrap reassembly.
+- Automated tests in `bs_image_cv_live`, `bs_qr_code_live`, `bs_pdf_export_live`, and `bs_color_lut_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, Netpbm CV overlays, QR/barcode disk roundtrips & RS/BCH recovery, PDF `xref` verification/tamper rejection, `.cube` 3D LUT PPM grading, and WCAG/APCA/DeltaE2000 palette audits.
 
 ## License
 
