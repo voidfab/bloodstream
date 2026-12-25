@@ -1,0 +1,1428 @@
+// SPDX-License-Identifier: MIT
+/// `bs_sql_parse_cli`: runnable SQL parsing, type-checking, canonical formatting,
+/// and batch directory linting CLI composing `bs_sql_parse_live` and `bm_sql_parse`.
+namespace bs_sql_parse_cli
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERROR: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+pub const CLI_NAME: str = "bs_sql_parse_cli"
+pub const CLI_VERSION: str = "0.1.0"
+pub const CLI_SCHEMA: str = "bs_sql_parse_cli.v1"
+
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+priv const NS_PER_US: u64 = 1000u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_MINUS: u8 = 45u8
+priv const B_SLASH: u8 = 47u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_DEL: u8 = 127u8
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Human,
+    Json,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormatAction {
+    CheckOnly,
+    WriteInPlace,
+}
+
+pub enum CliCommand {
+    Help,
+    Version,
+    Demo {
+        format: OutputFormat,
+    },
+    Check {
+        sql_path: str,
+        schema_path: Option<str>,
+        out_path: Option<str>,
+        format: OutputFormat,
+    },
+    Format {
+        sql_path: str,
+        action: FormatAction,
+        format: OutputFormat,
+    },
+    LintDir {
+        dir_path: str,
+        schema_path: Option<str>,
+        scan_scope: bs_sql_parse_live.DirScanScope,
+        out_path: Option<str>,
+        format: OutputFormat,
+    },
+}
+
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+pub struct CheckCliReceipt {
+    pub schema_name: Option<str>,
+    pub schema_tables: u64,
+    pub report: bs_sql_parse_live.SqlFileReport,
+    pub export_receipt: Option<bs_sql_parse_live.ExportReceipt>,
+}
+
+pub struct FormatCliReceipt {
+    pub action: FormatAction,
+    pub output_name: str,
+    pub statement_count: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub crc32c_before: u32,
+    pub crc32c_after: u32,
+    pub canonical_hash: u64,
+    pub changed: bool,
+    pub written: bool,
+    pub idempotent_verified: bool,
+    pub elapsed_us: u64,
+    pub formatted_sql: str,
+}
+
+pub struct LintDirCliReceipt {
+    pub schema_name: Option<str>,
+    pub schema_tables: u64,
+    pub recursive: bool,
+    pub report: bs_sql_parse_live.DirectoryLintReport,
+    pub export_receipt: Option<bs_sql_parse_live.ExportReceipt>,
+}
+
+pub struct DemoCliReceipt {
+    pub ok: bool,
+    pub schema_name: str,
+    pub query_name: str,
+    pub table_count: u64,
+    pub statement_count: u64,
+    pub diagnostic_count: u64,
+    pub metrics: bs_sql_parse_live.AstMetrics,
+    pub check_canonical_hash: u64,
+    pub format_canonical_hash: u64,
+    pub format_changed_first_pass: bool,
+    pub format_unchanged_second_pass: bool,
+    pub roundtrip_verified: bool,
+    pub report_export: bs_sql_parse_live.ExportReceipt,
+    pub zero_host_path_leak: bool,
+    pub elapsed_us: u64,
+}
+
+pub fn usage_text() -> str {
+    "Usage:\n  bs_sql_parse_cli help | --help | -h\n  bs_sql_parse_cli --version | -V\n  bs_sql_parse_cli demo [--json]\n  bs_sql_parse_cli check --sql <path> [--schema <path>] [--out <report.json>] [--json]\n  bs_sql_parse_cli format --sql <path> [--write] [--json]\n  bs_sql_parse_cli lint-dir --dir <path> [--schema <path>] [--recursive] [--out <report.json>] [--json]\n"
+}
+
+pub fn version_text() -> str {
+    "${CLI_NAME} ${CLI_VERSION}"
+}
+
+priv fn usage_err(msg: str) -> CliError {
+    CliError {
+        code: EXIT_USAGE,
+        message: msg.clone(),
+    }
+}
+
+priv fn is_flag_token(tok: str) -> bool {
+    tok.len() > 0u64 && tok.byte(0u64) == B_MINUS
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+priv fn trim_trailing_sep(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && (path.byte(end - 1u64) == B_SLASH || path.byte(end - 1u64) == B_BSLASH) {
+        end -= 1u64
+    }
+    str_slice(path, 0u64, end)
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_byte(B_SLASH)
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    move out
+}
+
+priv fn bytes_to_str(data: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        b.push_byte(data[i])
+    }
+    b.into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn fnv64_mix_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV64_PRIME
+}
+
+@overflow(wrap)
+priv fn fnv64_mix_u64(h: u64, v: u64) -> u64 {
+    let cur = h
+    for i in 0u64..8u64 {
+        let b = ((v >> (i * 8u64)) & 255u64).to_u8()
+        cur = fnv64_mix_byte(cur, b)
+    }
+    cur
+}
+
+priv fn hex_nib(n: u8) -> u8 {
+    let x = n & 15u8
+    if x < 10u8 { 48u8 + x } else { 87u8 + x }
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 15u64).to_u8()
+        out.push_byte(hex_nib(nib))
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < B_SPACE {
+            out.push_str("\\u00")
+            out.push_byte(hex_nib(b >> 4u8))
+            out.push_byte(hex_nib(b & 15u8))
+        } else if b < B_DEL {
+            out.push_byte(b)
+        } else if b == B_DEL {
+            out.push_str("\\u007f")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> bs_sql_parse_live.SqlLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _ok = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn reject_target_if_symlink_or_dir(path: str) -> Result<(), bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 2i32 {
+        return .Err(.IsDir)
+    }
+    if status == 3i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn validate_opt_output(opt: Option<str>) -> Result<Option<str>, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    match opt {
+        .Some(p) => {
+            let vp = bs_sql_parse_live.validate_safe_path(p)?
+            reject_target_if_symlink_or_dir(vp)?
+            .Ok(.Some(vp))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+pub fn read_text_file_safe(path: str, max_bytes: u64) -> Result<str, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    let valid_path = bs_sql_parse_live.validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out = std.bytes.Bytes.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok("")
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push_byte(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn write_raw_text_file(path: str, text: str) -> Result<(), bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    let data = str_to_vec_u8(text)
+    try {
+        std.sys.Fs.write(path, data)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+}
+
+priv fn parse_demo_args(args: [str]) -> Result<CliCommand, CliError> {
+    let format = OutputFormat.Human
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i += 1u64
+        } else {
+            return .Err(usage_err("unknown argument for demo: ${arg}"))
+        }
+    }
+    .Ok(.Demo { format: format })
+}
+
+priv fn parse_check_args(args: [str]) -> Result<CliCommand, CliError> {
+    let sql_path: Option<str> = .None
+    let schema_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let format = OutputFormat.Human
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i += 1u64
+        } else if arg == "--sql" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --sql"))
+            }
+            sql_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--schema" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --schema"))
+            }
+            schema_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --out"))
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if is_flag_token(arg) {
+            return .Err(usage_err("unknown flag for check: ${arg}"))
+        } else {
+            return .Err(usage_err("unexpected positional argument for check: ${arg}"))
+        }
+    }
+    let sp = match sql_path {
+        .Some(p) => p,
+        .None => return .Err(usage_err("check requires --sql <path>")),
+    }
+    .Ok(.Check {
+        sql_path: sp,
+        schema_path: schema_path,
+        out_path: out_path,
+        format: format,
+    })
+}
+
+priv fn parse_format_args(args: [str]) -> Result<CliCommand, CliError> {
+    let sql_path: Option<str> = .None
+    let action = FormatAction.CheckOnly
+    let format = OutputFormat.Human
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i += 1u64
+        } else if arg == "--write" {
+            action = FormatAction.WriteInPlace
+            i += 1u64
+        } else if arg == "--sql" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --sql"))
+            }
+            sql_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if is_flag_token(arg) {
+            return .Err(usage_err("unknown flag for format: ${arg}"))
+        } else {
+            return .Err(usage_err("unexpected positional argument for format: ${arg}"))
+        }
+    }
+    let sp = match sql_path {
+        .Some(p) => p,
+        .None => return .Err(usage_err("format requires --sql <path>")),
+    }
+    .Ok(.Format {
+        sql_path: sp,
+        action: action,
+        format: format,
+    })
+}
+
+priv fn parse_lint_dir_args(args: [str]) -> Result<CliCommand, CliError> {
+    let dir_path: Option<str> = .None
+    let schema_path: Option<str> = .None
+    let scan_scope = bs_sql_parse_live.DirScanScope.TopLevelOnly
+    let out_path: Option<str> = .None
+    let format = OutputFormat.Human
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i += 1u64
+        } else if arg == "--recursive" {
+            scan_scope = .Recursive { max_depth: bs_sql_parse_live.DEFAULT_MAX_SCAN_DEPTH }
+            i += 1u64
+        } else if arg == "--dir" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --dir"))
+            }
+            dir_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--schema" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --schema"))
+            }
+            schema_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --out"))
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if is_flag_token(arg) {
+            return .Err(usage_err("unknown flag for lint-dir: ${arg}"))
+        } else {
+            return .Err(usage_err("unexpected positional argument for lint-dir: ${arg}"))
+        }
+    }
+    let dp = match dir_path {
+        .Some(p) => p,
+        .None => return .Err(usage_err("lint-dir requires --dir <path>")),
+    }
+    .Ok(.LintDir {
+        dir_path: dp,
+        schema_path: schema_path,
+        scan_scope: scan_scope,
+        out_path: out_path,
+        format: format,
+    })
+}
+
+pub fn parse_args(args: [str]) -> Result<CliCommand, CliError> {
+    if args.len() == 0u64 {
+        return .Err(usage_err("missing subcommand"))
+    }
+    let cmd = args[0u64]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return .Ok(.Help)
+    } else if cmd == "--version" || cmd == "-V" {
+        if args.len() > 1u64 {
+            return .Err(usage_err("unexpected argument after ${cmd}: ${args[1u64]}"))
+        }
+        return .Ok(.Version)
+    } else if cmd == "demo" {
+        return parse_demo_args(args)
+    } else if cmd == "check" {
+        return parse_check_args(args)
+    } else if cmd == "format" {
+        return parse_format_args(args)
+    } else if cmd == "lint-dir" {
+        return parse_lint_dir_args(args)
+    }
+    .Err(usage_err("unknown subcommand: ${cmd}"))
+}
+
+priv fn load_opt_catalog(
+    schema_path: Option<str>,
+    cfg: bs_sql_parse_live.SqlLiveConfig,
+) -> Result<(bm_sql_parse.SchemaCatalog, Option<str>, u64), bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    match schema_path {
+        .Some(sp) => {
+            let valid_sp = bs_sql_parse_live.validate_safe_path(sp)?
+            let loaded = bs_sql_parse_live.load_schema_file(valid_sp, cfg)?
+            let sname = loaded.source_name.clone()
+            let tcount = loaded.table_count
+            .Ok((move loaded.catalog, .Some(sname), tcount))
+        }
+        .None => .Ok((bm_sql_parse.SchemaCatalog.new(), .None, 0u64)),
+    }
+}
+
+pub fn run_check_cmd(
+    sql_path: str,
+    schema_path: Option<str>,
+    out_path: Option<str>,
+) -> Result<CheckCliReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_sql = bs_sql_parse_live.validate_safe_path(sql_path)?
+    let valid_out = validate_opt_output(out_path)?
+
+    let cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let has_schema = match schema_path {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_schema {
+        cfg.schema_mode = .ApplyFileDdl
+    }
+    let (catalog, schema_name, schema_tables) = load_opt_catalog(schema_path, cfg)?
+    let report = bs_sql_parse_live.check_sql_file(valid_sql, catalog, cfg)?
+
+    let export_rcpt: Option<bs_sql_parse_live.ExportReceipt> = match valid_out {
+        .Some(op) => .Some(bs_sql_parse_live.write_file_report_json(op, report, cfg)?),
+        .None => .None,
+    }
+
+    .Ok(CheckCliReceipt {
+        schema_name: schema_name,
+        schema_tables: schema_tables,
+        report: move report,
+        export_receipt: move export_rcpt,
+    })
+}
+
+priv fn format_sql_preview(
+    valid_sql: str,
+    cfg: bs_sql_parse_live.SqlLiveConfig,
+) -> Result<FormatCliReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let src = read_text_file_safe(valid_sql, cfg.max_bytes)?
+    let raw_bytes = str_to_vec_u8(src)
+    let bytes_before = raw_bytes.len()
+    let crc_before = if bytes_before > 0u64 { std.hash.crc32c(raw_bytes[0u64..bytes_before]) } else { 0u32 }
+    let slices = bs_sql_parse_live.split_sql_statements(src)
+    if slices.len() == 0u64 {
+        return .Err(.EmptySqlInput)
+    }
+
+    let formatted_buf = std.bytes.Bytes.with_capacity(bytes_before + 32u64)
+    let orig_hashes: Vec<u64> = Vec.with_capacity(slices.len())
+    let orig_canons: Vec<str> = Vec.with_capacity(slices.len())
+    let canon_hash = FNV64_OFFSET
+
+    for i in 0u64..slices.len() {
+        let sl = slices[i]
+        let stmt = match bm_sql_parse.parse_stmt_with_limits(sl.sql, cfg.parse_limits) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let line = sl.start_line + e.span.line - 1u32
+                let col = if e.span.line == 1u32 { sl.start_col + e.span.col - 1u32 } else { e.span.col }
+                return .Err(.SqlCoreFailed { kind: e.kind, line: line, col: col })
+            }
+        }
+        let canon = bm_sql_parse.format_stmt(stmt)
+        let sh = bm_sql_parse.sql_state_hash(stmt)
+        let reparsed = match bm_sql_parse.parse_stmt_with_limits(canon, cfg.parse_limits) {
+            .Ok(r) => r,
+            .Err(_) => return .Err(.RoundtripMismatch),
+        }
+        if !bm_sql_parse.stmt_eq(stmt, reparsed) {
+            return .Err(.RoundtripMismatch)
+        }
+        if bm_sql_parse.format_stmt(reparsed) != canon || bm_sql_parse.sql_state_hash(reparsed) != sh {
+            return .Err(.RoundtripMismatch)
+        }
+        formatted_buf.push_str(canon)
+        formatted_buf.push_str(";\n")
+        orig_hashes.push(sh)
+        orig_canons.push(canon)
+        canon_hash = fnv64_mix_u64(canon_hash, sh)
+    }
+
+    let formatted_text = formatted_buf.into_str_lossy()
+    let reparsed_slices = bs_sql_parse_live.split_sql_statements(formatted_text)
+    if reparsed_slices.len() != slices.len() {
+        return .Err(.RoundtripMismatch)
+    }
+    for i in 0u64..reparsed_slices.len() {
+        let rs = match bm_sql_parse.parse_stmt_with_limits(reparsed_slices[i].sql, cfg.parse_limits) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(.RoundtripMismatch),
+        }
+        if bm_sql_parse.format_stmt(rs) != orig_canons[i] || bm_sql_parse.sql_state_hash(rs) != orig_hashes[i] {
+            return .Err(.RoundtripMismatch)
+        }
+    }
+
+    let out_bytes = str_to_vec_u8(formatted_text)
+    let bytes_after = out_bytes.len()
+    if bytes_after > cfg.max_export_bytes {
+        return .Err(.MaxExportBytesExceeded)
+    }
+    let crc_after = if bytes_after > 0u64 { std.hash.crc32c(out_bytes[0u64..bytes_after]) } else { 0u32 }
+    let elapsed_us = timer.elapsed_ns() / NS_PER_US
+
+    .Ok(FormatCliReceipt {
+        action: FormatAction.CheckOnly,
+        output_name: bs_sql_parse_live.sanitize_source_name(valid_sql),
+        statement_count: slices.len(),
+        bytes_before: bytes_before,
+        bytes_after: bytes_after,
+        crc32c_before: crc_before,
+        crc32c_after: crc_after,
+        canonical_hash: canon_hash,
+        changed: formatted_text != src,
+        written: false,
+        idempotent_verified: true,
+        elapsed_us: elapsed_us,
+        formatted_sql: formatted_text,
+    })
+}
+
+pub fn run_format_cmd(
+    sql_path: str,
+    action: FormatAction,
+) -> Result<FormatCliReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_sql = bs_sql_parse_live.validate_safe_path(sql_path)?
+    let cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    match action {
+        .CheckOnly => format_sql_preview(valid_sql, cfg),
+        .WriteInPlace => {
+            cfg.write_policy = .SkipIfUnchanged
+            let rcpt = bs_sql_parse_live.format_sql_file_atomic(valid_sql, cfg)?
+            let final_sql = read_text_file_safe(valid_sql, cfg.max_bytes)?
+            .Ok(FormatCliReceipt {
+                action: FormatAction.WriteInPlace,
+                output_name: rcpt.output_name,
+                statement_count: rcpt.statement_count,
+                bytes_before: rcpt.bytes_before,
+                bytes_after: rcpt.bytes_after,
+                crc32c_before: rcpt.crc32c_before,
+                crc32c_after: rcpt.crc32c_after,
+                canonical_hash: rcpt.canonical_hash,
+                changed: rcpt.changed,
+                written: rcpt.changed,
+                idempotent_verified: rcpt.idempotent_verified,
+                elapsed_us: rcpt.elapsed_us,
+                formatted_sql: final_sql,
+            })
+        }
+    }
+}
+
+pub fn run_lint_dir_cmd(
+    dir_path: str,
+    schema_path: Option<str>,
+    scan_scope: bs_sql_parse_live.DirScanScope,
+    out_path: Option<str>,
+) -> Result<LintDirCliReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_dir = bs_sql_parse_live.validate_safe_path(dir_path)?
+    let valid_out = validate_opt_output(out_path)?
+
+    let sql_cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let has_schema = match schema_path {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_schema {
+        sql_cfg.schema_mode = .ApplyFileDdl
+    }
+    let (catalog, schema_name, schema_tables) = load_opt_catalog(schema_path, sql_cfg)?
+
+    let dcfg = bs_sql_parse_live.DirectoryLintConfig.defaults()
+    dcfg.sql = sql_cfg
+    dcfg.scan_scope = scan_scope
+    let is_recursive = match scan_scope {
+        .TopLevelOnly => false,
+        .Recursive { max_depth: _ } => true,
+    }
+
+    let report = bs_sql_parse_live.lint_sql_directory(valid_dir, catalog, dcfg)?
+    let export_rcpt: Option<bs_sql_parse_live.ExportReceipt> = match valid_out {
+        .Some(op) => .Some(bs_sql_parse_live.write_sql_report_json(op, report, sql_cfg)?),
+        .None => .None,
+    }
+
+    .Ok(LintDirCliReceipt {
+        schema_name: schema_name,
+        schema_tables: schema_tables,
+        recursive: is_recursive,
+        report: move report,
+        export_receipt: move export_rcpt,
+    })
+}
+
+pub fn demo_dir_for_stamp(stamp: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("/tmp/bs_sql_parse_cli_demo_")
+    b.push_u64(stamp)
+    b.into_str_lossy()
+}
+
+priv fn demo_schema_sql() -> str {
+    "-- Live analytics schema\nCREATE TABLE users (\n  id BIGINT PRIMARY KEY,\n  name TEXT NOT NULL,\n  region TEXT NOT NULL,\n  active BOOLEAN NOT NULL\n);\n\nCREATE TABLE orders (\n  id BIGINT PRIMARY KEY,\n  user_id BIGINT NOT NULL,\n  amount DOUBLE NOT NULL,\n  status TEXT NOT NULL\n);\n"
+}
+
+priv fn demo_analytics_sql() -> str {
+    "with   active_users  as  (\n  select  id , name , region  from  users  where  active = true\n)\nselect  u.name , u.region , sum(o.amount) as total_spent\nfrom  active_users u\ninner join  orders o on u.id = o.user_id\ngroup by  u.name , u.region\norder by  total_spent desc\nlimit 10;\n\nselect  id , user_id , amount , row_number() over (partition by user_id order by amount desc) as rank_in_user\nfrom  orders\nwhere  amount > 0.0;\n"
+}
+
+priv fn has_no_host_leak(text: str) -> bool {
+    !text.contains("/tmp/") && !text.contains("bs_sql_parse_cli_demo_")
+}
+
+pub fn run_demo_in_dir(
+    work_dir: str,
+) -> Result<DemoCliReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let clean_dir = bs_sql_parse_live.validate_safe_path(trim_trailing_sep(work_dir))?
+    remove_dir_quiet(clean_dir)
+    try {
+        std.sys.Fs.create_dir(clean_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer remove_dir_quiet(clean_dir)
+
+    let schema_p = join_path(clean_dir, "demo_schema.sql")
+    let query_p = join_path(clean_dir, "demo_analytics.sql")
+    let report_p = join_path(clean_dir, "demo_report.json")
+    write_raw_text_file(schema_p, demo_schema_sql())?
+    write_raw_text_file(query_p, demo_analytics_sql())?
+
+    let cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let loaded = bs_sql_parse_live.load_schema_file(schema_p, cfg)?
+    let check_rep = bs_sql_parse_live.check_sql_file(query_p, loaded.catalog, cfg)?
+    let export_rcpt = bs_sql_parse_live.write_file_report_json(report_p, check_rep, cfg)?
+    let report_raw = read_text_file_safe(report_p, bs_sql_parse_live.DEFAULT_MAX_EXPORT_BYTES)?
+
+    let fmt_cfg1 = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let fmt1 = bs_sql_parse_live.format_sql_file_atomic(query_p, fmt_cfg1)?
+    let fmt_cfg2 = bs_sql_parse_live.SqlLiveConfig.defaults()
+    fmt_cfg2.write_policy = .SkipIfUnchanged
+    let fmt2 = bs_sql_parse_live.format_sql_file_atomic(query_p, fmt_cfg2)?
+
+    let recheck = bs_sql_parse_live.check_sql_file(query_p, loaded.catalog, cfg)?
+
+    let roundtrip_ok = fmt1.idempotent_verified
+        && fmt2.idempotent_verified
+        && fmt1.changed
+        && !fmt2.changed
+        && fmt1.canonical_hash == fmt2.canonical_hash
+        && recheck.ok
+        && recheck.canonical_hash == check_rep.canonical_hash
+    let no_leak = has_no_host_leak(report_raw)
+    let all_ok = check_rep.ok
+        && loaded.table_count == 2u64
+        && check_rep.statement_count == 2u64
+        && check_rep.diagnostics.len() == 0u64
+        && check_rep.metrics.ctes >= 1u64
+        && check_rep.metrics.joins >= 1u64
+        && check_rep.metrics.windows >= 1u64
+        && roundtrip_ok
+        && no_leak
+
+    let elapsed_us = timer.elapsed_ns() / NS_PER_US
+    .Ok(DemoCliReceipt {
+        ok: all_ok,
+        schema_name: loaded.source_name,
+        query_name: check_rep.source_name,
+        table_count: loaded.table_count,
+        statement_count: check_rep.statement_count,
+        diagnostic_count: check_rep.diagnostics.len(),
+        metrics: check_rep.metrics,
+        check_canonical_hash: check_rep.canonical_hash,
+        format_canonical_hash: fmt1.canonical_hash,
+        format_changed_first_pass: fmt1.changed,
+        format_unchanged_second_pass: !fmt2.changed,
+        roundtrip_verified: roundtrip_ok,
+        report_export: move export_rcpt,
+        zero_host_path_leak: no_leak,
+        elapsed_us: elapsed_us,
+    })
+}
+
+pub fn run_demo() -> Result<DemoCliReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    run_demo_in_dir(demo_dir_for_stamp(std.sys.Clock.now()))
+}
+
+priv fn push_metrics_json(mut out: std.bytes.Bytes, m: bs_sql_parse_live.AstMetrics) {
+    out.push_str("{\"expr_nodes\":")
+    out.push_u64(m.expr_nodes)
+    out.push_str(",\"select_blocks\":")
+    out.push_u64(m.select_blocks)
+    out.push_str(",\"set_exprs\":")
+    out.push_u64(m.set_exprs)
+    out.push_str(",\"queries\":")
+    out.push_u64(m.queries)
+    out.push_str(",\"ctes\":")
+    out.push_u64(m.ctes)
+    out.push_str(",\"joins\":")
+    out.push_u64(m.joins)
+    out.push_str(",\"windows\":")
+    out.push_u64(m.windows)
+    out.push_byte(B_RBRACE)
+}
+
+priv fn push_diag_json(mut out: std.bytes.Bytes, d: bs_sql_parse_live.FileDiagnostic) {
+    out.push_str("{\"stage\":")
+    push_json_str(mut out, bs_sql_parse_live.DiagnosticStage.label(d.stage))
+    out.push_str(",\"statement_index\":")
+    out.push_u64(d.statement_index)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, bm_sql_parse.SqlErrorKind.name(d.kind))
+    out.push_str(",\"message\":")
+    push_json_str(mut out, d.message)
+    out.push_str(",\"line\":")
+    out.push_u64(d.span.line.to_u64())
+    out.push_str(",\"col\":")
+    out.push_u64(d.span.col.to_u64())
+    out.push_str(",\"start\":")
+    out.push_u64(d.span.start)
+    out.push_str(",\"end\":")
+    out.push_u64(d.span.end)
+    out.push_byte(B_RBRACE)
+}
+
+priv fn push_export_json(mut out: std.bytes.Bytes, r: bs_sql_parse_live.ExportReceipt) {
+    out.push_str("{\"output_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.output_name))
+    out.push_str(",\"bytes_written\":")
+    out.push_u64(r.bytes_written)
+    out.push_str(",\"crc32c\":")
+    out.push_u64(r.crc32c.to_u64())
+    out.push_str(",\"deterministic_hash\":\"")
+    push_u64_hex(mut out, r.deterministic_hash)
+    out.push_str("\",\"elapsed_us\":")
+    out.push_u64(r.elapsed_us)
+    out.push_byte(B_RBRACE)
+}
+
+priv fn push_opt_export_json(mut out: std.bytes.Bytes, opt: Option<bs_sql_parse_live.ExportReceipt>) {
+    match opt {
+        .Some(r) => push_export_json(mut out, r),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(s)),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn render_demo_json(r: DemoCliReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(CLI_SCHEMA)
+    out.push_str("\",\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str(",\"mode\":\"demo\",\"schema_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.schema_name))
+    out.push_str(",\"query_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.query_name))
+    out.push_str(",\"table_count\":")
+    out.push_u64(r.table_count)
+    out.push_str(",\"statement_count\":")
+    out.push_u64(r.statement_count)
+    out.push_str(",\"diagnostic_count\":")
+    out.push_u64(r.diagnostic_count)
+    out.push_str(",\"metrics\":")
+    push_metrics_json(mut out, r.metrics)
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, r.check_canonical_hash)
+    out.push_str("\",\"format_canonical_hash\":\"")
+    push_u64_hex(mut out, r.format_canonical_hash)
+    out.push_str("\",\"roundtrip\":{\"verified\":")
+    out.push_str(if r.roundtrip_verified { "true" } else { "false" })
+    out.push_str(",\"changed_first_pass\":")
+    out.push_str(if r.format_changed_first_pass { "true" } else { "false" })
+    out.push_str(",\"unchanged_second_pass\":")
+    out.push_str(if r.format_unchanged_second_pass { "true" } else { "false" })
+    out.push_str("},\"export\":")
+    push_export_json(mut out, r.report_export)
+    out.push_str(",\"zero_host_path_leak\":")
+    out.push_str(if r.zero_host_path_leak { "true" } else { "false" })
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(r.elapsed_us)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_demo_human(r: DemoCliReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("bs_sql_parse_cli mode=demo ok=")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str("\n  schema       : ")
+    out.push_str(bs_sql_parse_live.sanitize_source_name(r.schema_name))
+    out.push_str(" (tables=")
+    out.push_u64(r.table_count)
+    out.push_str(")\n  query        : ")
+    out.push_str(bs_sql_parse_live.sanitize_source_name(r.query_name))
+    out.push_str(" (statements=")
+    out.push_u64(r.statement_count)
+    out.push_str(" diagnostics=")
+    out.push_u64(r.diagnostic_count)
+    out.push_str(")\n  ast_metrics  : ctes=")
+    out.push_u64(r.metrics.ctes)
+    out.push_str(" joins=")
+    out.push_u64(r.metrics.joins)
+    out.push_str(" windows=")
+    out.push_u64(r.metrics.windows)
+    out.push_str(" expr_nodes=")
+    out.push_u64(r.metrics.expr_nodes)
+    out.push_str("\n  roundtrip    : verified=")
+    out.push_str(if r.roundtrip_verified { "true" } else { "false" })
+    out.push_str(" first_changed=")
+    out.push_str(if r.format_changed_first_pass { "true" } else { "false" })
+    out.push_str(" second_unchanged=")
+    out.push_str(if r.format_unchanged_second_pass { "true" } else { "false" })
+    out.push_str("\n  hashes       : canonical=")
+    push_u64_hex(mut out, r.check_canonical_hash)
+    out.push_str(" format=")
+    push_u64_hex(mut out, r.format_canonical_hash)
+    out.push_str("\n  export       : ")
+    out.push_str(bs_sql_parse_live.sanitize_source_name(r.report_export.output_name))
+    out.push_str(" bytes=")
+    out.push_u64(r.report_export.bytes_written)
+    out.push_str(" zero_host_path_leak=")
+    out.push_str(if r.zero_host_path_leak { "true" } else { "false" })
+    out.push_str("\n  elapsed_us   : ")
+    out.push_u64(r.elapsed_us)
+    out.into_str_lossy()
+}
+
+pub fn render_check_json(r: CheckCliReceipt) -> str {
+    let rep = r.report
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(CLI_SCHEMA)
+    out.push_str("\",\"ok\":")
+    out.push_str(if rep.ok { "true" } else { "false" })
+    out.push_str(",\"mode\":\"check\",\"source_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(rep.source_name))
+    out.push_str(",\"schema_name\":")
+    push_opt_str_json(mut out, r.schema_name)
+    out.push_str(",\"schema_tables\":")
+    out.push_u64(r.schema_tables)
+    out.push_str(",\"raw_bytes\":")
+    out.push_u64(rep.raw_bytes)
+    out.push_str(",\"crc32c\":")
+    out.push_u64(rep.crc32c.to_u64())
+    out.push_str(",\"statement_count\":")
+    out.push_u64(rep.statement_count)
+    out.push_str(",\"diagnostic_count\":")
+    out.push_u64(rep.diagnostics.len())
+    out.push_str(",\"metrics\":")
+    push_metrics_json(mut out, rep.metrics)
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, rep.canonical_hash)
+    out.push_str("\",\"statements\":[")
+    for i in 0u64..rep.statements.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let st = rep.statements[i]
+        out.push_str("{\"index\":")
+        out.push_u64(st.index)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, st.kind_name)
+        out.push_str(",\"state_hash\":\"")
+        push_u64_hex(mut out, st.state_hash)
+        out.push_str("\",\"column_count\":")
+        out.push_u64(st.result_columns.len())
+        out.push_str(",\"diagnostic_count\":")
+        out.push_u64(st.diagnostics.len())
+        out.push_byte(B_RBRACE)
+    }
+    out.push_str("],\"diagnostics\":[")
+    for i in 0u64..rep.diagnostics.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_diag_json(mut out, rep.diagnostics[i])
+    }
+    out.push_str("],\"export\":")
+    push_opt_export_json(mut out, r.export_receipt)
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(rep.elapsed_us)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_check_human(r: CheckCliReceipt) -> str {
+    let rep = r.report
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("bs_sql_parse_cli mode=check ok=")
+    out.push_str(if rep.ok { "true" } else { "false" })
+    out.push_str("\n  source         : ")
+    out.push_str(bs_sql_parse_live.sanitize_source_name(rep.source_name))
+    out.push_str(" (bytes=")
+    out.push_u64(rep.raw_bytes)
+    out.push_str(" statements=")
+    out.push_u64(rep.statement_count)
+    out.push_str(")")
+    match r.schema_name {
+        .Some(sn) => {
+            out.push_str("\n  schema         : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(sn))
+            out.push_str(" (tables=")
+            out.push_u64(r.schema_tables)
+            out.push_str(")")
+        }
+        .None => {}
+    }
+    out.push_str("\n  canonical_hash : ")
+    push_u64_hex(mut out, rep.canonical_hash)
+    out.push_str("\n  metrics        : ctes=")
+    out.push_u64(rep.metrics.ctes)
+    out.push_str(" joins=")
+    out.push_u64(rep.metrics.joins)
+    out.push_str(" windows=")
+    out.push_u64(rep.metrics.windows)
+    out.push_str(" expr_nodes=")
+    out.push_u64(rep.metrics.expr_nodes)
+    for i in 0u64..rep.diagnostics.len() {
+        let d = rep.diagnostics[i]
+        out.push_str("\n  diag[")
+        out.push_u64(i)
+        out.push_str("]        : ")
+        out.push_u64(d.span.line.to_u64())
+        out.push_str(":")
+        out.push_u64(d.span.col.to_u64())
+        out.push_str(" [")
+        out.push_str(bs_sql_parse_live.DiagnosticStage.label(d.stage))
+        out.push_str("/")
+        out.push_str(bm_sql_parse.SqlErrorKind.name(d.kind))
+        out.push_str("] ")
+        out.push_str(d.message)
+    }
+    match r.export_receipt {
+        .Some(ex) => {
+            out.push_str("\n  report_out     : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(ex.output_name))
+            out.push_str(" bytes=")
+            out.push_u64(ex.bytes_written)
+            out.push_str(" crc32c=")
+            out.push_u64(ex.crc32c.to_u64())
+        }
+        .None => {}
+    }
+    out.into_str_lossy()
+}
+
+pub fn render_format_json(r: FormatCliReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let act = match r.action {
+        .CheckOnly => "check",
+        .WriteInPlace => "write",
+    }
+    out.push_str("{\"schema\":\"")
+    out.push_str(CLI_SCHEMA)
+    out.push_str("\",\"ok\":true,\"mode\":\"format\",\"action\":")
+    push_json_str(mut out, act)
+    out.push_str(",\"output_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.output_name))
+    out.push_str(",\"statement_count\":")
+    out.push_u64(r.statement_count)
+    out.push_str(",\"bytes_before\":")
+    out.push_u64(r.bytes_before)
+    out.push_str(",\"bytes_after\":")
+    out.push_u64(r.bytes_after)
+    out.push_str(",\"crc32c_before\":")
+    out.push_u64(r.crc32c_before.to_u64())
+    out.push_str(",\"crc32c_after\":")
+    out.push_u64(r.crc32c_after.to_u64())
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, r.canonical_hash)
+    out.push_str("\",\"changed\":")
+    out.push_str(if r.changed { "true" } else { "false" })
+    out.push_str(",\"written\":")
+    out.push_str(if r.written { "true" } else { "false" })
+    out.push_str(",\"idempotent_verified\":")
+    out.push_str(if r.idempotent_verified { "true" } else { "false" })
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(r.elapsed_us)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_format_human(r: FormatCliReceipt) -> str {
+    match r.action {
+        .CheckOnly => r.formatted_sql.clone(),
+        .WriteInPlace => {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("bs_sql_parse_cli mode=format ok=true\n  file           : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(r.output_name))
+            out.push_str("\n  statements     : ")
+            out.push_u64(r.statement_count)
+            out.push_str(" changed=")
+            out.push_str(if r.changed { "true" } else { "false" })
+            out.push_str(" written=")
+            out.push_str(if r.written { "true" } else { "false" })
+            out.push_str(" idempotent=")
+            out.push_str(if r.idempotent_verified { "true" } else { "false" })
+            out.push_str("\n  bytes          : ")
+            out.push_u64(r.bytes_before)
+            out.push_str(" -> ")
+            out.push_u64(r.bytes_after)
+            out.push_str("\n  canonical_hash : ")
+            push_u64_hex(mut out, r.canonical_hash)
+            out.into_str_lossy()
+        }
+    }
+}
+
+pub fn render_lint_dir_json(r: LintDirCliReceipt) -> str {
+    let rep = r.report
+    let all_ok = rep.files_failed == 0u64
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(CLI_SCHEMA)
+    out.push_str("\",\"ok\":")
+    out.push_str(if all_ok { "true" } else { "false" })
+    out.push_str(",\"mode\":\"lint-dir\",\"root_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(rep.root_name))
+    out.push_str(",\"schema_name\":")
+    push_opt_str_json(mut out, r.schema_name)
+    out.push_str(",\"schema_tables\":")
+    out.push_u64(r.schema_tables)
+    out.push_str(",\"recursive\":")
+    out.push_str(if r.recursive { "true" } else { "false" })
+    out.push_str(",\"files_scanned\":")
+    out.push_u64(rep.files_scanned)
+    out.push_str(",\"files_passed\":")
+    out.push_u64(rep.files_passed)
+    out.push_str(",\"files_failed\":")
+    out.push_u64(rep.files_failed)
+    out.push_str(",\"total_statements\":")
+    out.push_u64(rep.total_statements)
+    out.push_str(",\"total_diagnostics\":")
+    out.push_u64(rep.total_diagnostics)
+    out.push_str(",\"total_metrics\":")
+    push_metrics_json(mut out, rep.total_metrics)
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, rep.canonical_hash)
+    out.push_str("\",\"files\":[")
+    for i in 0u64..rep.files.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let f = rep.files[i]
+        out.push_str("{\"relative_path\":")
+        push_json_str(mut out, f.relative_path)
+        out.push_str(",\"ok\":")
+        out.push_str(if f.ok { "true" } else { "false" })
+        out.push_str(",\"statement_count\":")
+        out.push_u64(f.statement_count)
+        out.push_str(",\"diagnostic_count\":")
+        out.push_u64(f.diagnostics.len())
+        out.push_str(",\"canonical_hash\":\"")
+        push_u64_hex(mut out, f.canonical_hash)
+        out.push_str("\"}")
+    }
+    out.push_str("],\"export\":")
+    push_opt_export_json(mut out, r.export_receipt)
+    out.push_str(",\"total_elapsed_us\":")
+    out.push_u64(rep.total_elapsed_us)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_lint_dir_human(r: LintDirCliReceipt) -> str {
+    let rep = r.report
+    let all_ok = rep.files_failed == 0u64
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("bs_sql_parse_cli mode=lint-dir ok=")
+    out.push_str(if all_ok { "true" } else { "false" })
+    out.push_str("\n  root           : ")
+    out.push_str(bs_sql_parse_live.sanitize_source_name(rep.root_name))
+    out.push_str(" (recursive=")
+    out.push_str(if r.recursive { "true" } else { "false" })
+    out.push_str(")\n  summary        : scanned=")
+    out.push_u64(rep.files_scanned)
+    out.push_str(" passed=")
+    out.push_u64(rep.files_passed)
+    out.push_str(" failed=")
+    out.push_u64(rep.files_failed)
+    out.push_str(" statements=")
+    out.push_u64(rep.total_statements)
+    out.push_str(" diagnostics=")
+    out.push_u64(rep.total_diagnostics)
+    out.push_str("\n  canonical_hash : ")
+    push_u64_hex(mut out, rep.canonical_hash)
+    for i in 0u64..rep.files.len() {
+        let f = rep.files[i]
+        out.push_str("\n  file           : ")
+        out.push_str(f.relative_path)
+        out.push_str(" ok=")
+        out.push_str(if f.ok { "true" } else { "false" })
+        out.push_str(" stmts=")
+        out.push_u64(f.statement_count)
+        out.push_str(" diags=")
+        out.push_u64(f.diagnostics.len())
+        for j in 0u64..f.diagnostics.len() {
+            let d = f.diagnostics[j]
+            out.push_str("\n    ")
+            out.push_u64(d.span.line.to_u64())
+            out.push_str(":")
+            out.push_u64(d.span.col.to_u64())
+            out.push_str(" [")
+            out.push_str(bs_sql_parse_live.DiagnosticStage.label(d.stage))
+            out.push_str("/")
+            out.push_str(bm_sql_parse.SqlErrorKind.name(d.kind))
+            out.push_str("] ")
+            out.push_str(d.message)
+        }
+    }
+    match r.export_receipt {
+        .Some(ex) => {
+            out.push_str("\n  report_out     : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(ex.output_name))
+            out.push_str(" bytes=")
+            out.push_u64(ex.bytes_written)
+            out.push_str(" crc32c=")
+            out.push_u64(ex.crc32c.to_u64())
+        }
+        .None => {}
+    }
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let has_lf = text.len() > 0u64 && text.byte(text.len() - 1u64) == B_LF
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    if !has_lf {
+        buf.push_byte(B_LF)
+    }
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cmd = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        }
+    }
+    match cmd {
+        .Help => if write_stdout_line(usage_text()) { EXIT_OK } else { EXIT_ERROR },
+        .Version => if write_stdout_line(version_text()) { EXIT_OK } else { EXIT_ERROR },
+        .Demo { format } => {
+            let receipt = match run_demo() {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let lbl = bs_sql_parse_live.SqlLiveError.label(e)
+                    write_stderr_line("demo failed: ${lbl}")
+                    return EXIT_ERROR
+                }
+            }
+            let ok = receipt.ok
+            let body = match format {
+                .Json => render_demo_json(receipt),
+                .Human => render_demo_human(receipt),
+            }
+            if !write_stdout_line(body) {
+                return EXIT_ERROR
+            }
+            if ok { EXIT_OK } else { EXIT_ERROR }
+        }
+        .Check { sql_path, schema_path, out_path, format } => {
+            let receipt = match run_check_cmd(sql_path, schema_path, out_path) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let lbl = bs_sql_parse_live.SqlLiveError.label(e)
+                    write_stderr_line("check failed: ${lbl}")
+                    return EXIT_ERROR
+                }
+            }
+            let ok = receipt.report.ok
+            let body = match format {
+                .Json => render_check_json(receipt),
+                .Human => render_check_human(receipt),
+            }
+            if !write_stdout_line(body) {
+                return EXIT_ERROR
+            }
+            if ok { EXIT_OK } else { EXIT_ERROR }
+        }
+        .Format { sql_path, action, format } => {
+            let receipt = match run_format_cmd(sql_path, action) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let lbl = bs_sql_parse_live.SqlLiveError.label(e)
+                    write_stderr_line("format failed: ${lbl}")
+                    return EXIT_ERROR
+                }
+            }
+            let body = match format {
+                .Json => render_format_json(receipt),
+                .Human => render_format_human(receipt),
+            }
+            if write_stdout_line(body) { EXIT_OK } else { EXIT_ERROR }
+        }
+        .LintDir { dir_path, schema_path, scan_scope, out_path, format } => {
+            let receipt = match run_lint_dir_cmd(dir_path, schema_path, scan_scope, out_path) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let lbl = bs_sql_parse_live.SqlLiveError.label(e)
+                    write_stderr_line("lint-dir failed: ${lbl}")
+                    return EXIT_ERROR
+                }
+            }
+            let ok = receipt.report.files_failed == 0u64
+            let body = match format {
+                .Json => render_lint_dir_json(receipt),
+                .Human => render_lint_dir_human(receipt),
+            }
+            if !write_stdout_line(body) {
+                return EXIT_ERROR
+            }
+            if ok { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

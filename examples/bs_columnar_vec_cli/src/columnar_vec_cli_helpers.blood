@@ -1,0 +1,707 @@
+// SPDX-License-Identifier: MIT
+namespace bs_columnar_vec_cli
+
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const BMCOL_HEADER_BYTES: u64 = 30u64
+priv const BMCOL_TRAILER_BYTES: u64 = 8u64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_DEL: u8 = 127u8
+
+pub struct InspectColumnInfo {
+    pub index: u64,
+    pub name: str,
+    pub col_type: bs_columnar_vec_live.ColType,
+    pub codec_pref: bs_columnar_vec_live.CodecChoice,
+    pub null_count: u64,
+    pub wire_raw_blocks: u64,
+    pub wire_rle_blocks: u64,
+    pub wire_dict_blocks: u64,
+    pub wire_delta_blocks: u64,
+}
+
+pub struct BmcolHeaderScan {
+    pub format_version: u16,
+    pub raw_columnar_bytes: u64,
+    pub file_fnv1a64: u64,
+    pub codec_raw_blocks: u64,
+    pub codec_rle_blocks: u64,
+    pub codec_dict_blocks: u64,
+    pub codec_delta_blocks: u64,
+    pub col_raw_blocks: Vec<u64>,
+    pub col_rle_blocks: Vec<u64>,
+    pub col_dict_blocks: Vec<u64>,
+    pub col_delta_blocks: Vec<u64>,
+}
+
+@derive(Copy)
+pub struct ResolvedColumn {
+    pub col_type: bs_columnar_vec_live.ColType,
+    pub typed_idx: u64,
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= B_UPPER_A && b <= B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if to_lower_ascii(a.byte(i)) != to_lower_ascii(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_ends_with_ci(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if to_lower_ascii(s.byte(off + i)) != to_lower_ascii(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_byte(B_SLASH)
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> bs_columnar_vec_live.ColumnarLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _ok = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn reject_target_if_symlink_or_dir(path: str) -> Result<(), bs_columnar_vec_live.ColumnarLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 2i32 {
+        return .Err(.IsDir)
+    }
+    if status == 3i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn validate_output_path(path: str) -> Result<str, bs_columnar_vec_live.ColumnarLiveError> needs { std.sys.Fs } {
+    let vp = bs_columnar_vec_live.validate_safe_path(path)?
+    reject_target_if_symlink_or_dir(vp)?
+    .Ok(vp)
+}
+
+priv fn validate_opt_output(opt: Option<str>) -> Result<Option<str>, bs_columnar_vec_live.ColumnarLiveError> needs { std.sys.Fs } {
+    match opt {
+        .Some(p) => {
+            let vp = validate_output_path(p)?
+            .Ok(.Some(vp))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+priv fn is_trim_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_CR || b == B_LF
+}
+
+priv fn trim_field_bounds(data: [u8], start_in: u64, end_in: u64) -> (u64, u64) {
+    let s = start_in
+    let e = end_in
+    while s < e && is_trim_ws(data[s]) {
+        s += 1u64
+    }
+    while e > s && is_trim_ws(data[e - 1u64]) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+priv fn bytes_slice_to_str(data: [u8], start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(data[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn is_null_token(data: [u8], start: u64, end: u64) -> bool {
+    let n = end - start
+    if n == 0u64 {
+        return true
+    }
+    if n == 2u64 && data[start] == B_BSLASH && data[start + 1u64] == 78u8 {
+        return true
+    }
+    if n == 4u64 {
+        let b0 = data[start]
+        let b1 = data[start + 1u64]
+        let b2 = data[start + 2u64]
+        let b3 = data[start + 3u64]
+        if (b0 == 78u8 || b0 == 110u8)
+            && (b1 == 85u8 || b1 == 117u8)
+            && (b2 == 76u8 || b2 == 108u8)
+            && (b3 == 76u8 || b3 == 108u8)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_i64_token(data: [u8], s: u64, e: u64) -> Result<i64, bs_columnar_vec_live.ColumnarLiveError> {
+    let val = try {
+        std.num.parse_i64_bytes(data[s..e])?
+    } catch {
+        _ => return .Err(.ParseIntFailed),
+    }
+    .Ok(val)
+}
+
+priv fn parse_f64_token(data: [u8], s: u64, e: u64) -> Result<f64, bs_columnar_vec_live.ColumnarLiveError> {
+    let tok = bytes_slice_to_str(data, s, e)
+    let val = try {
+        std.num.parse_f64(tok)?
+    } catch {
+        _ => return .Err(.ParseFloatFailed),
+    }
+    if !std.f64.is_finite(val) {
+        return .Err(.ParseFloatFailed)
+    }
+    .Ok(val)
+}
+
+pub fn infer_csv_schema_bytes(
+    data: [u8],
+    delim_kind: bs_columnar_vec_live.Delimiter,
+    codec: bs_columnar_vec_live.CodecChoice,
+) -> Result<bs_columnar_vec_live.TableSchema, bs_columnar_vec_live.ColumnarLiveError> {
+    let n = data.len()
+    let delim = bs_columnar_vec_live.Delimiter.byte_val(delim_kind)
+    let pos = 0u64
+    let header_names: Vec<str> = Vec.with_capacity(16u64)
+    let found_header = false
+
+    while pos < n {
+        let line_start = pos
+        while pos < n && data[pos] != B_LF {
+            pos += 1u64
+        }
+        let line_end = pos
+        if pos < n && data[pos] == B_LF {
+            pos += 1u64
+        }
+        if line_end > line_start && data[line_end - 1u64] == B_CR {
+            line_end -= 1u64
+        }
+        if line_end == line_start {
+            continue
+        }
+        let f_start = line_start
+        let scan = line_start
+        let col_i = 0u64
+        while scan <= line_end {
+            if scan == line_end || data[scan] == delim {
+                let (ts, te) = trim_field_bounds(data, f_start, scan)
+                let raw_name = bytes_slice_to_str(data, ts, te)
+                let clean = if raw_name.len() == 0u64 {
+                    let b = std.bytes.Bytes.with_capacity(16u64)
+                    b.push_str("col_")
+                    b.push_u64(col_i)
+                    b.into_str_lossy()
+                } else {
+                    raw_name
+                }
+                header_names.push(move clean)
+                col_i += 1u64
+                f_start = scan + 1u64
+            }
+            scan += 1u64
+        }
+        found_header = true
+        break
+    }
+
+    if !found_header || header_names.len() == 0u64 || header_names.len() > bs_columnar_vec_live.MAX_COLUMNS {
+        return .Err(.InvalidSchema)
+    }
+
+    let num_cols = header_names.len()
+    let types: Vec<bs_columnar_vec_live.ColType> = Vec.with_capacity(num_cols)
+    for _c in 0u64..num_cols {
+        types.push(.Int64)
+    }
+
+    let inspected_rows = 0u64
+    while pos < n && inspected_rows < 2048u64 {
+        let line_start = pos
+        while pos < n && data[pos] != B_LF {
+            pos += 1u64
+        }
+        let line_end = pos
+        if pos < n && data[pos] == B_LF {
+            pos += 1u64
+        }
+        if line_end > line_start && data[line_end - 1u64] == B_CR {
+            line_end -= 1u64
+        }
+        if line_end == line_start {
+            continue
+        }
+        let col_idx = 0u64
+        let f_start = line_start
+        let scan = line_start
+        while scan <= line_end {
+            if scan == line_end || data[scan] == delim {
+                if col_idx >= num_cols {
+                    return .Err(.ColumnCountMismatch)
+                }
+                let (ts, te) = trim_field_bounds(data, f_start, scan)
+                if !is_null_token(data, ts, te) {
+                    match types[col_idx] {
+                        .Int64 => {
+                            if !(parse_i64_token(data, ts, te) is .Ok(_)) {
+                                if parse_f64_token(data, ts, te) is .Ok(_) {
+                                    types[col_idx] = .Float64
+                                } else {
+                                    types[col_idx] = .Tag
+                                }
+                            }
+                        }
+                        .Float64 => {
+                            if !(parse_f64_token(data, ts, te) is .Ok(_)) {
+                                types[col_idx] = .Tag
+                            }
+                        }
+                        .Tag => {}
+                    }
+                }
+                col_idx += 1u64
+                f_start = scan + 1u64
+            }
+            scan += 1u64
+        }
+        if col_idx != num_cols {
+            return .Err(.ColumnCountMismatch)
+        }
+        inspected_rows += 1u64
+    }
+
+    let cols: Vec<bs_columnar_vec_live.ColumnDef> = Vec.with_capacity(num_cols)
+    for c in 0u64..num_cols {
+        cols.push(bs_columnar_vec_live.ColumnDef.new(header_names[c], types[c], codec))
+    }
+    let schema = bs_columnar_vec_live.TableSchema.new(move cols)
+    bs_columnar_vec_live.TableSchema.validate(schema)?
+    .Ok(move schema)
+}
+
+pub fn infer_csv_schema_file(
+    path: str,
+    delim: bs_columnar_vec_live.Delimiter,
+    codec: bs_columnar_vec_live.CodecChoice,
+    max_bytes: u64,
+) -> Result<bs_columnar_vec_live.TableSchema, bs_columnar_vec_live.ColumnarLiveError> needs { std.sys.Fs } {
+    let raw = bs_columnar_vec_live.read_regular_file_safe(path, max_bytes)?
+    infer_csv_schema_bytes(raw.view_of(), delim, codec)
+}
+
+pub fn resolve_schema_column(
+    schema: bs_columnar_vec_live.TableSchema,
+    col_idx: u64,
+) -> Result<ResolvedColumn, bs_columnar_vec_live.ColumnarLiveError> {
+    if col_idx >= schema.columns.len() {
+        return .Err(.InvalidColumnIndex)
+    }
+    let target_type = schema.columns[col_idx].col_type
+    let typed_idx = 0u64
+    for i in 0u64..col_idx {
+        if schema.columns[i].col_type == target_type {
+            typed_idx += 1u64
+        }
+    }
+    .Ok(ResolvedColumn {
+        col_type: target_type,
+        typed_idx: typed_idx,
+    })
+}
+
+priv fn read_u16_le(data: [u8], pos: u64) -> Result<u16, bs_columnar_vec_live.ColumnarLiveError> {
+    if pos + 2u64 > data.len() {
+        return .Err(.TruncatedPayload)
+    }
+    .Ok(data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16))
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> Result<u32, bs_columnar_vec_live.ColumnarLiveError> {
+    if pos + 4u64 > data.len() {
+        return .Err(.TruncatedPayload)
+    }
+    .Ok(
+        data[pos].to_u32()
+            | (data[pos + 1u64].to_u32() << 8u32)
+            | (data[pos + 2u64].to_u32() << 16u32)
+            | (data[pos + 3u64].to_u32() << 24u32),
+    )
+}
+
+priv fn read_u64_le(data: [u8], pos: u64) -> Result<u64, bs_columnar_vec_live.ColumnarLiveError> {
+    if pos + 8u64 > data.len() {
+        return .Err(.TruncatedPayload)
+    }
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (data[pos + i].to_u64() << (i * 8u64))
+    }
+    .Ok(acc)
+}
+
+pub fn scan_verified_bmcol_header(data: [u8]) -> Result<BmcolHeaderScan, bs_columnar_vec_live.ColumnarLiveError> {
+    if data.len() < BMCOL_HEADER_BYTES + BMCOL_TRAILER_BYTES {
+        return .Err(.TruncatedPayload)
+    }
+    let body_end = data.len() - BMCOL_TRAILER_BYTES
+    let version = read_u16_le(data, 6u64)?
+    let num_cols = read_u16_le(data, 8u64)?.to_u64()
+    let num_batches = read_u32_le(data, 10u64)?.to_u64()
+    let raw_col_bytes = read_u64_le(data, 22u64)?
+    let file_csum = read_u64_le(data, body_end)?
+
+    let pos = BMCOL_HEADER_BYTES
+    for _c in 0u64..num_cols {
+        let name_len = read_u16_le(data, pos + 2u64)?.to_u64()
+        pos += 4u64 + name_len
+        if pos > body_end {
+            return .Err(.TruncatedPayload)
+        }
+    }
+
+    let col_raw: Vec<u64> = Vec.with_capacity(num_cols)
+    let col_rle: Vec<u64> = Vec.with_capacity(num_cols)
+    let col_dict: Vec<u64> = Vec.with_capacity(num_cols)
+    let col_delta: Vec<u64> = Vec.with_capacity(num_cols)
+    for _c in 0u64..num_cols {
+        col_raw.push(0u64)
+        col_rle.push(0u64)
+        col_dict.push(0u64)
+        col_delta.push(0u64)
+    }
+
+    let tot_raw = 0u64
+    let tot_rle = 0u64
+    let tot_dict = 0u64
+    let tot_delta = 0u64
+
+    for _b in 0u64..num_batches {
+        if pos + 2u64 > body_end {
+            return .Err(.TruncatedPayload)
+        }
+        pos += 2u64
+        for c in 0u64..num_cols {
+            if pos + 5u64 > body_end {
+                return .Err(.TruncatedPayload)
+            }
+            let wc = bs_columnar_vec_live.WireCodec.from_tag(data[pos])?
+            let plen = read_u32_le(data, pos + 1u64)?.to_u64()
+            pos += 5u64 + plen
+            if pos > body_end {
+                return .Err(.TruncatedPayload)
+            }
+            match wc {
+                .Raw => {
+                    tot_raw += 1u64
+                    col_raw[c] += 1u64
+                }
+                .Rle => {
+                    tot_rle += 1u64
+                    col_rle[c] += 1u64
+                }
+                .Dict => {
+                    tot_dict += 1u64
+                    col_dict[c] += 1u64
+                }
+                .DeltaBitPack => {
+                    tot_delta += 1u64
+                    col_delta[c] += 1u64
+                }
+            }
+        }
+    }
+
+    .Ok(BmcolHeaderScan {
+        format_version: version,
+        raw_columnar_bytes: raw_col_bytes,
+        file_fnv1a64: file_csum,
+        codec_raw_blocks: tot_raw,
+        codec_rle_blocks: tot_rle,
+        codec_dict_blocks: tot_dict,
+        codec_delta_blocks: tot_delta,
+        col_raw_blocks: move col_raw,
+        col_rle_blocks: move col_rle,
+        col_dict_blocks: move col_dict,
+        col_delta_blocks: move col_delta,
+    })
+}
+
+pub fn build_demo_telemetry_schema(codec: bs_columnar_vec_live.CodecChoice) -> bs_columnar_vec_live.TableSchema {
+    let cols: Vec<bs_columnar_vec_live.ColumnDef> = [
+        bs_columnar_vec_live.ColumnDef.new("ts", .Int64, codec),
+        bs_columnar_vec_live.ColumnDef.new("bucket", .Int64, codec),
+        bs_columnar_vec_live.ColumnDef.new("region", .Tag, codec),
+        bs_columnar_vec_live.ColumnDef.new("status", .Int64, codec),
+        bs_columnar_vec_live.ColumnDef.new("latency_ms", .Float64, codec),
+        bs_columnar_vec_live.ColumnDef.new("bytes_sent", .Int64, codec),
+    ]
+    bs_columnar_vec_live.TableSchema.new(move cols)
+}
+
+pub fn build_demo_dim_schema() -> bs_columnar_vec_live.TableSchema {
+    let cols: Vec<bs_columnar_vec_live.ColumnDef> = [
+        bs_columnar_vec_live.ColumnDef.new("status", .Int64, .Auto),
+        bs_columnar_vec_live.ColumnDef.new("tier", .Int64, .Auto),
+    ]
+    bs_columnar_vec_live.TableSchema.new(move cols)
+}
+
+pub fn generate_demo_telemetry_csv(rows: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(rows * 56u64 + 64u64)
+    out.push_str("ts,bucket,region,status,latency_ms,bytes_sent\n")
+    for r in 0u64..rows {
+        let ts = 1700000000u64 + r * 1000u64
+        let bucket = r / 128u64
+        let reg_idx = (r / 256u64) % 4u64
+        let reg = if reg_idx == 0u64 {
+            "us-east-1"
+        } else if reg_idx == 1u64 {
+            "us-west-2"
+        } else if reg_idx == 2u64 {
+            "eu-central-1"
+        } else {
+            "ap-northeast-1"
+        }
+        let status = if (r % 64u64) == 0u64 {
+            503u64
+        } else if (r % 32u64) == 0u64 {
+            429u64
+        } else {
+            200u64
+        }
+        let lat_ticks = 5u64 + ((r * 37u64) % 400u64)
+        let lat_whole = lat_ticks / 4u64
+        let lat_q = (lat_ticks % 4u64) * 25u64
+        let bytes_val = if (r % 16u64) == 0u64 {
+            4096u64
+        } else if (r % 4u64) == 0u64 {
+            1024u64
+        } else {
+            256u64
+        }
+
+        out.push_u64(ts)
+        out.push_str(",")
+        out.push_u64(bucket)
+        out.push_str(",")
+        out.push_str(reg)
+        out.push_str(",")
+        out.push_u64(status)
+        out.push_str(",")
+        out.push_u64(lat_whole)
+        out.push_str(".")
+        if lat_q == 0u64 {
+            out.push_str("00")
+        } else {
+            out.push_u64(lat_q)
+        }
+        out.push_str(",")
+        out.push_u64(bytes_val)
+        out.push_byte(B_LF)
+    }
+    out.into_str_lossy()
+}
+
+pub fn generate_demo_dim_csv() -> str {
+    "status,tier\n200,1\n429,2\n503,3\n"
+}
+
+priv fn write_text_file_safe(path: str, text: str) -> Result<(), bs_columnar_vec_live.ColumnarLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let data: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        data.push(text.byte(i))
+    }
+    let _r = bs_columnar_vec_live.write_file_atomic(path, data, bs_columnar_vec_live.DEFAULT_MAX_EXPORT_BYTES)?
+    .Ok(())
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b >= B_SPACE && b < B_DEL {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 15u64).to_u8()
+        let ch = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        out.push_byte(ch)
+    }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v >= 0i64 {
+        out.push_u64(v.to_u64())
+        return
+    }
+    out.push_byte(B_MINUS)
+    let mag = (0i64.wrapping_sub(v)).to_u64()
+    out.push_u64(mag)
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = places
+    let probe = frac
+    while last_nonzero > 0u64 && (probe % 10u64) == 0u64 {
+        probe /= 10u64
+        last_nonzero -= 1u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_dp(mut out: std.bytes.Bytes, val: f64, places: u64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let mult = 1.0f64
+    let scale = 1u64
+    for _i in 0u64..places {
+        mult *= 10.0f64
+        scale *= 10u64
+    }
+    let scaled = std.f64.round(std.f64.abs(val) * mult).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    out.push_u64(scaled / scale)
+    push_fixed_digits(mut out, scaled % scale, places)
+}
+
+priv fn push_opt_export_json(mut out: std.bytes.Bytes, opt: Option<bs_columnar_vec_live.ExportReceipt>) {
+    match opt {
+        .Some(r) => {
+            out.push_str("{\"output_name\":")
+            push_json_str(mut out, bs_columnar_vec_live.sanitize_source_name(r.output_name))
+            out.push_str(",\"bytes_written\":")
+            out.push_u64(r.bytes_written)
+            out.push_str(",\"crc32c\":")
+            out.push_u64(r.crc32c.to_u64())
+            out.push_str("}")
+        }
+        .None => out.push_str("null"),
+    }
+}
