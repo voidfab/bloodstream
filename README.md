@@ -79,6 +79,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_reach_dnssd_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_reach_client`, `bm_dns_wire` | Real OS UDP DNS-SD/mDNS `_reach._udp.local` PTR/SRV/TXT gateway advertiser & browser feeding untrusted fallback hints into `ConnectRace`/`RouteMemory` (redacted addresses) |
 | `libs/bs_reach_relay_live` | `[.Net, .Clock]` (`needs std.sys.Poll`) | `bm_reach_core` | Real OS UDP/TCP Reach Door Relay & Hop Forwarder enforcing stand-alone attested `Door` grants, `hop:<label>` allowlists & 1200B datagram cap over opaque payloads (`"framing_only":true`) |
 | `libs/bs_reach_media_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_reach_media` | Real OS UDP AES67-style L24/L16 RTP audio (mod-65536 wrap, RFC 3550 jitter, ReceiverReport) & chunked video-frame streamer + atomic `.sdp` file I/O |
+| `libs/bs_reach_pairing_live` | `[.Net, .Fs, .Clock]` | `bm_reach_pairing` | Real OS UDP/TCP one-use invite redemption, short-code nearby owner approval, canonical attestation framing & atomic `0600` CRC32C custody ledger (`"framing_only":true`, redacted) |
+| `libs/bs_reach_doors_live` | `[.Net, .Clock]` | `bm_reach_doors` | Real OS TCP/UDP `DoorSeatPool`, WebTransport & signaling-free WebRTC door handshakes (`"framing_only":true`, redacted ICE/endpoints) & `RelayDoorWindow` 1200B backpressure relay |
+| `libs/bs_reach_wake_live` | `[.Net, .Clock]` | `bm_reach_wake` | Real OS UDP 102B WoL magic-packet transmitter/sink (`6x 0xFF + 16x MAC`), `RWKP` replay-guarded wake daemon (64-slot) & live `PresenceTable` heartbeat/tick FSM (`"framing_only":true`, redacted) |
+| `libs/bs_reach_blobs_live` | `[.Net, .Fs, .Clock]` | `bm_reach_blobs` | Real on-disk SHA-256 content-addressed `DiskBlobStore` (`O_NOFOLLOW`, atomic rename, tamper check) & TCP/UDP resumable `ChunkTransfer` with Merkle inclusion proofs & LRU cache |
 
 ## Runnable CLI Examples
 
@@ -178,6 +182,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_stats_cli`, `bs_matrix_cli`, `bs_opt_cli`, and `bs_ode_cli` exercise end-to-end CSV stats/OLS/bootstrap JSON+MD reports, `.mtx` LU/Cholesky/QR/Eig/SVD decompositions, `.optjob` LP/BFGS/PGD/Brent batch runs, and `.odesim` Kepler Velocity-Verlet/Lorenz Hermite/stiff Dahlquist/event traces.
 - Automated tests in `bs_reach_udp_live`, `bs_reach_dnssd_live`, `bs_reach_relay_live`, and `bs_reach_media_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files cleaned via `defer` verifying fail-closed `AcceptGate` (`4001..4009`, `"framing_only":true`), redacted DNS-SD `_reach._udp.local` discovery, stand-alone `Door`/`Hop` opaque relay, and AES67 L24/L16 RTP + chunked video + `.sdp` I/O.
 - Automated tests in `bs_reach_udp_cli`, `bs_reach_dnssd_cli`, `bs_reach_relay_cli`, and `bs_reach_media_cli` exercise end-to-end Reach `AcceptGate` + kit conformance, redacted `_reach._udp.local` browse + `ConnectRace`/`RouteMemory`, stand-alone `DoorRelay`/`HopForwarder` opaque forwarding, and AES67 L24 wrap + out-of-order video + SDP receipts (`"framing_only":true`).
+- Automated tests in `bs_reach_pairing_live`, `bs_reach_doors_live`, `bs_reach_wake_live`, and `bs_reach_blobs_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying redacted `0600` pairing/custody (`"framing_only":true`), door seat quotas/WebTransport/WebRTC framing & backpressure, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 disk/network blob transfers.
 
 ## License
 

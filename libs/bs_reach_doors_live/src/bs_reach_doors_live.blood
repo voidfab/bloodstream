@@ -1,0 +1,2263 @@
+/// `bs_reach_doors_live`: real OS loopback (`127.0.0.1:0`) TCP/UDP browser door host
+/// and client wired to `bm_reach_doors`.
+///
+/// Framing-only (`"framing_only":true`): manages live loopback WebTransport handshakes,
+/// signaling-free WebRTC descriptor exchanges, bounded `DoorSeatPool` lifecycles, and
+/// `RelayDoorWindow`-governed UDP datagram relay. Callers supply HTTP/3 WebTransport,
+/// ICE/DTLS/SCTP, and end-to-end cryptography.
+namespace bs_reach_doors_live
+
+/// Wire framing version matching `bm_reach_doors.WIRE_VERSION`.
+pub const WIRE_VERSION: u8 = bm_reach_doors.WIRE_VERSION
+/// Maximum safe datagram payload size in bytes (`1200`).
+pub const MAX_DATAGRAM_BYTES: u64 = 1200u64
+/// Default WebTransport keepalive interval advertised in accepted handshakes (`15_000 ms`).
+pub const DEFAULT_KEEPALIVE_MS: u32 = 15000u32
+/// Default live I/O poll timeout in milliseconds (`500 ms`).
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted live I/O poll timeout in milliseconds (`60_000 ms`).
+pub const MAX_IO_TIMEOUT_MS: u64 = 60000u64
+/// Maximum length-prefixed TCP handshake frame payload in bytes (`4096`).
+pub const MAX_TCP_FRAME_BYTES: u64 = 4096u64
+/// Four-byte wire magic for UDP relay data frames (`"RDD1"`).
+pub const RELAY_DATA_MAGIC: [u8; 4] = [0x52u8, 0x44u8, 0x44u8, 0x31u8]
+/// Four-byte wire magic for UDP relay ACK/status frames (`"RDA1"`).
+pub const RELAY_ACK_MAGIC: [u8; 4] = [0x52u8, 0x44u8, 0x41u8, 0x31u8]
+/// Fixed header length in bytes for `RelayDataFrame` (`4+1+8+4+2 = 19`).
+pub const RELAY_DATA_HEADER_BYTES: u64 = 19u64
+/// Fixed wire length in bytes for `RelayAckFrame` (`4+1+8+4+2+4+8 = 31`).
+pub const RELAY_ACK_FRAME_BYTES: u64 = 31u64
+/// Maximum wire size in bytes for a UDP relay datagram (`19 + 1200 = 1219`).
+pub const MAX_RELAY_WIRE_BYTES: u64 = RELAY_DATA_HEADER_BYTES + MAX_DATAGRAM_BYTES
+/// Explicit framing-only disclaimer emitted in every redacted JSON snapshot.
+pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: caller supplies HTTP/3 WebTransport, ICE/DTLS/SCTP, and end-to-end cryptography"
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 64i32
+priv const MAX_EVICTED_HISTORY: u64 = 512u64
+
+/// Loopback transport carrier used for a door exchange.
+@derive(Copy, Eq)
+pub enum TransportKind {
+    Tcp,
+    Udp,
+}
+
+/// Returns the canonical lowercase name for a `TransportKind`.
+pub fn TransportKind.as_str(t: TransportKind) -> str {
+    match t {
+        .Tcp => "tcp",
+        .Udp => "udp",
+    }
+}
+
+/// Categorized errors produced by `bs_reach_doors_live`.
+@derive(Copy, Eq)
+pub enum LiveDoorError {
+    InvalidConfig,
+    InvalidFrame,
+    UnsupportedVersion,
+    InvalidOrigin,
+    PeerSeatCap,
+    PoolExhausted,
+    InvalidSeat,
+    IdleTimeout,
+    Revoked,
+    DatagramCapExceeded,
+    WindowExhausted,
+    AckOverflow,
+    NonLoopbackAddress,
+    SocketClosed,
+    InvalidTimeout,
+    TimedOut,
+    NetworkError,
+}
+
+/// Maps a `LiveDoorError` to its wire `bm_reach_doors.DoorCloseCode`.
+pub fn LiveDoorError.close_code(err: LiveDoorError) -> bm_reach_doors.DoorCloseCode {
+    match err {
+        .PeerSeatCap => .PeerSeatCap,
+        .PoolExhausted => .PoolExhausted,
+        .InvalidOrigin => .InvalidOrigin,
+        .UnsupportedVersion => .UnsupportedVersion,
+        .DatagramCapExceeded => .DatagramCap,
+        .WindowExhausted => .WindowExhausted,
+        .Revoked => .Revoked,
+        .IdleTimeout => .IdleTimeout,
+        _ => .InvalidFrame,
+    }
+}
+
+/// Returns a stable lowercase diagnostic token for a `LiveDoorError`.
+pub fn LiveDoorError.as_str(err: LiveDoorError) -> str {
+    match err {
+        .InvalidConfig => "invalid_config",
+        .InvalidFrame => "invalid_frame",
+        .UnsupportedVersion => "unsupported_version",
+        .InvalidOrigin => "invalid_origin",
+        .PeerSeatCap => "peer_seat_cap",
+        .PoolExhausted => "pool_exhausted",
+        .InvalidSeat => "invalid_seat",
+        .IdleTimeout => "idle_timeout",
+        .Revoked => "revoked",
+        .DatagramCapExceeded => "datagram_cap_exceeded",
+        .WindowExhausted => "window_exhausted",
+        .AckOverflow => "ack_overflow",
+        .NonLoopbackAddress => "non_loopback_address",
+        .SocketClosed => "socket_closed",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .NetworkError => "network_error",
+    }
+}
+
+/// Configuration for a live loopback `DoorHost`.
+/// Sensitive RTC fields (`rtc_candidate_endpoint`, `rtc_ice_ufrag`, `rtc_ice_pwd`)
+/// are always emitted as `"<redacted>"` in JSON snapshots.
+pub struct DoorHostConfig {
+    pub seat_config: bm_reach_doors.DoorSeatConfig,
+    pub keepalive_ms: u32,
+    pub default_max_inflight_bytes: u64,
+    pub max_datagram_bytes: u32,
+    pub allowed_origin_hash: u64,
+    pub rtc_ice_lite: bool,
+    pub rtc_candidate_endpoint: str,
+    pub rtc_ice_ufrag: str,
+    pub rtc_ice_pwd: str,
+    pub rtc_dtls_fingerprint: std.bytes.Bytes,
+    pub max_sctp_message_size: u32,
+}
+
+/// Returns validated conservative defaults for a loopback `DoorHost`.
+pub fn DoorHostConfig.default_config() -> DoorHostConfig {
+    DoorHostConfig {
+        seat_config: bm_reach_doors.DoorSeatConfig.default_config(),
+        keepalive_ms: DEFAULT_KEEPALIVE_MS,
+        default_max_inflight_bytes: bm_reach_doors.DEFAULT_MAX_INFLIGHT_BYTES,
+        max_datagram_bytes: bm_reach_doors.DEFAULT_MAX_DATAGRAM_BYTES,
+        allowed_origin_hash: 0u64,
+        rtc_ice_lite: true,
+        rtc_candidate_endpoint: "127.0.0.1:4433",
+        rtc_ice_ufrag: "hostufrag01",
+        rtc_ice_pwd: "hostsecreticepassword0123456789",
+        rtc_dtls_fingerprint: filled_bytes(bm_reach_doors.DTLS_FINGERPRINT_LEN, 0xa5u8),
+        max_sctp_message_size: 65536u32,
+    }
+}
+
+/// Validates all bounds and framing invariants on `DoorHostConfig`.
+pub fn DoorHostConfig.validate(cfg: DoorHostConfig) -> Result<(), LiveDoorError> {
+    match cfg.seat_config.validate() {
+        .Ok(()) => (),
+        .Err(_) => return .Err(.InvalidConfig),
+    }
+    if cfg.keepalive_ms == 0u32 || cfg.keepalive_ms > bm_reach_doors.MAX_KEEPALIVE_MS {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_datagram_bytes == 0u32 || cfg.max_datagram_bytes > bm_reach_doors.MAX_DATAGRAM_BYTES {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.default_max_inflight_bytes < cfg.max_datagram_bytes.to_u64()
+        || cfg.default_max_inflight_bytes > bm_reach_doors.MAX_INFLIGHT_HARD_CAP
+    {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.max_sctp_message_size == 0u32 || cfg.max_sctp_message_size > bm_reach_doors.MAX_SCTP_MESSAGE_SIZE {
+        return .Err(.InvalidConfig)
+    }
+    if !is_valid_printable_token(cfg.rtc_candidate_endpoint, bm_reach_doors.MAX_CANDIDATE_ENDPOINT_LEN) {
+        return .Err(.InvalidConfig)
+    }
+    if !is_valid_printable_token(cfg.rtc_ice_ufrag, bm_reach_doors.MAX_ICE_UFRAG_LEN) {
+        return .Err(.InvalidConfig)
+    }
+    if !is_valid_printable_token(cfg.rtc_ice_pwd, bm_reach_doors.MAX_ICE_PWD_LEN) {
+        return .Err(.InvalidConfig)
+    }
+    if cfg.rtc_dtls_fingerprint.len() != bm_reach_doors.DTLS_FINGERPRINT_LEN {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+/// UDP relay data frame (`"RDD1"`) carrying an opaque payload governed by `RelayDoorWindow`.
+pub struct RelayDataFrame {
+    pub version: u8,
+    pub seat_id: bm_reach_doors.SeatId,
+    pub seq: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Encodes a validated `RelayDataFrame` into canonical wire bytes.
+/// Rejects empty payloads with `.InvalidFrame` and payloads > `1200` bytes with `.DatagramCapExceeded`.
+pub fn RelayDataFrame.encode(frame: RelayDataFrame) -> Result<Vec<u8>, LiveDoorError> {
+    if frame.version != WIRE_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    if frame.seat_id.is_zero() {
+        return .Err(.InvalidSeat)
+    }
+    if frame.payload.len() == 0u64 {
+        return .Err(.InvalidFrame)
+    }
+    if frame.payload.len() > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(RELAY_DATA_HEADER_BYTES + frame.payload.len())
+    push_magic_vec(mut out, RELAY_DATA_MAGIC)
+    out.push(frame.version)
+    push_u64_be_vec(mut out, frame.seat_id.value)
+    push_u32_be_vec(mut out, frame.seq)
+    push_u16_be_vec(mut out, frame.payload.len().to_u16())
+    for i in 0u64..frame.payload.len() {
+        out.push(frame.payload[i])
+    }
+    .Ok(out)
+}
+
+/// Decodes and validates a `RelayDataFrame` from canonical wire bytes.
+pub fn RelayDataFrame.decode(wire: [u8]) -> Result<RelayDataFrame, LiveDoorError> {
+    if wire.len() < RELAY_DATA_HEADER_BYTES + 1u64 {
+        return .Err(.InvalidFrame)
+    }
+    if wire.len() > MAX_RELAY_WIRE_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    if !slice_has_magic(wire, RELAY_DATA_MAGIC) {
+        return .Err(.InvalidFrame)
+    }
+    let ver = wire[4u64]
+    if ver != WIRE_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let seat_id = bm_reach_doors.SeatId.new(read_u64_be_slice(wire, 5u64))
+    if seat_id.is_zero() {
+        return .Err(.InvalidSeat)
+    }
+    let seq = read_u32_be_slice(wire, 13u64)
+    let plen = read_u16_be_slice(wire, 17u64).to_u64()
+    if plen == 0u64 {
+        return .Err(.InvalidFrame)
+    }
+    if plen > MAX_DATAGRAM_BYTES {
+        return .Err(.DatagramCapExceeded)
+    }
+    if wire.len() != RELAY_DATA_HEADER_BYTES + plen {
+        return .Err(.InvalidFrame)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0u64..plen {
+        payload.push(wire[RELAY_DATA_HEADER_BYTES + i])
+    }
+    .Ok(RelayDataFrame {
+        version: ver,
+        seat_id: seat_id,
+        seq: seq,
+        payload: payload,
+    })
+}
+
+/// UDP relay ACK/status control frame (`"RDA1"`), 31 bytes fixed.
+@derive(Copy, Eq)
+pub struct RelayAckFrame {
+    pub version: u8,
+    pub seat_id: bm_reach_doors.SeatId,
+    pub seq: u32,
+    pub close_code: bm_reach_doors.DoorCloseCode,
+    pub acked_bytes: u32,
+    pub available_credit: u64,
+}
+
+/// Encodes a validated 31-byte `RelayAckFrame` into canonical wire bytes.
+pub fn RelayAckFrame.encode(frame: RelayAckFrame) -> Result<Vec<u8>, LiveDoorError> {
+    if frame.version != WIRE_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let out: Vec<u8> = Vec.with_capacity(RELAY_ACK_FRAME_BYTES)
+    push_magic_vec(mut out, RELAY_ACK_MAGIC)
+    out.push(frame.version)
+    push_u64_be_vec(mut out, frame.seat_id.value)
+    push_u32_be_vec(mut out, frame.seq)
+    push_u16_be_vec(mut out, frame.close_code.code())
+    push_u32_be_vec(mut out, frame.acked_bytes)
+    push_u64_be_vec(mut out, frame.available_credit)
+    .Ok(out)
+}
+
+/// Decodes and validates a 31-byte `RelayAckFrame` from canonical wire bytes.
+pub fn RelayAckFrame.decode(wire: [u8]) -> Result<RelayAckFrame, LiveDoorError> {
+    if wire.len() != RELAY_ACK_FRAME_BYTES {
+        return .Err(.InvalidFrame)
+    }
+    if !slice_has_magic(wire, RELAY_ACK_MAGIC) {
+        return .Err(.InvalidFrame)
+    }
+    let ver = wire[4u64]
+    if ver != WIRE_VERSION {
+        return .Err(.UnsupportedVersion)
+    }
+    let seat_id = bm_reach_doors.SeatId.new(read_u64_be_slice(wire, 5u64))
+    let seq = read_u32_be_slice(wire, 13u64)
+    let raw_code = read_u16_be_slice(wire, 17u64)
+    let close_code = match bm_reach_doors.door_close_code_from_u16(raw_code) {
+        .Some(c) => c,
+        .None => return .Err(.InvalidFrame),
+    }
+    let acked_bytes = read_u32_be_slice(wire, 19u64)
+    let available_credit = read_u64_be_slice(wire, 23u64)
+    .Ok(RelayAckFrame {
+        version: ver,
+        seat_id: seat_id,
+        seq: seq,
+        close_code: close_code,
+        acked_bytes: acked_bytes,
+        available_credit: available_credit,
+    })
+}
+
+/// Result returned by `DoorHost` after serving one WebTransport handshake over TCP or UDP.
+pub struct WtServeOutcome {
+    pub peer_tag: str,
+    pub transport: TransportKind,
+    pub accept: bm_reach_doors.WtDoorAccept,
+}
+
+/// Result returned by `DoorHost` after serving one WebRTC descriptor exchange over TCP or UDP.
+pub struct RtcServeOutcome {
+    pub peer_tag: str,
+    pub transport: TransportKind,
+    pub answer: bm_reach_doors.RtcDoorAnswer,
+}
+
+/// Result returned by `DoorHost` after processing one UDP relay data or ACK datagram.
+@derive(Copy, Eq)
+pub enum RelayServeOutcome {
+    Delivered {
+        seat_id: bm_reach_doors.SeatId,
+        seq: u32,
+        payload_len: u64,
+        available_credit: u64,
+    },
+    Acked {
+        seat_id: bm_reach_doors.SeatId,
+        seq: u32,
+        acked_bytes: u64,
+        available_credit: u64,
+    },
+}
+
+/// Real OS loopback TCP + UDP browser door host managing a live `DoorSeatPool`,
+/// WebTransport handshakes, signaling-free WebRTC descriptor exchanges, and
+/// `RelayDoorWindow`-governed UDP datagram relay.
+/// Framing-only (`"framing_only":true`).
+pub struct DoorHost {
+    pub config: DoorHostConfig,
+    pub pool: bm_reach_doors.DoorSeatPool,
+    pub windows: Vec<bm_reach_doors.RelayDoorWindow>,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub relay_sink_port: u16,
+    pub wt_accepted: u64,
+    pub wt_rejected: u64,
+    pub rtc_accepted: u64,
+    pub rtc_rejected: u64,
+    pub relay_delivered_packets: u64,
+    pub relay_delivered_bytes: u64,
+    pub relay_stalled_packets: u64,
+    pub relay_oversized_packets: u64,
+    pub relay_acks_applied: u64,
+    pub relay_bytes_acked: u64,
+    priv evicted_seat_ids: Vec<u64>,
+    priv tcp_fd: i32,
+    priv udp_fd: i32,
+    priv relay_out_fd: i32,
+    priv closed: bool,
+}
+
+/// Binds a live `DoorHost` on `127.0.0.1:0` (TCP listener + UDP socket + UDP relay outbound socket).
+pub fn DoorHost.bind_loopback(config: DoorHostConfig) -> Result<DoorHost, LiveDoorError> needs { std.sys.Net } {
+    config.validate()?
+    let pool = match bm_reach_doors.DoorSeatPool.new(config.seat_config) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(.InvalidConfig),
+    }
+    let (tcp_fd, tcp_port) = listen_tcp_loopback(0u16)?
+    let udp_res = bind_udp_loopback(0u16)
+    let (udp_fd, udp_port) = match udp_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(tcp_fd)
+            return .Err(e)
+        },
+    }
+    let out_res = bind_udp_loopback(0u16)
+    let (out_fd, _) = match out_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(udp_fd)
+            close_raw_fd(tcp_fd)
+            return .Err(e)
+        },
+    }
+    .Ok(DoorHost {
+        config: clone_host_config(config),
+        pool: pool,
+        windows: [],
+        tcp_port: tcp_port,
+        udp_port: udp_port,
+        relay_sink_port: 0u16,
+        wt_accepted: 0u64,
+        wt_rejected: 0u64,
+        rtc_accepted: 0u64,
+        rtc_rejected: 0u64,
+        relay_delivered_packets: 0u64,
+        relay_delivered_bytes: 0u64,
+        relay_stalled_packets: 0u64,
+        relay_oversized_packets: 0u64,
+        relay_acks_applied: 0u64,
+        relay_bytes_acked: 0u64,
+        evicted_seat_ids: [],
+        tcp_fd: tcp_fd,
+        udp_fd: udp_fd,
+        relay_out_fd: out_fd,
+        closed: false,
+    })
+}
+
+/// Closes all live OS sockets owned by `host` cleanly and idempotently.
+pub fn DoorHost.close(mut host: DoorHost) needs { std.sys.Net } {
+    if !host.closed {
+        close_raw_fd(host.tcp_fd)
+        close_raw_fd(host.udp_fd)
+        close_raw_fd(host.relay_out_fd)
+        host.tcp_fd = -1i32
+        host.udp_fd = -1i32
+        host.relay_out_fd = -1i32
+        host.closed = true
+    }
+}
+
+/// Returns `true` if `host` has closed its live OS sockets.
+pub fn DoorHost.is_closed(host: DoorHost) -> bool {
+    host.closed
+}
+
+/// Configures the loopback UDP sink port (`127.0.0.1:sink_port`) that receives relayed datagrams.
+pub fn DoorHost.set_relay_sink_port(mut host: DoorHost, sink_port: u16) -> Result<(), LiveDoorError> {
+    if host.closed {
+        return .Err(.SocketClosed)
+    }
+    if sink_port == 0u16 {
+        return .Err(.NonLoopbackAddress)
+    }
+    host.relay_sink_port = sink_port
+    .Ok(())
+}
+
+/// Configures or replaces the `RelayDoorWindow` bounds for an active `seat_id`.
+pub fn DoorHost.configure_seat_window(
+    mut host: DoorHost,
+    seat_id: bm_reach_doors.SeatId,
+    max_inflight_bytes: u64,
+    max_datagram_bytes: u32,
+) -> Result<(), LiveDoorError> {
+    if !host.pool.has_seat(seat_id) {
+        return .Err(.InvalidSeat)
+    }
+    let win = match bm_reach_doors.RelayDoorWindow.new(seat_id, max_inflight_bytes, max_datagram_bytes) {
+        .Ok(w) => w,
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    upsert_window(mut host.windows, win)
+    .Ok(())
+}
+
+/// Returns a copy of the active `RelayDoorWindow` for `seat_id`, if present.
+pub fn DoorHost.seat_window(host: DoorHost, seat_id: bm_reach_doors.SeatId) -> Option<bm_reach_doors.RelayDoorWindow> {
+    match find_window_index(host.windows, seat_id) {
+        .Some(idx) => .Some(clone_window(host.windows[idx])),
+        .None => .None,
+    }
+}
+
+/// Reclaims idle seats in `host.pool` at `now_ms` and prunes their `RelayDoorWindow`s.
+pub fn DoorHost.reclaim_idle(mut host: DoorHost, now_ms: u64) -> u64 {
+    let reclaimed = host.pool.reclaim_idle(now_ms)
+    if reclaimed > 0u64 {
+        prune_inactive_windows(mut host.windows, host.pool)
+    }
+    reclaimed
+}
+
+/// Evicts all seats held by `peer_tag`, records evicted seat ids for `.Revoked` diagnostics,
+/// and prunes their `RelayDoorWindow`s.
+pub fn DoorHost.evict_peer(mut host: DoorHost, peer_tag: str) -> u64 {
+    for i in 0u64..host.pool.seats.len() {
+        if str_eq(host.pool.seats[i].peer_tag, peer_tag) {
+            record_evicted_seat(mut host.evicted_seat_ids, host.pool.seats[i].seat_id.value)
+        }
+    }
+    let evicted = host.pool.evict_peer(peer_tag)
+    if evicted > 0u64 {
+        prune_inactive_windows(mut host.windows, host.pool)
+    }
+    evicted
+}
+
+/// Releases an active seat and removes its `RelayDoorWindow`.
+pub fn DoorHost.release_seat(
+    mut host: DoorHost,
+    seat_id: bm_reach_doors.SeatId,
+) -> Result<(), LiveDoorError> {
+    match host.pool.release(seat_id) {
+        .Ok(()) => {
+            remove_window(mut host.windows, seat_id)
+            .Ok(())
+        },
+        .Err(err) => .Err(map_door_error(err)),
+    }
+}
+
+/// Refreshes `last_seen_ms` for an active seat, pruning its window if already expired.
+pub fn DoorHost.touch_seat(
+    mut host: DoorHost,
+    seat_id: bm_reach_doors.SeatId,
+    now_ms: u64,
+) -> Result<(), LiveDoorError> {
+    match host.pool.touch(seat_id, now_ms) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => {
+            if err.close_code == .IdleTimeout {
+                remove_window(mut host.windows, seat_id)
+                return .Err(.IdleTimeout)
+            }
+            if is_evicted_seat(host.evicted_seat_ids, seat_id.value) {
+                return .Err(.Revoked)
+            }
+            .Err(map_door_error(err))
+        },
+    }
+}
+
+/// Accepts one live loopback TCP connection, processes a length-prefixed `WtDoorOpen` frame,
+/// writes back the encoded `WtDoorAccept` (accept or reject with `DoorCloseCode`), and closes the stream.
+pub fn DoorHost.serve_wt_tcp_once(
+    mut host: DoorHost,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<WtServeOutcome, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let conn_fd = accept_tcp_wait(host.tcp_fd, timeout_ms)?
+    let req_res = recv_tcp_len_frame(conn_fd, MAX_TCP_FRAME_BYTES, timeout_ms)
+    let outcome = match req_res {
+        .Ok(wire) => process_wt_open_wire(mut host, wire, .Tcp, now_ms),
+        .Err(e) => {
+            let rej = make_wt_rejected(e.close_code())
+            host.wt_rejected = sat_add_u64(host.wt_rejected, 1u64)
+            WtServeOutcome { peer_tag: "", transport: .Tcp, accept: rej }
+        },
+    }
+    let resp_wire = match outcome.accept.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(_) => {
+            close_raw_fd(conn_fd)
+            return .Err(.InvalidFrame)
+        },
+    }
+    let write_res = send_tcp_len_frame(conn_fd, resp_wire, timeout_ms)
+    close_raw_fd(conn_fd)
+    write_res?
+    .Ok(outcome)
+}
+
+/// Receives one live loopback UDP `WtDoorOpen` datagram, processes it against `DoorSeatPool`,
+/// and sends back the encoded `WtDoorAccept` datagram to the client's loopback address.
+pub fn DoorHost.serve_wt_udp_once(
+    mut host: DoorHost,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<WtServeOutcome, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (peer_addr, wire, oversized) = recv_udp_probe(host.udp_fd, MAX_TCP_FRAME_BYTES, timeout_ms)?
+    let outcome = if oversized {
+        let rej = make_wt_rejected(.DatagramCap)
+        host.wt_rejected = sat_add_u64(host.wt_rejected, 1u64)
+        WtServeOutcome { peer_tag: "", transport: .Udp, accept: rej }
+    } else {
+        process_wt_open_wire(mut host, wire, .Udp, now_ms)
+    }
+    let resp_wire = match outcome.accept.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(_) => return .Err(.InvalidFrame),
+    }
+    let _ = send_udp_raw(host.udp_fd, peer_addr, resp_wire)?
+    .Ok(outcome)
+}
+
+/// Accepts one live loopback TCP connection, processes a length-prefixed `RtcDoorOffer` frame,
+/// validates SCTP parameters and seat quotas, writes back `RtcDoorAnswer`, and closes the stream.
+pub fn DoorHost.serve_rtc_tcp_once(
+    mut host: DoorHost,
+    peer_tag: str,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<RtcServeOutcome, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let conn_fd = accept_tcp_wait(host.tcp_fd, timeout_ms)?
+    let req_res = recv_tcp_len_frame(conn_fd, MAX_TCP_FRAME_BYTES, timeout_ms)
+    let outcome = match req_res {
+        .Ok(wire) => process_rtc_offer_wire(mut host, peer_tag, wire, .Tcp, now_ms),
+        .Err(e) => {
+            let rej = make_rtc_rejected(e.close_code())
+            host.rtc_rejected = sat_add_u64(host.rtc_rejected, 1u64)
+            RtcServeOutcome { peer_tag: peer_tag.clone(), transport: .Tcp, answer: rej }
+        },
+    }
+    let resp_wire = match outcome.answer.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(_) => {
+            close_raw_fd(conn_fd)
+            return .Err(.InvalidFrame)
+        },
+    }
+    let write_res = send_tcp_len_frame(conn_fd, resp_wire, timeout_ms)
+    close_raw_fd(conn_fd)
+    write_res?
+    .Ok(outcome)
+}
+
+/// Receives one live loopback UDP `RtcDoorOffer` datagram, validates SCTP parameters and seat quotas,
+/// and sends back the encoded `RtcDoorAnswer` datagram to the client's loopback address.
+pub fn DoorHost.serve_rtc_udp_once(
+    mut host: DoorHost,
+    peer_tag: str,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<RtcServeOutcome, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (peer_addr, wire, oversized) = recv_udp_probe(host.udp_fd, MAX_TCP_FRAME_BYTES, timeout_ms)?
+    let outcome = if oversized {
+        let rej = make_rtc_rejected(.DatagramCap)
+        host.rtc_rejected = sat_add_u64(host.rtc_rejected, 1u64)
+        RtcServeOutcome { peer_tag: peer_tag.clone(), transport: .Udp, answer: rej }
+    } else {
+        process_rtc_offer_wire(mut host, peer_tag, wire, .Udp, now_ms)
+    }
+    let resp_wire = match outcome.answer.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(_) => return .Err(.InvalidFrame),
+    }
+    let _ = send_udp_raw(host.udp_fd, peer_addr, resp_wire)?
+    .Ok(outcome)
+}
+
+/// Processes one live loopback UDP relay datagram (`"RDD1"`) or credit ACK (`"RDA1"`).
+/// Enforces active seat membership, `MAX_DATAGRAM_BYTES` (`1200`), and per-seat
+/// `bm_reach_doors.RelayDoorWindow` credit flow control, replying with a `RelayAckFrame`
+/// and forwarding admitted payloads to `relay_sink_port` (when configured).
+pub fn DoorHost.relay_udp_once(
+    mut host: DoorHost,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<RelayServeOutcome, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (peer_addr, wire, oversized) = recv_udp_probe(host.udp_fd, MAX_RELAY_WIRE_BYTES, timeout_ms)?
+    if oversized {
+        host.relay_oversized_packets = sat_add_u64(host.relay_oversized_packets, 1u64)
+        send_relay_ack_quiet(host.udp_fd, peer_addr, bm_reach_doors.SeatId.new(0u64), 0u32, .DatagramCap, 0u32, 0u64)
+        return .Err(.DatagramCapExceeded)
+    }
+    if slice_has_magic(wire, RELAY_DATA_MAGIC) {
+        let frame = match RelayDataFrame.decode(wire) {
+            .Ok(f) => f,
+            .Err(err) => {
+                if err == .DatagramCapExceeded {
+                    host.relay_oversized_packets = sat_add_u64(host.relay_oversized_packets, 1u64)
+                }
+                send_relay_ack_quiet(host.udp_fd, peer_addr, bm_reach_doors.SeatId.new(0u64), 0u32, err.close_code(), 0u32, 0u64)
+                return .Err(err)
+            },
+        }
+        match DoorHost.touch_seat(mut host, frame.seat_id, now_ms) {
+            .Ok(()) => (),
+            .Err(err) => {
+                send_relay_ack_quiet(host.udp_fd, peer_addr, frame.seat_id, frame.seq, err.close_code(), 0u32, 0u64)
+                return .Err(err)
+            },
+        }
+        let win_idx = match find_window_index(host.windows, frame.seat_id) {
+            .Some(i) => i,
+            .None => {
+                send_relay_ack_quiet(host.udp_fd, peer_addr, frame.seat_id, frame.seq, .InvalidFrame, 0u32, 0u64)
+                return .Err(.InvalidSeat)
+            },
+        }
+        let win = clone_window(host.windows[win_idx])
+        let send_res = win.send_packet(frame.payload.len())
+        host.windows[win_idx] = win
+        match send_res {
+            .Ok(avail) => {
+                if host.relay_sink_port != 0u16 {
+                    let _ = send_udp_raw(
+                        host.relay_out_fd,
+                        std.sys.SocketAddr.localhost(host.relay_sink_port),
+                        frame.payload,
+                    )?
+                }
+                host.relay_delivered_packets = sat_add_u64(host.relay_delivered_packets, 1u64)
+                host.relay_delivered_bytes = sat_add_u64(host.relay_delivered_bytes, frame.payload.len())
+                send_relay_ack_quiet(host.udp_fd, peer_addr, frame.seat_id, frame.seq, .Ok, 0u32, avail)
+                .Ok(.Delivered {
+                    seat_id: frame.seat_id,
+                    seq: frame.seq,
+                    payload_len: frame.payload.len(),
+                    available_credit: avail,
+                })
+            },
+            .Err(err) => {
+                let avail = host.windows[win_idx].available_credit()
+                let mapped = map_door_error(err)
+                if mapped == .WindowExhausted {
+                    host.relay_stalled_packets = sat_add_u64(host.relay_stalled_packets, 1u64)
+                } else if mapped == .DatagramCapExceeded {
+                    host.relay_oversized_packets = sat_add_u64(host.relay_oversized_packets, 1u64)
+                }
+                send_relay_ack_quiet(host.udp_fd, peer_addr, frame.seat_id, frame.seq, err.close_code, 0u32, avail)
+                .Err(mapped)
+            },
+        }
+    } else if slice_has_magic(wire, RELAY_ACK_MAGIC) {
+        let ack = match RelayAckFrame.decode(wire) {
+            .Ok(a) => a,
+            .Err(err) => {
+                send_relay_ack_quiet(host.udp_fd, peer_addr, bm_reach_doors.SeatId.new(0u64), 0u32, err.close_code(), 0u32, 0u64)
+                return .Err(err)
+            },
+        }
+        match DoorHost.touch_seat(mut host, ack.seat_id, now_ms) {
+            .Ok(()) => (),
+            .Err(err) => {
+                send_relay_ack_quiet(host.udp_fd, peer_addr, ack.seat_id, ack.seq, err.close_code(), 0u32, 0u64)
+                return .Err(err)
+            },
+        }
+        let win_idx = match find_window_index(host.windows, ack.seat_id) {
+            .Some(i) => i,
+            .None => {
+                send_relay_ack_quiet(host.udp_fd, peer_addr, ack.seat_id, ack.seq, .InvalidFrame, 0u32, 0u64)
+                return .Err(.InvalidSeat)
+            },
+        }
+        let win = clone_window(host.windows[win_idx])
+        let ack_res = win.ack_bytes(ack.acked_bytes.to_u64())
+        host.windows[win_idx] = win
+        match ack_res {
+            .Ok(avail) => {
+                host.relay_acks_applied = sat_add_u64(host.relay_acks_applied, 1u64)
+                host.relay_bytes_acked = sat_add_u64(host.relay_bytes_acked, ack.acked_bytes.to_u64())
+                send_relay_ack_quiet(host.udp_fd, peer_addr, ack.seat_id, ack.seq, .Ok, ack.acked_bytes, avail)
+                .Ok(.Acked {
+                    seat_id: ack.seat_id,
+                    seq: ack.seq,
+                    acked_bytes: ack.acked_bytes.to_u64(),
+                    available_credit: avail,
+                })
+            },
+            .Err(err) => {
+                let avail = host.windows[win_idx].available_credit()
+                send_relay_ack_quiet(host.udp_fd, peer_addr, ack.seat_id, ack.seq, err.close_code, 0u32, avail)
+                .Err(map_door_error(err))
+            },
+        }
+    } else {
+        send_relay_ack_quiet(host.udp_fd, peer_addr, bm_reach_doors.SeatId.new(0u64), 0u32, .InvalidFrame, 0u32, 0u64)
+        .Err(.InvalidFrame)
+    }
+}
+
+/// Deterministic redacted JSON snapshot of `DoorHost`.
+/// Emits `"framing_only":true`, explicit disclaimer, and `"<redacted>"` for socket addresses,
+/// candidate endpoints, and ICE credentials.
+pub fn DoorHost.snapshot_json(host: DoorHost) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"component\":\"door_host\",\"version\":")
+    out.push_u64(WIRE_VERSION.to_u64())
+    out.push_str(",\"tcp_addr\":\"<redacted>\",\"udp_addr\":\"<redacted>\",\"relay_sink_addr\":\"<redacted>\"")
+    out.push_str(",\"rtc_candidate_endpoint\":\"<redacted>\",\"rtc_ice_ufrag\":\"<redacted>\",\"rtc_ice_pwd\":\"<redacted>\"")
+    out.push_str(",\"rtc_dtls_fingerprint_len\":")
+    out.push_u64(host.config.rtc_dtls_fingerprint.len())
+    out.push_str(",\"closed\":")
+    out.push_str(if host.closed { "true" } else { "false" })
+    out.push_str(",\"max_datagram_bytes\":")
+    out.push_u64(host.config.max_datagram_bytes.to_u64())
+    out.push_str(",\"keepalive_ms\":")
+    out.push_u64(host.config.keepalive_ms.to_u64())
+    out.push_str(",\"wt_accepted\":")
+    out.push_u64(host.wt_accepted)
+    out.push_str(",\"wt_rejected\":")
+    out.push_u64(host.wt_rejected)
+    out.push_str(",\"rtc_accepted\":")
+    out.push_u64(host.rtc_accepted)
+    out.push_str(",\"rtc_rejected\":")
+    out.push_u64(host.rtc_rejected)
+    out.push_str(",\"relay_delivered_packets\":")
+    out.push_u64(host.relay_delivered_packets)
+    out.push_str(",\"relay_delivered_bytes\":")
+    out.push_u64(host.relay_delivered_bytes)
+    out.push_str(",\"relay_stalled_packets\":")
+    out.push_u64(host.relay_stalled_packets)
+    out.push_str(",\"relay_oversized_packets\":")
+    out.push_u64(host.relay_oversized_packets)
+    out.push_str(",\"relay_acks_applied\":")
+    out.push_u64(host.relay_acks_applied)
+    out.push_str(",\"relay_bytes_acked\":")
+    out.push_u64(host.relay_bytes_acked)
+    out.push_str(",\"seat_pool\":")
+    out.push_str(host.pool.snapshot_json())
+    out.push_str(",\"relay_windows\":[")
+    let order = sorted_window_indices(host.windows)
+    for i in 0u64..order.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_str(host.windows[order[i]].snapshot_json())
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
+
+/// Top-level helper returning `DoorHost.snapshot_json(host)`.
+pub fn door_host_snapshot_json(host: DoorHost) -> str {
+    DoorHost.snapshot_json(host)
+}
+
+/// Deterministic redacted JSON snapshot of an `RtcDoorAnswer` with explicit disclaimer
+/// and `<redacted>` socket address, candidate endpoint, and ICE credentials.
+pub fn rtc_answer_redacted_json(ans: bm_reach_doors.RtcDoorAnswer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"kind\":\"rtc_door_answer_live\",\"version\":")
+    out.push_u64(ans.version.to_u64())
+    out.push_str(",\"accepted\":")
+    out.push_str(if ans.is_accepted() { "true" } else { "false" })
+    out.push_str(",\"seat_id\":")
+    out.push_u64(ans.seat_id.value)
+    out.push_str(",\"close_code\":")
+    out.push_u64(ans.close_code.code().to_u64())
+    out.push_str(",\"close_reason\":")
+    push_json_str(mut out, ans.close_code.as_str())
+    out.push_str(",\"ice_lite\":")
+    out.push_str(if ans.ice_lite { "true" } else { "false" })
+    out.push_str(",\"socket_addr\":\"<redacted>\",\"candidate_endpoint\":\"<redacted>\",\"ice_ufrag\":\"<redacted>\",\"ice_pwd\":\"<redacted>\",\"dtls_fingerprint_len\":")
+    out.push_u64(ans.dtls_fingerprint.len())
+    out.push_str(",\"sctp\":{\"max_message_size\":")
+    out.push_u64(ans.sctp.max_message_size.to_u64())
+    out.push_str(",\"ordered\":")
+    out.push_str(if ans.sctp.ordered { "true" } else { "false" })
+    out.push_str(",\"channel_label\":")
+    push_json_str(mut out, ans.sctp.channel_label)
+    out.push_str("}}")
+    bytes_to_str_lossy(out)
+}
+
+/// Real OS loopback TCP/UDP client paired with `DoorHost`.
+/// Framing-only (`"framing_only":true`).
+@derive(Copy)
+pub struct DoorClient {
+    pub udp_port: u16,
+    pub active_seat: bm_reach_doors.SeatId,
+    pub last_available_credit: u64,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    priv udp_fd: i32,
+    priv tcp_fd: i32,
+    priv closed: bool,
+}
+
+/// Binds a live loopback UDP client socket on `127.0.0.1:0` (TCP streams are opened per handshake).
+pub fn DoorClient.bind_loopback() -> Result<DoorClient, LiveDoorError> needs { std.sys.Net } {
+    let (udp_fd, udp_port) = bind_udp_loopback(0u16)?
+    .Ok(DoorClient {
+        udp_port: udp_port,
+        active_seat: bm_reach_doors.SeatId.new(0u64),
+        last_available_credit: 0u64,
+        frames_sent: 0u64,
+        frames_received: 0u64,
+        udp_fd: udp_fd,
+        tcp_fd: -1i32,
+        closed: false,
+    })
+}
+
+/// Closes all live OS sockets owned by `client` cleanly and idempotently.
+pub fn DoorClient.close(mut client: DoorClient) needs { std.sys.Net } {
+    if !client.closed {
+        close_raw_fd(client.udp_fd)
+        close_raw_fd(client.tcp_fd)
+        client.udp_fd = -1i32
+        client.tcp_fd = -1i32
+        client.closed = true
+    }
+}
+
+/// Returns `true` if `client` has closed its live OS sockets.
+pub fn DoorClient.is_closed(client: DoorClient) -> bool {
+    client.closed
+}
+
+/// Connects to `127.0.0.1:host_tcp_port` and writes an encoded `WtDoorOpen` frame.
+pub fn DoorClient.send_wt_open_tcp(
+    mut client: DoorClient,
+    host_tcp_port: u16,
+    req: bm_reach_doors.WtDoorOpen,
+    timeout_ms: u64,
+) -> Result<(), LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = match req.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    DoorClient.send_raw_tcp(mut client, host_tcp_port, wire, timeout_ms)
+}
+
+/// Reads the `WtDoorAccept` reply from the open loopback TCP handshake stream and closes the stream.
+pub fn DoorClient.recv_wt_accept_tcp(
+    mut client: DoorClient,
+    timeout_ms: u64,
+) -> Result<bm_reach_doors.WtDoorAccept, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    if client.tcp_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let res = recv_tcp_len_frame(client.tcp_fd, MAX_TCP_FRAME_BYTES, timeout_ms)
+    close_raw_fd(client.tcp_fd)
+    client.tcp_fd = -1i32
+    let wire = res?
+    let acc = match bm_reach_doors.WtDoorAccept.decode(vec_to_bytes(wire)) {
+        .Ok(a) => a,
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    client.frames_received = sat_add_u64(client.frames_received, 1u64)
+    if acc.is_accepted() {
+        client.active_seat = acc.seat_id
+    }
+    .Ok(acc)
+}
+
+/// Sends an encoded `WtDoorOpen` frame to `127.0.0.1:host_udp_port` over UDP.
+pub fn DoorClient.send_wt_open_udp(
+    mut client: DoorClient,
+    host_udp_port: u16,
+    req: bm_reach_doors.WtDoorOpen,
+) -> Result<(), LiveDoorError> needs { std.sys.Net } {
+    let wire = match req.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    let _ = DoorClient.send_raw_udp(mut client, host_udp_port, wire)?
+    .Ok(())
+}
+
+/// Receives and decodes a `WtDoorAccept` datagram over loopback UDP.
+pub fn DoorClient.recv_wt_accept_udp(
+    mut client: DoorClient,
+    timeout_ms: u64,
+) -> Result<bm_reach_doors.WtDoorAccept, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (_, wire, oversized) = recv_udp_probe(client.udp_fd, MAX_TCP_FRAME_BYTES, timeout_ms)?
+    if oversized {
+        return .Err(.DatagramCapExceeded)
+    }
+    let acc = match bm_reach_doors.WtDoorAccept.decode(vec_to_bytes(wire)) {
+        .Ok(a) => a,
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    client.frames_received = sat_add_u64(client.frames_received, 1u64)
+    if acc.is_accepted() {
+        client.active_seat = acc.seat_id
+    }
+    .Ok(acc)
+}
+
+/// Connects to `127.0.0.1:host_tcp_port` and writes an encoded `RtcDoorOffer` frame.
+pub fn DoorClient.send_rtc_offer_tcp(
+    mut client: DoorClient,
+    host_tcp_port: u16,
+    offer: bm_reach_doors.RtcDoorOffer,
+    timeout_ms: u64,
+) -> Result<(), LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wire = match offer.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    DoorClient.send_raw_tcp(mut client, host_tcp_port, wire, timeout_ms)
+}
+
+/// Reads the `RtcDoorAnswer` reply from the open loopback TCP stream and closes the stream.
+pub fn DoorClient.recv_rtc_answer_tcp(
+    mut client: DoorClient,
+    timeout_ms: u64,
+) -> Result<bm_reach_doors.RtcDoorAnswer, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    if client.tcp_fd < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let res = recv_tcp_len_frame(client.tcp_fd, MAX_TCP_FRAME_BYTES, timeout_ms)
+    close_raw_fd(client.tcp_fd)
+    client.tcp_fd = -1i32
+    let wire = res?
+    let ans = match bm_reach_doors.RtcDoorAnswer.decode(vec_to_bytes(wire)) {
+        .Ok(a) => a,
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    client.frames_received = sat_add_u64(client.frames_received, 1u64)
+    if ans.is_accepted() {
+        client.active_seat = ans.seat_id
+    }
+    .Ok(ans)
+}
+
+/// Sends an encoded `RtcDoorOffer` datagram to `127.0.0.1:host_udp_port` over UDP.
+pub fn DoorClient.send_rtc_offer_udp(
+    mut client: DoorClient,
+    host_udp_port: u16,
+    offer: bm_reach_doors.RtcDoorOffer,
+) -> Result<(), LiveDoorError> needs { std.sys.Net } {
+    let wire = match offer.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    let _ = DoorClient.send_raw_udp(mut client, host_udp_port, wire)?
+    .Ok(())
+}
+
+/// Receives and decodes an `RtcDoorAnswer` datagram over loopback UDP.
+pub fn DoorClient.recv_rtc_answer_udp(
+    mut client: DoorClient,
+    timeout_ms: u64,
+) -> Result<bm_reach_doors.RtcDoorAnswer, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (_, wire, oversized) = recv_udp_probe(client.udp_fd, MAX_TCP_FRAME_BYTES, timeout_ms)?
+    if oversized {
+        return .Err(.DatagramCapExceeded)
+    }
+    let ans = match bm_reach_doors.RtcDoorAnswer.decode(vec_to_bytes(wire)) {
+        .Ok(a) => a,
+        .Err(err) => return .Err(map_door_error(err)),
+    }
+    client.frames_received = sat_add_u64(client.frames_received, 1u64)
+    if ans.is_accepted() {
+        client.active_seat = ans.seat_id
+    }
+    .Ok(ans)
+}
+
+/// Connects to `127.0.0.1:host_tcp_port` and writes a raw length-prefixed frame (keeps TCP stream open for reply).
+pub fn DoorClient.send_raw_tcp(
+    mut client: DoorClient,
+    host_tcp_port: u16,
+    raw_frame: [u8],
+    timeout_ms: u64,
+) -> Result<(), LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    if host_tcp_port == 0u16 {
+        return .Err(.NonLoopbackAddress)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    if client.tcp_fd >= 0i32 {
+        close_raw_fd(client.tcp_fd)
+        client.tcp_fd = -1i32
+    }
+    let fd = connect_tcp_loopback(std.sys.SocketAddr.localhost(host_tcp_port), timeout_ms)?
+    match send_tcp_len_frame(fd, raw_frame, timeout_ms) {
+        .Ok(()) => {
+            client.tcp_fd = fd
+            client.frames_sent = sat_add_u64(client.frames_sent, 1u64)
+            .Ok(())
+        },
+        .Err(e) => {
+            close_raw_fd(fd)
+            .Err(e)
+        },
+    }
+}
+
+/// Sends raw bytes over loopback UDP to `127.0.0.1:host_udp_port`.
+pub fn DoorClient.send_raw_udp(
+    mut client: DoorClient,
+    host_udp_port: u16,
+    raw_bytes: [u8],
+) -> Result<u64, LiveDoorError> needs { std.sys.Net } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    if host_udp_port == 0u16 {
+        return .Err(.NonLoopbackAddress)
+    }
+    let sent = send_udp_raw(client.udp_fd, std.sys.SocketAddr.localhost(host_udp_port), raw_bytes)?
+    client.frames_sent = sat_add_u64(client.frames_sent, 1u64)
+    .Ok(sent)
+}
+
+/// Sends one `RelayDataFrame` over loopback UDP to `127.0.0.1:host_udp_port`.
+pub fn DoorClient.send_relay_datagram(
+    mut client: DoorClient,
+    host_udp_port: u16,
+    seat_id: bm_reach_doors.SeatId,
+    seq: u32,
+    payload: [u8],
+) -> Result<(), LiveDoorError> needs { std.sys.Net } {
+    let copy_payload = clone_slice_vec(payload)
+    let frame = RelayDataFrame {
+        version: WIRE_VERSION,
+        seat_id: seat_id,
+        seq: seq,
+        payload: copy_payload,
+    }
+    let wire = frame.encode()?
+    let _ = DoorClient.send_raw_udp(mut client, host_udp_port, wire)?
+    .Ok(())
+}
+
+/// Sends one `RelayAckFrame` over loopback UDP to replenish flow-control credit on `DoorHost`.
+pub fn DoorClient.send_relay_ack(
+    mut client: DoorClient,
+    host_udp_port: u16,
+    seat_id: bm_reach_doors.SeatId,
+    seq: u32,
+    acked_bytes: u32,
+) -> Result<(), LiveDoorError> needs { std.sys.Net } {
+    let frame = RelayAckFrame {
+        version: WIRE_VERSION,
+        seat_id: seat_id,
+        seq: seq,
+        close_code: .Ok,
+        acked_bytes: acked_bytes,
+        available_credit: 0u64,
+    }
+    let wire = frame.encode()?
+    let _ = DoorClient.send_raw_udp(mut client, host_udp_port, wire)?
+    .Ok(())
+}
+
+/// Receives and decodes a `RelayAckFrame` reply from `DoorHost` over loopback UDP.
+pub fn DoorClient.recv_relay_ack_udp(
+    mut client: DoorClient,
+    timeout_ms: u64,
+) -> Result<RelayAckFrame, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.SocketClosed)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let (_, wire, oversized) = recv_udp_probe(client.udp_fd, RELAY_ACK_FRAME_BYTES, timeout_ms)?
+    if oversized {
+        return .Err(.InvalidFrame)
+    }
+    let ack = RelayAckFrame.decode(wire)?
+    client.frames_received = sat_add_u64(client.frames_received, 1u64)
+    client.last_available_credit = ack.available_credit
+    .Ok(ack)
+}
+
+/// Deterministic redacted JSON snapshot of `DoorClient`.
+/// Emits `"framing_only":true`, explicit disclaimer, and `"<redacted>"` for socket addresses.
+pub fn DoorClient.snapshot_json(client: DoorClient) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"component\":\"door_client\",\"version\":")
+    out.push_u64(WIRE_VERSION.to_u64())
+    out.push_str(",\"local_addr\":\"<redacted>\",\"active_seat_id\":")
+    out.push_u64(client.active_seat.value)
+    out.push_str(",\"last_available_credit\":")
+    out.push_u64(client.last_available_credit)
+    out.push_str(",\"frames_sent\":")
+    out.push_u64(client.frames_sent)
+    out.push_str(",\"frames_received\":")
+    out.push_u64(client.frames_received)
+    out.push_str(",\"closed\":")
+    out.push_str(if client.closed { "true" } else { "false" })
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Top-level helper returning `DoorClient.snapshot_json(client)`.
+pub fn door_client_snapshot_json(client: DoorClient) -> str {
+    DoorClient.snapshot_json(client)
+}
+
+/// Live loopback UDP sink socket for receiving payloads relayed by `DoorHost`.
+@derive(Copy)
+pub struct LoopbackUdpSink {
+    pub port: u16,
+    priv fd: i32,
+    priv closed: bool,
+}
+
+/// Binds a non-blocking UDP sink socket on `127.0.0.1:0`.
+pub fn LoopbackUdpSink.bind() -> Result<LoopbackUdpSink, LiveDoorError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_loopback(0u16)?
+    .Ok(LoopbackUdpSink { port: port, fd: fd, closed: false })
+}
+
+/// Closes `sink` cleanly and idempotently.
+pub fn LoopbackUdpSink.close(mut sink: LoopbackUdpSink) needs { std.sys.Net } {
+    if !sink.closed {
+        close_raw_fd(sink.fd)
+        sink.fd = -1i32
+        sink.closed = true
+    }
+}
+
+/// Receives one bounded UDP payload up to `max_bytes` within `timeout_ms`.
+pub fn LoopbackUdpSink.recv_once(
+    sink: LoopbackUdpSink,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sink.closed {
+        return .Err(.SocketClosed)
+    }
+    let (_, data, oversized) = recv_udp_probe(sink.fd, max_bytes, timeout_ms)?
+    if oversized {
+        return .Err(.DatagramCapExceeded)
+    }
+    .Ok(data)
+}
+
+// ---------------------------------------------------------------------------
+// Internal handshake & window processing
+// ---------------------------------------------------------------------------
+
+priv fn process_wt_open_wire(
+    mut host: DoorHost,
+    wire: [u8],
+    transport: TransportKind,
+    now_ms: u64,
+) -> WtServeOutcome {
+    let req = match bm_reach_doors.WtDoorOpen.decode(vec_to_bytes(wire)) {
+        .Ok(r) => r,
+        .Err(err) => {
+            host.wt_rejected = sat_add_u64(host.wt_rejected, 1u64)
+            return WtServeOutcome {
+                peer_tag: "",
+                transport: transport,
+                accept: make_wt_rejected(err.close_code),
+            }
+        },
+    }
+    if host.config.allowed_origin_hash != 0u64 && req.origin_hash_u64 != host.config.allowed_origin_hash {
+        host.wt_rejected = sat_add_u64(host.wt_rejected, 1u64)
+        return WtServeOutcome {
+            peer_tag: req.peer_tag.clone(),
+            transport: transport,
+            accept: make_wt_rejected(.InvalidOrigin),
+        }
+    }
+    if req.max_datagram_bytes > host.config.max_datagram_bytes {
+        host.wt_rejected = sat_add_u64(host.wt_rejected, 1u64)
+        return WtServeOutcome {
+            peer_tag: req.peer_tag.clone(),
+            transport: transport,
+            accept: make_wt_rejected(.DatagramCap),
+        }
+    }
+    let seat_res = host.pool.acquire_seat(req.peer_tag, .WebTransport, now_ms)
+    prune_inactive_windows(mut host.windows, host.pool)
+    match seat_res {
+        .Ok(seat_id) => {
+            let negotiated_dgram = if req.max_datagram_bytes < host.config.max_datagram_bytes {
+                req.max_datagram_bytes
+            } else {
+                host.config.max_datagram_bytes
+            }
+            let inflight = if host.config.default_max_inflight_bytes < negotiated_dgram.to_u64() {
+                negotiated_dgram.to_u64()
+            } else {
+                host.config.default_max_inflight_bytes
+            }
+            match bm_reach_doors.RelayDoorWindow.new(seat_id, inflight, negotiated_dgram) {
+                .Ok(win) => upsert_window(mut host.windows, win),
+                .Err(_) => (),
+            }
+            let acc = match bm_reach_doors.WtDoorAccept.accepted(seat_id, host.config.keepalive_ms) {
+                .Ok(a) => a,
+                .Err(err) => make_wt_rejected(err.close_code),
+            }
+            host.wt_accepted = sat_add_u64(host.wt_accepted, 1u64)
+            WtServeOutcome {
+                peer_tag: req.peer_tag.clone(),
+                transport: transport,
+                accept: acc,
+            }
+        },
+        .Err(err) => {
+            host.wt_rejected = sat_add_u64(host.wt_rejected, 1u64)
+            WtServeOutcome {
+                peer_tag: req.peer_tag.clone(),
+                transport: transport,
+                accept: make_wt_rejected(err.close_code),
+            }
+        },
+    }
+}
+
+priv fn process_rtc_offer_wire(
+    mut host: DoorHost,
+    peer_tag: str,
+    wire: [u8],
+    transport: TransportKind,
+    now_ms: u64,
+) -> RtcServeOutcome {
+    let offer = match bm_reach_doors.RtcDoorOffer.decode(vec_to_bytes(wire)) {
+        .Ok(o) => o,
+        .Err(err) => {
+            host.rtc_rejected = sat_add_u64(host.rtc_rejected, 1u64)
+            return RtcServeOutcome {
+                peer_tag: peer_tag.clone(),
+                transport: transport,
+                answer: make_rtc_rejected(err.close_code),
+            }
+        },
+    }
+    if offer.sctp.max_message_size > host.config.max_sctp_message_size {
+        host.rtc_rejected = sat_add_u64(host.rtc_rejected, 1u64)
+        return RtcServeOutcome {
+            peer_tag: peer_tag.clone(),
+            transport: transport,
+            answer: make_rtc_rejected(.InvalidFrame),
+        }
+    }
+    let seat_res = host.pool.acquire_seat(peer_tag, .WebRtc, now_ms)
+    prune_inactive_windows(mut host.windows, host.pool)
+    match seat_res {
+        .Ok(seat_id) => {
+            match bm_reach_doors.RelayDoorWindow.new(
+                seat_id,
+                host.config.default_max_inflight_bytes,
+                host.config.max_datagram_bytes,
+            ) {
+                .Ok(win) => upsert_window(mut host.windows, win),
+                .Err(_) => (),
+            }
+            let sctp = match bm_reach_doors.SctpChannelParams.new(
+                offer.sctp.max_message_size,
+                offer.sctp.ordered,
+                offer.sctp.channel_label,
+            ) {
+                .Ok(p) => p,
+                .Err(err) => {
+                    let _ = host.pool.release(seat_id)
+                    remove_window(mut host.windows, seat_id)
+                    host.rtc_rejected = sat_add_u64(host.rtc_rejected, 1u64)
+                    return RtcServeOutcome {
+                        peer_tag: peer_tag.clone(),
+                        transport: transport,
+                        answer: make_rtc_rejected(err.close_code),
+                    }
+                },
+            }
+            let ans = match bm_reach_doors.RtcDoorAnswer.accepted(
+                seat_id,
+                host.config.rtc_ice_lite,
+                host.udp_port,
+                host.config.rtc_candidate_endpoint,
+                host.config.rtc_ice_ufrag,
+                host.config.rtc_ice_pwd,
+                host.config.rtc_dtls_fingerprint,
+                sctp,
+            ) {
+                .Ok(a) => a,
+                .Err(err) => {
+                    let _ = host.pool.release(seat_id)
+                    remove_window(mut host.windows, seat_id)
+                    host.rtc_rejected = sat_add_u64(host.rtc_rejected, 1u64)
+                    return RtcServeOutcome {
+                        peer_tag: peer_tag.clone(),
+                        transport: transport,
+                        answer: make_rtc_rejected(err.close_code),
+                    }
+                },
+            }
+            host.rtc_accepted = sat_add_u64(host.rtc_accepted, 1u64)
+            RtcServeOutcome {
+                peer_tag: peer_tag.clone(),
+                transport: transport,
+                answer: ans,
+            }
+        },
+        .Err(err) => {
+            host.rtc_rejected = sat_add_u64(host.rtc_rejected, 1u64)
+            RtcServeOutcome {
+                peer_tag: peer_tag.clone(),
+                transport: transport,
+                answer: make_rtc_rejected(err.close_code),
+            }
+        },
+    }
+}
+
+priv fn make_wt_rejected(code: bm_reach_doors.DoorCloseCode) -> bm_reach_doors.WtDoorAccept {
+    let safe_code = if code == .Ok { bm_reach_doors.DoorCloseCode.InvalidFrame } else { code }
+    match bm_reach_doors.WtDoorAccept.rejected(safe_code) {
+        .Ok(r) => r,
+        .Err(_) => bm_reach_doors.WtDoorAccept {
+            version: WIRE_VERSION,
+            seat_id: bm_reach_doors.SeatId.new(0u64),
+            close_code: .InvalidFrame,
+            keepalive_ms: 0u32,
+        },
+    }
+}
+
+priv fn make_rtc_rejected(code: bm_reach_doors.DoorCloseCode) -> bm_reach_doors.RtcDoorAnswer {
+    let safe_code = if code == .Ok { bm_reach_doors.DoorCloseCode.InvalidFrame } else { code }
+    match bm_reach_doors.RtcDoorAnswer.rejected(safe_code) {
+        .Ok(r) => r,
+        .Err(_) => bm_reach_doors.RtcDoorAnswer {
+            version: WIRE_VERSION,
+            seat_id: bm_reach_doors.SeatId.new(0u64),
+            close_code: .InvalidFrame,
+            ice_lite: false,
+            udp_port: 0u16,
+            candidate_endpoint: "",
+            ice_ufrag: "",
+            ice_pwd: "",
+            dtls_fingerprint: std.bytes.Bytes.new(),
+            sctp: bm_reach_doors.SctpChannelParams {
+                max_message_size: 0u32,
+                ordered: false,
+                channel_label: "",
+            },
+        },
+    }
+}
+
+priv fn send_relay_ack_quiet(
+    udp_fd: i32,
+    peer_addr: std.sys.SocketAddr,
+    seat_id: bm_reach_doors.SeatId,
+    seq: u32,
+    close_code: bm_reach_doors.DoorCloseCode,
+    acked_bytes: u32,
+    available_credit: u64,
+) needs { std.sys.Net } {
+    let frame = RelayAckFrame {
+        version: WIRE_VERSION,
+        seat_id: seat_id,
+        seq: seq,
+        close_code: close_code,
+        acked_bytes: acked_bytes,
+        available_credit: available_credit,
+    }
+    match frame.encode() {
+        .Ok(wire) => {
+            let _ = send_udp_raw(udp_fd, peer_addr, wire)
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn map_door_error(err: bm_reach_doors.DoorError) -> LiveDoorError {
+    match err.kind {
+        .InvalidConfig => .InvalidConfig,
+        .PeerSeatCap => .PeerSeatCap,
+        .PoolExhausted => .PoolExhausted,
+        .InvalidSeat => {
+            if err.close_code == .IdleTimeout { .IdleTimeout } else { .InvalidSeat }
+        },
+        .InvalidOrigin => .InvalidOrigin,
+        .UnsupportedVersion => .UnsupportedVersion,
+        .DatagramCapExceeded => .DatagramCapExceeded,
+        .WindowExhausted => .WindowExhausted,
+        .AckOverflow => .AckOverflow,
+        _ => .InvalidFrame,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window & seat bookkeeping helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_window(w: bm_reach_doors.RelayDoorWindow) -> bm_reach_doors.RelayDoorWindow {
+    bm_reach_doors.RelayDoorWindow {
+        seat_id: w.seat_id,
+        max_inflight_bytes: w.max_inflight_bytes,
+        max_datagram_bytes: w.max_datagram_bytes,
+        inflight_bytes: w.inflight_bytes,
+        packets_sent: w.packets_sent,
+        bytes_sent: w.bytes_sent,
+        bytes_acked: w.bytes_acked,
+        rejected_window_exhausted: w.rejected_window_exhausted,
+        rejected_datagram_cap: w.rejected_datagram_cap,
+    }
+}
+
+priv fn find_window_index(
+    windows: Vec<bm_reach_doors.RelayDoorWindow>,
+    seat_id: bm_reach_doors.SeatId,
+) -> Option<u64> {
+    for i in 0u64..windows.len() {
+        if windows[i].seat_id == seat_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_window(
+    mut windows: Vec<bm_reach_doors.RelayDoorWindow>,
+    win: bm_reach_doors.RelayDoorWindow,
+) {
+    match find_window_index(windows, win.seat_id) {
+        .Some(idx) => {
+            windows[idx] = clone_window(win)
+        },
+        .None => {
+            windows.push(clone_window(win))
+        },
+    }
+}
+
+priv fn remove_window(
+    mut windows: Vec<bm_reach_doors.RelayDoorWindow>,
+    seat_id: bm_reach_doors.SeatId,
+) {
+    let kept: Vec<bm_reach_doors.RelayDoorWindow> = []
+    for i in 0u64..windows.len() {
+        if windows[i].seat_id != seat_id {
+            kept.push(clone_window(windows[i]))
+        }
+    }
+    windows = move kept
+}
+
+priv fn prune_inactive_windows(
+    mut windows: Vec<bm_reach_doors.RelayDoorWindow>,
+    pool: bm_reach_doors.DoorSeatPool,
+) {
+    let kept: Vec<bm_reach_doors.RelayDoorWindow> = []
+    for i in 0u64..windows.len() {
+        if pool.has_seat(windows[i].seat_id) {
+            kept.push(clone_window(windows[i]))
+        }
+    }
+    windows = move kept
+}
+
+priv fn record_evicted_seat(mut ids: Vec<u64>, seat_val: u64) {
+    if is_evicted_seat(ids, seat_val) {
+        return
+    }
+    if ids.len() >= MAX_EVICTED_HISTORY {
+        let trimmed: Vec<u64> = Vec.with_capacity(MAX_EVICTED_HISTORY)
+        for i in 1u64..ids.len() {
+            trimmed.push(ids[i])
+        }
+        trimmed.push(seat_val)
+        ids = move trimmed
+    } else {
+        ids.push(seat_val)
+    }
+}
+
+priv fn is_evicted_seat(ids: Vec<u64>, seat_val: u64) -> bool {
+    for i in 0u64..ids.len() {
+        if ids[i] == seat_val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sorted_window_indices(windows: Vec<bm_reach_doors.RelayDoorWindow>) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(windows.len())
+    for i in 0u64..windows.len() {
+        idx.push(i)
+    }
+    let i = 1u64
+    while i < idx.len() {
+        let cur = idx[i]
+        let j = i
+        while j > 0u64 && windows[idx[j - 1u64]].seat_id.value > windows[cur].seat_id.value {
+            idx[j] = idx[j - 1u64]
+            j -= 1u64
+        }
+        idx[j] = cur
+        i += 1u64
+    }
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// Live loopback OS socket & polling helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, LiveDoorError> {
+    if timeout_ms == 0u64 || timeout_ms > MAX_IO_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    sat_add_u64(now, delta)
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns - now_ns }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_loopback(port: u16) -> Result<(i32, u16), LiveDoorError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd_res: Result<std.os.Fd, LiveDoorError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, LiveDoorError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(bound_port) => .Ok((raw, bound_port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn listen_tcp_loopback(port: u16) -> Result<(i32, u16), LiveDoorError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, LiveDoorError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(bound_port) => .Ok((std.os.into_raw(move listener), bound_port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+priv fn poll_fd_ready(
+    raw: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<bool, LiveDoorError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, LiveDoorError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_retryable(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let matched = for i in 0u64..events.len() {
+            if events[i].token.raw == POLL_TOKEN {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            break .Ok(true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Ok(false)
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn send_udp_raw(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, LiveDoorError> needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, LiveDoorError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_probe(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>, bool), LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let probe_cap = if max_bytes + 2048u64 > 65535u64 { 65535u64 } else { max_bytes + 2048u64 }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Ok((info.addr, [], true))
+                }
+                return .Ok((info.addr, bytes_to_vec_prefix(buf, info.len), false))
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(raw, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+}
+
+priv fn accept_tcp_wait(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<i32, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<Option<i32>, LiveDoorError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move client)
+                .Err(.NetworkError)
+            } else {
+                .Ok(.Some(std.os.into_raw(move client)))
+            }
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .Ok(.None)
+                } else {
+                    .Err(.NetworkError)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(cfd)) => return .Ok(cfd),
+            .Ok(.None) => {
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(listener_fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn connect_tcp_loopback(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> Result<i32, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let raw_after = std.os.into_raw(move f)
+            if !ok {
+                close_raw_fd(raw_after)
+                return .Err(.NetworkError)
+            }
+            .Ok(raw_after)
+        },
+    }
+}
+
+priv fn write_tcp_all(
+    fd: i32,
+    data: [u8],
+    timeout_ms: u64,
+) -> Result<(), LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = vec_to_bytes(data)
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.NetworkError)
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, true, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_tcp_exact(
+    fd: i32,
+    exact_len: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let out: Vec<u8> = Vec.with_capacity(exact_len)
+    while out.len() < exact_len {
+        let need = exact_len - out.len()
+        let chunk = std.bytes.Bytes.with_capacity(need)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.InvalidFrame)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(out)
+}
+
+priv fn send_tcp_len_frame(
+    fd: i32,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Result<(), LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if payload.len() == 0u64 || payload.len() > MAX_TCP_FRAME_BYTES {
+        return .Err(.InvalidFrame)
+    }
+    let framed: Vec<u8> = Vec.with_capacity(2u64 + payload.len())
+    push_u16_be_vec(mut framed, payload.len().to_u16())
+    for i in 0u64..payload.len() {
+        framed.push(payload[i])
+    }
+    write_tcp_all(fd, framed, timeout_ms)
+}
+
+priv fn recv_tcp_len_frame(
+    fd: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, LiveDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = read_tcp_exact(fd, 2u64, timeout_ms)?
+    let plen = read_u16_be_slice(hdr, 0u64).to_u64()
+    if plen == 0u64 {
+        return .Err(.InvalidFrame)
+    }
+    if plen > max_bytes {
+        return .Err(.DatagramCapExceeded)
+    }
+    read_tcp_exact(fd, plen, timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Byte, string, and JSON encoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn clone_host_config(cfg: DoorHostConfig) -> DoorHostConfig {
+    DoorHostConfig {
+        seat_config: cfg.seat_config,
+        keepalive_ms: cfg.keepalive_ms,
+        default_max_inflight_bytes: cfg.default_max_inflight_bytes,
+        max_datagram_bytes: cfg.max_datagram_bytes,
+        allowed_origin_hash: cfg.allowed_origin_hash,
+        rtc_ice_lite: cfg.rtc_ice_lite,
+        rtc_candidate_endpoint: cfg.rtc_candidate_endpoint.clone(),
+        rtc_ice_ufrag: cfg.rtc_ice_ufrag.clone(),
+        rtc_ice_pwd: cfg.rtc_ice_pwd.clone(),
+        rtc_dtls_fingerprint: clone_bytes(cfg.rtc_dtls_fingerprint),
+        max_sctp_message_size: cfg.max_sctp_message_size,
+    }
+}
+
+priv fn filled_bytes(len: u64, fill: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for _i in 0u64..len {
+        b.push_byte(fill)
+    }
+    b
+}
+
+priv fn clone_bytes(src: std.bytes.Bytes) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        b.push_byte(src.byte(i))
+    }
+    b
+}
+
+priv fn clone_slice_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn vec_to_bytes(v: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        b.push_byte(v[i])
+    }
+    b
+}
+
+priv fn bytes_to_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    bytes_to_vec_prefix(b, b.len())
+}
+
+priv fn bytes_to_vec_prefix(b: std.bytes.Bytes, len: u64) -> Vec<u8> {
+    let n = if len < b.len() { len } else { b.len() }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(b.byte(i))
+    }
+    out
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn slice_has_magic(data: [u8], magic: [u8; 4]) -> bool {
+    data.len() >= 4u64
+        && data[0u64] == magic[0u64]
+        && data[1u64] == magic[1u64]
+        && data[2u64] == magic[2u64]
+        && data[3u64] == magic[3u64]
+}
+
+priv fn push_magic_vec(mut out: Vec<u8>, m: [u8; 4]) {
+    out.push(m[0u64])
+    out.push(m[1u64])
+    out.push(m[2u64])
+    out.push(m[3u64])
+}
+
+priv fn push_u16_be_vec(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be_vec(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_u64_be_vec(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push((v & 0xffu64).to_u8())
+}
+
+priv fn read_u16_be_slice(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be_slice(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn read_u64_be_slice(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 56u64)
+        | (data[off + 1u64].to_u64() << 48u64)
+        | (data[off + 2u64].to_u64() << 40u64)
+        | (data[off + 3u64].to_u64() << 32u64)
+        | (data[off + 4u64].to_u64() << 24u64)
+        | (data[off + 5u64].to_u64() << 16u64)
+        | (data[off + 6u64].to_u64() << 8u64)
+        | data[off + 7u64].to_u64()
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_printable_token(s: str, max_len: u64) -> bool {
+    if s.len() == 0u64 || s.len() > max_len {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 33u8 || b > 126u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}

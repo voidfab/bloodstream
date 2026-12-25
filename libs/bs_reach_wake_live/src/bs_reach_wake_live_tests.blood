@@ -1,0 +1,1167 @@
+namespace bs_reach_wake_live
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(port)
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn u16_to_str(v: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64(v.to_u64())
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            "<invalid_utf8>"
+        }
+    }
+}
+
+priv fn mk_nonce(seed: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = seed.wrapping_add(i.to_u8())
+    }
+    out
+}
+
+priv fn mk_mac(s: str) -> bm_reach_wake.MacAddr {
+    match bm_reach_wake.MacAddr.parse_colon_hex(s) {
+        .Ok(m) => m,
+        .Err(_) => {
+            assert false
+            bm_reach_wake.MacAddr { bytes: [0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8] }
+        },
+    }
+}
+
+priv fn mk_packet(
+    target: str,
+    sender: str,
+    seq: u64,
+    issued_ms: u64,
+    expires_ms: u64,
+    nonce: [u8; 16],
+) -> bm_reach_wake.WakePacket {
+    match bm_reach_wake.WakePacket.new(target, sender, seq, issued_ms, expires_ms, nonce, 64u16) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            bm_reach_wake.WakePacket {
+                version: 1u8,
+                target_tag: target,
+                sender_tag: sender,
+                seq: seq,
+                issued_at_ms: issued_ms,
+                expires_at_ms: expires_ms,
+                nonce: nonce,
+                sig_tag_len: 64u16,
+            }
+        },
+    }
+}
+
+priv fn mk_binding(
+    target: str,
+    route_word: str,
+    relay: str,
+    mac: bm_reach_wake.MacAddr,
+    now_ms: u64,
+    ttl_ms: u64,
+    cooldown_ms: u64,
+) -> bm_reach_wake.WakeBinding {
+    match bm_reach_wake.WakeBinding.with_relay_endpoint(
+        target,
+        route_word,
+        relay,
+        mac,
+        now_ms,
+        ttl_ms,
+        cooldown_ms,
+    ) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            bm_reach_wake.WakeBinding {
+                target_tag: target,
+                route_word: route_word,
+                relay_endpoint: relay,
+                mac: mac,
+                registered_at_ms: now_ms,
+                ttl_ms: ttl_ms,
+                expires_at_ms: now_ms + ttl_ms,
+                min_wake_interval_ms: cooldown_ms,
+                last_wake_at_ms: .None,
+                wake_count: 0u64,
+            }
+        },
+    }
+}
+
+priv fn mk_policy(idle: u64, sleep: u64, offline: u64) -> bm_reach_wake.PresencePolicy {
+    match bm_reach_wake.PresencePolicy.new(idle, sleep, offline) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            bm_reach_wake.PresencePolicy.default_policy()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live UDP 102-Byte Wake-on-LAN Magic Packets
+// ---------------------------------------------------------------------------
+
+test "live UDP 102-byte WoL magic packet send and exact wire verification" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("aa:bb:cc:dd:ee:01")
+        let expected_wire = match bm_reach_wake.build_wol_magic_packet(mac) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert expected_wire.len() == 102u64
+
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+
+        let sent = match client.send_wol_magic_packet(loopback(sink.bound_port), mac) {
+            .Ok(n) => n,
+            .Err(_) => { client.close(); sink.close(); assert false; return },
+        }
+        assert sent == 102u64
+        assert client.wol_packets_sent == 1u64
+
+        let receipt = match sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { client.close(); sink.close(); assert false; return },
+        }
+        assert receipt.verified
+        assert receipt.wire_len == 102u64
+        assert receipt.mac.equals(mac)
+        assert receipt.wire_bytes.len() == 102u64
+        for i in 0u64..102u64 {
+            assert receipt.wire_bytes[i] == expected_wire.byte(i)
+        }
+        assert sink.packets_received == 1u64
+        assert sink.packets_verified == 1u64
+        assert sink.packets_rejected == 0u64
+
+        client.close()
+        sink.close()
+    }
+}
+
+test "WoL rejects zero broadcast wrong MAC and malformed wire packets over live UDP" {
+    provide { std.sys.Host } {
+        let zero_mac = bm_reach_wake.MacAddr { bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+        let bcast_mac = bm_reach_wake.MacAddr { bytes: [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8] }
+        assert WolSink.bind_loopback(.Some(zero_mac)) is .Err(.InvalidMac)
+        assert WolSink.bind_loopback(.Some(bcast_mac)) is .Err(.InvalidMac)
+        assert bm_reach_wake.MacAddr.parse_colon_hex("00:00:00:00:00:00") is .Err(_)
+        assert bm_reach_wake.MacAddr.parse_colon_hex("ff:ff:ff:ff:ff:ff") is .Err(_)
+        assert bm_reach_wake.MacAddr.parse_colon_hex("zz:11:22:33:44:55") is .Err(_)
+
+        let want_mac = mk_mac("10:20:30:40:50:60")
+        let other_mac = mk_mac("10:20:30:40:50:61")
+        let sink = match WolSink.bind_loopback(.Some(want_mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+
+        // Client refuses to send zero or broadcast MACs
+        assert client.send_wol_magic_packet(loopback(sink.bound_port), zero_mac) is .Err(.InvalidMac)
+        assert client.send_wol_magic_packet(loopback(sink.bound_port), bcast_mac) is .Err(.InvalidMac)
+
+        // Wrong MAC fails verification on expected sink
+        assert client.send_wol_magic_packet(loopback(sink.bound_port), other_mac) is .Ok(102u64)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Err(.InvalidWolPacket)
+
+        // Truncated 101-byte WoL packet rejected
+        let short_pkt: Vec<u8> = []
+        for _ in 0u64..101u64 { short_pkt.push(0xffu8) }
+        assert client.send_raw_bytes(loopback(sink.bound_port), short_pkt) is .Ok(101u64)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Err(.InvalidWolPacket)
+
+        // All-0xFF 102-byte packet (broadcast MAC payload) rejected as InvalidMac
+        let bcast_pkt: Vec<u8> = []
+        for _ in 0u64..102u64 { bcast_pkt.push(0xffu8) }
+        assert client.send_raw_bytes(loopback(sink.bound_port), bcast_pkt) is .Ok(102u64)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Err(.InvalidMac)
+
+        // Corrupted 16th MAC repetition rejected as InvalidWolPacket
+        let valid_wire = match want_mac.magic_packet() {
+            .Ok(b) => b,
+            .Err(_) => { client.close(); sink.close(); assert false; return },
+        }
+        let corrupted: Vec<u8> = []
+        for i in 0u64..102u64 { corrupted.push(valid_wire.byte(i)) }
+        corrupted[101u64] = corrupted[101u64] ^ 0x01u8
+        assert client.send_raw_bytes(loopback(sink.bound_port), corrupted) is .Ok(102u64)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Err(.InvalidWolPacket)
+
+        assert sink.packets_received == 4u64
+        assert sink.packets_verified == 0u64
+        assert sink.packets_rejected == 4u64
+
+        client.close()
+        sink.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live UDP WakePacket Dispatch, Replay Guard, Floor & Registry Binding
+// ---------------------------------------------------------------------------
+
+test "live UDP WakePacket dispatches automatic 102-byte WoL packet to bound WolSink" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:11:22:33:44:55")
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+
+        let binding = mk_binding("studio-box", "lan-wol", "", mac, 1000u64, 60000u64, 1000u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        let pkt = mk_packet("studio-box", "phone-alpha", 1u64, 1050u64, 5000u64, mk_nonce(0x10u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), pkt) is .Ok(_)
+
+        let disp = match daemon.serve_wake_once(1100u64, DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { client.close(); daemon.close(); sink.close(); assert false; return },
+        }
+        assert disp.target_tag == "studio-box"
+        assert disp.sender_tag == "phone-alpha"
+        assert disp.route_word == "lan-wol"
+        assert disp.seq == 1u64
+        assert disp.wol_bytes_sent == 102u64
+        assert daemon.wol_dispatches == 1u64
+        assert daemon.wake_packets_accepted == 1u64
+
+        let receipt = match sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { client.close(); daemon.close(); sink.close(); assert false; return },
+        }
+        assert receipt.verified
+        assert receipt.wire_len == 102u64
+        assert receipt.mac.equals(mac)
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "live UDP WakePacket rejects duplicate sequence replay fail-closed" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:aa:bb:cc:dd:01")
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+        let binding = mk_binding("desk-mac", "lan-wol", "", mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        let pkt1 = mk_packet("desk-mac", "client-a", 7u64, 1000u64, 9000u64, mk_nonce(0x21u8))
+        let pkt2 = pkt1.clone_packet()
+        assert client.send_wake_packet(loopback(daemon.wake_port), pkt1) is .Ok(_)
+        assert daemon.serve_wake_once(1100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Replay exact packet
+        assert client.send_wake_packet(loopback(daemon.wake_port), pkt2) is .Ok(_)
+        assert daemon.serve_wake_once(1200u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.ReplayDuplicate))
+        assert daemon.guard.highest_seq == 7u64
+        assert daemon.guard.accepted_count == 1u64
+        assert daemon.guard.rejected_count == 1u64
+        assert daemon.wol_dispatches == 1u64
+        assert sink.recv_magic_packet(30u64) is .Err(.TimedOut)
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "live UDP WakePacket rejects duplicate nonce even with fresh sequence number" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:aa:bb:cc:dd:02")
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+        let binding = mk_binding("lab-host", "lan-wol", "", mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        let reused_nonce = mk_nonce(0x77u8)
+        let pkt1 = mk_packet("lab-host", "sender-1", 10u64, 1000u64, 9000u64, reused_nonce)
+        let pkt2 = mk_packet("lab-host", "sender-1", 11u64, 1000u64, 9000u64, reused_nonce)
+
+        assert client.send_wake_packet(loopback(daemon.wake_port), pkt1) is .Ok(_)
+        assert daemon.serve_wake_once(1100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert client.send_wake_packet(loopback(daemon.wake_port), pkt2) is .Ok(_)
+        assert daemon.serve_wake_once(1200u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.ReplayDuplicate))
+        // Fail-closed: highest_seq did not advance to 11
+        assert daemon.guard.highest_seq == 10u64
+        assert daemon.guard.accepted_count == 1u64
+        assert daemon.guard.rejected_count == 1u64
+        assert daemon.wol_dispatches == 1u64
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "live UDP WakePacket 64-slot replay window accepts in-window out-of-order and rejects out-of-window" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:aa:bb:cc:dd:03")
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+        let binding = mk_binding("win-host", "lan-wol", "", mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        // Establish highest_seq = 100
+        let p100 = mk_packet("win-host", "c1", 100u64, 1000u64, 9000u64, mk_nonce(0x01u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p100) is .Ok(_)
+        assert daemon.serve_wake_once(1100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // diff = 63 (seq 37) is at the exact edge of the 64-slot window -> accepted
+        let p37 = mk_packet("win-host", "c1", 37u64, 1000u64, 9000u64, mk_nonce(0x02u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p37) is .Ok(_)
+        assert daemon.serve_wake_once(1101u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // diff = 64 (seq 36) falls outside the 64-slot window -> rejected ReplayTooOld
+        let p36 = mk_packet("win-host", "c1", 36u64, 1000u64, 9000u64, mk_nonce(0x03u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p36) is .Ok(_)
+        assert daemon.serve_wake_once(1102u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.ReplayTooOld))
+
+        // Replaying seq 37 with a fresh nonce still rejected as ReplayDuplicate
+        let p37_dup = mk_packet("win-host", "c1", 37u64, 1000u64, 9000u64, mk_nonce(0x04u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p37_dup) is .Ok(_)
+        assert daemon.serve_wake_once(1103u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.ReplayDuplicate))
+
+        assert daemon.guard.effective_floor() == 37u64
+        assert daemon.wol_dispatches == 2u64
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "live UDP WakePacket replay floor advancement rejects below floor and accepts at or above floor" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:aa:bb:cc:dd:04")
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+        let binding = mk_binding("floor-host", "lan-wol", "", mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        daemon.advance_replay_floor(50u64)
+        // Monotonic floor ignores lower values
+        daemon.advance_replay_floor(20u64)
+        assert daemon.guard.min_seq_floor == 50u64
+
+        let below = mk_packet("floor-host", "c1", 49u64, 1000u64, 9000u64, mk_nonce(0x11u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), below) is .Ok(_)
+        assert daemon.serve_wake_once(1100u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.ReplayTooOld))
+
+        let at_floor = mk_packet("floor-host", "c1", 50u64, 1000u64, 9000u64, mk_nonce(0x12u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), at_floor) is .Ok(_)
+        assert daemon.serve_wake_once(1101u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert daemon.guard.highest_seq == 50u64
+        assert daemon.wol_dispatches == 1u64
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "live UDP WakePacket rejects expired packet and future clock skew" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:aa:bb:cc:dd:05")
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback(
+            bm_reach_wake.WakeReplayGuard.new(500u64),
+            bm_reach_wake.WakeRegistry.with_default_cap(),
+            bm_reach_wake.PresenceTable.with_defaults(),
+        ) {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+        let binding = mk_binding("clock-host", "lan-wol", "", mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        // Expired at now_ms == 5000
+        let exp_pkt = mk_packet("clock-host", "c1", 1u64, 1000u64, 5000u64, mk_nonce(0x31u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), exp_pkt) is .Ok(_)
+        assert daemon.serve_wake_once(5000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.PacketExpired))
+
+        // Future skew: issued_at_ms = 5600 > 5000 + 500
+        let skew_pkt = mk_packet("clock-host", "c1", 2u64, 5600u64, 9000u64, mk_nonce(0x32u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), skew_pkt) is .Ok(_)
+        assert daemon.serve_wake_once(5000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.PacketFutureSkew))
+
+        assert daemon.wake_packets_rejected == 2u64
+        assert daemon.wol_dispatches == 0u64
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "live UDP WakePacket rejects bad magic truncated and bad version datagrams" {
+    provide { std.sys.Host } {
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); assert false; return },
+        }
+
+        // Bad magic
+        let bad_magic: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x01u8]
+        assert client.send_raw_bytes(loopback(daemon.wake_port), bad_magic) is .Ok(5u64)
+        assert daemon.serve_wake_once(1000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.InvalidMagic))
+
+        // Truncated (only 2 bytes)
+        let trunc: Vec<u8> = [0x52u8, 0x57u8]
+        assert client.send_raw_bytes(loopback(daemon.wake_port), trunc) is .Ok(2u64)
+        assert daemon.serve_wake_once(1000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.TruncatedFrame))
+
+        // Unsupported version (RWKP + v99)
+        let bad_ver: Vec<u8> = [0x52u8, 0x57u8, 0x4bu8, 0x50u8, 99u8]
+        assert client.send_raw_bytes(loopback(daemon.wake_port), bad_ver) is .Ok(5u64)
+        assert daemon.serve_wake_once(1000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.UnsupportedVersion))
+
+        assert daemon.wake_packets_rejected == 3u64
+        client.close()
+        daemon.close()
+    }
+}
+
+test "live UDP WakePacket enforces missing target lookup and cooldown throttling" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:aa:bb:cc:dd:06")
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+
+        // Unknown target rejected
+        let missing = mk_packet("unknown-node", "c1", 1u64, 1000u64, 9000u64, mk_nonce(0x41u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), missing) is .Ok(_)
+        assert daemon.serve_wake_once(1100u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.BindingNotFound))
+
+        // Bind with 5000ms cooldown
+        let binding = mk_binding("cool-node", "lan-wol", "", mac, 1000u64, 60000u64, 5000u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        // First wake at 2000 succeeds
+        let p2 = mk_packet("cool-node", "c1", 2u64, 2000u64, 20000u64, mk_nonce(0x42u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p2) is .Ok(_)
+        assert daemon.serve_wake_once(2000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Second wake at 4500 (< 2000 + 5000) throttled
+        let p3 = mk_packet("cool-node", "c1", 3u64, 4500u64, 20000u64, mk_nonce(0x43u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p3) is .Ok(_)
+        assert daemon.serve_wake_once(4500u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.CooldownActive))
+        assert daemon.registry.wakes_throttled == 1u64
+
+        // Third wake at 7000 (>= 2000 + 5000) succeeds
+        let p4 = mk_packet("cool-node", "c1", 4u64, 7000u64, 20000u64, mk_nonce(0x44u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p4) is .Ok(_)
+        assert daemon.serve_wake_once(7000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.wol_dispatches == 2u64
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "live UDP WakePacket detects expired binding and prunes expired entries" {
+    provide { std.sys.Host } {
+        let mac1 = mk_mac("02:aa:bb:cc:dd:07")
+        let mac2 = mk_mac("02:aa:bb:cc:dd:08")
+        let sink = match WolSink.bind_loopback(.None) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+
+        // short-node expires at 2000; long-node expires at 10000
+        let b1 = mk_binding("short-node", "lan-wol", "", mac1, 1000u64, 1000u64, 0u64)
+        let b2 = mk_binding("long-node", "lan-wol", "", mac2, 1000u64, 9000u64, 0u64)
+        assert daemon.bind_target(move b1, sink.bound_port, 1000u64) is .Ok(_)
+        assert daemon.bind_target(move b2, sink.bound_port, 1000u64) is .Ok(_)
+        assert daemon.registry.len() == 2u64
+
+        // Wake against short-node at 2000 fails with BindingExpired and prunes short-node
+        let p_exp = mk_packet("short-node", "c1", 1u64, 2000u64, 9000u64, mk_nonce(0x51u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p_exp) is .Ok(_)
+        assert daemon.serve_wake_once(2000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.BindingExpired))
+        assert daemon.registry.expired_pruned == 1u64
+        assert daemon.registry.len() == 1u64
+
+        // Explicit prune at 10000 prunes long-node too
+        let pruned = daemon.prune_expired(10000u64)
+        assert pruned == 1u64
+        assert daemon.registry.len() == 0u64
+        assert daemon.registry.expired_pruned == 2u64
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "WakeDaemon unbind removes target and rebind updates sink port while preserving cooldown" {
+    provide { std.sys.Host } {
+        let mac = mk_mac("02:aa:bb:cc:dd:09")
+        let sink1 = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let sink2 = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { sink1.close(); assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink2.close(); sink1.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink2.close(); sink1.close(); assert false; return },
+        }
+
+        let b1 = mk_binding("rebind-node", "lan-a", "", mac, 1000u64, 60000u64, 5000u64)
+        assert daemon.bind_target(move b1, sink1.bound_port, 1000u64) is .Ok(_)
+
+        let p1 = mk_packet("rebind-node", "c1", 1u64, 1500u64, 30000u64, mk_nonce(0x61u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p1) is .Ok(_)
+        assert daemon.serve_wake_once(1500u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink1.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Rebind to sink2; cooldown from t=1500 must still hold at t=3000
+        let b2 = mk_binding("rebind-node", "lan-b", "", mac, 2000u64, 60000u64, 5000u64)
+        assert daemon.bind_target(move b2, sink2.bound_port, 2000u64) is .Ok(_)
+
+        let p2 = mk_packet("rebind-node", "c1", 2u64, 3000u64, 30000u64, mk_nonce(0x62u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p2) is .Ok(_)
+        assert daemon.serve_wake_once(3000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.CooldownActive))
+
+        // After cooldown, dispatch goes to sink2
+        let p3 = mk_packet("rebind-node", "c1", 3u64, 7000u64, 30000u64, mk_nonce(0x63u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p3) is .Ok(_)
+        assert daemon.serve_wake_once(7000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink2.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Unbind removes target cleanly
+        assert daemon.unbind_target("rebind-node")
+        assert !daemon.unbind_target("rebind-node")
+        let p4 = mk_packet("rebind-node", "c1", 4u64, 15000u64, 30000u64, mk_nonce(0x64u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), p4) is .Ok(_)
+        assert daemon.serve_wake_once(15000u64, DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.BindingNotFound))
+
+        client.close()
+        daemon.close()
+        sink2.close()
+        sink1.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live UDP PresenceTable Heartbeat & Tick Transitions
+// ---------------------------------------------------------------------------
+
+test "live UDP PresenceTable heartbeat and tick transitions Online -> Idle -> Sleeping -> Offline" {
+    provide { std.sys.Host } {
+        let policy = mk_policy(1000u64, 3000u64, 6000u64)
+        let presence = match bm_reach_wake.PresenceTable.new(16u64, policy) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback(
+            bm_reach_wake.WakeReplayGuard.new(bm_reach_wake.DEFAULT_MAX_CLOCK_SKEW_MS),
+            bm_reach_wake.WakeRegistry.with_default_cap(),
+            move presence,
+        ) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); assert false; return },
+        }
+
+        // Heartbeat joins peer as Online
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "peer-studio", 10000u64) is .Ok(_)
+        let d_join = match daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert d_join.len() == 1u64
+        assert d_join[0u64].peer_tag == "peer-studio"
+        assert d_join[0u64].from_state == .Offline
+        assert d_join[0u64].to_state == .Online
+        assert d_join[0u64].joined
+        assert daemon.presence.state_of("peer-studio") is .Some(.Online)
+
+        // Tick at +1000ms -> Online -> Idle
+        assert client.send_presence_tick(loopback(daemon.presence_port), 11000u64) is .Ok(_)
+        let d_idle = match daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert d_idle.len() == 1u64
+        assert d_idle[0u64].from_state == .Online
+        assert d_idle[0u64].to_state == .Idle
+        assert !d_idle[0u64].joined
+        assert daemon.presence.state_of("peer-studio") is .Some(.Idle)
+
+        // Tick at +3000ms -> Idle -> Sleeping
+        assert client.send_presence_tick(loopback(daemon.presence_port), 13000u64) is .Ok(_)
+        let d_sleep = match daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert d_sleep.len() == 1u64
+        assert d_sleep[0u64].from_state == .Idle
+        assert d_sleep[0u64].to_state == .Sleeping
+        assert daemon.presence.state_of("peer-studio") is .Some(.Sleeping)
+
+        // Tick at +6000ms -> Sleeping -> Offline
+        assert client.send_presence_tick(loopback(daemon.presence_port), 16000u64) is .Ok(_)
+        let d_off = match daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert d_off.len() == 1u64
+        assert d_off[0u64].from_state == .Sleeping
+        assert d_off[0u64].to_state == .Offline
+        assert daemon.presence.state_of("peer-studio") is .Some(.Offline)
+        assert daemon.presence_heartbeats_received == 1u64
+        assert daemon.presence_ticks_received == 3u64
+        assert daemon.presence.total_transitions == 4u64
+
+        client.close()
+        daemon.close()
+    }
+}
+
+test "live UDP PresenceTable revival heartbeat brings Offline peer back to Online" {
+    provide { std.sys.Host } {
+        let policy = mk_policy(500u64, 1500u64, 3000u64)
+        let presence = match bm_reach_wake.PresenceTable.new(8u64, policy) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback(
+            bm_reach_wake.WakeReplayGuard.new(bm_reach_wake.DEFAULT_MAX_CLOCK_SKEW_MS),
+            bm_reach_wake.WakeRegistry.with_default_cap(),
+            move presence,
+        ) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); assert false; return },
+        }
+
+        // Join at 1000
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "peer-den", 1000u64) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Second heartbeat while Online emits no delta
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "peer-den", 1200u64) is .Ok(_)
+        let steady = match daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert steady.len() == 0u64
+
+        // Direct tick moves peer to Offline at 5000
+        let off = match daemon.tick_presence(5000u64) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert off.len() == 1u64
+        assert off[0u64].to_state == .Offline
+
+        // Revival heartbeat at 5500 emits Offline -> Online with joined == false
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "peer-den", 5500u64) is .Ok(_)
+        let revived = match daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert revived.len() == 1u64
+        assert revived[0u64].from_state == .Offline
+        assert revived[0u64].to_state == .Online
+        assert !revived[0u64].joined
+        assert daemon.presence.state_of("peer-den") is .Some(.Online)
+
+        client.close()
+        daemon.close()
+    }
+}
+
+test "live UDP PresenceTable per-peer policies sorted deltas and backwards clock rejection" {
+    provide { std.sys.Host } {
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); assert false; return },
+        }
+
+        let fast_pol = mk_policy(100u64, 200u64, 300u64)
+        let med_pol = mk_policy(100u64, 500u64, 900u64)
+
+        // Register peer-z before peer-a to verify deterministic lexicographic delta ordering
+        assert client.send_presence_heartbeat_with_policy(
+            loopback(daemon.presence_port), "peer-z", 1000u64, med_pol,
+        ) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert client.send_presence_heartbeat_with_policy(
+            loopback(daemon.presence_port), "peer-a", 1000u64, fast_pol,
+        ) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // At t=1250: peer-a -> Sleeping (250 >= 200), peer-z -> Idle (250 >= 100)
+        assert client.send_presence_tick(loopback(daemon.presence_port), 1250u64) is .Ok(_)
+        let deltas = match daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert deltas.len() == 2u64
+        assert deltas[0u64].peer_tag == "peer-a"
+        assert deltas[0u64].to_state == .Sleeping
+        assert deltas[1u64].peer_tag == "peer-z"
+        assert deltas[1u64].to_state == .Idle
+
+        // Backwards tick rejected
+        assert client.send_presence_tick(loopback(daemon.presence_port), 1200u64) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.ClockMovedBackwards))
+
+        // Backwards heartbeat rejected
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "peer-a", 900u64) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.ClockMovedBackwards))
+
+        assert daemon.presence_packets_rejected == 2u64
+
+        client.close()
+        daemon.close()
+    }
+}
+
+test "live UDP presence daemon rejects malformed RPHB frames and invalid peer tags" {
+    provide { std.sys.Host } {
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); assert false; return },
+        }
+
+        // Client rejects invalid uppercase tag locally
+        assert client.send_presence_heartbeat(
+            loopback(daemon.presence_port), "BAD_UPPER", 1000u64,
+        ) is .Err(.WakeError(.InvalidTag))
+
+        // Raw bad magic datagram rejected
+        let bad_magic: Vec<u8> = [
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 1u8, 1u8, 0u8, 1u8,
+            97u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        ]
+        assert client.send_raw_bytes(loopback(daemon.presence_port), bad_magic) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Err(.InvalidPresenceFrame)
+
+        // Raw truncated datagram rejected
+        let trunc: Vec<u8> = [0x52u8, 0x50u8, 0x48u8, 0x42u8, 1u8]
+        assert client.send_raw_bytes(loopback(daemon.presence_port), trunc) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Err(.InvalidPresenceFrame)
+
+        // Raw unknown kind rejected
+        let bad_kind: Vec<u8> = [
+            0x52u8, 0x50u8, 0x48u8, 0x42u8, 1u8, 9u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        ]
+        assert client.send_raw_bytes(loopback(daemon.presence_port), bad_kind) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Err(.InvalidPresenceFrame)
+
+        // Raw invalid uppercase peer_tag inside valid RPHB header rejected
+        let bad_tag: Vec<u8> = [
+            0x52u8, 0x50u8, 0x48u8, 0x42u8, 1u8, 1u8, 0u8, 2u8,
+            65u8, 66u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        ]
+        assert client.send_raw_bytes(loopback(daemon.presence_port), bad_tag) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.InvalidTag))
+
+        assert daemon.presence_packets_rejected == 4u64
+
+        client.close()
+        daemon.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Redacted JSON Snapshots, Multi-Sink Routing, Bounds & Clean Teardown
+// ---------------------------------------------------------------------------
+
+test "redacted JSON snapshots emit framing_only true disclaimer and leak zero MACs relays IPs or ports" {
+    provide { std.sys.Host } {
+        let secret_mac_str = "de:ad:be:ef:12:34"
+        let secret_relay = "relay-secret-node.internal.example:9443"
+        let mac = mk_mac(secret_mac_str)
+
+        let sink = match WolSink.bind_loopback(.Some(mac)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+
+        let binding = mk_binding("vault-host", "lan-wol", secret_relay, mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move binding, sink.bound_port, 1000u64) is .Ok(_)
+
+        let pkt = mk_packet("vault-host", "ctrl-01", 42u64, 1100u64, 9000u64, mk_nonce(0x99u8))
+        assert client.send_wake_packet(loopback(daemon.wake_port), pkt) is .Ok(_)
+        assert daemon.serve_wake_once(1150u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert sink.recv_magic_packet(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "vault-host", 1200u64) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        let d_json = daemon.snapshot_json()
+        let c_json = client.snapshot_json()
+        let s_json = sink.snapshot_json()
+        let full_json = snapshot_json(daemon, client, sink)
+
+        // Determinism check
+        assert full_json == snapshot_json(daemon, client, sink)
+
+        // Framing-only flag, explicit disclaimer, and redaction markers present
+        assert str_contains(d_json, "\"framing_only\":true")
+        assert str_contains(d_json, "\"disclaimer\":")
+        assert str_contains(d_json, "\"mac\":\"<redacted>\"")
+        assert str_contains(d_json, "\"relay_endpoint\":\"<redacted>\"")
+        assert str_contains(c_json, "\"framing_only\":true")
+        assert str_contains(c_json, "\"disclaimer\":")
+        assert str_contains(s_json, "\"framing_only\":true")
+        assert str_contains(s_json, "\"disclaimer\":")
+        assert str_contains(s_json, "\"expected_mac\":\"<redacted>\"")
+        assert str_contains(full_json, "\"framing_only\":true")
+        assert str_contains(full_json, "\"disclaimer\":")
+
+        // Zero MAC, relay endpoint, IP, or bound UDP port leakage
+        assert !str_contains(full_json, secret_mac_str)
+        assert !str_contains(full_json, "DE:AD:BE:EF:12:34")
+        assert !str_contains(full_json, "de:ad")
+        assert !str_contains(full_json, "beef")
+        assert !str_contains(full_json, secret_relay)
+        assert !str_contains(full_json, "relay-secret-node")
+        assert !str_contains(full_json, "9443")
+        assert !str_contains(full_json, "127.0.0.1")
+        assert !str_contains(full_json, u16_to_str(daemon.wake_port))
+        assert !str_contains(full_json, u16_to_str(daemon.presence_port))
+        assert !str_contains(full_json, u16_to_str(client.bound_port))
+        assert !str_contains(full_json, u16_to_str(sink.bound_port))
+
+        client.close()
+        daemon.close()
+        sink.close()
+    }
+}
+
+test "socket timeouts and clean idempotent teardown on WakeDaemon WakeClient and WolSink" {
+    provide { std.sys.Host } {
+        let sink = match WolSink.bind_loopback(.None) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink.close(); assert false; return },
+        }
+
+        // Idle receives time out cleanly
+        assert sink.recv_magic_packet(20u64) is .Err(.TimedOut)
+        assert daemon.serve_wake_once(1000u64, 20u64) is .Err(.TimedOut)
+        assert daemon.serve_presence_once(20u64) is .Err(.TimedOut)
+
+        // Close all sockets and verify double-close idempotency
+        sink.close()
+        sink.close()
+        daemon.close()
+        daemon.close()
+        client.close()
+        client.close()
+
+        assert sink.raw_fd == -1i32
+        assert daemon.wake_fd == -1i32
+        assert daemon.presence_fd == -1i32
+        assert client.raw_fd == -1i32
+
+        // Closed handles fail cleanly with SocketClosed
+        assert sink.recv_magic_packet(20u64) is .Err(.SocketClosed)
+        assert daemon.serve_wake_once(1000u64, 20u64) is .Err(.SocketClosed)
+        assert daemon.serve_presence_once(20u64) is .Err(.SocketClosed)
+        assert client.send_presence_tick(loopback(12345u16), 1000u64) is .Err(.SocketClosed)
+        assert str_contains(daemon.snapshot_json(), "\"wake_socket_open\":false")
+        assert str_contains(daemon.snapshot_json(), "\"presence_socket_open\":false")
+        assert str_contains(client.snapshot_json(), "\"socket_open\":false")
+        assert str_contains(sink.snapshot_json(), "\"socket_open\":false")
+    }
+}
+
+test "multi-target routing dispatches distinct 102B WoL packets to separate WolSinks" {
+    provide { std.sys.Host } {
+        let mac_a = mk_mac("02:10:00:00:00:0a")
+        let mac_b = mk_mac("02:20:00:00:00:0b")
+        let sink_a = match WolSink.bind_loopback(.Some(mac_a)) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let sink_b = match WolSink.bind_loopback(.Some(mac_b)) {
+            .Ok(s) => s,
+            .Err(_) => { sink_a.close(); assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback_defaults() {
+            .Ok(d) => d,
+            .Err(_) => { sink_b.close(); sink_a.close(); assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); sink_b.close(); sink_a.close(); assert false; return },
+        }
+
+        let b_a = mk_binding("node-alpha", "lan-a", "", mac_a, 1000u64, 60000u64, 0u64)
+        let b_b = mk_binding("node-beta", "lan-b", "", mac_b, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move b_a, sink_a.bound_port, 1000u64) is .Ok(_)
+        assert daemon.bind_target(move b_b, sink_b.bound_port, 1000u64) is .Ok(_)
+
+        let p_a = mk_packet("node-alpha", "ops", 1u64, 1100u64, 9000u64, mk_nonce(0x0au8))
+        let p_b = mk_packet("node-beta", "ops", 2u64, 1100u64, 9000u64, mk_nonce(0x0bu8))
+        // Verify signing_input determinism on both packets
+        let sig_a1 = match p_a.signing_input() { .Ok(b) => b, .Err(_) => { assert false; return } }
+        let sig_a2 = match p_a.signing_input() { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert sig_a1.len() == sig_a2.len()
+        for i in 0u64..sig_a1.len() {
+            assert sig_a1.byte(i) == sig_a2.byte(i)
+        }
+
+        assert client.send_wake_packet(loopback(daemon.wake_port), p_a) is .Ok(_)
+        assert client.send_wake_packet(loopback(daemon.wake_port), p_b) is .Ok(_)
+        assert daemon.serve_wake_once(1200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_wake_once(1201u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        let r_a = match sink_a.recv_magic_packet(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { client.close(); daemon.close(); sink_b.close(); sink_a.close(); assert false; return },
+        }
+        let r_b = match sink_b.recv_magic_packet(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { client.close(); daemon.close(); sink_b.close(); sink_a.close(); assert false; return },
+        }
+        assert r_a.mac.equals(mac_a)
+        assert r_b.mac.equals(mac_b)
+        assert daemon.wol_dispatches == 2u64
+
+        client.close()
+        daemon.close()
+        sink_b.close()
+        sink_a.close()
+    }
+}
+
+test "capacity limits invalid timeouts and zero sink port are rejected cleanly" {
+    provide { std.sys.Host } {
+        let reg = match bm_reach_wake.WakeRegistry.new(2u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let pres = match bm_reach_wake.PresenceTable.new(2u64, bm_reach_wake.PresencePolicy.default_policy()) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let daemon = match WakeDaemon.bind_loopback(
+            bm_reach_wake.WakeReplayGuard.new(bm_reach_wake.DEFAULT_MAX_CLOCK_SKEW_MS),
+            move reg,
+            move pres,
+        ) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let client = match WakeClient.bind_loopback() {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); assert false; return },
+        }
+
+        let mac = mk_mac("02:33:44:55:66:77")
+        // Port 0 rejected
+        let b0 = mk_binding("zero-port", "lan", "", mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move b0, 0u16, 1000u64) is .Err(.InvalidInput)
+
+        // Registry capacity (2) enforced
+        let b1 = mk_binding("cap-1", "lan", "", mac, 1000u64, 60000u64, 0u64)
+        let b2 = mk_binding("cap-2", "lan", "", mac, 1000u64, 60000u64, 0u64)
+        let b3 = mk_binding("cap-3", "lan", "", mac, 1000u64, 60000u64, 0u64)
+        assert daemon.bind_target(move b1, 40001u16, 1000u64) is .Ok(_)
+        assert daemon.bind_target(move b2, 40002u16, 1000u64) is .Ok(_)
+        assert daemon.bind_target(move b3, 40003u16, 1000u64) is .Err(.WakeError(.CapacityExceeded))
+
+        // Presence table capacity (2) enforced over live UDP
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "p-1", 1000u64) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "p-2", 1000u64) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.send_presence_heartbeat(loopback(daemon.presence_port), "p-3", 1000u64) is .Ok(_)
+        assert daemon.serve_presence_once(DEFAULT_TIMEOUT_MS) is .Err(.WakeError(.CapacityExceeded))
+
+        // Oversized timeout rejected
+        assert daemon.serve_wake_once(1000u64, MAX_TIMEOUT_MS + 1u64) is .Err(.InvalidTimeout)
+        assert daemon.serve_presence_once(MAX_TIMEOUT_MS + 1u64) is .Err(.InvalidTimeout)
+
+        client.close()
+        daemon.close()
+    }
+}
+
+test "WakeLiveError labels cover all diagnostic categories cleanly" {
+    assert WakeLiveError.TimedOut.label() == "timed_out"
+    assert WakeLiveError.InvalidMac.label() == "invalid_mac"
+    assert WakeLiveError.InvalidWolPacket.label() == "invalid_wol_packet"
+    assert WakeLiveError.InvalidPresenceFrame.label() == "invalid_presence_frame"
+    assert WakeLiveError.SinkNotBound.label() == "sink_not_bound"
+    assert WakeLiveError.SinkCapExceeded.label() == "sink_cap_exceeded"
+    assert WakeLiveError.SocketClosed.label() == "socket_closed"
+    assert WakeLiveError.WakeError(.ReplayDuplicate).label() == "replay_duplicate"
+    assert WakeLiveError.WakeError(.ReplayTooOld).label() == "replay_too_old"
+    assert WakeLiveError.WakeError(.BindingExpired).label() == "binding_expired"
+}

@@ -1,0 +1,1542 @@
+namespace bs_reach_pairing_live
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_reach_pairing_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.into_str_lossy()
+}
+
+priv fn u16_to_dec(v: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(v.to_u64())
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn write_raw_bytes(path: str, raw: Vec<u8>) -> Result<(), PairingLiveError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, raw)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+}
+
+priv fn make_nonce_bytes(tag: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    move b
+}
+
+priv fn make_sig_bytes(len: u64, fill: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for _i in 0u64..len {
+        v.push(fill)
+    }
+    move v
+}
+
+priv fn sample_fp(ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    for _i in 0u64..32u64 {
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+test "1. RPLV v1 CRC32C wire framing roundtrip and fail-closed corruption checks" {
+    let payload: Vec<u8> = [0x10u8, 0x20u8, 0x30u8, 0x40u8]
+    let wire = match encode_wire_frame(.InviteRedeemReq, 77u64, payload.view_of()) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    let dec = match decode_wire_frame(wire.view_of()) {
+        .Ok(f) => f,
+        .Err(_) => { assert false; return },
+    }
+    assert dec.op == .InviteRedeemReq
+    assert dec.req_seq == 77u64
+    assert dec.payload.len() == 4u64
+    assert dec.payload[2u64] == 0x30u8
+
+    // Bad magic
+    let bad_magic = wire.clone()
+    bad_magic[0u64] = 0x00u8
+    assert match decode_wire_frame(bad_magic.view_of()) { .Err(.BadMagic) => true, _ => false }
+
+    // Bad version
+    let bad_ver = wire.clone()
+    bad_ver[4u64] = 99u8
+    assert match decode_wire_frame(bad_ver.view_of()) { .Err(.BadVersion) => true, _ => false }
+
+    // Bad op
+    let bad_op = wire.clone()
+    bad_op[5u64] = 99u8
+    assert match decode_wire_frame(bad_op.view_of()) { .Err(.BadOp) => true, _ => false }
+
+    // Bad flags
+    let bad_flags = wire.clone()
+    bad_flags[6u64] = 1u8
+    assert match decode_wire_frame(bad_flags.view_of()) { .Err(.BadFlags) => true, _ => false }
+
+    // CRC mismatch
+    let bad_crc = wire.clone()
+    bad_crc[WIRE_HEADER_SIZE] = bad_crc[WIRE_HEADER_SIZE] ^ 0xffu8
+    assert match decode_wire_frame(bad_crc.view_of()) { .Err(.CrcMismatch) => true, _ => false }
+
+    // Truncated
+    let trunc: Vec<u8> = []
+    for i in 0u64..(wire.len() - 1u64) {
+        trunc.push(wire[i])
+    }
+    assert match decode_wire_frame(trunc.view_of()) { .Err(.TruncatedFrame) => true, _ => false }
+
+    // Trailing byte
+    let trail = wire.clone()
+    trail.push(0xaau8)
+    assert match decode_wire_frame(trail.view_of()) { .Err(.TrailingBytes) => true, _ => false }
+}
+
+test "2. live loopback UDP invite mint, one-use redemption, and replay rejection" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("udp_invite_redeem")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        assert daemon.udp_port() > 0u16
+
+        let client = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        let mint_in = InviteMintInput {
+            invite_id: "inv-udp-01",
+            short_code: "ab34cd56",
+            secret_token: "sec-udp-token-alpha-99",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_VOICE | bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }
+        assert client.send_mint_invite(mint_in, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let st1 = match daemon.step_udp_once(1000u64, DEFAULT_TIMEOUT_MS) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert st1.accepted
+        let minted = match client.recv_mint_invite(DEFAULT_TIMEOUT_MS) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        assert str_eq(minted.invite_id, "inv-udp-01")
+        assert str_eq(minted.short_code, "AB34-CD56")
+        assert minted.state == .Active
+
+        // Redeem once with lowercase unhyphenated code
+        let redeem_in = bm_reach_pairing.RedeemInput {
+            invite_id: "inv-udp-01",
+            candidate_code: "ab34cd56",
+            candidate_secret: "sec-udp-token-alpha-99",
+            peer_tag: "peer-udp-1",
+            peer_attested: false,
+        }
+        assert client.send_redeem_invite(redeem_in, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let st2 = match daemon.step_udp_once(2000u64, DEFAULT_TIMEOUT_MS) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert st2.accepted
+        let rcp = match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert str_eq(rcp.invite_id, "inv-udp-01")
+        assert str_eq(rcp.peer_tag, "peer-udp-1")
+        assert rcp.role == .Client
+        assert rcp.grants_mask == (bm_reach_pairing.GRANT_BIT_VOICE | bm_reach_pairing.GRANT_BIT_WS)
+        assert rcp.redeemed_at_ms == 2000u64
+
+        // Replay attempt must fail closed with InviteAlreadyRedeemed
+        let replay_in = bm_reach_pairing.RedeemInput {
+            invite_id: "inv-udp-01",
+            candidate_code: "AB34-CD56",
+            candidate_secret: "sec-udp-token-alpha-99",
+            peer_tag: "peer-udp-2",
+            peer_attested: false,
+        }
+        assert client.send_redeem_invite(replay_in, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let st3 = match daemon.step_udp_once(2100u64, DEFAULT_TIMEOUT_MS) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert !st3.accepted
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteAlreadyRedeemed)) => true,
+            _ => false,
+        }
+        assert daemon.metrics.invites_minted == 1u64
+        assert daemon.metrics.invites_redeemed == 1u64
+        assert daemon.metrics.invites_rejected == 1u64
+    }
+}
+
+test "3. live loopback TCP invite mint, one-use redemption, and replay rejection" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_invite_redeem")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        assert daemon.tcp_port() > 0u16
+
+        let client = match PairingClient.connect_tcp(daemon.tcp_port(), DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        let peer = match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer peer.close()
+
+        let mint_in = InviteMintInput {
+            invite_id: "inv-tcp-01",
+            short_code: "9876-WXYZ",
+            secret_token: "tcp-secret-beta-42",
+            role: .Brain,
+            grants_mask: bm_reach_pairing.GRANT_BIT_BRAIN | bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            ttl_ms: 30000u64,
+            max_attempts: 3u32,
+        }
+        assert client.send_mint_invite(mint_in, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 5000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let minted = match client.recv_mint_invite(DEFAULT_TIMEOUT_MS) {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return },
+        }
+        assert str_eq(minted.invite_id, "inv-tcp-01")
+        assert minted.role == .Brain
+
+        let redeem_in = bm_reach_pairing.RedeemInput {
+            invite_id: "inv-tcp-01",
+            candidate_code: "9876-WXYZ",
+            candidate_secret: "tcp-secret-beta-42",
+            peer_tag: "brain-node-1",
+            peer_attested: false,
+        }
+        assert client.send_redeem_invite(redeem_in, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 5500u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let rcp = match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert str_eq(rcp.peer_tag, "brain-node-1")
+        assert rcp.role == .Brain
+
+        let replay_in = bm_reach_pairing.RedeemInput {
+            invite_id: "inv-tcp-01",
+            candidate_code: "9876-WXYZ",
+            candidate_secret: "tcp-secret-beta-42",
+            peer_tag: "brain-node-2",
+            peer_attested: false,
+        }
+        assert client.send_redeem_invite(replay_in, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 5600u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteAlreadyRedeemed)) => true,
+            _ => false,
+        }
+    }
+}
+
+test "4. loopback UDP invite expiry, revocation, and brute-force lockout fail closed" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("udp_invite_neg")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        let client = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        // 1) Expired invite
+        assert daemon.mint_invite(InviteMintInput {
+            invite_id: "inv-exp",
+            short_code: "2345-6789",
+            secret_token: "sec-exp-01",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            ttl_ms: 1000u64,
+            max_attempts: 3u32,
+        }, 1000u64) is .Ok(_)
+
+        assert client.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-exp",
+            candidate_code: "2345-6789",
+            candidate_secret: "sec-exp-01",
+            peer_tag: "peer-exp",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(3000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteExpired)) => true,
+            _ => false,
+        }
+
+        // 2) Revoked invite over wire
+        assert daemon.mint_invite(InviteMintInput {
+            invite_id: "inv-rev",
+            short_code: "3456-789A",
+            secret_token: "sec-rev-01",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, 1000u64) is .Ok(_)
+
+        assert client.send_revoke_invite("inv-rev", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1500u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_revoke_invite(DEFAULT_TIMEOUT_MS) is .Ok(())
+
+        assert client.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-rev",
+            candidate_code: "3456-789A",
+            candidate_secret: "sec-rev-01",
+            peer_tag: "peer-rev",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1600u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteRevoked)) => true,
+            _ => false,
+        }
+
+        // 3) Brute-force lockout after max_attempts = 2
+        assert daemon.mint_invite(InviteMintInput {
+            invite_id: "inv-lock",
+            short_code: "4567-89AB",
+            secret_token: "sec-lock-01",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            ttl_ms: 60000u64,
+            max_attempts: 2u32,
+        }, 1000u64) is .Ok(_)
+
+        assert client.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-lock",
+            candidate_code: "0000-0000",
+            candidate_secret: "wrong",
+            peer_tag: "peer-brute",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1700u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InvalidShortCode)) => true,
+            _ => false,
+        }
+
+        assert client.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-lock",
+            candidate_code: "0000-0001",
+            candidate_secret: "wrong",
+            peer_tag: "peer-brute",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1800u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteLockedOut)) => true,
+            _ => false,
+        }
+
+        // Even correct secret fails closed once locked out
+        assert client.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-lock",
+            candidate_code: "4567-89AB",
+            candidate_secret: "sec-lock-01",
+            peer_tag: "peer-brute",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1900u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteLockedOut)) => true,
+            _ => false,
+        }
+    }
+}
+
+test "5. loopback TCP invite grant policy rejects direct MCP, non-standalone door, role widening, and unattested sensitive redeem" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_invite_policy")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        let client = match PairingClient.connect_tcp(daemon.tcp_port(), DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+        let peer = match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer peer.close()
+
+        // Direct MCP refused
+        assert client.send_mint_invite(InviteMintInput {
+            invite_id: "inv-mcp",
+            short_code: "2345-6789",
+            secret_token: "sec-mcp",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_MCP,
+            attest_required: true,
+            ttl_ms: 10000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_mint_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.McpDirectGrantRefused)) => true,
+            _ => false,
+        }
+
+        // Non-standalone door refused
+        assert client.send_mint_invite(InviteMintInput {
+            invite_id: "inv-door",
+            short_code: "2345-6789",
+            secret_token: "sec-door",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_DOOR | bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: true,
+            ttl_ms: 10000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_mint_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.DoorMustStandAlone)) => true,
+            _ => false,
+        }
+
+        // Role widening refused (AgentSigner requesting Voice)
+        assert client.send_mint_invite(InviteMintInput {
+            invite_id: "inv-widen",
+            short_code: "2345-6789",
+            secret_token: "sec-widen",
+            role: .AgentSigner,
+            grants_mask: bm_reach_pairing.GRANT_BIT_VOICE,
+            attest_required: true,
+            ttl_ms: 10000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_mint_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.GrantWidensRole)) => true,
+            _ => false,
+        }
+
+        // Sensitive TCP grant minted with attest_required=true, then unattested redeem refused
+        assert client.send_mint_invite(InviteMintInput {
+            invite_id: "inv-tcp-sens",
+            short_code: "5678-CDEF",
+            secret_token: "sec-sens-01",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_TCP,
+            attest_required: true,
+            ttl_ms: 10000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_mint_invite(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert client.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-tcp-sens",
+            candidate_code: "5678-CDEF",
+            candidate_secret: "sec-sens-01",
+            peer_tag: "peer-unatt",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.AttestationRequired)) => true,
+            _ => false,
+        }
+
+        // Attested redeem succeeds
+        assert client.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-tcp-sens",
+            candidate_code: "5678-CDEF",
+            candidate_secret: "sec-sens-01",
+            peer_tag: "peer-att",
+            peer_attested: true,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_redeem_invite(DEFAULT_TIMEOUT_MS) is .Ok(_)
+    }
+}
+
+test "6. malformed and CRC-tampered wire frames fail closed on loopback UDP and TCP without wedging daemon" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("wire_tamper")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+
+        let udp = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer udp.close()
+
+        let valid_payload: Vec<u8> = [0u8, 1u8, 65u8]
+        let tampered = match encode_wire_frame(.InviteRevokeReq, 1u64, valid_payload.view_of()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        tampered[WIRE_HEADER_SIZE] = tampered[WIRE_HEADER_SIZE] ^ 0xffu8
+        assert udp.send_raw(tampered.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(())
+        assert match daemon.step_udp_once(1000u64, DEFAULT_TIMEOUT_MS) {
+            .Err(.CrcMismatch) => true,
+            _ => false,
+        }
+        assert match udp.recv_revoke_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CrcMismatch) => true,
+            _ => false,
+        }
+        assert daemon.metrics.crc_errors == 1u64
+
+        // TCP CRC mismatch followed by valid sweep on same connection
+        let tcp = match PairingClient.connect_tcp(daemon.tcp_port(), DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer tcp.close()
+        let peer = match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer peer.close()
+
+        assert tcp.send_raw(tampered.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(())
+        assert match daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) {
+            .Err(.CrcMismatch) => true,
+            _ => false,
+        }
+        assert match tcp.recv_revoke_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CrcMismatch) => true,
+            _ => false,
+        }
+        assert daemon.metrics.crc_errors == 2u64
+
+        // Follow-up valid frame succeeds cleanly
+        assert tcp.send_nearby_sweep(DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let swept = match tcp.recv_nearby_sweep(DEFAULT_TIMEOUT_MS) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        assert swept == 0u64
+    }
+}
+
+test "7. nearby short-code owner approval happy path over loopback UDP and finalized replay rejection" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("udp_nearby_approve")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        let client = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-01",
+            peer_tag: "desk-mic",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_VOICE | bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            expected_code: "789A-BCDE",
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(10000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let sub = match client.recv_nearby_submit(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert str_eq(sub.req_id, "nb-01")
+        assert sub.state == .Pending
+        assert !sub.sensitive_grant_warning
+
+        assert client.send_nearby_verify("nb-01", "789abcde", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(10500u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let ver = match client.recv_nearby_verify(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert ver.verified
+
+        assert client.send_nearby_decide("nb-01", .Approve, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(11000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let dec = match client.recv_nearby_decide(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.state == .Approved
+        assert !dec.sensitive_grant_warning
+        assert dec.decided_at_ms == 11000u64
+
+        // Re-approving finalized request fails closed
+        assert client.send_nearby_decide("nb-01", .Approve, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(11100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_decide(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.RequestAlreadyFinalized)) => true,
+            _ => false,
+        }
+    }
+}
+
+test "8. nearby sensitive-grant warning honored over loopback TCP: requires explicit owner acknowledgement" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_nearby_sens")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        let client = match PairingClient.connect_tcp(daemon.tcp_port(), DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+        let peer = match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer peer.close()
+
+        // Submitting sensitive grant without attest_required fails closed
+        assert client.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-sens-bad",
+            peer_tag: "hop-node",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_HOP,
+            attest_required: false,
+            expected_code: "2345-ABCD",
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_submit(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.SensitiveGrantRequiresAttest)) => true,
+            _ => false,
+        }
+
+        // Submitting sensitive grant with attest_required=true surfaces sensitive_grant_warning=true
+        assert client.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-sens-ok",
+            peer_tag: "hop-node",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_TCP | bm_reach_pairing.GRANT_BIT_HOP,
+            attest_required: true,
+            expected_code: "2345-ABCD",
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let sub = match client.recv_nearby_submit(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert sub.sensitive_grant_warning
+        assert sub.attest_required
+
+        assert client.send_nearby_verify("nb-sens-ok", "2345-ABCD", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_nearby_verify(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Approve WITHOUT acknowledge_sensitive must fail closed
+        assert client.send_nearby_decide("nb-sens-ok", .Approve, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_decide(DEFAULT_TIMEOUT_MS) {
+            .Err(.SensitiveGrantAckRequired) => true,
+            _ => false,
+        }
+
+        // Approve WITH acknowledge_sensitive=true succeeds
+        assert client.send_nearby_decide("nb-sens-ok", .ApproveSensitive, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1300u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let dec = match client.recv_nearby_decide(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.state == .Approved
+        assert dec.sensitive_grant_warning
+    }
+}
+
+test "9. nearby owner deny over loopback UDP succeeds without verify and blocks subsequent transitions" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("udp_nearby_deny")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        let client = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-deny",
+            peer_tag: "unknown-tablet",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            expected_code: "AAAA-BBBB",
+            ttl_ms: 30000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(2000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_nearby_submit(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert client.send_nearby_decide("nb-deny", .Deny, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(2100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let dec = match client.recv_nearby_decide(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.state == .Denied
+
+        assert client.send_nearby_verify("nb-deny", "AAAA-BBBB", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(2200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_verify(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.RequestAlreadyFinalized)) => true,
+            _ => false,
+        }
+    }
+}
+
+test "10. nearby approve-before-verify refusal and wrong-code lockout over loopback TCP" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("tcp_nearby_lock")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        let client = match PairingClient.connect_tcp(daemon.tcp_port(), DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+        let peer = match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer peer.close()
+
+        assert client.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-lock",
+            peer_tag: "guest-phone",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            expected_code: "CCCC-DDDD",
+            ttl_ms: 30000u64,
+            max_attempts: 2u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_nearby_submit(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Approve before verify fails closed
+        assert client.send_nearby_decide("nb-lock", .Approve, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_decide(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.ShortCodeNotVerified)) => true,
+            _ => false,
+        }
+
+        // Two wrong short codes trigger lockout
+        assert client.send_nearby_verify("nb-lock", "0000-0000", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_verify(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InvalidShortCode)) => true,
+            _ => false,
+        }
+
+        assert client.send_nearby_verify("nb-lock", "0000-0001", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1300u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_verify(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.RequestLockedOut)) => true,
+            _ => false,
+        }
+    }
+}
+
+test "11. nearby sweep_expired expires timed-out requests over loopback UDP" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("udp_nearby_sweep")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        let client = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer client.close()
+
+        assert client.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-short",
+            peer_tag: "temp-1",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            expected_code: "2345-6789",
+            ttl_ms: 500u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_nearby_submit(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert client.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-long",
+            peer_tag: "temp-2",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            expected_code: "3456-789A",
+            ttl_ms: 10000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_nearby_submit(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Sweep at t=2000 expires nb-short only
+        assert client.send_nearby_sweep(DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(2000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let swept = match client.recv_nearby_sweep(DEFAULT_TIMEOUT_MS) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        assert swept == 1u64
+        assert daemon.metrics.nearby_expired_swept == 1u64
+
+        // Verifying expired request fails closed
+        assert client.send_nearby_verify("nb-short", "2345-6789", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(2100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match client.recv_nearby_verify(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.RequestExpired)) => true,
+            _ => false,
+        }
+
+        // Still-valid request verifies fine
+        assert client.send_nearby_verify("nb-long", "3456-789A", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(2200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.recv_nearby_verify(DEFAULT_TIMEOUT_MS) is .Ok(_)
+    }
+}
+
+test "12. canonical AttestStatement exchange over loopback UDP and TCP is explicitly framing_only and redacts nonce" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("attest_ok")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        assert daemon.register_initial_key("custody-k1", sample_fp(97u8), 1000u64) is .Ok(_)
+
+        let stmt_udp = match bm_reach_pairing.AttestStatement.new(
+            "peer-hw-1",
+            "apple-enclave-v1",
+            make_nonce_bytes("secret-nonce-udp-999"),
+            1500u64,
+            bm_reach_pairing.GRANT_BIT_TCP | bm_reach_pairing.GRANT_BIT_VOICE,
+        ) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let canon_udp = match stmt_udp.canonical_bytes() {
+            .Ok(b) => vec_from_bytes(b),
+            .Err(_) => { assert false; return },
+        }
+        let exp_crc = crc32c(canon_udp.view_of())
+
+        let udp = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer udp.close()
+
+        let sig = make_sig_bytes(64u64, 0x5au8)
+        assert udp.send_attest_exchange(stmt_udp, "custody-k1", sig.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1600u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let rcp = match udp.recv_attest_exchange(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rcp.framing_only
+        assert str_eq(rcp.disclaimer, FRAMING_ONLY_DISCLAIMER)
+        assert str_eq(rcp.domain, bm_reach_pairing.ATTEST_DOMAIN_V1)
+        assert str_eq(rcp.peer_tag, "peer-hw-1")
+        assert str_eq(rcp.key_id, "custody-k1")
+        assert rcp.signature_len == 64u64
+        assert rcp.canonical_crc32c == exp_crc
+        assert rcp.key_valid_at_exchange
+
+        let json = rcp.snapshot_json()
+        assert str_contains(json, "\"framing_only\":true")
+        assert str_contains(json, FRAMING_ONLY_DISCLAIMER)
+        assert str_contains(json, "\"nonce\":\"[REDACTED]\"")
+        assert !str_contains(json, "secret-nonce-udp-999")
+        assert !str_contains(json, "127.0.0.1")
+
+        // Same canonical exchange over loopback TCP
+        let tcp = match PairingClient.connect_tcp(daemon.tcp_port(), DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer tcp.close()
+        let peer = match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer peer.close()
+
+        let stmt_tcp = match bm_reach_pairing.AttestStatement.new(
+            "peer-hw-2",
+            "tpm2-v1",
+            make_nonce_bytes("secret-nonce-tcp-888"),
+            1700u64,
+            bm_reach_pairing.GRANT_BIT_HOP,
+        ) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert tcp.send_attest_exchange(stmt_tcp, "custody-k1", sig.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1800u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let rcp_tcp = match tcp.recv_attest_exchange(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rcp_tcp.framing_only
+        assert str_eq(rcp_tcp.peer_tag, "peer-hw-2")
+        assert daemon.metrics.attest_exchanged == 2u64
+    }
+}
+
+test "13. AttestStatement exchange rejects unknown/revoked/retired keys, invalid signature length, and malformed RATT bytes" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("attest_neg")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+        assert daemon.register_initial_key("k1", sample_fp(97u8), 1000u64) is .Ok(_)
+        assert daemon.rotate_key("k2", sample_fp(98u8), 500u64, 2000u64) is .Ok(_)
+        assert daemon.revoke_key("k2", 2100u64) is .Ok(_)
+
+        let udp = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer udp.close()
+        let sig = make_sig_bytes(32u64, 0x11u8)
+
+        // Revoked key rejected
+        let s1 = match bm_reach_pairing.AttestStatement.new("peer-a", "dev-a", make_nonce_bytes("n1"), 2200u64, bm_reach_pairing.GRANT_BIT_WS) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert udp.send_attest_exchange(s1, "k2", sig.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(2200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match udp.recv_attest_exchange(DEFAULT_TIMEOUT_MS) {
+            .Err(.KeyNotValid) => true,
+            _ => false,
+        }
+
+        // Retired key after grace window (k1 grace_end = 2500, check at 3000)
+        assert daemon.retire_expired_keys(3000u64) is .Ok(1u64)
+        let s2 = match bm_reach_pairing.AttestStatement.new("peer-a", "dev-a", make_nonce_bytes("n2"), 3000u64, bm_reach_pairing.GRANT_BIT_WS) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert udp.send_attest_exchange(s2, "k1", sig.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(3000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match udp.recv_attest_exchange(DEFAULT_TIMEOUT_MS) {
+            .Err(.KeyNotValid) => true,
+            _ => false,
+        }
+
+        // Empty signature rejected even with valid active key k3
+        assert daemon.rotate_key("k3", sample_fp(99u8), 0u64, 3100u64) is .Ok(_)
+        let empty_sig: Vec<u8> = []
+        let s3 = match bm_reach_pairing.AttestStatement.new("peer-a", "dev-a", make_nonce_bytes("n3"), 3200u64, bm_reach_pairing.GRANT_BIT_WS) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert udp.send_attest_exchange(s3, "k3", empty_sig.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(3200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match udp.recv_attest_exchange(DEFAULT_TIMEOUT_MS) {
+            .Err(.InvalidSignatureLen) => true,
+            _ => false,
+        }
+
+        // Malformed RATT bytes rejected
+        let bad_ratt: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x01u8]
+        assert udp.send_attest_exchange_raw(bad_ratt.view_of(), "k3", sig.view_of(), DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(3300u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match udp.recv_attest_exchange(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InvalidMagic)) => true,
+            _ => false,
+        }
+        assert daemon.metrics.attest_rejected == 4u64
+    }
+}
+
+test "14. CustodyLedger initial, rotate, revoke, retire lifecycle + atomic 0600 disk save and cold-start reload" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("custody_persist")
+        defer remove_dir_quiet(dir)
+        let d1 = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let k1 = match d1.register_initial_key("gen-1", sample_fp(97u8), 1000u64) {
+            .Ok(k) => k,
+            .Err(_) => { d1.close(); assert false; return },
+        }
+        assert k1.generation == 1u64
+        let k2 = match d1.rotate_key("gen-2", sample_fp(98u8), 5000u64, 2000u64) {
+            .Ok(k) => k,
+            .Err(_) => { d1.close(); assert false; return },
+        }
+        assert k2.generation == 2u64
+        assert d1.is_key_valid("gen-1", 4000u64)
+        assert d1.is_key_valid("gen-2", 4000u64)
+        let k3 = match d1.rotate_key("gen-3", sample_fp(99u8), 2000u64, 3000u64) {
+            .Ok(k) => k,
+            .Err(_) => { d1.close(); assert false; return },
+        }
+        assert k3.generation == 3u64
+        // Revoke gen-2 inside its grace window
+        assert d1.revoke_key("gen-2", 3500u64) is .Ok(())
+        // Retire gen-1 after grace_end (7000)
+        assert d1.retire_expired_keys(8000u64) is .Ok(1u64)
+
+        let rep = match d1.save_custody() {
+            .Ok(r) => r,
+            .Err(_) => { d1.close(); assert false; return },
+        }
+        assert rep.entry_count == 3u64
+        assert rep.mode == 0x180u16
+        d1.close()
+
+        // Cold-start reload into fresh daemon
+        let d2 = match PairingDaemon.load_or_init_loopback(dir, DEFAULT_MAX_STORE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer d2.close()
+        assert d2.hub.custody.len() == 3u64
+        assert d2.hub.custody.next_generation == 4u64
+        assert str_eq(d2.hub.custody.active_key_id, "gen-3")
+        assert !d2.is_key_valid("gen-1", 8100u64)
+        assert !d2.is_key_valid("gen-2", 3600u64)
+        assert d2.is_key_valid("gen-3", 8100u64)
+    }
+}
+
+test "15. InviteRegistry atomic 0600 save and cold-start reload preserves redeemed replay defense and active invites" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("invite_persist")
+        defer remove_dir_quiet(dir)
+        let d1 = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert d1.mint_invite(InviteMintInput {
+            invite_id: "inv-used",
+            short_code: "2345-6789",
+            secret_token: "sec-used-11",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, 1000u64) is .Ok(_)
+        assert d1.mint_invite(InviteMintInput {
+            invite_id: "inv-fresh",
+            short_code: "9876-ABCD",
+            secret_token: "sec-fresh-22",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_VOICE,
+            attest_required: false,
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, 1000u64) is .Ok(_)
+
+        let c1 = match PairingClient.connect_udp(d1.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { d1.close(); assert false; return },
+        }
+        assert c1.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-used",
+            candidate_code: "2345-6789",
+            candidate_secret: "sec-used-11",
+            peer_tag: "peer-cold-1",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert d1.step_udp_once(1500u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert c1.recv_redeem_invite(DEFAULT_TIMEOUT_MS) is .Ok(_)
+        c1.close()
+
+        let rep = match d1.save_invites() {
+            .Ok(r) => r,
+            .Err(_) => { d1.close(); assert false; return },
+        }
+        assert rep.entry_count == 2u64
+        assert rep.mode == 0x180u16
+        d1.close()
+
+        // Cold-start reload into a brand-new daemon
+        let d2 = match PairingDaemon.load_or_init_loopback(dir, DEFAULT_MAX_STORE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer d2.close()
+        let c2 = match PairingClient.connect_udp(d2.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer c2.close()
+
+        // Previously redeemed invite MUST still be rejected after restart
+        assert c2.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-used",
+            candidate_code: "2345-6789",
+            candidate_secret: "sec-used-11",
+            peer_tag: "peer-cold-replay",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert d2.step_udp_once(2000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match c2.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteAlreadyRedeemed)) => true,
+            _ => false,
+        }
+
+        // Unredeemed invite remains redeemable after restart
+        assert c2.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-fresh",
+            candidate_code: "9876-ABCD",
+            candidate_secret: "sec-fresh-22",
+            peer_tag: "peer-cold-2",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert d2.step_udp_once(2100u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let rcp = match c2.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert str_eq(rcp.invite_id, "inv-fresh")
+        assert str_eq(rcp.peer_tag, "peer-cold-2")
+    }
+}
+
+test "16. on-disk tamper detection rejects flipped bits, truncation, and bad magic for custody and invite stores" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("store_tamper")
+        defer remove_dir_quiet(dir)
+        let ledger = bm_reach_pairing.CustodyLedger.new()
+        assert ledger.register_initial("k1", sample_fp(97u8), 1000u64) is .Ok(_)
+        let c_rep = match save_custody_ledger_atomic(dir, ledger) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let reg = bm_reach_pairing.InviteRegistry.new()
+        assert reg.mint("i1", "2345-6789", "sec-1", .Client, bm_reach_pairing.GRANT_BIT_WS, false, 1000u64, 5000u64, 3u32) is .Ok(_)
+        let i_rep = match save_invite_registry_atomic(dir, reg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+
+        // Flip 1 byte in custody_ledger.bin -> StoreCorrupted
+        let c_raw = match read_regular_file_nofollow(c_rep.path, DEFAULT_MAX_STORE_BYTES) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        c_raw[8u64] = c_raw[8u64] ^ 0x01u8
+        assert write_raw_bytes(c_rep.path, c_raw) is .Ok(())
+        assert match load_custody_ledger(dir, DEFAULT_MAX_STORE_BYTES) {
+            .Err(.StoreCorrupted) => true,
+            _ => false,
+        }
+        assert match PairingDaemon.load_or_init_loopback(dir, DEFAULT_MAX_STORE_BYTES) {
+            .Err(.StoreCorrupted) => true,
+            _ => false,
+        }
+
+        // Flip 1 byte in invite_registry.bin -> StoreCorrupted
+        let i_raw = match read_regular_file_nofollow(i_rep.path, DEFAULT_MAX_STORE_BYTES) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        i_raw[8u64] = i_raw[8u64] ^ 0x80u8
+        assert write_raw_bytes(i_rep.path, i_raw) is .Ok(())
+        assert match load_invite_registry(dir, DEFAULT_MAX_STORE_BYTES) {
+            .Err(.StoreCorrupted) => true,
+            _ => false,
+        }
+
+        // Bad magic -> InvalidStoreFormat
+        let bad_magic: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert write_raw_bytes(c_rep.path, bad_magic) is .Ok(())
+        assert match load_custody_ledger(dir, DEFAULT_MAX_STORE_BYTES) {
+            .Err(.InvalidStoreFormat) => true,
+            _ => false,
+        }
+    }
+}
+
+test "17. path-traversal guards, NUL/control byte checks, and symlink rejection on save and load" {
+    provide { std.sys.Host } {
+        // Path validation guards
+        assert match validate_path("") { .Err(.EmptyPath) => true, _ => false }
+        assert match validate_path("/tmp/../escape") { .Err(.PathTraversal) => true, _ => false }
+        assert match validate_path("a\\..\\b") { .Err(.PathTraversal) => true, _ => false }
+        assert match validate_path("C:\\evil") { .Err(.WindowsDrivePath) => true, _ => false }
+        assert match validate_path("/tmp/line\nbreak") { .Err(.InvalidPathByte) => true, _ => false }
+
+        let nul_b = std.bytes.Bytes.new()
+        nul_b.push_str("/tmp/bad")
+        nul_b.push_byte(0u8)
+        nul_b.push_str("path")
+        assert match validate_path(nul_b.into_str_lossy()) { .Err(.InvalidPathByte) => true, _ => false }
+
+        // Symlink file & symlink directory rejection
+        let real_dir = make_temp_dir("sym_real")
+        let link_dir = make_temp_dir("sym_dir_link")
+        let decoy_file = make_temp_dir("sym_decoy_file")
+        defer remove_dir_quiet(real_dir)
+        defer remove_file_quiet(link_dir)
+        defer remove_file_quiet(decoy_file)
+
+        let ledger = bm_reach_pairing.CustodyLedger.new()
+        assert ledger.register_initial("k1", sample_fp(97u8), 1000u64) is .Ok(_)
+        assert save_custody_ledger_atomic(real_dir, ledger) is .Ok(_)
+
+        // Symlink pointing to real_dir rejected on both load and save
+        let sym_res: Result<(), PairingLiveError> = try {
+            std.sys.Fs.symlink(real_dir, link_dir)?
+            .Ok(())
+        } catch {
+            err => .Err(map_io_err(err)),
+        }
+        assert sym_res is .Ok(())
+        assert match load_custody_ledger(link_dir, DEFAULT_MAX_STORE_BYTES) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match save_custody_ledger_atomic(link_dir, ledger) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+
+        // Symlink at invite_registry.bin rejected on both load and save
+        assert write_raw_bytes(decoy_file, [1u8, 2u8]) is .Ok(())
+        let inv_link_path = match join_dir_file(real_dir, INVITE_STORE_FILENAME) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let f_sym_res: Result<(), PairingLiveError> = try {
+            std.sys.Fs.symlink(decoy_file, inv_link_path)?
+            .Ok(())
+        } catch {
+            err => .Err(map_io_err(err)),
+        }
+        assert f_sym_res is .Ok(())
+        let reg = bm_reach_pairing.InviteRegistry.new()
+        assert match load_invite_registry(real_dir, DEFAULT_MAX_STORE_BYTES) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match save_invite_registry_atomic(real_dir, reg) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+    }
+}
+
+test "18. redacted JSON snapshots include framing_only+disclaimer and leak zero secrets, codes, nonces, paths, or IPs/ports" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("redact_snap")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+
+        assert daemon.register_initial_key("k-redact", sample_fp(97u8), 1000u64) is .Ok(_)
+        assert daemon.mint_invite(InviteMintInput {
+            invite_id: "inv-redact",
+            short_code: "ZXCV-BNM2",
+            secret_token: "TOP-SECRET-INVITE-TOKEN-9999",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, 1000u64) is .Ok(_)
+
+        let udp = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer udp.close()
+        assert udp.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-redact",
+            peer_tag: "peer-red",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            expected_code: "QWER-TY23",
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1500u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert udp.recv_nearby_submit(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        let snap = snapshot_json(daemon)
+        assert str_contains(snap, "\"framing_only\":true")
+        assert str_contains(snap, FRAMING_ONLY_DISCLAIMER)
+        assert str_contains(snap, "\"endpoint\":\"[REDACTED]\"")
+        assert str_contains(snap, "\"storage_dir\":\"[REDACTED]\"")
+        assert str_contains(snap, "\"short_code\":\"[REDACTED]\"")
+        assert str_contains(snap, "\"secret_token\":\"[REDACTED]\"")
+        assert str_contains(snap, "\"expected_code\":\"[REDACTED]\"")
+
+        // Zero secret / code / path / IP / port leakage
+        assert !str_contains(snap, "ZXCV-BNM2")
+        assert !str_contains(snap, "TOP-SECRET-INVITE-TOKEN-9999")
+        assert !str_contains(snap, "QWER-TY23")
+        assert !str_contains(snap, "127.0.0.1")
+        assert !str_contains(snap, dir)
+        assert !str_contains(snap, u16_to_dec(daemon.udp_port()))
+        assert !str_contains(snap, u16_to_dec(daemon.tcp_port()))
+    }
+}
+
+test "19. mixed loopback UDP and TCP clients share live PairingDaemon state seamlessly" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("mixed_udp_tcp")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        defer daemon.close()
+
+        let tcp = match PairingClient.connect_tcp(daemon.tcp_port(), DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer tcp.close()
+        let peer = match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer peer.close()
+
+        let udp = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer udp.close()
+
+        // Mint via TCP
+        assert tcp.send_mint_invite(InviteMintInput {
+            invite_id: "inv-mixed",
+            short_code: "MNBV-CXZ2",
+            secret_token: "sec-mixed-77",
+            role: .Client,
+            grants_mask: bm_reach_pairing.GRANT_BIT_VOICE,
+            attest_required: false,
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1000u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert tcp.recv_mint_invite(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Redeem via UDP
+        assert udp.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-mixed",
+            candidate_code: "mnbvcxz2",
+            candidate_secret: "sec-mixed-77",
+            peer_tag: "mixed-peer",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1200u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert udp.recv_redeem_invite(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        // Replay over TCP fails closed
+        assert tcp.send_redeem_invite(bm_reach_pairing.RedeemInput {
+            invite_id: "inv-mixed",
+            candidate_code: "MNBV-CXZ2",
+            candidate_secret: "sec-mixed-77",
+            peer_tag: "mixed-peer-2",
+            peer_attested: false,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1300u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert match tcp.recv_redeem_invite(DEFAULT_TIMEOUT_MS) {
+            .Err(.CoreError(.InviteAlreadyRedeemed)) => true,
+            _ => false,
+        }
+
+        // Submit nearby via UDP, verify & approve via TCP
+        assert udp.send_nearby_submit(NearbySubmitInput {
+            req_id: "nb-mixed",
+            peer_tag: "mixed-nb",
+            role: .Client,
+            requested_grants: bm_reach_pairing.GRANT_BIT_WS,
+            attest_required: false,
+            expected_code: "4321-DCBA",
+            ttl_ms: 60000u64,
+            max_attempts: 3u32,
+        }, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.step_udp_once(1400u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert udp.recv_nearby_submit(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert tcp.send_nearby_verify("nb-mixed", "4321-DCBA", DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1500u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert tcp.recv_nearby_verify(DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        assert tcp.send_nearby_decide("nb-mixed", .Approve, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert daemon.serve_tcp_step(mut peer, 1600u64, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let dec = match tcp.recv_nearby_decide(DEFAULT_TIMEOUT_MS) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.state == .Approved
+    }
+}
+
+test "20. closed daemon and client handles fail closed and save_state writes both stores atomically" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("closed_and_save")
+        defer remove_dir_quiet(dir)
+        let daemon = match PairingDaemon.bind_loopback(dir) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let client = match PairingClient.connect_udp(daemon.udp_port()) {
+            .Ok(c) => c,
+            .Err(_) => { daemon.close(); assert false; return },
+        }
+        let both = match daemon.save_state() {
+            .Ok(r) => r,
+            .Err(_) => { client.close(); daemon.close(); assert false; return },
+        }
+        assert both.custody.mode == 0x180u16
+        assert both.invites.mode == 0x180u16
+
+        client.close()
+        daemon.close()
+        assert match client.send_nearby_sweep(DEFAULT_TIMEOUT_MS) {
+            .Err(.Closed) => true,
+            _ => false,
+        }
+        assert match daemon.step_udp_once(1000u64, DEFAULT_TIMEOUT_MS) {
+            .Err(.Closed) => true,
+            _ => false,
+        }
+        assert match daemon.accept_tcp(DEFAULT_TIMEOUT_MS) {
+            .Err(.Closed) => true,
+            _ => false,
+        }
+    }
+}

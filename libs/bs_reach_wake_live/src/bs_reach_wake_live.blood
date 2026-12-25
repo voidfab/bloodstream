@@ -1,0 +1,1274 @@
+/// `bs_reach_wake_live`: real OS loopback (`127.0.0.1:0`) UDP Wake-on-LAN,
+/// `WakePacket` (`RWKP`, `reach/wake/1`) replay-guarded dispatch, and live
+/// `PresenceTable` heartbeat/tick daemon wired to `bm_reach_wake`.
+///
+/// Framing-only (`"framing_only":true`): callers supply cryptographic packet
+/// authentication/signing and LAN broadcast policy. All snapshots redact MAC
+/// addresses, relay endpoints, and raw socket endpoints.
+namespace bs_reach_wake_live
+
+/// Canonical Reach wake protocol identifier (`reach/wake/1`).
+pub const WAKE_ALPN: str = "reach/wake/1"
+/// Standard Wake-on-LAN Magic Packet byte length (`6x 0xFF` + `16x MAC`).
+pub const WOL_MAGIC_PACKET_LEN: u64 = 102u64
+/// Four-byte wire magic for live UDP presence frames (`"RPHB"`).
+pub const PRESENCE_WIRE_MAGIC: [u8; 4] = [0x52u8, 0x50u8, 0x48u8, 0x42u8]
+/// Supported wire version for live UDP presence frames.
+pub const PRESENCE_WIRE_VERSION: u8 = 1u8
+/// Presence frame kind: peer heartbeat.
+pub const PRESENCE_KIND_HEARTBEAT: u8 = 1u8
+/// Presence frame kind: daemon clock tick.
+pub const PRESENCE_KIND_TICK: u8 = 2u8
+/// Default UDP exchange timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted timeout for live UDP operations in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Maximum allowed UDP datagram buffer length in bytes.
+pub const MAX_UDP_DATAGRAM_BYTES: u64 = 2048u64
+/// Maximum bound Wake-on-LAN sink routes stored per `WakeDaemon`.
+pub const DEFAULT_MAX_SINKS: u64 = 64u64
+/// Explicit framing-only and redaction disclaimer included in every JSON snapshot.
+pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: caller supplies cryptographic packet verification and broadcast policy; MACs, relay endpoints, and socket addresses are redacted"
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const PRESENCE_FLAG_POLICY: u8 = 1u8
+priv const MIN_PRESENCE_FRAME_BYTES: u64 = 16u64
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+
+/// Error categories returned by live UDP wake, WoL, and presence operations.
+@derive(Copy, Eq)
+pub enum WakeLiveError {
+    TimedOut,
+    DatagramTooLarge,
+    InvalidTimeout,
+    InvalidInput,
+    InvalidMac,
+    InvalidWolPacket,
+    InvalidPresenceFrame,
+    SinkNotBound,
+    SinkCapExceeded,
+    SocketClosed,
+    ConnectionRefused,
+    NetworkError,
+    WakeError(bm_reach_wake.WakeErrorKind),
+}
+
+/// Returns a stable lowercase diagnostic label for a `WakeLiveError`.
+pub fn WakeLiveError.label(err: WakeLiveError) -> str {
+    match err {
+        .TimedOut => "timed_out",
+        .DatagramTooLarge => "datagram_too_large",
+        .InvalidTimeout => "invalid_timeout",
+        .InvalidInput => "invalid_input",
+        .InvalidMac => "invalid_mac",
+        .InvalidWolPacket => "invalid_wol_packet",
+        .InvalidPresenceFrame => "invalid_presence_frame",
+        .SinkNotBound => "sink_not_bound",
+        .SinkCapExceeded => "sink_cap_exceeded",
+        .SocketClosed => "socket_closed",
+        .ConnectionRefused => "connection_refused",
+        .NetworkError => "network_error",
+        .WakeError(k) => k.as_str(),
+    }
+}
+
+/// Raw UDP datagram received on a live OS socket.
+pub struct RawDatagram {
+    pub peer: std.sys.SocketAddr,
+    pub bytes: Vec<u8>,
+}
+
+/// Verified Wake-on-LAN Magic Packet receipt returned by `WolSink`.
+pub struct WolReceipt {
+    pub mac: bm_reach_wake.MacAddr,
+    pub wire_len: u64,
+    pub verified: bool,
+    pub wire_bytes: Vec<u8>,
+}
+
+/// Outcome returned when `WakeDaemon` admits a `WakePacket` and dispatches a 102-byte WoL packet.
+pub struct WakeDispatchResult {
+    pub target_tag: str,
+    pub sender_tag: str,
+    pub route_word: str,
+    pub seq: u64,
+    pub wol_bytes_sent: u64,
+}
+
+/// Decoded live UDP presence heartbeat packet (`RPHB` v1).
+pub struct PresenceHeartbeatPacket {
+    pub peer_tag: str,
+    pub at_ms: u64,
+    pub custom_policy: Option<bm_reach_wake.PresencePolicy>,
+}
+
+/// Decoded live UDP presence datagram (`RPHB` v1).
+pub enum PresenceUdpDatagram {
+    Heartbeat(PresenceHeartbeatPacket),
+    Tick(u64),
+}
+
+priv struct TargetSinkRoute {
+    target_tag: str,
+    sink_port: u16,
+}
+
+/// Live OS loopback UDP sink that receives and verifies 102-byte Wake-on-LAN Magic Packets.
+pub struct WolSink {
+    pub raw_fd: i32,
+    pub bound_port: u16,
+    pub protocol: str,
+    pub expected_mac: Option<bm_reach_wake.MacAddr>,
+    pub packets_received: u64,
+    pub packets_verified: u64,
+    pub packets_rejected: u64,
+}
+
+/// Live OS loopback UDP client sending 102-byte WoL packets, `WakePacket`s, and presence frames.
+pub struct WakeClient {
+    pub raw_fd: i32,
+    pub bound_port: u16,
+    pub protocol: str,
+    pub wol_packets_sent: u64,
+    pub wake_packets_sent: u64,
+    pub heartbeats_sent: u64,
+    pub ticks_sent: u64,
+}
+
+/// Live OS loopback UDP daemon enforcing `WakeReplayGuard`, `WakeRegistry`, automatic WoL
+/// dispatch to bound sinks, and `PresenceTable` heartbeat/tick state transitions.
+pub struct WakeDaemon {
+    pub wake_fd: i32,
+    pub wake_port: u16,
+    pub presence_fd: i32,
+    pub presence_port: u16,
+    pub guard: bm_reach_wake.WakeReplayGuard,
+    pub registry: bm_reach_wake.WakeRegistry,
+    pub presence: bm_reach_wake.PresenceTable,
+    pub wol_dispatches: u64,
+    pub wake_packets_accepted: u64,
+    pub wake_packets_rejected: u64,
+    pub presence_heartbeats_received: u64,
+    pub presence_ticks_received: u64,
+    pub presence_packets_rejected: u64,
+    sink_targets: Vec<TargetSinkRoute>,
+    recent_nonces: Vec<[u8; 16]>,
+    nonce_cursor: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn nonce_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..bm_reach_wake.WAKE_NONCE_LEN {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn copy_bytes_to_vec(buf: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..count {
+        out.push(buf.byte(i))
+    }
+    out
+}
+
+priv fn vec_to_bytes(v: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        out.push_byte(v[i])
+    }
+    out
+}
+
+priv fn write_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 56u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 48u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 40u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 32u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+    out.push_byte((v & 0xffu64).to_u8())
+}
+
+priv fn read_u64_be(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 56u64)
+        | (bytes[off.wrapping_add(1u64)].to_u64() << 48u64)
+        | (bytes[off.wrapping_add(2u64)].to_u64() << 40u64)
+        | (bytes[off.wrapping_add(3u64)].to_u64() << 32u64)
+        | (bytes[off.wrapping_add(4u64)].to_u64() << 24u64)
+        | (bytes[off.wrapping_add(5u64)].to_u64() << 16u64)
+        | (bytes[off.wrapping_add(6u64)].to_u64() << 8u64)
+        | bytes[off.wrapping_add(7u64)].to_u64()
+}
+
+priv fn is_valid_ascii_tag(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > bm_reach_wake.MAX_TAG_LEN {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !is_lower && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_ascii_tag(bytes: [u8], off: u64, len: u64) -> Result<str, WakeLiveError> {
+    if len == 0u64 || len > bm_reach_wake.MAX_TAG_LEN {
+        return .Err(.WakeError(.InvalidTag))
+    }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let b = bytes[off.wrapping_add(i)]
+        if b > 127u8 {
+            return .Err(.WakeError(.InvalidTag))
+        }
+        buf.push_byte(b)
+    }
+    let tag = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => { return .Err(.WakeError(.InvalidTag)) },
+    }
+    if !is_valid_ascii_tag(tag) {
+        return .Err(.WakeError(.InvalidTag))
+    }
+    .Ok(tag)
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, WakeLiveError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_refused(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Denied => false,
+        .Other(code) => code == std.os.ECONNREFUSED,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw < 0i32 {
+        return
+    }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// Live OS UDP Socket Primitives
+// ---------------------------------------------------------------------------
+
+/// Binds a non-blocking OS UDP socket to `addr` and returns `(raw_fd, bound_port)`.
+pub fn bind_udp_nonblocking(
+    addr: std.sys.SocketAddr,
+) -> Result<(i32, u16), WakeLiveError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, WakeLiveError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(e) },
+    }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, WakeLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+/// Waits until raw socket `raw` satisfies `interest` or `timeout_ms` elapses.
+pub fn wait_fd_ready(
+    raw: i32,
+    interest: std.sys.Interest,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, WakeLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => { return .Err(.NetworkError) },
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, WakeLiveError> = loop {
+        events.clear()
+        let now_ns = std.sys.Clock.now()
+        let rem_ns = remaining_ns(deadline_ns, now_ns)
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+/// Sends a bounded UDP payload to `target` from raw socket `raw`.
+pub fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    if raw < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, WakeLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        err => {
+            if is_refused(err) { .Err(.ConnectionRefused) } else { .Err(.NetworkError) }
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one bounded UDP datagram on `raw`, waiting up to `timeout_ms`.
+pub fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<RawDatagram, WakeLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 {
+        return .Err(.SocketClosed)
+    }
+    if max_bytes == 0u64 || max_bytes > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns.wrapping_add(timeout_ns)
+    let probe_cap = max_bytes.wrapping_add(1u64)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.DatagramTooLarge)
+                }
+                return .Ok(RawDatagram {
+                    peer: info.addr,
+                    bytes: copy_bytes_to_vec(buf, info.len),
+                })
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(if is_refused(err) { .ConnectionRefused } else { .NetworkError })
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_ready(raw, std.sys.Interest.of(.Readable), bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wake-on-LAN Magic Packet Verification Helpers
+// ---------------------------------------------------------------------------
+
+/// Parses and strictly validates a 102-byte Wake-on-LAN Magic Packet (`6x 0xFF` + `16x MAC`).
+/// Rejects wrong lengths, corrupted sync headers, inconsistent repetitions, and zero/broadcast MACs.
+pub fn parse_wol_magic_packet(bytes: [u8]) -> Result<bm_reach_wake.MacAddr, WakeLiveError> {
+    if bytes.len() != WOL_MAGIC_PACKET_LEN {
+        return .Err(.InvalidWolPacket)
+    }
+    for i in 0u64..6u64 {
+        if bytes[i] != 0xffu8 {
+            return .Err(.InvalidWolPacket)
+        }
+    }
+    let raw_mac: [u8; 6] = [
+        bytes[6u64],
+        bytes[7u64],
+        bytes[8u64],
+        bytes[9u64],
+        bytes[10u64],
+        bytes[11u64],
+    ]
+    let mac = match bm_reach_wake.MacAddr.from_bytes(raw_mac) {
+        .Ok(m) => m,
+        .Err(_) => { return .Err(.InvalidMac) },
+    }
+    for rep in 1u64..16u64 {
+        let base = 6u64.wrapping_add(rep.wrapping_mul(6u64))
+        for j in 0u64..6u64 {
+            if bytes[base.wrapping_add(j)] != mac.bytes[j] {
+                return .Err(.InvalidWolPacket)
+            }
+        }
+    }
+    .Ok(mac)
+}
+
+/// Verifies that `bytes` is an exact 102-byte Wake-on-LAN Magic Packet matching `expected_mac`.
+pub fn verify_wol_magic_packet(
+    bytes: [u8],
+    expected_mac: bm_reach_wake.MacAddr,
+) -> Result<(), WakeLiveError> {
+    if !expected_mac.is_valid() {
+        return .Err(.InvalidMac)
+    }
+    let parsed = parse_wol_magic_packet(bytes)?
+    if !parsed.equals(expected_mac) {
+        return .Err(.InvalidWolPacket)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Presence Heartbeat & Tick Wire Codec (`RPHB` v1)
+// ---------------------------------------------------------------------------
+
+/// Encodes a live UDP presence heartbeat frame (`RPHB` v1).
+pub fn encode_presence_heartbeat(
+    peer_tag: str,
+    at_ms: u64,
+    custom_policy: Option<bm_reach_wake.PresencePolicy>,
+) -> Result<Vec<u8>, WakeLiveError> {
+    if !is_valid_ascii_tag(peer_tag) {
+        return .Err(.WakeError(.InvalidTag))
+    }
+    let has_policy = match custom_policy {
+        .Some(pol) => {
+            match pol.validate() {
+                .Ok(_) => true,
+                .Err(e) => { return .Err(.WakeError(e.kind)) },
+            }
+        },
+        .None => false,
+    }
+    let extra = if has_policy { 24u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(16u64.wrapping_add(peer_tag.len()).wrapping_add(extra))
+    out.push_byte(PRESENCE_WIRE_MAGIC[0u64])
+    out.push_byte(PRESENCE_WIRE_MAGIC[1u64])
+    out.push_byte(PRESENCE_WIRE_MAGIC[2u64])
+    out.push_byte(PRESENCE_WIRE_MAGIC[3u64])
+    out.push_byte(PRESENCE_WIRE_VERSION)
+    out.push_byte(PRESENCE_KIND_HEARTBEAT)
+    out.push_byte(if has_policy { PRESENCE_FLAG_POLICY } else { 0u8 })
+    out.push_byte(peer_tag.len().to_u8())
+    out.push_str(peer_tag)
+    write_u64_be(mut out, at_ms)
+    match custom_policy {
+        .Some(pol) => {
+            write_u64_be(mut out, pol.idle_after_ms)
+            write_u64_be(mut out, pol.sleep_after_ms)
+            write_u64_be(mut out, pol.offline_after_ms)
+        },
+        .None => {},
+    }
+    .Ok(copy_bytes_to_vec(out, out.len()))
+}
+
+/// Encodes a live UDP presence tick frame (`RPHB` v1).
+pub fn encode_presence_tick(now_ms: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(PRESENCE_WIRE_MAGIC[0u64])
+    out.push_byte(PRESENCE_WIRE_MAGIC[1u64])
+    out.push_byte(PRESENCE_WIRE_MAGIC[2u64])
+    out.push_byte(PRESENCE_WIRE_MAGIC[3u64])
+    out.push_byte(PRESENCE_WIRE_VERSION)
+    out.push_byte(PRESENCE_KIND_TICK)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    write_u64_be(mut out, now_ms)
+    copy_bytes_to_vec(out, out.len())
+}
+
+/// Decodes and validates a live UDP presence datagram (`RPHB` v1).
+pub fn decode_presence_datagram(bytes: [u8]) -> Result<PresenceUdpDatagram, WakeLiveError> {
+    if bytes.len() < MIN_PRESENCE_FRAME_BYTES || bytes.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.InvalidPresenceFrame)
+    }
+    if bytes[0u64] != PRESENCE_WIRE_MAGIC[0u64]
+        || bytes[1u64] != PRESENCE_WIRE_MAGIC[1u64]
+        || bytes[2u64] != PRESENCE_WIRE_MAGIC[2u64]
+        || bytes[3u64] != PRESENCE_WIRE_MAGIC[3u64]
+    {
+        return .Err(.InvalidPresenceFrame)
+    }
+    if bytes[4u64] != PRESENCE_WIRE_VERSION {
+        return .Err(.InvalidPresenceFrame)
+    }
+    let kind = bytes[5u64]
+    let flags = bytes[6u64]
+    let tag_len = bytes[7u64].to_u64()
+    if kind == PRESENCE_KIND_TICK {
+        if flags != 0u8 || tag_len != 0u64 || bytes.len() != 16u64 {
+            return .Err(.InvalidPresenceFrame)
+        }
+        return .Ok(.Tick(read_u64_be(bytes, 8u64)))
+    }
+    if kind != PRESENCE_KIND_HEARTBEAT {
+        return .Err(.InvalidPresenceFrame)
+    }
+    if flags != 0u8 && flags != PRESENCE_FLAG_POLICY {
+        return .Err(.InvalidPresenceFrame)
+    }
+    if tag_len == 0u64 || tag_len > bm_reach_wake.MAX_TAG_LEN {
+        return .Err(.InvalidPresenceFrame)
+    }
+    let has_policy = (flags & PRESENCE_FLAG_POLICY) != 0u8
+    let expected_len = 8u64
+        .wrapping_add(tag_len)
+        .wrapping_add(8u64)
+        .wrapping_add(if has_policy { 24u64 } else { 0u64 })
+    if bytes.len() != expected_len {
+        return .Err(.InvalidPresenceFrame)
+    }
+    let peer_tag = read_ascii_tag(bytes, 8u64, tag_len)?
+    let ts_off = 8u64.wrapping_add(tag_len)
+    let at_ms = read_u64_be(bytes, ts_off)
+    let custom_policy: Option<bm_reach_wake.PresencePolicy> = if has_policy {
+        let p_off = ts_off.wrapping_add(8u64)
+        let idle_ms = read_u64_be(bytes, p_off)
+        let sleep_ms = read_u64_be(bytes, p_off.wrapping_add(8u64))
+        let off_ms = read_u64_be(bytes, p_off.wrapping_add(16u64))
+        match bm_reach_wake.PresencePolicy.new(idle_ms, sleep_ms, off_ms) {
+            .Ok(pol) => .Some(pol),
+            .Err(e) => { return .Err(.WakeError(e.kind)) },
+        }
+    } else {
+        .None
+    }
+    .Ok(.Heartbeat(PresenceHeartbeatPacket {
+        peer_tag: peer_tag,
+        at_ms: at_ms,
+        custom_policy: custom_policy,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// WolSink (Live Loopback UDP Wake-on-LAN Receiver)
+// ---------------------------------------------------------------------------
+
+/// Binds a live `WolSink` UDP socket on `127.0.0.1:0` with an optional expected `MacAddr`.
+pub fn WolSink.bind_loopback(
+    expected_mac: Option<bm_reach_wake.MacAddr>,
+) -> Result<WolSink, WakeLiveError> needs { std.sys.Net } {
+    WolSink.bind(std.sys.SocketAddr.localhost(0u16), expected_mac)
+}
+
+/// Binds a live `WolSink` UDP socket on `addr` with an optional expected `MacAddr`.
+pub fn WolSink.bind(
+    addr: std.sys.SocketAddr,
+    expected_mac: Option<bm_reach_wake.MacAddr>,
+) -> Result<WolSink, WakeLiveError> needs { std.sys.Net } {
+    match expected_mac {
+        .Some(m) => {
+            if !m.is_valid() {
+                return .Err(.InvalidMac)
+            }
+        },
+        .None => {},
+    }
+    let (raw, port) = bind_udp_nonblocking(addr)?
+    .Ok(WolSink {
+        raw_fd: raw,
+        bound_port: port,
+        protocol: WAKE_ALPN,
+        expected_mac: expected_mac,
+        packets_received: 0u64,
+        packets_verified: 0u64,
+        packets_rejected: 0u64,
+    })
+}
+
+/// Receives and verifies one 102-byte Wake-on-LAN Magic Packet over OS UDP within `timeout_ms`.
+pub fn WolSink.recv_magic_packet(
+    mut sink: WolSink,
+    timeout_ms: u64,
+) -> Result<WolReceipt, WakeLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(sink.raw_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    sink.packets_received = sink.packets_received.wrapping_add(1u64)
+    let mac = match parse_wol_magic_packet(dg.bytes) {
+        .Ok(m) => m,
+        .Err(e) => {
+            sink.packets_rejected = sink.packets_rejected.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    match sink.expected_mac {
+        .Some(want) => {
+            match verify_wol_magic_packet(dg.bytes, want) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    sink.packets_rejected = sink.packets_rejected.wrapping_add(1u64)
+                    return .Err(e)
+                },
+            }
+        },
+        .None => {},
+    }
+    sink.packets_verified = sink.packets_verified.wrapping_add(1u64)
+    .Ok(WolReceipt {
+        mac: mac,
+        wire_len: dg.bytes.len(),
+        verified: true,
+        wire_bytes: move dg.bytes,
+    })
+}
+
+/// Closes the sink's underlying OS UDP socket idempotently.
+pub fn WolSink.close(mut sink: WolSink) needs { std.sys.Net } {
+    if sink.raw_fd >= 0i32 {
+        close_raw_fd(sink.raw_fd)
+        sink.raw_fd = -1i32
+    }
+}
+
+/// Serializes `WolSink` state into deterministic JSON with `"framing_only":true` and zero MAC/IP/port leakage.
+pub fn WolSink.snapshot_json(sink: WolSink) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"redacted\":true,\"socket_open\":")
+    push_bool(mut out, sink.raw_fd >= 0i32)
+    out.push_str(",\"expected_mac\":")
+    match sink.expected_mac {
+        .Some(m) => push_json_str(mut out, m.redacted_str()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"packets_received\":")
+    out.push_u64(sink.packets_received)
+    out.push_str(",\"packets_verified\":")
+    out.push_u64(sink.packets_verified)
+    out.push_str(",\"packets_rejected\":")
+    out.push_u64(sink.packets_rejected)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// WakeClient (Live Loopback UDP Sender)
+// ---------------------------------------------------------------------------
+
+/// Binds a live `WakeClient` UDP socket on `127.0.0.1:0`.
+pub fn WakeClient.bind_loopback() -> Result<WakeClient, WakeLiveError> needs { std.sys.Net } {
+    WakeClient.bind(std.sys.SocketAddr.localhost(0u16))
+}
+
+/// Binds a live `WakeClient` UDP socket on `addr`.
+pub fn WakeClient.bind(
+    addr: std.sys.SocketAddr,
+) -> Result<WakeClient, WakeLiveError> needs { std.sys.Net } {
+    let (raw, port) = bind_udp_nonblocking(addr)?
+    .Ok(WakeClient {
+        raw_fd: raw,
+        bound_port: port,
+        protocol: WAKE_ALPN,
+        wol_packets_sent: 0u64,
+        wake_packets_sent: 0u64,
+        heartbeats_sent: 0u64,
+        ticks_sent: 0u64,
+    })
+}
+
+/// Builds and sends a 102-byte Wake-on-LAN Magic Packet (`6x 0xFF` + `16x MAC`) over OS UDP.
+pub fn WakeClient.send_wol_magic_packet(
+    mut client: WakeClient,
+    target: std.sys.SocketAddr,
+    mac: bm_reach_wake.MacAddr,
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    let magic = match bm_reach_wake.build_wol_magic_packet(mac) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(.InvalidMac) },
+    }
+    let payload = copy_bytes_to_vec(magic, magic.len())
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.wol_packets_sent = client.wol_packets_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Sends a raw bounded UDP datagram from `client` to `target`.
+pub fn WakeClient.send_raw_bytes(
+    client: WakeClient,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    send_udp_bytes(client.raw_fd, target, payload)
+}
+
+/// Encodes and sends a `bm_reach_wake.WakePacket` (`RWKP`, `reach/wake/1`) over OS UDP.
+pub fn WakeClient.send_wake_packet(
+    mut client: WakeClient,
+    target: std.sys.SocketAddr,
+    pkt: bm_reach_wake.WakePacket,
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    let wire = match pkt.encode() {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(.WakeError(e.kind)) },
+    }
+    let payload = copy_bytes_to_vec(wire, wire.len())
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.wake_packets_sent = client.wake_packets_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Sends a live UDP presence heartbeat (`RPHB` v1) using the daemon's default policy.
+pub fn WakeClient.send_presence_heartbeat(
+    mut client: WakeClient,
+    target: std.sys.SocketAddr,
+    peer_tag: str,
+    at_ms: u64,
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    let frame = encode_presence_heartbeat(peer_tag, at_ms, .None)?
+    let sent = send_udp_bytes(client.raw_fd, target, frame)?
+    client.heartbeats_sent = client.heartbeats_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Sends a live UDP presence heartbeat (`RPHB` v1) with an explicit per-peer `PresencePolicy`.
+pub fn WakeClient.send_presence_heartbeat_with_policy(
+    mut client: WakeClient,
+    target: std.sys.SocketAddr,
+    peer_tag: str,
+    at_ms: u64,
+    policy: bm_reach_wake.PresencePolicy,
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    let frame = encode_presence_heartbeat(peer_tag, at_ms, .Some(policy))?
+    let sent = send_udp_bytes(client.raw_fd, target, frame)?
+    client.heartbeats_sent = client.heartbeats_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Sends a live UDP presence tick (`RPHB` v1) instructing the daemon to evaluate `now_ms`.
+pub fn WakeClient.send_presence_tick(
+    mut client: WakeClient,
+    target: std.sys.SocketAddr,
+    now_ms: u64,
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    let frame = encode_presence_tick(now_ms)
+    let sent = send_udp_bytes(client.raw_fd, target, frame)?
+    client.ticks_sent = client.ticks_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
+/// Closes the client's underlying OS UDP socket idempotently.
+pub fn WakeClient.close(mut client: WakeClient) needs { std.sys.Net } {
+    if client.raw_fd >= 0i32 {
+        close_raw_fd(client.raw_fd)
+        client.raw_fd = -1i32
+    }
+}
+
+/// Serializes `WakeClient` state into deterministic JSON with `"framing_only":true` and zero IP/port leakage.
+pub fn WakeClient.snapshot_json(client: WakeClient) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"redacted\":true,\"socket_open\":")
+    push_bool(mut out, client.raw_fd >= 0i32)
+    out.push_str(",\"wol_packets_sent\":")
+    out.push_u64(client.wol_packets_sent)
+    out.push_str(",\"wake_packets_sent\":")
+    out.push_u64(client.wake_packets_sent)
+    out.push_str(",\"heartbeats_sent\":")
+    out.push_u64(client.heartbeats_sent)
+    out.push_str(",\"ticks_sent\":")
+    out.push_u64(client.ticks_sent)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// WakeDaemon (Live Loopback UDP Wake + Presence Daemon)
+// ---------------------------------------------------------------------------
+
+/// Binds a live `WakeDaemon` on `127.0.0.1:0` (separate wake and presence UDP sockets) with default state.
+pub fn WakeDaemon.bind_loopback_defaults() -> Result<WakeDaemon, WakeLiveError> needs { std.sys.Net } {
+    WakeDaemon.bind_loopback(
+        bm_reach_wake.WakeReplayGuard.new(bm_reach_wake.DEFAULT_MAX_CLOCK_SKEW_MS),
+        bm_reach_wake.WakeRegistry.with_default_cap(),
+        bm_reach_wake.PresenceTable.with_defaults(),
+    )
+}
+
+/// Binds a live `WakeDaemon` on `127.0.0.1:0` using caller-supplied `bm_reach_wake` state machines.
+pub fn WakeDaemon.bind_loopback(
+    guard: bm_reach_wake.WakeReplayGuard,
+    move registry: bm_reach_wake.WakeRegistry,
+    move presence: bm_reach_wake.PresenceTable,
+) -> Result<WakeDaemon, WakeLiveError> needs { std.sys.Net } {
+    let (wake_fd, wake_port) = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))?
+    let pres_res = bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16))
+    let (presence_fd, presence_port) = match pres_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(wake_fd)
+            return .Err(e)
+        },
+    }
+    .Ok(WakeDaemon {
+        wake_fd: wake_fd,
+        wake_port: wake_port,
+        presence_fd: presence_fd,
+        presence_port: presence_port,
+        guard: guard,
+        registry: move registry,
+        presence: move presence,
+        wol_dispatches: 0u64,
+        wake_packets_accepted: 0u64,
+        wake_packets_rejected: 0u64,
+        presence_heartbeats_received: 0u64,
+        presence_ticks_received: 0u64,
+        presence_packets_rejected: 0u64,
+        sink_targets: [],
+        recent_nonces: [],
+        nonce_cursor: 0u64,
+    })
+}
+
+priv fn has_recent_nonce(ring: [[u8; 16]], nonce: [u8; 16]) -> bool {
+    for i in 0u64..ring.len() {
+        if nonce_eq(ring[i], nonce) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_recent_nonce(mut d: WakeDaemon, nonce: [u8; 16]) {
+    if d.recent_nonces.len() < bm_reach_wake.REPLAY_WINDOW_SIZE {
+        d.recent_nonces.push(nonce)
+    } else {
+        let idx = d.nonce_cursor % bm_reach_wake.REPLAY_WINDOW_SIZE
+        d.recent_nonces[idx] = nonce
+        d.nonce_cursor = d.nonce_cursor.wrapping_add(1u64)
+    }
+}
+
+priv fn find_sink_port(d: WakeDaemon, target_tag: str) -> Option<u16> {
+    for i in 0u64..d.sink_targets.len() {
+        if str_eq(d.sink_targets[i].target_tag, target_tag) {
+            return .Some(d.sink_targets[i].sink_port)
+        }
+    }
+    .None
+}
+
+priv fn registry_contains_tag(reg: bm_reach_wake.WakeRegistry, target_tag: str) -> bool {
+    for i in 0u64..reg.bindings.len() {
+        if str_eq(reg.bindings[i].target_tag, target_tag) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prune_orphaned_sinks(mut d: WakeDaemon) {
+    let kept: Vec<TargetSinkRoute> = []
+    for i in 0u64..d.sink_targets.len() {
+        if registry_contains_tag(d.registry, d.sink_targets[i].target_tag) {
+            kept.push(TargetSinkRoute {
+                target_tag: d.sink_targets[i].target_tag.clone(),
+                sink_port: d.sink_targets[i].sink_port,
+            })
+        }
+    }
+    d.sink_targets = kept
+}
+
+/// Registers a validated `WakeBinding` and binds its loopback `WolSink` port for automatic WoL dispatch.
+pub fn WakeDaemon.bind_target(
+    mut d: WakeDaemon,
+    move binding: bm_reach_wake.WakeBinding,
+    sink_port: u16,
+    now_ms: u64,
+) -> Result<(), WakeLiveError> {
+    if sink_port == 0u16 {
+        return .Err(.InvalidInput)
+    }
+    let tag = binding.target_tag.clone()
+    let has_route = match find_sink_port(d, tag) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_route && d.sink_targets.len() >= DEFAULT_MAX_SINKS {
+        return .Err(.SinkCapExceeded)
+    }
+    match d.registry.bind(move binding, now_ms) {
+        .Ok(_) => {},
+        .Err(e) => { return .Err(.WakeError(e.kind)) },
+    }
+    for i in 0u64..d.sink_targets.len() {
+        if str_eq(d.sink_targets[i].target_tag, tag) {
+            d.sink_targets[i].sink_port = sink_port
+            prune_orphaned_sinks(mut d)
+            return .Ok(())
+        }
+    }
+    d.sink_targets.push(TargetSinkRoute {
+        target_tag: tag,
+        sink_port: sink_port,
+    })
+    prune_orphaned_sinks(mut d)
+    .Ok(())
+}
+
+/// Removes a target binding and its bound `WolSink` route from `WakeDaemon`.
+pub fn WakeDaemon.unbind_target(mut d: WakeDaemon, target_tag: str) -> bool {
+    let removed = d.registry.unbind(target_tag)
+    prune_orphaned_sinks(mut d)
+    removed
+}
+
+/// Prunes all expired bindings at `now_ms` and removes orphaned sink routes, returning the count pruned.
+pub fn WakeDaemon.prune_expired(mut d: WakeDaemon, now_ms: u64) -> u64 {
+    let pruned = d.registry.prune_expired(now_ms)
+    prune_orphaned_sinks(mut d)
+    pruned
+}
+
+/// Monotonically advances the daemon's `WakeReplayGuard` minimum sequence floor.
+pub fn WakeDaemon.advance_replay_floor(mut d: WakeDaemon, new_floor: u64) {
+    d.guard.advance_floor(new_floor)
+}
+
+/// Receives one `WakePacket` (`RWKP`, `reach/wake/1`) over OS UDP, enforces the 64-slot replay
+/// guard and nonce deduplication, checks registry binding TTL/cooldown, and dispatches the
+/// 102-byte WoL Magic Packet over loopback UDP to the bound `WolSink`.
+pub fn WakeDaemon.serve_wake_once(
+    mut d: WakeDaemon,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<WakeDispatchResult, WakeLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(d.wake_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let wire_bytes = vec_to_bytes(dg.bytes)
+    let pkt = match bm_reach_wake.WakePacket.decode(wire_bytes) {
+        .Ok(p) => p,
+        .Err(e) => {
+            d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+            return .Err(.WakeError(e.kind))
+        },
+    }
+    let probe_guard = d.guard
+    match probe_guard.check_and_record(pkt, now_ms) {
+        .Ok(_) => {},
+        .Err(e) => {
+            d.guard = probe_guard
+            d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+            return .Err(.WakeError(e.kind))
+        },
+    }
+    if has_recent_nonce(d.recent_nonces, pkt.nonce) {
+        d.guard.rejected_count = d.guard.rejected_count.wrapping_add(1u64)
+        d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+        return .Err(.WakeError(.ReplayDuplicate))
+    }
+    d.guard = probe_guard
+    record_recent_nonce(mut d, pkt.nonce)
+
+    let binding = match d.registry.lookup(pkt.target_tag, now_ms) {
+        .Ok(b) => b,
+        .Err(e) => {
+            if e.kind == .BindingExpired {
+                let _ = d.prune_expired(now_ms)
+            }
+            d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+            return .Err(.WakeError(e.kind))
+        },
+    }
+    let sink_port = match find_sink_port(d, pkt.target_tag) {
+        .Some(p) => p,
+        .None => {
+            d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+            return .Err(.SinkNotBound)
+        },
+    }
+    let magic = match d.registry.request_wake(pkt.target_tag, now_ms) {
+        .Ok(m) => m,
+        .Err(e) => {
+            if e.kind == .BindingExpired {
+                let _ = d.prune_expired(now_ms)
+            }
+            d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+            return .Err(.WakeError(e.kind))
+        },
+    }
+    let wol_vec = copy_bytes_to_vec(magic, magic.len())
+    let sent = send_udp_bytes(d.wake_fd, std.sys.SocketAddr.localhost(sink_port), wol_vec)?
+    d.wol_dispatches = d.wol_dispatches.wrapping_add(1u64)
+    d.wake_packets_accepted = d.wake_packets_accepted.wrapping_add(1u64)
+    .Ok(WakeDispatchResult {
+        target_tag: pkt.target_tag.clone(),
+        sender_tag: pkt.sender_tag.clone(),
+        route_word: binding.route_word.clone(),
+        seq: pkt.seq,
+        wol_bytes_sent: sent,
+    })
+}
+
+/// Receives one live UDP presence heartbeat or tick frame (`RPHB` v1), updates `PresenceTable`,
+/// and returns all emitted `PresenceDelta` transition records.
+pub fn WakeDaemon.serve_presence_once(
+    mut d: WakeDaemon,
+    timeout_ms: u64,
+) -> Result<Vec<bm_reach_wake.PresenceDelta>, WakeLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dg = recv_udp_bytes(d.presence_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
+    let msg = match decode_presence_datagram(dg.bytes) {
+        .Ok(m) => m,
+        .Err(e) => {
+            d.presence_packets_rejected = d.presence_packets_rejected.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    match msg {
+        .Heartbeat(hb) => {
+            let res = match hb.custom_policy {
+                .Some(pol) => d.presence.record_heartbeat_with_policy(hb.peer_tag, hb.at_ms, pol),
+                .None => d.presence.record_heartbeat(hb.peer_tag, hb.at_ms),
+            }
+            match res {
+                .Ok(opt_delta) => {
+                    d.presence_heartbeats_received = d.presence_heartbeats_received.wrapping_add(1u64)
+                    let out: Vec<bm_reach_wake.PresenceDelta> = []
+                    match opt_delta {
+                        .Some(delta) => out.push(move delta),
+                        .None => {},
+                    }
+                    .Ok(move out)
+                },
+                .Err(e) => {
+                    d.presence_packets_rejected = d.presence_packets_rejected.wrapping_add(1u64)
+                    .Err(.WakeError(e.kind))
+                },
+            }
+        },
+        .Tick(now_ms) => {
+            match d.presence.tick(now_ms) {
+                .Ok(deltas) => {
+                    d.presence_ticks_received = d.presence_ticks_received.wrapping_add(1u64)
+                    .Ok(move deltas)
+                },
+                .Err(e) => {
+                    d.presence_packets_rejected = d.presence_packets_rejected.wrapping_add(1u64)
+                    .Err(.WakeError(e.kind))
+                },
+            }
+        },
+    }
+}
+
+/// Evaluates `PresenceTable.tick(now_ms)` directly on the daemon and returns sorted `PresenceDelta`s.
+pub fn WakeDaemon.tick_presence(
+    mut d: WakeDaemon,
+    now_ms: u64,
+) -> Result<Vec<bm_reach_wake.PresenceDelta>, WakeLiveError> {
+    match d.presence.tick(now_ms) {
+        .Ok(deltas) => .Ok(move deltas),
+        .Err(e) => .Err(.WakeError(e.kind)),
+    }
+}
+
+/// Closes both underlying OS UDP sockets of `WakeDaemon` idempotently.
+pub fn WakeDaemon.close(mut d: WakeDaemon) needs { std.sys.Net } {
+    if d.wake_fd >= 0i32 {
+        close_raw_fd(d.wake_fd)
+        d.wake_fd = -1i32
+    }
+    if d.presence_fd >= 0i32 {
+        close_raw_fd(d.presence_fd)
+        d.presence_fd = -1i32
+    }
+}
+
+/// Serializes `WakeDaemon` into deterministic JSON with `"framing_only":true`, explicit disclaimer,
+/// and strict redaction of all MACs, relay endpoints, and socket addresses/ports.
+pub fn WakeDaemon.snapshot_json(d: WakeDaemon) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, WAKE_ALPN)
+    out.push_str(",\"redacted\":true,\"wake_socket_open\":")
+    push_bool(mut out, d.wake_fd >= 0i32)
+    out.push_str(",\"presence_socket_open\":")
+    push_bool(mut out, d.presence_fd >= 0i32)
+    out.push_str(",\"bound_sink_count\":")
+    out.push_u64(d.sink_targets.len())
+    out.push_str(",\"wol_dispatches\":")
+    out.push_u64(d.wol_dispatches)
+    out.push_str(",\"wake_packets_accepted\":")
+    out.push_u64(d.wake_packets_accepted)
+    out.push_str(",\"wake_packets_rejected\":")
+    out.push_u64(d.wake_packets_rejected)
+    out.push_str(",\"presence_heartbeats_received\":")
+    out.push_u64(d.presence_heartbeats_received)
+    out.push_str(",\"presence_ticks_received\":")
+    out.push_u64(d.presence_ticks_received)
+    out.push_str(",\"presence_packets_rejected\":")
+    out.push_u64(d.presence_packets_rejected)
+    out.push_str(",\"core\":")
+    out.push_str(bm_reach_wake.snapshot_json(d.guard, d.registry, d.presence))
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+/// Serializes combined `WakeDaemon`, `WakeClient`, and `WolSink` state into deterministic JSON
+/// with `"framing_only":true`, explicit disclaimer, and zero MAC, relay endpoint, IP, or port leakage.
+pub fn snapshot_json(
+    daemon: WakeDaemon,
+    client: WakeClient,
+    sink: WolSink,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"redacted\":true,\"daemon\":")
+    out.push_str(daemon.snapshot_json())
+    out.push_str(",\"client\":")
+    out.push_str(client.snapshot_json())
+    out.push_str(",\"sink\":")
+    out.push_str(sink.snapshot_json())
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}

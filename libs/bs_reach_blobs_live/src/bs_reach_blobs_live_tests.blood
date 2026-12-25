@@ -1,0 +1,1285 @@
+namespace bs_reach_blobs_live
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_reach_blobs_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.into_str_lossy()
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let b = ((i.wrapping_mul(41u64).wrapping_add(seed.to_u64()).wrapping_add(i >> 7u64)) & 0xffu64).to_u8()
+        out.push(b)
+    }
+    move out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn u16_to_dec(v: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(v.to_u64())
+    out.into_str_lossy()
+}
+
+test "DiskBlobStore atomic put, get, has, and delete roundtrip with clean /tmp teardown" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("atomic_crud")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let payload = make_pattern(3000u64, 17u8)
+        let digest = match store.put_blob(payload) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(digest, bm_reach_blobs.sha256(payload))
+        assert match store.has_blob(digest) { .Ok(v) => v, .Err(_) => false }
+        assert store.blob_count() == 1u64
+        assert store.cache_len() == 1u64
+
+        // First read hits LRU cache.
+        let got_cached = match store.get_blob(digest) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bytes_eq(got_cached, payload)
+        assert store.cache_hits() == 1u64
+        assert store.cache_misses() == 0u64
+
+        // Clear cache and read again via hex digest from disk.
+        store.clear_cache()
+        assert store.cache_len() == 0u64
+        let got_disk = match store.get_blob_by_hex(digest.to_hex()) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bytes_eq(got_disk, payload)
+        assert store.cache_misses() == 1u64
+
+        // Delete blob and verify removal on disk and in cache.
+        let deleted = match store.delete_blob(digest) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        assert deleted
+        assert store.blob_count() == 0u64
+        assert store.cache_len() == 0u64
+        assert match store.has_blob(digest) { .Ok(v) => !v, .Err(_) => false }
+        assert store.get_blob(digest) is .Err(.NotFound)
+        assert match store.delete_blob(digest) { .Ok(v) => !v, .Err(_) => false }
+    }
+}
+
+test "DiskBlobStore detects on-disk byte tampering via SHA-256 verification" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("tamper_detect")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let payload = make_pattern(2048u64, 55u8)
+        let manifest = match store.put_pack("tamper-pack", payload, 512u32) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        let bpath = store.blob_path(manifest.content_sha256)
+
+        // Tamper one byte directly on disk behind the store's back.
+        let tampered = make_pattern(2048u64, 55u8)
+        tampered[777u64] = tampered[777u64] ^ 0x5au8
+        try {
+            std.sys.Fs.write(bpath, tampered)?
+        } catch {
+            _ => { assert false; return },
+        }
+
+        // Direct on-disk verification detects tamper even while cache holds clean copy.
+        assert store.verify_blob_on_disk(manifest.content_sha256) is .Err(.DigestMismatch)
+        assert store.tamper_detections() == 1u64
+
+        // After cache clear, get_blob and load_pack both reject tampered bytes.
+        store.clear_cache()
+        assert store.get_blob(manifest.content_sha256) is .Err(.DigestMismatch)
+        assert store.load_pack("tamper-pack") is .Err(.DigestMismatch)
+        assert store.tamper_detections() == 3u64
+    }
+}
+
+test "DiskBlobStore persists AssetPackManifest and survives cold-start reload" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("cold_start")
+        defer remove_tree_quiet(root)
+
+        let data_a = make_pattern(2300u64, 11u8)
+        let data_b = make_pattern(1500u64, 29u8)
+        let manifest_a = {
+            let s1 = match DiskBlobStore.open_default(root) {
+                .Ok(s) => s,
+                .Err(_) => { assert false; return },
+            }
+            let ma = match s1.put_pack("alpha.pack", data_a, 512u32) {
+                .Ok(m) => m,
+                .Err(_) => { assert false; return },
+            }
+            assert s1.put_pack("beta.pack", data_b, 512u32) is .Ok(_)
+            ma
+        }
+
+        // Fresh cold-start instance reloads both manifests from disk.
+        let s2 = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert s2.pack_count() == 2u64
+        assert s2.blob_count() == 2u64
+        let names = s2.list_pack_names()
+        assert names.len() == 2u64
+        assert names[0u64] == "alpha.pack"
+        assert names[1u64] == "beta.pack"
+
+        let reloaded = match s2.get_pack_manifest("alpha.pack") {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(reloaded.content_sha256, manifest_a.content_sha256)
+        assert bm_reach_blobs.BlobHash.equals(reloaded.blob_manifest.root_hash, manifest_a.blob_manifest.root_hash)
+        assert reloaded.blob_manifest.chunk_count == 5u32
+
+        let got_a = match s2.get_blob(reloaded.content_sha256) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bytes_eq(got_a, data_a)
+
+        let frame = match s2.get_chunk_frame("alpha.pack", 4u32) {
+            .Ok(f) => f,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.verify_chunk_proof(
+            reloaded.blob_manifest.root_hash,
+            4u32,
+            reloaded.blob_manifest.chunk_count,
+            frame.data,
+            frame.proof,
+        ) is .Ok(_)
+    }
+}
+
+test "DiskBlobStore rejects path traversal, slashes, backslashes, and NUL bytes" {
+    provide { std.sys.Host } {
+        assert validate_store_root("") is .Err(.EmptyPath)
+        assert validate_store_root("/tmp/safe/../escape") is .Err(.PathTraversal)
+        assert validate_store_root("..\\escape") is .Err(.InvalidPathByte)
+        assert validate_store_root("C:/tmp/blobs") is .Err(.WindowsDrivePath)
+
+        let nul_buf = std.bytes.Bytes.new()
+        nul_buf.push_str("/tmp/abc")
+        nul_buf.push_byte(0u8)
+        nul_buf.push_str("def")
+        let nul_path = nul_buf.into_str_lossy()
+        assert validate_store_root(nul_path) is .Err(.InvalidPathByte)
+        assert validate_safe_component(nul_path) is .Err(.PathTraversal)
+
+        let root = make_temp_dir("traversal_guard")
+        defer remove_tree_quiet(root)
+        let store = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+
+        assert store.get_blob_by_hex("../etc/passwd") is .Err(.PathTraversal)
+        assert store.get_blob_by_hex("a/b") is .Err(.PathTraversal)
+        assert store.get_blob_by_hex("a\\b") is .Err(.PathTraversal)
+        assert store.get_blob_by_hex("..") is .Err(.PathTraversal)
+        assert store.get_blob_by_hex("not-a-valid-hex-digest") is .Err(.InvalidDigest)
+        assert store.delete_blob_by_hex("../secret") is .Err(.PathTraversal)
+
+        assert store.put_pack("../escape", [1u8, 2u8], 256u32) is .Err(.PathTraversal)
+        assert store.put_pack("sub/pack", [1u8, 2u8], 256u32) is .Err(.PathTraversal)
+        assert store.put_pack("sub\\pack", [1u8, 2u8], 256u32) is .Err(.PathTraversal)
+        assert store.put_pack("bad..pack", [1u8, 2u8], 256u32) is .Err(.PathTraversal)
+        assert store.get_pack_manifest("../escape") is .Err(.PathTraversal)
+    }
+}
+
+test "DiskBlobStore rejects symlinks and non-regular directory entries with O_NOFOLLOW" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("symlink_guard")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let payload = make_pattern(512u64, 91u8)
+        let digest = bm_reach_blobs.sha256(payload)
+        let real_path = make_temp_dir("symlink_target")
+        defer remove_tree_quiet(real_path)
+
+        try {
+            std.sys.Fs.write(real_path, payload)?
+        } catch {
+            _ => { assert false; return },
+        }
+
+        // Plant a symlink at the blob's content-addressed path.
+        let bpath = store.blob_path(digest)
+        try {
+            std.sys.Fs.symlink(real_path, bpath)?
+        } catch {
+            _ => { assert false; return },
+        }
+        assert store.has_blob(digest) is .Err(.SymlinkRejected)
+        assert store.get_blob(digest) is .Err(.SymlinkRejected)
+        assert store.put_blob(payload) is .Err(.SymlinkRejected)
+        assert store.delete_blob(digest) is .Err(.SymlinkRejected)
+
+        // Replace symlink with a directory at another blob path -> NotRegularFile.
+        let payload2 = make_pattern(512u64, 92u8)
+        let digest2 = bm_reach_blobs.sha256(payload2)
+        let bpath2 = store.blob_path(digest2)
+        try {
+            std.sys.Fs.create_dir(bpath2)?
+        } catch {
+            _ => { assert false; return },
+        }
+        assert store.has_blob(digest2) is .Err(.NotRegularFile)
+        assert store.get_blob(digest2) is .Err(.NotRegularFile)
+        assert store.put_blob(payload2) is .Err(.NotRegularFile)
+
+        // Cold-start open rejects symlink inside blobs/ directory.
+        assert DiskBlobStore.open_default(root) is .Err(.SymlinkRejected)
+    }
+}
+
+test "DiskBlobStore LRU cache evicts least-recently-used entries by entry cap and reloads from disk" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("lru_entries")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open(root, 2u64, 1048576u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let b1 = make_pattern(400u64, 1u8)
+        let b2 = make_pattern(400u64, 2u8)
+        let b3 = make_pattern(400u64, 3u8)
+
+        let d1 = match store.put_blob(b1) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let d2 = match store.put_blob(b2) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert store.cache_len() == 2u64
+        assert store.cache_evictions() == 0u64
+
+        // Touch d1 so d2 becomes the least-recently-used entry.
+        assert store.get_blob(d1) is .Ok(_)
+        assert store.cache_hits() == 1u64
+
+        // Insert d3 -> must evict d2, keeping d1 and d3 resident.
+        let d3 = match store.put_blob(b3) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert store.cache_len() == 2u64
+        assert store.cache_evictions() == 1u64
+        assert store.is_cached(d1)
+        assert !store.is_cached(d2)
+        assert store.is_cached(d3)
+
+        // Reading evicted d2 reloads from disk (cache miss), evicts d1, and recovers exact bytes.
+        let got_d2 = match store.get_blob(d2) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bytes_eq(got_d2, b2)
+        assert store.cache_misses() == 1u64
+        assert store.cache_evictions() == 2u64
+        assert store.is_cached(d2)
+        assert !store.is_cached(d1)
+    }
+}
+
+test "DiskBlobStore LRU cache enforces max_cache_bytes budget and promotes hot entries" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("lru_bytes")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open(root, 16u64, 1000u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let a = make_pattern(450u64, 10u8)
+        let b = make_pattern(450u64, 20u8)
+        let c = make_pattern(450u64, 30u8)
+        let huge = make_pattern(1500u64, 40u8)
+
+        let da = match store.put_blob(a) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        let db = match store.put_blob(b) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert store.cache_bytes() == 900u64
+
+        // Promote da, then insert dc (450 B) -> db evicted so bytes stay <= 1000.
+        assert store.get_blob(da) is .Ok(_)
+        let dc = match store.put_blob(c) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert store.cache_bytes() == 900u64
+        assert store.is_cached(da)
+        assert !store.is_cached(db)
+        assert store.is_cached(dc)
+
+        // Oversized blob (> max_cache_bytes) is persisted to disk without wiping hot cache entries.
+        let dh = match store.put_blob(huge) { .Ok(h) => h, .Err(_) => { assert false; return } }
+        assert !store.is_cached(dh)
+        assert store.is_cached(da)
+        assert store.is_cached(dc)
+        let got_huge = match store.get_blob(dh) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert bytes_eq(got_huge, huge)
+    }
+}
+
+test "DiskBlobStore generates and verifies Merkle inclusion proofs across odd and even chunk counts" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("merkle_proofs")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        // 5 chunks (odd) with non-multiple final chunk: 4 * 512 + 123 = 2171 bytes.
+        let odd_data = make_pattern(2171u64, 61u8)
+        let m_odd = match store.put_pack("odd-pack", odd_data, 512u32) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert m_odd.blob_manifest.chunk_count == 5u32
+        for idx in 0u32..5u32 {
+            let f = match store.get_chunk_frame("odd-pack", idx) {
+                .Ok(fr) => fr,
+                .Err(_) => { assert false; return },
+            }
+            assert bm_reach_blobs.verify_chunk_proof(
+                m_odd.blob_manifest.root_hash,
+                idx,
+                5u32,
+                f.data,
+                f.proof,
+            ) is .Ok(_)
+        }
+
+        // 4 chunks (even): 4 * 512 = 2048 bytes.
+        let even_data = make_pattern(2048u64, 62u8)
+        let m_even = match store.put_pack("even-pack", even_data, 512u32) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert m_even.blob_manifest.chunk_count == 4u32
+        let f2 = match store.get_chunk_frame("even-pack", 2u32) {
+            .Ok(fr) => fr,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.verify_chunk_proof(
+            m_even.blob_manifest.root_hash,
+            2u32,
+            4u32,
+            f2.data,
+            f2.proof,
+        ) is .Ok(_)
+
+        // Flip one byte and verify Merkle proof rejects tampering.
+        f2.data[0u64] = f2.data[0u64] ^ 0x01u8
+        assert bm_reach_blobs.verify_chunk_proof(
+            m_even.blob_manifest.root_hash,
+            2u32,
+            4u32,
+            f2.data,
+            f2.proof,
+        ) is .Err(_)
+    }
+}
+
+test "DiskBlobStore handles empty zero-byte pack with domain-separated root hash" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("empty_pack")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let m = match store.put_pack("empty.pack", [], 512u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert m.blob_manifest.total_size == 0u64
+        assert m.blob_manifest.chunk_count == 0u32
+        assert bm_reach_blobs.BlobHash.equals(m.blob_manifest.root_hash, bm_reach_blobs.hash_empty_pack())
+        assert bm_reach_blobs.BlobHash.equals(m.content_sha256, bm_reach_blobs.sha256([]))
+
+        let reloaded = match DiskBlobStore.open_default(root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let rm = match reloaded.get_pack_manifest("empty.pack") {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert rm.blob_manifest.total_size == 0u64
+        let raw = match reloaded.get_blob(rm.content_sha256) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert raw.len() == 0u64
+    }
+}
+
+test "AssetPackManifest wire encode and decode reject truncated and trailing bytes" {
+    provide { std.sys.Host } {
+        let data = make_pattern(1024u64, 33u8)
+        let pack = match bm_reach_blobs.build_manifest_and_chunks("wire-pack", data, 256u32) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let m = AssetPackManifest {
+            blob_manifest: pack.manifest.clone_manifest(),
+            content_sha256: bm_reach_blobs.sha256(data),
+        }
+        let encoded = match m.encode() {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let decoded = match AssetPackManifest.decode(encoded) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert decoded.blob_manifest.pack_name == "wire-pack"
+        assert bm_reach_blobs.BlobHash.equals(decoded.content_sha256, m.content_sha256)
+
+        // Truncated bytes rejected.
+        let trunc: Vec<u8> = []
+        for i in 0u64..(encoded.len() - 1u64) {
+            trunc.push(encoded[i])
+        }
+        assert AssetPackManifest.decode(trunc) is .Err(.ManifestCorrupt)
+
+        // Trailing bytes rejected.
+        let extra = encoded
+        extra.push(0x99u8)
+        assert AssetPackManifest.decode(extra) is .Err(.ManifestCorrupt)
+    }
+}
+
+test "live loopback TCP fetch manifest and multi-chunk pack persists atomically to disk" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("tcp_full_src")
+        let dst_root = make_temp_dir("tcp_full_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(4300u64, 71u8)
+        let src_manifest = match src.put_pack("tcp-full-pack", payload, 1024u32) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        // 1. Fetch AssetPackManifest over live loopback TCP.
+        let call_m = match client.begin_manifest_req_tcp(server.tcp_addr(), "tcp-full-pack", DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let srv_m = match server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv_m.transport == .Tcp
+        assert !srv_m.sent_error
+        let manifest = match client.finish_manifest_tcp(mut call_m, DEFAULT_TIMEOUT_MS) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(manifest.content_sha256, src_manifest.content_sha256)
+        assert manifest.blob_manifest.chunk_count == 5u32
+
+        // 2. Fetch all chunks over live loopback TCP and verify Merkle proofs.
+        let xfer = match ChunkTransfer.new(manifest) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let req = match xfer.next_chunk_request(16u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        let call_c = match client.begin_chunks_req_tcp(server.tcp_addr(), req, DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let srv_c = match server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv_c.chunks_sent == 5u32
+        let frames = match client.finish_chunks_tcp(mut call_c, DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        assert frames.len() == 5u64
+        for i in 0u64..frames.len() {
+            assert xfer.accept_chunk(frames[i], .Tcp) is .Ok(.Accepted)
+        }
+        assert xfer.is_complete()
+        let saved_sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(saved_sha, src_manifest.content_sha256)
+        assert xfer.persisted
+
+        // Cold-start reload destination store and verify exact persisted bytes.
+        let dst_reloaded = match DiskBlobStore.open_default(dst_root) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let persisted = match dst_reloaded.get_blob(saved_sha) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bytes_eq(persisted, payload)
+    }
+}
+
+test "live loopback UDP fetch manifest and multi-chunk pack persists atomically to disk" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("udp_full_src")
+        let dst_root = make_temp_dir("udp_full_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(3500u64, 83u8)
+        let src_manifest = match src.put_pack("udp-full-pack", payload, 1024u32) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        assert client.send_manifest_req_udp(server.udp_addr(), "udp-full-pack") is .Ok(())
+        let srv_m = match server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv_m.transport == .Udp
+        let manifest = match client.recv_manifest_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert manifest.blob_manifest.chunk_count == 4u32
+
+        let xfer = match ChunkTransfer.new(manifest) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let req = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert client.send_chunks_req_udp(server.udp_addr(), req) is .Ok(())
+        let srv_c = match server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv_c.chunks_sent == 4u32
+        let frames = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..frames.len() {
+            assert xfer.accept_chunk(frames[i], .Udp) is .Ok(.Accepted)
+        }
+        assert xfer.is_complete()
+        assert xfer.udp_chunks_received == 4u64
+        let sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(sha, src_manifest.content_sha256)
+        let got = match dst.get_blob(sha) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bytes_eq(got, payload)
+    }
+}
+
+test "live loopback TCP resumable transfer pauses mid-way and resumes only missing chunks" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("tcp_resume_src")
+        let dst_root = make_temp_dir("tcp_resume_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(3072u64, 44u8) // 6 chunks of 512 bytes.
+        let src_manifest = match src.put_pack("tcp-resume", payload, 512u32) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        let xfer = match ChunkTransfer.new(src_manifest.clone_manifest()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+
+        // Round 1: fetch only first 2 chunks [0..2).
+        let req1 = match xfer.next_chunk_request(2u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert req1.start_chunk == 0u32 && req1.count == 2u32
+        let c1 = match client.begin_chunks_req_tcp(server.tcp_addr(), req1, DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let f1 = match client.finish_chunks_tcp(mut c1, DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..f1.len() {
+            assert xfer.accept_chunk(f1[i], .Tcp) is .Ok(.Accepted)
+        }
+        assert xfer.have_count() == 2u32
+        assert xfer.missing_count() == 4u32
+
+        // Pause mid-transfer: requests and chunk ingestion rejected while paused.
+        xfer.pause()
+        assert xfer.paused
+        assert xfer.next_chunk_request(4u32) is .Err(.TransferPaused)
+
+        // Resume: next request starts strictly at chunk 2 (only missing chunks [2..6)).
+        xfer.resume()
+        assert !xfer.paused
+        assert xfer.resume_rounds == 1u64
+        let req2 = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert req2.start_chunk == 2u32 && req2.count == 4u32
+        let c2 = match client.begin_chunks_req_tcp(server.tcp_addr(), req2, DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let srv2 = match server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv2.chunks_sent == 4u32
+        let f2 = match client.finish_chunks_tcp(mut c2, DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..f2.len() {
+            assert xfer.accept_chunk(f2[i], .Tcp) is .Ok(.Accepted)
+        }
+        assert xfer.is_complete()
+        assert xfer.next_chunk_request(4u32) is .Ok(.None)
+
+        let sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(sha, src_manifest.content_sha256)
+        let got = match dst.get_blob(sha) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bytes_eq(got, payload)
+    }
+}
+
+test "live loopback UDP resumable transfer handles out-of-order chunks and duplicate suppression" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("udp_ooo_src")
+        let dst_root = make_temp_dir("udp_ooo_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(2560u64, 99u8) // 5 chunks of 512 bytes.
+        let m = match src.put_pack("udp-ooo", payload, 512u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        let xfer = match ChunkTransfer.new(m.clone_manifest()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+        // Fetch chunks [3..5) first (out of order).
+        let req_tail = match bm_reach_blobs.BlobReq.get_chunks("udp-ooo", m.blob_manifest.root_hash, 3u32, 2u32) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert client.send_chunks_req_udp(server.udp_addr(), req_tail) is .Ok(())
+        assert server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let tail_frames = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        // Ingest chunk 4 before chunk 3, plus a duplicate of chunk 4.
+        assert xfer.accept_chunk(tail_frames[1u64].clone_frame(), .Udp) is .Ok(.Accepted)
+        assert xfer.accept_chunk(tail_frames[1u64].clone_frame(), .Udp) is .Ok(.Duplicate)
+        assert xfer.accept_chunk(tail_frames[0u64].clone_frame(), .Udp) is .Ok(.Accepted)
+        assert xfer.have_count() == 2u32
+        assert xfer.receiver.duplicate_chunks == 1u64
+        assert xfer.has_chunk(3u32) && xfer.has_chunk(4u32)
+        assert !xfer.has_chunk(0u32)
+
+        // Bitmap next_missing_range must ask strictly for [0..3).
+        let req_head = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert req_head.start_chunk == 0u32 && req_head.count == 3u32
+        assert client.send_chunks_req_udp(server.udp_addr(), req_head) is .Ok(())
+        assert server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let head_frames = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..head_frames.len() {
+            assert xfer.accept_chunk(head_frames[i], .Udp) is .Ok(.Accepted)
+        }
+        assert xfer.is_complete()
+        let sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        let got = match dst.get_blob(sha) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bytes_eq(got, payload)
+    }
+}
+
+test "live loopback TCP rejects corrupted chunk via Merkle proof then retries and completes" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("tcp_corrupt_src")
+        let dst_root = make_temp_dir("tcp_corrupt_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(2560u64, 121u8) // 5 chunks of 512 bytes.
+        let m = match src.put_pack("tcp-corrupt", payload, 512u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        // Arm live wire corruption on chunk 2.
+        server.inject_corrupt_chunk_once(2u32, 19u64, 0x7eu8)
+
+        let xfer = match ChunkTransfer.new(m.clone_manifest()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let req1 = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        let c1 = match client.begin_chunks_req_tcp(server.tcp_addr(), req1, DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let srv1 = match server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv1.fault_triggered
+        let frames1 = match client.finish_chunks_tcp(mut c1, DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        assert frames1.len() == 5u64
+        for i in 0u64..frames1.len() {
+            let res = xfer.accept_chunk(frames1[i], .Tcp)
+            if i == 2u64 {
+                assert res is .Err(.ChunkRejected)
+            } else {
+                assert res is .Ok(.Accepted)
+            }
+        }
+        assert xfer.corrupted_chunks_rejected == 1u64
+        assert xfer.have_count() == 4u32
+        assert !xfer.has_chunk(2u32)
+
+        // Retry only the missing chunk 2.
+        let retry_req = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert retry_req.start_chunk == 2u32 && retry_req.count == 1u32
+        let c2 = match client.begin_chunks_req_tcp(server.tcp_addr(), retry_req, DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let srv2 = match server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert !srv2.fault_triggered && srv2.chunks_sent == 1u32
+        let frames2 = match client.finish_chunks_tcp(mut c2, DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        assert frames2.len() == 1u64
+        assert xfer.accept_chunk(frames2[0u64], .Tcp) is .Ok(.Accepted)
+        assert xfer.is_complete()
+
+        let sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(sha, m.content_sha256)
+        let got = match dst.get_blob(sha) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bytes_eq(got, payload)
+    }
+}
+
+test "live loopback UDP rejects corrupted chunk via Merkle proof then retries and completes" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("udp_corrupt_src")
+        let dst_root = make_temp_dir("udp_corrupt_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(2048u64, 133u8) // 4 chunks of 512 bytes.
+        let m = match src.put_pack("udp-corrupt", payload, 512u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        server.inject_corrupt_chunk_once(1u32, 42u64, 0xc3u8)
+        let xfer = match ChunkTransfer.new(m.clone_manifest()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+        let req1 = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert client.send_chunks_req_udp(server.udp_addr(), req1) is .Ok(())
+        let srv1 = match server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv1.fault_triggered
+        let frames1 = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..frames1.len() {
+            let r = xfer.accept_chunk(frames1[i], .Udp)
+            if i == 1u64 {
+                assert r is .Err(.ChunkRejected)
+            } else {
+                assert r is .Ok(.Accepted)
+            }
+        }
+        assert xfer.corrupted_chunks_rejected == 1u64
+
+        // Retry only chunk 1 over UDP.
+        let req2 = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert req2.start_chunk == 1u32 && req2.count == 1u32
+        assert client.send_chunks_req_udp(server.udp_addr(), req2) is .Ok(())
+        assert server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let frames2 = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        assert frames2.len() == 1u64
+        assert xfer.accept_chunk(frames2[0u64], .Udp) is .Ok(.Accepted)
+        assert xfer.is_complete()
+
+        let sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        let got = match dst.get_blob(sha) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bytes_eq(got, payload)
+    }
+}
+
+test "live loopback UDP handles dropped chunk, requests only missing gap, and completes" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("udp_drop_src")
+        let dst_root = make_temp_dir("udp_drop_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(3072u64, 145u8) // 6 chunks of 512 bytes.
+        let m = match src.put_pack("udp-drop", payload, 512u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        // Drop chunk 3 once in transit.
+        server.inject_drop_chunk_once(3u32)
+        let xfer = match ChunkTransfer.new(m.clone_manifest()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let req1 = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert client.send_chunks_req_udp(server.udp_addr(), req1) is .Ok(())
+        let srv1 = match server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv1.fault_triggered && srv1.chunks_sent == 5u32
+        let frames1 = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        assert frames1.len() == 5u64
+        for i in 0u64..frames1.len() {
+            assert xfer.accept_chunk(frames1[i], .Udp) is .Ok(.Accepted)
+        }
+        assert xfer.have_count() == 5u32 && xfer.missing_count() == 1u32
+        assert !xfer.has_chunk(3u32)
+
+        // Resume requests strictly chunk 3.
+        let req2 = match xfer.next_chunk_request(8u32) {
+            .Ok(.Some(r)) => r,
+            _ => { assert false; return },
+        }
+        assert req2.start_chunk == 3u32 && req2.count == 1u32
+        assert client.send_chunks_req_udp(server.udp_addr(), req2) is .Ok(())
+        assert server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let frames2 = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        assert frames2.len() == 1u64
+        assert xfer.accept_chunk(frames2[0u64], .Udp) is .Ok(.Accepted)
+        assert xfer.is_complete()
+
+        let sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        let got = match dst.get_blob(sha) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bytes_eq(got, payload)
+    }
+}
+
+test "hybrid resumable transfer starts over TCP, pauses, resumes over UDP, and persists atomically" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("hybrid_src")
+        let dst_root = make_temp_dir("hybrid_dst")
+        defer remove_tree_quiet(src_root)
+        defer remove_tree_quiet(dst_root)
+
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(2560u64, 155u8) // 5 chunks of 512 bytes.
+        let m = match src.put_pack("hybrid-pack", payload, 512u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        let xfer = match ChunkTransfer.new(m.clone_manifest()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+        // First 2 chunks over TCP.
+        let r1 = match xfer.next_chunk_request(2u32) { .Ok(.Some(r)) => r, _ => { assert false; return } }
+        let c1 = match client.begin_chunks_req_tcp(server.tcp_addr(), r1, DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let f1 = match client.finish_chunks_tcp(mut c1, DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..f1.len() {
+            assert xfer.accept_chunk(f1[i], .Tcp) is .Ok(.Accepted)
+        }
+
+        // Pause and resume over UDP for remaining 3 chunks.
+        xfer.pause()
+        xfer.resume()
+        let r2 = match xfer.next_chunk_request(8u32) { .Ok(.Some(r)) => r, _ => { assert false; return } }
+        assert r2.start_chunk == 2u32 && r2.count == 3u32
+        assert client.send_chunks_req_udp(server.udp_addr(), r2) is .Ok(())
+        assert server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        let f2 = match client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) {
+            .Ok(fs) => fs,
+            .Err(_) => { assert false; return },
+        }
+        for i in 0u64..f2.len() {
+            assert xfer.accept_chunk(f2[i], .Udp) is .Ok(.Accepted)
+        }
+        assert xfer.tcp_chunks_received == 2u64
+        assert xfer.udp_chunks_received == 3u64
+        assert xfer.is_complete()
+
+        let sha = match xfer.finalize_and_persist(mut dst) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        let got = match dst.get_blob(sha) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert bytes_eq(got, payload)
+    }
+}
+
+test "ChunkTransfer rejects premature finalization and content SHA-256 mismatch" {
+    provide { std.sys.Host } {
+        let dst_root = make_temp_dir("xfer_mismatch")
+        defer remove_tree_quiet(dst_root)
+        let dst = match DiskBlobStore.open_default(dst_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        let payload = make_pattern(1024u64, 161u8)
+        let pack = match bm_reach_blobs.build_manifest_and_chunks("bad-sha", payload, 512u32) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        // Intentionally mismatch content_sha256 vs payload while Merkle tree matches payload.
+        let wrong_sha = bm_reach_blobs.sha256_str("completely-different-content")
+        let bad_manifest = AssetPackManifest {
+            blob_manifest: pack.manifest.clone_manifest(),
+            content_sha256: wrong_sha,
+        }
+        let xfer = match ChunkTransfer.new(bad_manifest) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+        // Premature finalization fails before chunks arrive.
+        assert xfer.finalize_and_persist(mut dst) is .Err(.TransferIncomplete)
+
+        let f0 = match pack.make_chunk_frame(0u32) { .Ok(f) => f, .Err(_) => { assert false; return } }
+        let f1 = match pack.make_chunk_frame(1u32) { .Ok(f) => f, .Err(_) => { assert false; return } }
+        assert xfer.accept_chunk(f0, .Tcp) is .Ok(.Accepted)
+        assert xfer.accept_chunk(f1, .Tcp) is .Ok(.Accepted)
+        assert xfer.is_complete()
+
+        // Finalization catches the full SHA-256 mismatch and refuses to persist.
+        assert xfer.finalize_and_persist(mut dst) is .Err(.DigestMismatch)
+        assert !xfer.persisted
+        assert dst.pack_count() == 0u64
+    }
+}
+
+test "live server rejects unknown pack, wrong root_hash, and client rejects non-loopback address" {
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("err_cases")
+        defer remove_tree_quiet(src_root)
+        let src = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(1024u64, 171u8)
+        assert src.put_pack("known-pack", payload, 512u32) is .Ok(_)
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+
+        // Unknown pack over TCP -> RemoteError.
+        let c1 = match client.begin_manifest_req_tcp(server.tcp_addr(), "no-such-pack", DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let srv1 = match server.serve_one_tcp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv1.sent_error
+        assert client.finish_manifest_tcp(mut c1, DEFAULT_TIMEOUT_MS) is .Err(.RemoteError)
+
+        // Wrong root_hash over UDP -> RemoteError.
+        let wrong_root = bm_reach_blobs.sha256_str("wrong-root")
+        let bad_req = match bm_reach_blobs.BlobReq.get_chunks("known-pack", wrong_root, 0u32, 1u32) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert client.send_chunks_req_udp(server.udp_addr(), bad_req) is .Ok(())
+        let srv2 = match server.serve_one_udp(mut src, DEFAULT_TIMEOUT_MS) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        assert srv2.sent_error
+        assert client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) is .Err(.RemoteError)
+
+        // Client rejects non-loopback IPv4 address (192.0.2.1:9000) and port 0.
+        let non_loopback = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]), 9000u16)
+        assert client.send_manifest_req_udp(non_loopback, "known-pack") is .Err(.NonLoopbackAddress)
+        assert client.begin_manifest_req_tcp(non_loopback, "known-pack", DEFAULT_TIMEOUT_MS) is .Err(.NonLoopbackAddress)
+        assert client.send_manifest_req_udp(std.sys.SocketAddr.localhost(0u16), "known-pack") is .Err(.NonLoopbackAddress)
+    }
+}
+
+test "resumable BlobHaveBitset checkpoint persists atomically and reloads across cold start" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("bitset_ckpt")
+        defer remove_tree_quiet(dir)
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            _ => { assert false; return },
+        }
+        let ckpt_path = std.bytes.Bytes.new()
+        ckpt_path.push_str(dir)
+        ckpt_path.push_str("/progress.rbhv")
+        let path_str = ckpt_path.into_str_lossy()
+
+        let root_hash = bm_reach_blobs.sha256_str("ckpt-pack-root")
+        let bs = match bm_reach_blobs.BlobHaveBitset.new(root_hash, 10u32) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bs.set_chunk(0u32) is .Ok(true)
+        assert bs.set_chunk(2u32) is .Ok(true)
+        assert bs.set_chunk(7u32) is .Ok(true)
+
+        assert save_have_bitset_atomic(path_str, bs) is .Ok(())
+        let reloaded = match load_have_bitset_safe(path_str) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert bm_reach_blobs.BlobHash.equals(reloaded.root_hash, root_hash)
+        assert reloaded.have_count() == 3u32
+        assert reloaded.has_chunk(0u32) && reloaded.has_chunk(2u32) && reloaded.has_chunk(7u32)
+        assert !reloaded.has_chunk(1u32)
+        let rng = match reloaded.next_missing_range(4u32) {
+            .Some(r) => r,
+            .None => { assert false; return },
+        }
+        assert rng.start_chunk == 1u32 && rng.count == 1u32
+    }
+}
+
+test "deterministic JSON snapshots for store, server, client, and transfer leak zero raw IP or port" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("json_snap")
+        defer remove_tree_quiet(root)
+
+        let store = match DiskBlobStore.open_default(root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(1024u64, 191u8)
+        let m = match store.put_pack("snap-pack", payload, 512u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer BlobServer.close(mut server)
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        defer BlobClient.close(mut client)
+        let xfer = match ChunkTransfer.new(m) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+        let s_json = store.snapshot_json()
+        let srv_json = server.snapshot_json()
+        let cli_json = client.snapshot_json()
+        let xf_json = xfer.snapshot_json()
+
+        // Deterministic on repeated calls.
+        assert s_json == store.snapshot_json()
+        assert srv_json == server.snapshot_json()
+        assert cli_json == client.snapshot_json()
+        assert xf_json == xfer.snapshot_json()
+
+        // Expected canonical keys present.
+        assert str_contains(s_json, "\"component\":\"disk_blob_store\"")
+        assert str_contains(s_json, "\"pack_name\":\"snap-pack\"")
+        assert str_contains(srv_json, "\"component\":\"blob_server\"")
+        assert str_contains(srv_json, "\"loopback_only\":true")
+        assert str_contains(cli_json, "\"component\":\"blob_client\"")
+        assert str_contains(xf_json, "\"component\":\"chunk_transfer\"")
+
+        // Zero raw IP, port, or host /tmp path leakage across all snapshots.
+        let tcp_port_s = u16_to_dec(server.tcp_port())
+        let udp_port_s = u16_to_dec(server.udp_port())
+        let snaps: Vec<str> = [s_json, srv_json, cli_json, xf_json]
+        for i in 0u64..snaps.len() {
+            let j = snaps[i]
+            assert !str_contains(j, "127.0.0.1")
+            assert !str_contains(j, "localhost")
+            assert !str_contains(j, "::1")
+            assert !str_contains(j, "/tmp/")
+            assert !str_contains(j, tcp_port_s)
+            assert !str_contains(j, udp_port_s)
+        }
+    }
+}

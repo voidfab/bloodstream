@@ -1,0 +1,2865 @@
+/// `bs_reach_blobs_live`: live on-disk content-addressed blob store and loopback TCP/UDP
+/// server/client adapter built on `bm_reach_blobs`.
+namespace bs_reach_blobs_live
+
+/// Default network poll timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Maximum permitted network poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default maximum number of cached blobs kept in memory by `DiskBlobStore`.
+pub const DEFAULT_MAX_CACHE_ENTRIES: u64 = 64u64
+/// Default maximum total cached blob bytes kept in memory by `DiskBlobStore` (16 MiB).
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 16777216u64
+/// Maximum wire frame size allowed on loopback UDP sockets (safe below macOS default 9216 B limit).
+pub const UDP_MAX_FRAME_BYTES: u64 = 8192u64
+/// Maximum wire frame size allowed on loopback TCP connections (128 KiB).
+pub const TCP_MAX_FRAME_BYTES: u64 = 131072u64
+/// Maximum persisted manifest file size in bytes.
+pub const MAX_MANIFEST_FILE_BYTES: u64 = 4096u64
+/// Maximum persisted have-bitset checkpoint file size in bytes.
+pub const MAX_CHECKPOINT_FILE_BYTES: u64 = 65536u64
+
+/// Four-byte wire magic for `AssetPackManifest` envelopes (`"BSAM"`).
+pub const ASSET_MANIFEST_MAGIC: [u8; 4] = [0x42u8, 0x53u8, 0x41u8, 0x4du8]
+/// Four-byte wire magic for live server response envelopes (`"BSBR"`).
+pub const WIRE_RESP_MAGIC: [u8; 4] = [0x42u8, 0x53u8, 0x42u8, 0x52u8]
+/// Wire envelope version for `bs_reach_blobs_live`.
+pub const LIVE_WIRE_VERSION: u8 = 1u8
+
+priv const RESP_TAG_MANIFEST: u8 = 1u8
+priv const RESP_TAG_CHUNK: u8 = 2u8
+priv const RESP_TAG_END: u8 = 3u8
+priv const RESP_TAG_ERROR: u8 = 4u8
+
+priv const ERR_CODE_NOT_FOUND: u8 = 1u8
+priv const ERR_CODE_ROOT_MISMATCH: u8 = 2u8
+priv const ERR_CODE_BAD_REQUEST: u8 = 3u8
+priv const ERR_CODE_CORRUPT_STORE: u8 = 4u8
+priv const ERR_CODE_FRAME_TOO_LARGE: u8 = 5u8
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 64i32
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+
+priv const B_NUL: u8 = 0u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DEL: u8 = 127u8
+
+/// Transport kind used for live loopback blob exchange.
+@derive(Copy, Eq)
+pub enum TransportKind {
+    Tcp,
+    Udp,
+}
+
+/// Returns the canonical lowercase label for a `TransportKind`.
+pub fn TransportKind.as_str(t: TransportKind) -> str {
+    match t {
+        .Tcp => "tcp",
+        .Udp => "udp",
+    }
+}
+
+/// Errors returned by `bs_reach_blobs_live` on-disk store, Merkle verification, and live loopback sockets.
+@derive(Copy, Eq)
+pub enum BlobLiveError {
+    InvalidParameter,
+    InvalidDigest,
+    InvalidPackName,
+    EmptyPath,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    SymlinkRejected,
+    NotRegularFile,
+    NotDirectory,
+    NotFound,
+    Denied,
+    FileTooLarge,
+    DigestMismatch,
+    ManifestCorrupt,
+    TransferPaused,
+    TransferIncomplete,
+    ChunkRejected,
+    ServerClosed,
+    ClientClosed,
+    NonLoopbackAddress,
+    InvalidTimeout,
+    TimedOut,
+    FrameTooLarge,
+    InvalidWireFrame,
+    RemoteError,
+    NetworkError,
+    IoFailed { code: i32 },
+    CoreError(bm_reach_blobs.BlobErrorKind),
+}
+
+/// Returns a stable snake_case diagnostic label for `err`.
+pub fn BlobLiveError.label(err: BlobLiveError) -> str {
+    match err {
+        .InvalidParameter => "invalid_parameter",
+        .InvalidDigest => "invalid_digest",
+        .InvalidPackName => "invalid_pack_name",
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .NotDirectory => "not_directory",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .FileTooLarge => "file_too_large",
+        .DigestMismatch => "digest_mismatch",
+        .ManifestCorrupt => "manifest_corrupt",
+        .TransferPaused => "transfer_paused",
+        .TransferIncomplete => "transfer_incomplete",
+        .ChunkRejected => "chunk_rejected",
+        .ServerClosed => "server_closed",
+        .ClientClosed => "client_closed",
+        .NonLoopbackAddress => "non_loopback_address",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .FrameTooLarge => "frame_too_large",
+        .InvalidWireFrame => "invalid_wire_frame",
+        .RemoteError => "remote_error",
+        .NetworkError => "network_error",
+        .IoFailed { code: _ } => "io_failed",
+        .CoreError(_) => "core_error",
+    }
+}
+
+/// Content-addressed asset pack manifest pairing `bm_reach_blobs.BlobManifest` with the full-blob SHA-256 digest.
+pub struct AssetPackManifest {
+    pub blob_manifest: bm_reach_blobs.BlobManifest,
+    pub content_sha256: bm_reach_blobs.BlobHash,
+}
+
+/// Clones an `AssetPackManifest`.
+pub fn AssetPackManifest.clone_manifest(m: AssetPackManifest) -> AssetPackManifest {
+    AssetPackManifest {
+        blob_manifest: m.blob_manifest.clone_manifest(),
+        content_sha256: m.content_sha256,
+    }
+}
+
+/// Validates both the inner `bm_reach_blobs.BlobManifest` and `content_sha256`.
+pub fn AssetPackManifest.validate(m: AssetPackManifest) -> Result<(), BlobLiveError> {
+    match m.blob_manifest.validate() {
+        .Ok(_) => {},
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    if m.blob_manifest.total_size == 0u64 {
+        let empty_sha = bm_reach_blobs.sha256([])
+        if !bm_reach_blobs.BlobHash.equals(m.content_sha256, empty_sha) {
+            return .Err(.ManifestCorrupt)
+        }
+    } else if m.content_sha256.is_zero() {
+        return .Err(.ManifestCorrupt)
+    }
+    .Ok(())
+}
+
+/// Encodes `m` into canonical `BSAM` wire/disk bytes.
+pub fn AssetPackManifest.encode(m: AssetPackManifest) -> Result<Vec<u8>, BlobLiveError> {
+    m.validate()?
+    let inner = match m.blob_manifest.encode() {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let out: Vec<u8> = Vec.with_capacity(4u64 + 1u64 + 32u64 + 4u64 + inner.len())
+    push_magic_vec(mut out, ASSET_MANIFEST_MAGIC)
+    out.push(LIVE_WIRE_VERSION)
+    push_hash_vec(mut out, m.content_sha256)
+    push_u32_be_vec(mut out, inner.len().to_u32())
+    for i in 0u64..inner.len() {
+        out.push(inner.byte(i))
+    }
+    .Ok(move out)
+}
+
+/// Decodes and validates a `BSAM` `AssetPackManifest`, rejecting truncation and trailing bytes.
+pub fn AssetPackManifest.decode(raw: [u8]) -> Result<AssetPackManifest, BlobLiveError> {
+    let header_len = 4u64 + 1u64 + 32u64 + 4u64
+    if raw.len() < header_len {
+        return .Err(.ManifestCorrupt)
+    }
+    if !slice_has_magic(raw, ASSET_MANIFEST_MAGIC) || raw[4u64] != LIVE_WIRE_VERSION {
+        return .Err(.ManifestCorrupt)
+    }
+    let content_sha256 = read_hash_slice(raw, 5u64)
+    let inner_len = read_u32_be_slice(raw, 37u64).to_u64()
+    if inner_len == 0u64 || inner_len > MAX_MANIFEST_FILE_BYTES {
+        return .Err(.ManifestCorrupt)
+    }
+    if raw.len() != header_len + inner_len {
+        return .Err(.ManifestCorrupt)
+    }
+    let inner_bytes = std.bytes.Bytes.with_capacity(inner_len)
+    for i in 0u64..inner_len {
+        inner_bytes.push_byte(raw[header_len + i])
+    }
+    let inner = match bm_reach_blobs.BlobManifest.decode(inner_bytes) {
+        .Ok(bm) => bm,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let manifest = AssetPackManifest {
+        blob_manifest: inner,
+        content_sha256: content_sha256,
+    }
+    manifest.validate()?
+    .Ok(manifest)
+}
+
+priv struct CacheEntry {
+    digest: bm_reach_blobs.BlobHash,
+    data: Vec<u8>,
+    last_access_seq: u64,
+}
+
+/// On-disk content-addressed blob and asset-pack store with atomic writes, symlink/traversal guards,
+/// SHA-256 read verification, `bm_reach_blobs` Merkle proofs, and an in-memory bounded LRU cache.
+pub struct DiskBlobStore {
+    root_dir: str,
+    blobs_dir: str,
+    manifests_dir: str,
+    max_cache_entries: u64,
+    max_cache_bytes: u64,
+    cache: Vec<CacheEntry>,
+    manifests: Vec<AssetPackManifest>,
+    cache_bytes: u64,
+    access_seq: u64,
+    write_nonce: u32,
+    cache_hits: u64,
+    cache_misses: u64,
+    cache_evictions: u64,
+    tamper_detections: u64,
+    on_disk_blobs: u64,
+}
+
+/// Fault injection mode for exercising live wire corruption and dropped-chunk recovery in tests.
+@derive(Copy, Eq)
+pub enum FaultMode {
+    None,
+    CorruptChunkOnce { chunk_idx: u32, byte_offset: u64, xor_mask: u8 },
+    DropChunkOnce { chunk_idx: u32 },
+}
+
+/// Summary returned by `BlobServer.serve_one_tcp` and `BlobServer.serve_one_udp`.
+pub struct ServeOutcome {
+    pub transport: TransportKind,
+    pub request_kind: bm_reach_blobs.BlobReqKind,
+    pub pack_name: str,
+    pub chunks_sent: u32,
+    pub fault_triggered: bool,
+    pub sent_error: bool,
+}
+
+/// Dual-transport live loopback (`127.0.0.1:0`) TCP + UDP server serving `AssetPackManifest`
+/// and Merkle-proved `bm_reach_blobs.BlobChunkFrame` responses backed by `DiskBlobStore`.
+pub struct BlobServer {
+    tcp_fd: i32,
+    tcp_port: u16,
+    udp_fd: i32,
+    udp_port: u16,
+    closed: bool,
+    fault: FaultMode,
+    tcp_requests: u64,
+    udp_requests: u64,
+    manifests_served: u64,
+    chunks_served: u64,
+    errors_sent: u64,
+    faults_injected: u64,
+}
+
+/// Pending live loopback TCP request handle holding a non-blocking client socket until response read.
+@derive(Copy)
+pub struct TcpPendingCall {
+    fd: i32,
+    closed: bool,
+}
+
+/// Live loopback TCP + UDP blob client enforcing loopback-only targets and bounded framing.
+@derive(Copy)
+pub struct BlobClient {
+    udp_fd: i32,
+    udp_port: u16,
+    closed: bool,
+    tcp_requests: u64,
+    udp_requests: u64,
+    manifests_fetched: u64,
+    chunks_fetched: u64,
+}
+
+/// Resumable, Merkle-verifying chunk transfer built over `bm_reach_blobs.BlobReceiver` and `BlobHaveBitset`.
+pub struct ChunkTransfer {
+    pub manifest: AssetPackManifest,
+    pub receiver: bm_reach_blobs.BlobReceiver,
+    pub paused: bool,
+    pub persisted: bool,
+    pub tcp_chunks_received: u64,
+    pub udp_chunks_received: u64,
+    pub corrupted_chunks_rejected: u64,
+    pub resume_rounds: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Path, Component, Digest, and Filesystem Safety Guards
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+/// Validates a caller-supplied store root directory path, rejecting empty paths, NUL/CR/LF bytes,
+/// backslashes, Windows drive prefixes, and `..` traversal segments.
+pub fn validate_store_root(path: str) -> Result<str, BlobLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR || b == B_BSLASH {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { path.byte(i) == B_SLASH }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+/// Strictly validates a single path component, rejecting empty strings, `.`, `..`, `/`, `\`, NUL, and control bytes.
+pub fn validate_safe_component(name: str) -> Result<str, BlobLiveError> {
+    let n = name.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if b == B_SLASH || b == B_BSLASH {
+            return .Err(.PathTraversal)
+        }
+        if b == B_NUL || b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if (n == 1u64 && name.byte(0u64) == B_DOT)
+        || (n == 2u64 && name.byte(0u64) == B_DOT && name.byte(1u64) == B_DOT)
+    {
+        return .Err(.PathTraversal)
+    }
+    for i in 1u64..n {
+        if name.byte(i - 1u64) == B_DOT && name.byte(i) == B_DOT {
+            return .Err(.PathTraversal)
+        }
+    }
+    .Ok(name.clone())
+}
+
+/// Validates a 64-character SHA-256 hex digest, rejecting traversal sequences and non-hex bytes.
+pub fn validate_digest_hex(hex: str) -> Result<bm_reach_blobs.BlobHash, BlobLiveError> {
+    let _ = validate_safe_component(hex)?
+    match bm_reach_blobs.BlobHash.from_hex(hex) {
+        .Ok(h) => .Ok(h),
+        .Err(_) => .Err(.InvalidDigest),
+    }
+}
+
+/// Validates a pack name against both traversal characters and `bm_reach_blobs.is_valid_pack_name`.
+pub fn validate_pack_name(name: str) -> Result<str, BlobLiveError> {
+    let _ = validate_safe_component(name)?
+    if !bm_reach_blobs.is_valid_pack_name(name) {
+        return .Err(.InvalidPackName)
+    }
+    .Ok(name.clone())
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> BlobLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .IsDir => .NotRegularFile,
+        .NotDir => .NotDirectory,
+        .Other { code } => .IoFailed { code: code },
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 1u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn ensure_real_dir(path: str) -> Result<(), BlobLiveError> needs { std.sys.Fs } {
+    let valid = validate_store_root(path)?
+    let state = try {
+        let st = std.sys.Fs.lstat(valid)?
+        match st.kind {
+            .Dir => 1i32,
+            .Symlink => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if state == 1i32 {
+        return .Ok(())
+    }
+    if state == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if state == 3i32 {
+        return .Err(.NotDirectory)
+    }
+    try {
+        std.sys.Fs.make_dir_all(valid)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let post = try {
+        std.sys.Fs.lstat(valid)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match post.kind {
+        .Dir => .Ok(()),
+        .Symlink => .Err(.SymlinkRejected),
+        _ => .Err(.NotDirectory),
+    }
+}
+
+priv fn reject_target_if_symlink_or_dir(path: str) -> Result<(), BlobLiveError> needs { std.sys.Fs } {
+    let check = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            _ => 2i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if check == 1i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if check == 2i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn make_tmp_path(target: str, now_ns: u64, nonce: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    out.push_str(target)
+    out.push_str(".bsb_tmp.")
+    out.push_u64(now_ns)
+    out.push_str(".")
+    out.push_u64(nonce.to_u64())
+    out.into_str_lossy()
+}
+
+priv fn write_file_atomic(
+    path: str,
+    bytes: [u8],
+    nonce: u32,
+) -> Result<(), BlobLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = validate_store_root(path)?
+    reject_target_if_symlink_or_dir(valid_path)?
+    let tmp_path = make_tmp_path(valid_path, std.sys.Clock.now(), nonce)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), BlobLiveError> = try {
+        if bytes.len() > 0u64 {
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), BlobLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    reject_target_if_symlink_or_dir(valid_path)?
+    try {
+        std.sys.Fs.rename(tmp_path, valid_path)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        },
+    }
+    .Ok(())
+}
+
+priv fn read_regular_file_safe(
+    path: str,
+    max_file_bytes: u64,
+) -> Result<Vec<u8>, BlobLiveError> needs { std.sys.Fs } {
+    let valid_path = validate_store_root(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_file_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(move out)
+}
+
+priv fn remove_regular_file_safe(path: str) -> Result<bool, BlobLiveError> needs { std.sys.Fs } {
+    let valid_path = validate_store_root(path)?
+    let kind_code = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if kind_code == 0i32 {
+        return .Ok(false)
+    }
+    if kind_code == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if kind_code == 3i32 {
+        return .Err(.NotRegularFile)
+    }
+    try {
+        std.sys.Fs.remove(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// DiskBlobStore: On-Disk CAS + Atomic Manifests + Cold-Start Reload + LRU
+// ---------------------------------------------------------------------------
+
+priv fn blob_file_path(blobs_dir: str, digest: bm_reach_blobs.BlobHash) -> str {
+    let name = std.bytes.Bytes.with_capacity(69u64)
+    name.push_str(digest.to_hex())
+    name.push_str(".blob")
+    join_path(blobs_dir, name.into_str_lossy())
+}
+
+priv fn manifest_file_path(manifests_dir: str, pack_name: str) -> str {
+    let name = std.bytes.Bytes.with_capacity(pack_name.len() + 4u64)
+    name.push_str(pack_name)
+    name.push_str(".amf")
+    join_path(manifests_dir, name.into_str_lossy())
+}
+
+priv fn ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_cache_index(cache: Vec<CacheEntry>, digest: bm_reach_blobs.BlobHash) -> Option<u64> {
+    for i in 0u64..cache.len() {
+        if bm_reach_blobs.BlobHash.equals(cache[i].digest, digest) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_manifest_index(manifests: Vec<AssetPackManifest>, pack_name: str) -> Option<u64> {
+    for i in 0u64..manifests.len() {
+        if str_eq(manifests[i].blob_manifest.pack_name, pack_name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cache_remove_at(mut store: DiskBlobStore, idx: u64) {
+    let n = store.cache.len()
+    if idx >= n {
+        return
+    }
+    let removed_len = store.cache[idx].data.len()
+    if store.cache_bytes >= removed_len {
+        store.cache_bytes -= removed_len
+    } else {
+        store.cache_bytes = 0u64
+    }
+    let next_cache: Vec<CacheEntry> = Vec.with_capacity(n - 1u64)
+    for i in 0u64..n {
+        if i != idx {
+            next_cache.push(CacheEntry {
+                digest: store.cache[i].digest,
+                data: copy_u8_vec(store.cache[i].data),
+                last_access_seq: store.cache[i].last_access_seq,
+            })
+        }
+    }
+    store.cache = move next_cache
+}
+
+priv fn cache_insert_lru(
+    mut store: DiskBlobStore,
+    digest: bm_reach_blobs.BlobHash,
+    data: [u8],
+) {
+    if store.max_cache_entries == 0u64 || data.len() > store.max_cache_bytes {
+        return
+    }
+    store.access_seq += 1u64
+    let seq = store.access_seq
+    match find_cache_index(store.cache, digest) {
+        .Some(idx) => {
+            store.cache[idx].last_access_seq = seq
+            return
+        },
+        .None => {},
+    }
+    while store.cache.len() > 0u64
+        && (store.cache.len() >= store.max_cache_entries
+            || store.cache_bytes + data.len() > store.max_cache_bytes)
+    {
+        let victim = 0u64
+        let oldest = store.cache[0u64].last_access_seq
+        for i in 1u64..store.cache.len() {
+            if store.cache[i].last_access_seq < oldest {
+                oldest = store.cache[i].last_access_seq
+                victim = i
+            }
+        }
+        cache_remove_at(mut store, victim)
+        store.cache_evictions += 1u64
+    }
+    if store.cache.len() < store.max_cache_entries
+        && store.cache_bytes + data.len() <= store.max_cache_bytes
+    {
+        let owned = copy_slice_to_vec(data)
+        let sz = owned.len()
+        store.cache.push(CacheEntry {
+            digest: digest,
+            data: move owned,
+            last_access_seq: seq,
+        })
+        store.cache_bytes += sz
+    }
+}
+
+priv fn manifest_upsert(mut store: DiskBlobStore, manifest: AssetPackManifest) {
+    match find_manifest_index(store.manifests, manifest.blob_manifest.pack_name) {
+        .Some(idx) => {
+            store.manifests[idx] = manifest.clone_manifest()
+        },
+        .None => {
+            store.manifests.push(manifest.clone_manifest())
+        },
+    }
+}
+
+priv fn manifest_remove_name(mut store: DiskBlobStore, pack_name: str) {
+    match find_manifest_index(store.manifests, pack_name) {
+        .None => {},
+        .Some(idx) => {
+            let n = store.manifests.len()
+            let next: Vec<AssetPackManifest> = Vec.with_capacity(n - 1u64)
+            for i in 0u64..n {
+                if i != idx {
+                    next.push(store.manifests[i].clone_manifest())
+                }
+            }
+            store.manifests = move next
+        },
+    }
+}
+
+/// Opens or initializes an on-disk content-addressed `DiskBlobStore` under `root_dir`,
+/// reloading all persisted `AssetPackManifest` entries on cold start.
+pub fn DiskBlobStore.open(
+    root_dir: str,
+    max_cache_entries: u64,
+    max_cache_bytes: u64,
+) -> Result<DiskBlobStore, BlobLiveError> needs { std.sys.Fs } {
+    let clean_root = validate_store_root(root_dir)?
+    let blobs_dir = join_path(clean_root, "blobs")
+    let manifests_dir = join_path(clean_root, "manifests")
+    ensure_real_dir(clean_root)?
+    ensure_real_dir(blobs_dir)?
+    ensure_real_dir(manifests_dir)?
+
+    let blob_listing = try {
+        std.sys.Fs.list(blobs_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let blob_count = 0u64
+    for i in 0u64..blob_listing.len() {
+        let ent = blob_listing[i]
+        if ends_with(ent.name, ".blob") {
+            match ent.kind {
+                .File => {
+                    blob_count += 1u64
+                },
+                .Symlink => return .Err(.SymlinkRejected),
+                _ => {},
+            }
+        }
+    }
+
+    let manifest_listing = try {
+        std.sys.Fs.list(manifests_dir)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let loaded_manifests: Vec<AssetPackManifest> = []
+    for i in 0u64..manifest_listing.len() {
+        let ent = manifest_listing[i]
+        if !ends_with(ent.name, ".amf") {
+            continue
+        }
+        match ent.kind {
+            .File => {},
+            .Symlink => return .Err(.SymlinkRejected),
+            _ => return .Err(.NotRegularFile),
+        }
+        let _ = validate_safe_component(ent.name)?
+        let full_path = join_path(manifests_dir, ent.name)
+        let raw = read_regular_file_safe(full_path, MAX_MANIFEST_FILE_BYTES)?
+        let manifest = AssetPackManifest.decode(raw)?
+        let expected_name = std.bytes.Bytes.with_capacity(manifest.blob_manifest.pack_name.len() + 4u64)
+        expected_name.push_str(manifest.blob_manifest.pack_name)
+        expected_name.push_str(".amf")
+        if !str_eq(ent.name, expected_name.into_str_lossy()) {
+            return .Err(.ManifestCorrupt)
+        }
+        loaded_manifests.push(manifest)
+    }
+
+    .Ok(DiskBlobStore {
+        root_dir: clean_root,
+        blobs_dir: blobs_dir,
+        manifests_dir: manifests_dir,
+        max_cache_entries: max_cache_entries,
+        max_cache_bytes: max_cache_bytes,
+        cache: [],
+        manifests: move loaded_manifests,
+        cache_bytes: 0u64,
+        access_seq: 0u64,
+        write_nonce: 0u32,
+        cache_hits: 0u64,
+        cache_misses: 0u64,
+        cache_evictions: 0u64,
+        tamper_detections: 0u64,
+        on_disk_blobs: blob_count,
+    })
+}
+
+/// Opens a `DiskBlobStore` with default LRU cache bounds (`DEFAULT_MAX_CACHE_ENTRIES`, `DEFAULT_MAX_CACHE_BYTES`).
+pub fn DiskBlobStore.open_default(root_dir: str) -> Result<DiskBlobStore, BlobLiveError> needs { std.sys.Fs } {
+    DiskBlobStore.open(root_dir, DEFAULT_MAX_CACHE_ENTRIES, DEFAULT_MAX_CACHE_BYTES)
+}
+
+/// Atomically stores raw blob bytes keyed by their verified SHA-256 `BlobHash` and populates the LRU cache.
+pub fn DiskBlobStore.put_blob(
+    mut store: DiskBlobStore,
+    data: [u8],
+) -> Result<bm_reach_blobs.BlobHash, BlobLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    if data.len() > bm_reach_blobs.MAX_PACK_BYTES {
+        return .Err(.FileTooLarge)
+    }
+    let digest = bm_reach_blobs.sha256(data)
+    let path = blob_file_path(store.blobs_dir, digest)
+    let already_exists = DiskBlobStore.has_blob(store, digest)?
+    store.write_nonce = store.write_nonce.wrapping_add(1u32)
+    write_file_atomic(path, data, store.write_nonce)?
+    if !already_exists {
+        store.on_disk_blobs += 1u64
+    }
+    cache_insert_lru(mut store, digest, data)
+    .Ok(digest)
+}
+
+/// Returns true if a regular (non-symlink) blob file for `digest` exists on disk.
+pub fn DiskBlobStore.has_blob(
+    store: DiskBlobStore,
+    digest: bm_reach_blobs.BlobHash,
+) -> Result<bool, BlobLiveError> needs { std.sys.Fs } {
+    let path = blob_file_path(store.blobs_dir, digest)
+    let state = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if state == 0i32 {
+        return .Ok(false)
+    }
+    if state == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if state == 3i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(true)
+}
+
+/// Reads a blob by `digest`, serving from LRU cache on hit or verifying on-disk SHA-256 on miss.
+/// Returns `.Err(.DigestMismatch)` if on-disk bytes were tampered with.
+pub fn DiskBlobStore.get_blob(
+    mut store: DiskBlobStore,
+    digest: bm_reach_blobs.BlobHash,
+) -> Result<Vec<u8>, BlobLiveError> needs { std.sys.Fs } {
+    match find_cache_index(store.cache, digest) {
+        .Some(idx) => {
+            store.access_seq += 1u64
+            store.cache[idx].last_access_seq = store.access_seq
+            store.cache_hits += 1u64
+            return .Ok(copy_u8_vec(store.cache[idx].data))
+        },
+        .None => {},
+    }
+    store.cache_misses += 1u64
+    let path = blob_file_path(store.blobs_dir, digest)
+    let raw = read_regular_file_safe(path, bm_reach_blobs.MAX_PACK_BYTES)?
+    let actual = bm_reach_blobs.sha256(raw)
+    if !bm_reach_blobs.BlobHash.equals(actual, digest) {
+        store.tamper_detections += 1u64
+        return .Err(.DigestMismatch)
+    }
+    cache_insert_lru(mut store, digest, raw)
+    .Ok(move raw)
+}
+
+/// Strictly validates a 64-char hex digest (rejecting traversal/slashes/NUL) and reads the blob.
+pub fn DiskBlobStore.get_blob_by_hex(
+    mut store: DiskBlobStore,
+    digest_hex: str,
+) -> Result<Vec<u8>, BlobLiveError> needs { std.sys.Fs } {
+    let digest = validate_digest_hex(digest_hex)?
+    store.get_blob(digest)
+}
+
+/// Bypasses the LRU cache to read directly from disk and verify SHA-256 integrity.
+pub fn DiskBlobStore.verify_blob_on_disk(
+    mut store: DiskBlobStore,
+    digest: bm_reach_blobs.BlobHash,
+) -> Result<(), BlobLiveError> needs { std.sys.Fs } {
+    let path = blob_file_path(store.blobs_dir, digest)
+    let raw = read_regular_file_safe(path, bm_reach_blobs.MAX_PACK_BYTES)?
+    let actual = bm_reach_blobs.sha256(raw)
+    if !bm_reach_blobs.BlobHash.equals(actual, digest) {
+        store.tamper_detections += 1u64
+        return .Err(.DigestMismatch)
+    }
+    .Ok(())
+}
+
+/// Deletes a blob by `digest` from both the in-memory LRU cache and on-disk storage.
+pub fn DiskBlobStore.delete_blob(
+    mut store: DiskBlobStore,
+    digest: bm_reach_blobs.BlobHash,
+) -> Result<bool, BlobLiveError> needs { std.sys.Fs } {
+    match find_cache_index(store.cache, digest) {
+        .Some(idx) => cache_remove_at(mut store, idx),
+        .None => {},
+    }
+    let path = blob_file_path(store.blobs_dir, digest)
+    let removed = remove_regular_file_safe(path)?
+    if removed && store.on_disk_blobs > 0u64 {
+        store.on_disk_blobs -= 1u64
+    }
+    .Ok(removed)
+}
+
+/// Deletes a blob by hex digest after strict path-component and hex validation.
+pub fn DiskBlobStore.delete_blob_by_hex(
+    mut store: DiskBlobStore,
+    digest_hex: str,
+) -> Result<bool, BlobLiveError> needs { std.sys.Fs } {
+    let digest = validate_digest_hex(digest_hex)?
+    store.delete_blob(digest)
+}
+
+/// Clears the in-memory LRU cache without touching persisted on-disk blobs or manifests.
+pub fn DiskBlobStore.clear_cache(mut store: DiskBlobStore) {
+    store.cache = []
+    store.cache_bytes = 0u64
+}
+
+/// Builds a `bm_reach_blobs.BlobPack`, persists both content-addressed blob and `AssetPackManifest` atomically.
+pub fn DiskBlobStore.put_pack(
+    mut store: DiskBlobStore,
+    pack_name: str,
+    data: [u8],
+    chunk_size: u32,
+) -> Result<AssetPackManifest, BlobLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_name = validate_pack_name(pack_name)?
+    let pack = match bm_reach_blobs.build_manifest_and_chunks(valid_name, data, chunk_size) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let content_sha = store.put_blob(data)?
+    let manifest = AssetPackManifest {
+        blob_manifest: pack.manifest.clone_manifest(),
+        content_sha256: content_sha,
+    }
+    let encoded = manifest.encode()?
+    let mpath = manifest_file_path(store.manifests_dir, valid_name)
+    store.write_nonce = store.write_nonce.wrapping_add(1u32)
+    write_file_atomic(mpath, encoded, store.write_nonce)?
+    manifest_upsert(mut store, manifest.clone_manifest())
+    .Ok(manifest)
+}
+
+/// Returns the persisted `AssetPackManifest` for `pack_name`.
+pub fn DiskBlobStore.get_pack_manifest(
+    store: DiskBlobStore,
+    pack_name: str,
+) -> Result<AssetPackManifest, BlobLiveError> {
+    let valid_name = validate_pack_name(pack_name)?
+    match find_manifest_index(store.manifests, valid_name) {
+        .Some(idx) => .Ok(store.manifests[idx].clone_manifest()),
+        .None => .Err(.NotFound),
+    }
+}
+
+/// Loads and verifies the blob for `pack_name` and reconstructs its `bm_reach_blobs.BlobPack` Merkle tree.
+pub fn DiskBlobStore.load_pack(
+    mut store: DiskBlobStore,
+    pack_name: str,
+) -> Result<bm_reach_blobs.BlobPack, BlobLiveError> needs { std.sys.Fs } {
+    let manifest = store.get_pack_manifest(pack_name)?
+    let raw = store.get_blob(manifest.content_sha256)?
+    let pack = match bm_reach_blobs.build_manifest_and_chunks(
+        manifest.blob_manifest.pack_name,
+        raw,
+        manifest.blob_manifest.chunk_size,
+    ) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    if !bm_reach_blobs.BlobHash.equals(pack.manifest.root_hash, manifest.blob_manifest.root_hash) {
+        store.tamper_detections += 1u64
+        return .Err(.DigestMismatch)
+    }
+    .Ok(pack)
+}
+
+/// Generates a Merkle-proved `bm_reach_blobs.BlobChunkFrame` for `(pack_name, chunk_idx)`.
+pub fn DiskBlobStore.get_chunk_frame(
+    mut store: DiskBlobStore,
+    pack_name: str,
+    chunk_idx: u32,
+) -> Result<bm_reach_blobs.BlobChunkFrame, BlobLiveError> needs { std.sys.Fs } {
+    let pack = store.load_pack(pack_name)?
+    match pack.make_chunk_frame(chunk_idx) {
+        .Ok(frame) => .Ok(frame),
+        .Err(e) => .Err(.CoreError(e.kind)),
+    }
+}
+
+/// Deletes a persisted pack manifest from disk and memory.
+pub fn DiskBlobStore.delete_pack(
+    mut store: DiskBlobStore,
+    pack_name: str,
+) -> Result<bool, BlobLiveError> needs { std.sys.Fs } {
+    let valid_name = validate_pack_name(pack_name)?
+    let mpath = manifest_file_path(store.manifests_dir, valid_name)
+    let removed = remove_regular_file_safe(mpath)?
+    manifest_remove_name(mut store, valid_name)
+    .Ok(removed)
+}
+
+/// Returns deterministically sorted pack names registered in `store`.
+pub fn DiskBlobStore.list_pack_names(store: DiskBlobStore) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(store.manifests.len())
+    for i in 0u64..store.manifests.len() {
+        names.push(store.manifests[i].blob_manifest.pack_name.clone())
+    }
+    sort_strings(mut names)
+    move names
+}
+
+/// Returns the canonical on-disk path for a blob digest (for controlled tamper testing).
+pub fn DiskBlobStore.blob_path(store: DiskBlobStore, digest: bm_reach_blobs.BlobHash) -> str {
+    blob_file_path(store.blobs_dir, digest)
+}
+
+/// Returns the canonical on-disk path for a pack manifest (for controlled tamper testing).
+pub fn DiskBlobStore.manifest_path(store: DiskBlobStore, pack_name: str) -> Result<str, BlobLiveError> {
+    let valid_name = validate_pack_name(pack_name)?
+    .Ok(manifest_file_path(store.manifests_dir, valid_name))
+}
+
+/// Returns the number of blobs currently resident in the LRU cache.
+pub fn DiskBlobStore.cache_len(store: DiskBlobStore) -> u64 { store.cache.len() }
+/// Returns the total bytes currently resident in the LRU cache.
+pub fn DiskBlobStore.cache_bytes(store: DiskBlobStore) -> u64 { store.cache_bytes }
+/// Returns true if `digest` is currently resident in the in-memory LRU cache.
+pub fn DiskBlobStore.is_cached(store: DiskBlobStore, digest: bm_reach_blobs.BlobHash) -> bool {
+    match find_cache_index(store.cache, digest) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+/// Returns the cumulative LRU cache hit count.
+pub fn DiskBlobStore.cache_hits(store: DiskBlobStore) -> u64 { store.cache_hits }
+/// Returns the cumulative LRU cache miss count.
+pub fn DiskBlobStore.cache_misses(store: DiskBlobStore) -> u64 { store.cache_misses }
+/// Returns the cumulative LRU eviction count.
+pub fn DiskBlobStore.cache_evictions(store: DiskBlobStore) -> u64 { store.cache_evictions }
+/// Returns the cumulative on-disk tamper detection count.
+pub fn DiskBlobStore.tamper_detections(store: DiskBlobStore) -> u64 { store.tamper_detections }
+/// Returns the number of persisted pack manifests loaded in `store`.
+pub fn DiskBlobStore.pack_count(store: DiskBlobStore) -> u64 { store.manifests.len() }
+/// Returns the tracked count of persisted blob files.
+pub fn DiskBlobStore.blob_count(store: DiskBlobStore) -> u64 { store.on_disk_blobs }
+
+/// Formats `DiskBlobStore` state as deterministic canonical JSON with zero host path, IP, or port leakage.
+pub fn DiskBlobStore.snapshot_json(store: DiskBlobStore) -> str {
+    let names = store.list_pack_names()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"component\":\"disk_blob_store\",\"protocol\":")
+    push_json_str(mut out, bm_reach_blobs.ALPN_BLOBS)
+    out.push_str(",\"pack_count\":")
+    out.push_u64(store.manifests.len())
+    out.push_str(",\"blob_count\":")
+    out.push_u64(store.on_disk_blobs)
+    out.push_str(",\"cache_entries\":")
+    out.push_u64(store.cache.len())
+    out.push_str(",\"cache_bytes\":")
+    out.push_u64(store.cache_bytes)
+    out.push_str(",\"max_cache_entries\":")
+    out.push_u64(store.max_cache_entries)
+    out.push_str(",\"max_cache_bytes\":")
+    out.push_u64(store.max_cache_bytes)
+    out.push_str(",\"cache_hits\":")
+    out.push_u64(store.cache_hits)
+    out.push_str(",\"cache_misses\":")
+    out.push_u64(store.cache_misses)
+    out.push_str(",\"cache_evictions\":")
+    out.push_u64(store.cache_evictions)
+    out.push_str(",\"tamper_detections\":")
+    out.push_u64(store.tamper_detections)
+    out.push_str(",\"packs\":[")
+    for i in 0u64..names.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let pname = names[i]
+        match find_manifest_index(store.manifests, pname) {
+            .Some(midx) => {
+                let m = store.manifests[midx]
+                out.push_str("{\"pack_name\":")
+                push_json_str(mut out, m.blob_manifest.pack_name)
+                out.push_str(",\"total_size\":")
+                out.push_u64(m.blob_manifest.total_size)
+                out.push_str(",\"chunk_size\":")
+                out.push_u64(m.blob_manifest.chunk_size.to_u64())
+                out.push_str(",\"chunk_count\":")
+                out.push_u64(m.blob_manifest.chunk_count.to_u64())
+                out.push_str(",\"root_hash\":")
+                push_json_str(mut out, m.blob_manifest.root_hash.to_hex())
+                out.push_str(",\"content_sha256\":")
+                push_json_str(mut out, m.content_sha256.to_hex())
+                out.push_byte(125u8)
+            },
+            .None => {},
+        }
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// Resumable Have-Bitset Checkpoint Persistence
+// ---------------------------------------------------------------------------
+
+/// Atomically persists a `bm_reach_blobs.BlobHaveBitset` checkpoint to disk for resumable transfer tracking.
+pub fn save_have_bitset_atomic(
+    path: str,
+    bs: bm_reach_blobs.BlobHaveBitset,
+) -> Result<(), BlobLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let encoded = match bs.encode() {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let raw = bytes_to_vec(encoded)
+    write_file_atomic(path, raw, 77u32)
+}
+
+/// Safely reloads and validates a persisted `bm_reach_blobs.BlobHaveBitset` checkpoint using `O_NOFOLLOW`.
+pub fn load_have_bitset_safe(
+    path: str,
+) -> Result<bm_reach_blobs.BlobHaveBitset, BlobLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_safe(path, MAX_CHECKPOINT_FILE_BYTES)?
+    let buf = vec_to_bytes(raw)
+    match bm_reach_blobs.BlobHaveBitset.decode(buf) {
+        .Ok(bs) => .Ok(bs),
+        .Err(e) => .Err(.CoreError(e.kind)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Response Envelope Encoding / Decoding
+// ---------------------------------------------------------------------------
+
+priv enum WireResponse {
+    Manifest(AssetPackManifest),
+    Chunk(bm_reach_blobs.BlobChunkFrame),
+    End { count: u32 },
+    Error { code: u8 },
+}
+
+priv fn encode_resp_manifest(m: AssetPackManifest) -> Result<Vec<u8>, BlobLiveError> {
+    let body = m.encode()?
+    let out: Vec<u8> = Vec.with_capacity(6u64 + body.len())
+    push_magic_vec(mut out, WIRE_RESP_MAGIC)
+    out.push(LIVE_WIRE_VERSION)
+    out.push(RESP_TAG_MANIFEST)
+    for i in 0u64..body.len() {
+        out.push(body[i])
+    }
+    .Ok(move out)
+}
+
+priv fn encode_resp_chunk(frame: bm_reach_blobs.BlobChunkFrame) -> Result<Vec<u8>, BlobLiveError> {
+    let encoded = match frame.encode() {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let out: Vec<u8> = Vec.with_capacity(6u64 + encoded.len())
+    push_magic_vec(mut out, WIRE_RESP_MAGIC)
+    out.push(LIVE_WIRE_VERSION)
+    out.push(RESP_TAG_CHUNK)
+    for i in 0u64..encoded.len() {
+        out.push(encoded.byte(i))
+    }
+    .Ok(move out)
+}
+
+priv fn encode_resp_end(count: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(10u64)
+    push_magic_vec(mut out, WIRE_RESP_MAGIC)
+    out.push(LIVE_WIRE_VERSION)
+    out.push(RESP_TAG_END)
+    push_u32_be_vec(mut out, count)
+    move out
+}
+
+priv fn encode_resp_error(code: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(7u64)
+    push_magic_vec(mut out, WIRE_RESP_MAGIC)
+    out.push(LIVE_WIRE_VERSION)
+    out.push(RESP_TAG_ERROR)
+    out.push(code)
+    move out
+}
+
+priv fn decode_wire_response(raw: [u8]) -> Result<WireResponse, BlobLiveError> {
+    if raw.len() < 6u64 {
+        return .Err(.InvalidWireFrame)
+    }
+    if !slice_has_magic(raw, WIRE_RESP_MAGIC) || raw[4u64] != LIVE_WIRE_VERSION {
+        return .Err(.InvalidWireFrame)
+    }
+    let tag = raw[5u64]
+    if tag == RESP_TAG_MANIFEST {
+        let body = slice_copy(raw, 6u64, raw.len() - 6u64)
+        let m = AssetPackManifest.decode(body)?
+        return .Ok(.Manifest(m))
+    }
+    if tag == RESP_TAG_CHUNK {
+        let body = slice_to_bytes(raw, 6u64, raw.len() - 6u64)
+        let frame = match bm_reach_blobs.BlobChunkFrame.decode(body) {
+            .Ok(f) => f,
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        return .Ok(.Chunk(frame))
+    }
+    if tag == RESP_TAG_END {
+        if raw.len() != 10u64 {
+            return .Err(.InvalidWireFrame)
+        }
+        return .Ok(.End { count: read_u32_be_slice(raw, 6u64) })
+    }
+    if tag == RESP_TAG_ERROR {
+        if raw.len() != 7u64 {
+            return .Err(.InvalidWireFrame)
+        }
+        return .Ok(.Error { code: raw[6u64] })
+    }
+    .Err(.InvalidWireFrame)
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking Loopback OS TCP & UDP Primitives
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_loopback_target(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, port } => {
+            let oct = std.sys.Ipv4Addr.octets(ip)
+            oct[0u64] == 127u8 && port != 0u16
+        },
+        .V6 { ip, port, scope_id: _ } => ip.hi == 0u64 && ip.lo == 1u64 && port != 0u16,
+    }
+}
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, BlobLiveError> {
+    if timeout_ms == 0u64 || timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let max_ms = MAX_U64 / NS_PER_MS
+    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
+    sat_add_u64(now, delta)
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns - now_ns }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_loopback() -> Result<(i32, u16), BlobLiveError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let fd_res: Result<std.os.Fd, BlobLiveError> = try {
+        .Ok(std.sys.bind_udp(addr)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, BlobLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn listen_tcp_loopback() -> Result<(i32, u16), BlobLiveError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, BlobLiveError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(port) => .Ok((std.os.into_raw(move listener), port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+priv fn poll_fd_ready(
+    raw: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<bool, BlobLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, BlobLiveError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_retryable(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let matched = for i in 0u64..events.len() {
+            if events[i].token.raw == POLL_TOKEN {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            break .Ok(true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Ok(false)
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn send_udp_frame(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, BlobLiveError> needs { std.sys.Net } {
+    if !is_valid_loopback_target(target) {
+        return .Err(.NonLoopbackAddress)
+    }
+    if payload.len() > UDP_MAX_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, BlobLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_frame(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let probe_cap = max_bytes + 1u64
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.FrameTooLarge)
+                }
+                return .Ok((info.addr, bytes_to_vec_prefix(buf, info.len)))
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(raw, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+}
+
+priv fn accept_tcp_wait(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<i32, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<Option<i32>, BlobLiveError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move client)
+                .Err(.NetworkError)
+            } else {
+                .Ok(.Some(std.os.into_raw(move client)))
+            }
+        } catch {
+            err => {
+                if is_retryable(err) {
+                    .Ok(.None)
+                } else {
+                    .Err(.NetworkError)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(cfd)) => return .Ok(cfd),
+            .Ok(.None) => {
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(listener_fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn connect_tcp_loopback(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u64,
+) -> Result<i32, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !is_valid_loopback_target(addr) {
+        return .Err(.NonLoopbackAddress)
+    }
+    let _ = validate_timeout_ms(timeout_ms)?
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let raw_after = std.os.into_raw(move f)
+            if !ok {
+                close_raw_fd(raw_after)
+                return .Err(.NetworkError)
+            }
+            .Ok(raw_after)
+        },
+    }
+}
+
+priv fn write_tcp_all(
+    fd: i32,
+    data: [u8],
+    timeout_ms: u64,
+) -> Result<(), BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = vec_to_bytes(data)
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.NetworkError)
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, true, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_tcp_exact(
+    fd: i32,
+    want: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let out: Vec<u8> = Vec.with_capacity(want)
+    while out.len() < want {
+        let need = want - out.len()
+        let chunk = std.bytes.Bytes.with_capacity(need)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.InvalidWireFrame)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+            },
+            .Err(err) => {
+                if !is_retryable(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, false, rem_ms)? {
+                    return .Err(.TimedOut)
+                }
+            },
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn write_tcp_framed(
+    fd: i32,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Result<(), BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if payload.len() > TCP_MAX_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let wire: Vec<u8> = Vec.with_capacity(4u64 + payload.len())
+    push_u32_be_vec(mut wire, payload.len().to_u32())
+    for i in 0u64..payload.len() {
+        wire.push(payload[i])
+    }
+    write_tcp_all(fd, wire, timeout_ms)
+}
+
+priv fn read_tcp_framed(
+    fd: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = read_tcp_exact(fd, 4u64, timeout_ms)?
+    let frame_len = read_u32_be_slice(hdr, 0u64).to_u64()
+    if frame_len == 0u64 || frame_len > max_bytes {
+        return .Err(.FrameTooLarge)
+    }
+    read_tcp_exact(fd, frame_len, timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// BlobServer: Live Loopback TCP (127.0.0.1:0) + UDP (127.0.0.1:0)
+// ---------------------------------------------------------------------------
+
+/// Binds a live dual-transport `BlobServer` on ephemeral loopback TCP (`127.0.0.1:0`) and UDP (`127.0.0.1:0`).
+pub fn BlobServer.bind_loopback() -> Result<BlobServer, BlobLiveError> needs { std.sys.Net } {
+    let (tcp_fd, tcp_port) = listen_tcp_loopback()?
+    let udp_res = bind_udp_loopback()
+    let (udp_fd, udp_port) = match udp_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(tcp_fd)
+            return .Err(e)
+        },
+    }
+    .Ok(BlobServer {
+        tcp_fd: tcp_fd,
+        tcp_port: tcp_port,
+        udp_fd: udp_fd,
+        udp_port: udp_port,
+        closed: false,
+        fault: .None,
+        tcp_requests: 0u64,
+        udp_requests: 0u64,
+        manifests_served: 0u64,
+        chunks_served: 0u64,
+        errors_sent: 0u64,
+        faults_injected: 0u64,
+    })
+}
+
+/// Closes both live loopback sockets owned by `server`. Safe to call multiple times or in `defer`.
+pub fn BlobServer.close(mut server: BlobServer) needs { std.sys.Net } {
+    if !server.closed {
+        close_raw_fd(server.tcp_fd)
+        close_raw_fd(server.udp_fd)
+        server.tcp_fd = -1i32
+        server.udp_fd = -1i32
+        server.closed = true
+    }
+}
+
+/// Returns the ephemeral loopback TCP socket address bound by `server`.
+pub fn BlobServer.tcp_addr(server: BlobServer) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(server.tcp_port)
+}
+
+/// Returns the ephemeral loopback UDP socket address bound by `server`.
+pub fn BlobServer.udp_addr(server: BlobServer) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(server.udp_port)
+}
+
+/// Returns the ephemeral TCP port bound by `server`.
+pub fn BlobServer.tcp_port(server: BlobServer) -> u16 { server.tcp_port }
+/// Returns the ephemeral UDP port bound by `server`.
+pub fn BlobServer.udp_port(server: BlobServer) -> u16 { server.udp_port }
+
+/// Arms a one-shot wire corruption fault on `chunk_idx` (flips `byte_offset` with `xor_mask` without updating proof).
+pub fn BlobServer.inject_corrupt_chunk_once(
+    mut server: BlobServer,
+    chunk_idx: u32,
+    byte_offset: u64,
+    xor_mask: u8,
+) {
+    server.fault = .CorruptChunkOnce {
+        chunk_idx: chunk_idx,
+        byte_offset: byte_offset,
+        xor_mask: xor_mask,
+    }
+}
+
+/// Arms a one-shot dropped-chunk fault on `chunk_idx` (skips transmitting that chunk once).
+pub fn BlobServer.inject_drop_chunk_once(mut server: BlobServer, chunk_idx: u32) {
+    server.fault = .DropChunkOnce { chunk_idx: chunk_idx }
+}
+
+/// Clears any pending one-shot fault on `server`.
+pub fn BlobServer.clear_fault(mut server: BlobServer) {
+    server.fault = .None
+}
+
+priv fn apply_chunk_fault(
+    mut server: BlobServer,
+    mut frame: bm_reach_blobs.BlobChunkFrame,
+) -> (bool, bool) {
+    match server.fault {
+        .None => (false, false),
+        .CorruptChunkOnce { chunk_idx, byte_offset, xor_mask } => {
+            if frame.chunk_idx == chunk_idx {
+                server.fault = .None
+                server.faults_injected += 1u64
+                if frame.data.len() > 0u64 {
+                    let off = if byte_offset < frame.data.len() { byte_offset } else { 0u64 }
+                    let mask = if xor_mask == 0u8 { 0xffu8 } else { xor_mask }
+                    frame.data[off] = frame.data[off] ^ mask
+                }
+                (true, false)
+            } else {
+                (false, false)
+            }
+        },
+        .DropChunkOnce { chunk_idx } => {
+            if frame.chunk_idx == chunk_idx {
+                server.fault = .None
+                server.faults_injected += 1u64
+                (true, true)
+            } else {
+                (false, false)
+            }
+        },
+    }
+}
+
+/// Accepts and serves one live loopback TCP `bm_reach_blobs.BlobReq` against `store`.
+pub fn BlobServer.serve_one_tcp(
+    mut server: BlobServer,
+    mut store: DiskBlobStore,
+    timeout_ms: u64,
+) -> Result<ServeOutcome, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if server.closed {
+        return .Err(.ServerClosed)
+    }
+    let cfd = accept_tcp_wait(server.tcp_fd, timeout_ms)?
+    let req_raw = match read_tcp_framed(cfd, TCP_MAX_FRAME_BYTES, timeout_ms) {
+        .Ok(b) => b,
+        .Err(e) => {
+            close_raw_fd(cfd)
+            return .Err(e)
+        },
+    }
+    server.tcp_requests += 1u64
+    let req = match bm_reach_blobs.BlobReq.decode(vec_to_bytes(req_raw)) {
+        .Ok(r) => r,
+        .Err(_) => {
+            let err_frame = encode_resp_error(ERR_CODE_BAD_REQUEST)
+            let _ = write_tcp_framed(cfd, err_frame, timeout_ms)
+            close_raw_fd(cfd)
+            server.errors_sent += 1u64
+            return .Ok(ServeOutcome {
+                transport: .Tcp,
+                request_kind: .GetManifest,
+                pack_name: "",
+                chunks_sent: 0u32,
+                fault_triggered: false,
+                sent_error: true,
+            })
+        },
+    }
+    match req.kind {
+        .GetManifest => {
+            let outcome = match store.get_pack_manifest(req.pack_name) {
+                .Ok(m) => {
+                    let wire = match encode_resp_manifest(m) {
+                        .Ok(w) => w,
+                        .Err(e) => {
+                            close_raw_fd(cfd)
+                            return .Err(e)
+                        },
+                    }
+                    let wr = write_tcp_framed(cfd, wire, timeout_ms)
+                    close_raw_fd(cfd)
+                    wr?
+                    server.manifests_served += 1u64
+                    ServeOutcome {
+                        transport: .Tcp,
+                        request_kind: .GetManifest,
+                        pack_name: req.pack_name.clone(),
+                        chunks_sent: 0u32,
+                        fault_triggered: false,
+                        sent_error: false,
+                    }
+                },
+                .Err(_) => {
+                    let err_frame = encode_resp_error(ERR_CODE_NOT_FOUND)
+                    let _ = write_tcp_framed(cfd, err_frame, timeout_ms)
+                    close_raw_fd(cfd)
+                    server.errors_sent += 1u64
+                    ServeOutcome {
+                        transport: .Tcp,
+                        request_kind: .GetManifest,
+                        pack_name: req.pack_name.clone(),
+                        chunks_sent: 0u32,
+                        fault_triggered: false,
+                        sent_error: true,
+                    }
+                },
+            }
+            .Ok(outcome)
+        },
+        .GetChunks => {
+            let pack = match store.load_pack(req.pack_name) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    let code = match e {
+                        .NotFound => ERR_CODE_NOT_FOUND,
+                        _ => ERR_CODE_CORRUPT_STORE,
+                    }
+                    let _ = write_tcp_framed(cfd, encode_resp_error(code), timeout_ms)
+                    close_raw_fd(cfd)
+                    server.errors_sent += 1u64
+                    return .Ok(ServeOutcome {
+                        transport: .Tcp,
+                        request_kind: .GetChunks,
+                        pack_name: req.pack_name.clone(),
+                        chunks_sent: 0u32,
+                        fault_triggered: false,
+                        sent_error: true,
+                    })
+                },
+            }
+            if !bm_reach_blobs.BlobHash.equals(pack.manifest.root_hash, req.root_hash) {
+                let _ = write_tcp_framed(cfd, encode_resp_error(ERR_CODE_ROOT_MISMATCH), timeout_ms)
+                close_raw_fd(cfd)
+                server.errors_sent += 1u64
+                return .Ok(ServeOutcome {
+                    transport: .Tcp,
+                    request_kind: .GetChunks,
+                    pack_name: req.pack_name.clone(),
+                    chunks_sent: 0u32,
+                    fault_triggered: false,
+                    sent_error: true,
+                })
+            }
+            let end_chunk = req.start_chunk.to_u64() + req.count.to_u64()
+            if end_chunk > pack.manifest.chunk_count.to_u64() {
+                let _ = write_tcp_framed(cfd, encode_resp_error(ERR_CODE_BAD_REQUEST), timeout_ms)
+                close_raw_fd(cfd)
+                server.errors_sent += 1u64
+                return .Ok(ServeOutcome {
+                    transport: .Tcp,
+                    request_kind: .GetChunks,
+                    pack_name: req.pack_name.clone(),
+                    chunks_sent: 0u32,
+                    fault_triggered: false,
+                    sent_error: true,
+                })
+            }
+            let sent = 0u32
+            let faulted = false
+            for idx in req.start_chunk..(req.start_chunk + req.count) {
+                let raw_frame = match pack.make_chunk_frame(idx) {
+                    .Ok(f) => f,
+                    .Err(e) => {
+                        close_raw_fd(cfd)
+                        return .Err(.CoreError(e.kind))
+                    },
+                }
+                let (triggered, dropped) = apply_chunk_fault(mut server, mut raw_frame)
+                if triggered {
+                    faulted = true
+                }
+                if dropped {
+                    continue
+                }
+                let wire = match encode_resp_chunk(raw_frame) {
+                    .Ok(w) => w,
+                    .Err(e) => {
+                        close_raw_fd(cfd)
+                        return .Err(e)
+                    },
+                }
+                match write_tcp_framed(cfd, wire, timeout_ms) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        close_raw_fd(cfd)
+                        return .Err(e)
+                    },
+                }
+                sent += 1u32
+                server.chunks_served += 1u64
+            }
+            let end_res = write_tcp_framed(cfd, encode_resp_end(sent), timeout_ms)
+            close_raw_fd(cfd)
+            end_res?
+            .Ok(ServeOutcome {
+                transport: .Tcp,
+                request_kind: .GetChunks,
+                pack_name: req.pack_name.clone(),
+                chunks_sent: sent,
+                fault_triggered: faulted,
+                sent_error: false,
+            })
+        },
+    }
+}
+
+/// Receives and serves one live loopback UDP `bm_reach_blobs.BlobReq` datagram against `store`.
+pub fn BlobServer.serve_one_udp(
+    mut server: BlobServer,
+    mut store: DiskBlobStore,
+    timeout_ms: u64,
+) -> Result<ServeOutcome, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if server.closed {
+        return .Err(.ServerClosed)
+    }
+    let (peer, req_raw) = recv_udp_frame(server.udp_fd, UDP_MAX_FRAME_BYTES, timeout_ms)?
+    server.udp_requests += 1u64
+    let req = match bm_reach_blobs.BlobReq.decode(vec_to_bytes(req_raw)) {
+        .Ok(r) => r,
+        .Err(_) => {
+            let _ = send_udp_frame(server.udp_fd, peer, encode_resp_error(ERR_CODE_BAD_REQUEST))
+            server.errors_sent += 1u64
+            return .Ok(ServeOutcome {
+                transport: .Udp,
+                request_kind: .GetManifest,
+                pack_name: "",
+                chunks_sent: 0u32,
+                fault_triggered: false,
+                sent_error: true,
+            })
+        },
+    }
+    match req.kind {
+        .GetManifest => {
+            match store.get_pack_manifest(req.pack_name) {
+                .Ok(m) => {
+                    let wire = encode_resp_manifest(m)?
+                    let _ = send_udp_frame(server.udp_fd, peer, wire)?
+                    server.manifests_served += 1u64
+                    .Ok(ServeOutcome {
+                        transport: .Udp,
+                        request_kind: .GetManifest,
+                        pack_name: req.pack_name.clone(),
+                        chunks_sent: 0u32,
+                        fault_triggered: false,
+                        sent_error: false,
+                    })
+                },
+                .Err(_) => {
+                    let _ = send_udp_frame(server.udp_fd, peer, encode_resp_error(ERR_CODE_NOT_FOUND))
+                    server.errors_sent += 1u64
+                    .Ok(ServeOutcome {
+                        transport: .Udp,
+                        request_kind: .GetManifest,
+                        pack_name: req.pack_name.clone(),
+                        chunks_sent: 0u32,
+                        fault_triggered: false,
+                        sent_error: true,
+                    })
+                },
+            }
+        },
+        .GetChunks => {
+            let pack = match store.load_pack(req.pack_name) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    let code = match e {
+                        .NotFound => ERR_CODE_NOT_FOUND,
+                        _ => ERR_CODE_CORRUPT_STORE,
+                    }
+                    let _ = send_udp_frame(server.udp_fd, peer, encode_resp_error(code))
+                    server.errors_sent += 1u64
+                    return .Ok(ServeOutcome {
+                        transport: .Udp,
+                        request_kind: .GetChunks,
+                        pack_name: req.pack_name.clone(),
+                        chunks_sent: 0u32,
+                        fault_triggered: false,
+                        sent_error: true,
+                    })
+                },
+            }
+            if !bm_reach_blobs.BlobHash.equals(pack.manifest.root_hash, req.root_hash) {
+                let _ = send_udp_frame(server.udp_fd, peer, encode_resp_error(ERR_CODE_ROOT_MISMATCH))
+                server.errors_sent += 1u64
+                return .Ok(ServeOutcome {
+                    transport: .Udp,
+                    request_kind: .GetChunks,
+                    pack_name: req.pack_name.clone(),
+                    chunks_sent: 0u32,
+                    fault_triggered: false,
+                    sent_error: true,
+                })
+            }
+            let end_chunk = req.start_chunk.to_u64() + req.count.to_u64()
+            if end_chunk > pack.manifest.chunk_count.to_u64() {
+                let _ = send_udp_frame(server.udp_fd, peer, encode_resp_error(ERR_CODE_BAD_REQUEST))
+                server.errors_sent += 1u64
+                return .Ok(ServeOutcome {
+                    transport: .Udp,
+                    request_kind: .GetChunks,
+                    pack_name: req.pack_name.clone(),
+                    chunks_sent: 0u32,
+                    fault_triggered: false,
+                    sent_error: true,
+                })
+            }
+            let sent = 0u32
+            let faulted = false
+            for idx in req.start_chunk..(req.start_chunk + req.count) {
+                let raw_frame = match pack.make_chunk_frame(idx) {
+                    .Ok(f) => f,
+                    .Err(e) => return .Err(.CoreError(e.kind)),
+                }
+                let (triggered, dropped) = apply_chunk_fault(mut server, mut raw_frame)
+                if triggered {
+                    faulted = true
+                }
+                if dropped {
+                    continue
+                }
+                let wire = encode_resp_chunk(raw_frame)?
+                if wire.len() > UDP_MAX_FRAME_BYTES {
+                    let _ = send_udp_frame(server.udp_fd, peer, encode_resp_error(ERR_CODE_FRAME_TOO_LARGE))
+                    server.errors_sent += 1u64
+                    return .Err(.FrameTooLarge)
+                }
+                let _ = send_udp_frame(server.udp_fd, peer, wire)?
+                sent += 1u32
+                server.chunks_served += 1u64
+            }
+            let _ = send_udp_frame(server.udp_fd, peer, encode_resp_end(sent))?
+            .Ok(ServeOutcome {
+                transport: .Udp,
+                request_kind: .GetChunks,
+                pack_name: req.pack_name.clone(),
+                chunks_sent: sent,
+                fault_triggered: faulted,
+                sent_error: false,
+            })
+        },
+    }
+}
+
+/// Formats `BlobServer` state as deterministic canonical JSON with zero raw IP or port leakage.
+pub fn BlobServer.snapshot_json(server: BlobServer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"component\":\"blob_server\",\"protocol\":")
+    push_json_str(mut out, bm_reach_blobs.ALPN_BLOBS)
+    out.push_str(",\"loopback_only\":true,\"tcp_bound\":")
+    out.push_str(if !server.closed && server.tcp_port > 0u16 { "true" } else { "false" })
+    out.push_str(",\"udp_bound\":")
+    out.push_str(if !server.closed && server.udp_port > 0u16 { "true" } else { "false" })
+    out.push_str(",\"closed\":")
+    out.push_str(if server.closed { "true" } else { "false" })
+    out.push_str(",\"tcp_requests\":")
+    out.push_u64(server.tcp_requests)
+    out.push_str(",\"udp_requests\":")
+    out.push_u64(server.udp_requests)
+    out.push_str(",\"manifests_served\":")
+    out.push_u64(server.manifests_served)
+    out.push_str(",\"chunks_served\":")
+    out.push_u64(server.chunks_served)
+    out.push_str(",\"errors_sent\":")
+    out.push_u64(server.errors_sent)
+    out.push_str(",\"faults_injected\":")
+    out.push_u64(server.faults_injected)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// BlobClient: Live Loopback TCP & UDP Requests
+// ---------------------------------------------------------------------------
+
+/// Closes a pending TCP call socket if not already closed.
+pub fn TcpPendingCall.close(mut call: TcpPendingCall) needs { std.sys.Net } {
+    if !call.closed {
+        close_raw_fd(call.fd)
+        call.fd = -1i32
+        call.closed = true
+    }
+}
+
+/// Binds a live loopback `BlobClient` with an ephemeral UDP socket (`127.0.0.1:0`).
+pub fn BlobClient.bind_loopback() -> Result<BlobClient, BlobLiveError> needs { std.sys.Net } {
+    let (udp_fd, udp_port) = bind_udp_loopback()?
+    .Ok(BlobClient {
+        udp_fd: udp_fd,
+        udp_port: udp_port,
+        closed: false,
+        tcp_requests: 0u64,
+        udp_requests: 0u64,
+        manifests_fetched: 0u64,
+        chunks_fetched: 0u64,
+    })
+}
+
+/// Closes the live UDP socket owned by `client`. Safe to call multiple times or in `defer`.
+pub fn BlobClient.close(mut client: BlobClient) needs { std.sys.Net } {
+    if !client.closed {
+        close_raw_fd(client.udp_fd)
+        client.udp_fd = -1i32
+        client.closed = true
+    }
+}
+
+/// Opens a loopback TCP connection to `server_addr` and transmits a `GetManifest` request.
+pub fn BlobClient.begin_manifest_req_tcp(
+    mut client: BlobClient,
+    server_addr: std.sys.SocketAddr,
+    pack_name: str,
+    timeout_ms: u64,
+) -> Result<TcpPendingCall, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.ClientClosed)
+    }
+    let valid_name = validate_pack_name(pack_name)?
+    let req = match bm_reach_blobs.BlobReq.get_manifest(valid_name) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let wire = match req.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let fd = connect_tcp_loopback(server_addr, timeout_ms)?
+    match write_tcp_framed(fd, wire, timeout_ms) {
+        .Ok(_) => {},
+        .Err(e) => {
+            close_raw_fd(fd)
+            return .Err(e)
+        },
+    }
+    client.tcp_requests += 1u64
+    .Ok(TcpPendingCall { fd: fd, closed: false })
+}
+
+/// Reads the `AssetPackManifest` response from `call` and closes the TCP socket.
+pub fn BlobClient.finish_manifest_tcp(
+    mut client: BlobClient,
+    mut call: TcpPendingCall,
+    timeout_ms: u64,
+) -> Result<AssetPackManifest, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer TcpPendingCall.close(mut call)
+    if call.closed {
+        return .Err(.ClientClosed)
+    }
+    let raw = read_tcp_framed(call.fd, TCP_MAX_FRAME_BYTES, timeout_ms)?
+    match decode_wire_response(raw)? {
+        .Manifest(m) => {
+            client.manifests_fetched += 1u64
+            .Ok(m)
+        },
+        .Error { code: _ } => .Err(.RemoteError),
+        _ => .Err(.InvalidWireFrame),
+    }
+}
+
+/// Opens a loopback TCP connection to `server_addr` and transmits a `GetChunks` range request.
+pub fn BlobClient.begin_chunks_req_tcp(
+    mut client: BlobClient,
+    server_addr: std.sys.SocketAddr,
+    req: bm_reach_blobs.BlobReq,
+    timeout_ms: u64,
+) -> Result<TcpPendingCall, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.ClientClosed)
+    }
+    let wire = match req.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let fd = connect_tcp_loopback(server_addr, timeout_ms)?
+    match write_tcp_framed(fd, wire, timeout_ms) {
+        .Ok(_) => {},
+        .Err(e) => {
+            close_raw_fd(fd)
+            return .Err(e)
+        },
+    }
+    client.tcp_requests += 1u64
+    .Ok(TcpPendingCall { fd: fd, closed: false })
+}
+
+/// Reads all `BlobChunkFrame` responses until `End` from `call` and closes the TCP socket.
+pub fn BlobClient.finish_chunks_tcp(
+    mut client: BlobClient,
+    mut call: TcpPendingCall,
+    timeout_ms: u64,
+) -> Result<Vec<bm_reach_blobs.BlobChunkFrame>, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer TcpPendingCall.close(mut call)
+    if call.closed {
+        return .Err(.ClientClosed)
+    }
+    let frames: Vec<bm_reach_blobs.BlobChunkFrame> = []
+    loop {
+        let raw = read_tcp_framed(call.fd, TCP_MAX_FRAME_BYTES, timeout_ms)?
+        match decode_wire_response(raw)? {
+            .Chunk(frame) => {
+                frames.push(frame)
+                client.chunks_fetched += 1u64
+            },
+            .End { count: _ } => break,
+            .Error { code: _ } => return .Err(.RemoteError),
+            _ => return .Err(.InvalidWireFrame),
+        }
+    }
+    .Ok(move frames)
+}
+
+/// Sends a live loopback UDP `GetManifest` datagram to `server_addr`.
+pub fn BlobClient.send_manifest_req_udp(
+    mut client: BlobClient,
+    server_addr: std.sys.SocketAddr,
+    pack_name: str,
+) -> Result<(), BlobLiveError> needs { std.sys.Net } {
+    if client.closed {
+        return .Err(.ClientClosed)
+    }
+    let valid_name = validate_pack_name(pack_name)?
+    let req = match bm_reach_blobs.BlobReq.get_manifest(valid_name) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let wire = match req.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let _ = send_udp_frame(client.udp_fd, server_addr, wire)?
+    client.udp_requests += 1u64
+    .Ok(())
+}
+
+/// Receives a live loopback UDP `AssetPackManifest` response datagram.
+pub fn BlobClient.recv_manifest_udp(
+    mut client: BlobClient,
+    timeout_ms: u64,
+) -> Result<AssetPackManifest, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.ClientClosed)
+    }
+    let (_, raw) = recv_udp_frame(client.udp_fd, UDP_MAX_FRAME_BYTES, timeout_ms)?
+    match decode_wire_response(raw)? {
+        .Manifest(m) => {
+            client.manifests_fetched += 1u64
+            .Ok(m)
+        },
+        .Error { code: _ } => .Err(.RemoteError),
+        _ => .Err(.InvalidWireFrame),
+    }
+}
+
+/// Sends a live loopback UDP `GetChunks` datagram to `server_addr`.
+pub fn BlobClient.send_chunks_req_udp(
+    mut client: BlobClient,
+    server_addr: std.sys.SocketAddr,
+    req: bm_reach_blobs.BlobReq,
+) -> Result<(), BlobLiveError> needs { std.sys.Net } {
+    if client.closed {
+        return .Err(.ClientClosed)
+    }
+    let wire = match req.encode() {
+        .Ok(b) => bytes_to_vec(b),
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let _ = send_udp_frame(client.udp_fd, server_addr, wire)?
+    client.udp_requests += 1u64
+    .Ok(())
+}
+
+/// Receives all live loopback UDP `BlobChunkFrame` datagrams until the `End` sentinel datagram.
+pub fn BlobClient.recv_chunks_udp(
+    mut client: BlobClient,
+    timeout_ms: u64,
+) -> Result<Vec<bm_reach_blobs.BlobChunkFrame>, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.closed {
+        return .Err(.ClientClosed)
+    }
+    let frames: Vec<bm_reach_blobs.BlobChunkFrame> = []
+    loop {
+        let (_, raw) = recv_udp_frame(client.udp_fd, UDP_MAX_FRAME_BYTES, timeout_ms)?
+        match decode_wire_response(raw)? {
+            .Chunk(frame) => {
+                frames.push(frame)
+                client.chunks_fetched += 1u64
+            },
+            .End { count: _ } => break,
+            .Error { code: _ } => return .Err(.RemoteError),
+            _ => return .Err(.InvalidWireFrame),
+        }
+    }
+    .Ok(move frames)
+}
+
+/// Formats `BlobClient` state as deterministic canonical JSON with zero raw IP or port leakage.
+pub fn BlobClient.snapshot_json(client: BlobClient) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"component\":\"blob_client\",\"protocol\":")
+    push_json_str(mut out, bm_reach_blobs.ALPN_BLOBS)
+    out.push_str(",\"loopback_only\":true,\"udp_bound\":")
+    out.push_str(if !client.closed && client.udp_port > 0u16 { "true" } else { "false" })
+    out.push_str(",\"closed\":")
+    out.push_str(if client.closed { "true" } else { "false" })
+    out.push_str(",\"tcp_requests\":")
+    out.push_u64(client.tcp_requests)
+    out.push_str(",\"udp_requests\":")
+    out.push_u64(client.udp_requests)
+    out.push_str(",\"manifests_fetched\":")
+    out.push_u64(client.manifests_fetched)
+    out.push_str(",\"chunks_fetched\":")
+    out.push_u64(client.chunks_fetched)
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// ChunkTransfer: Resumable Bitmap Tracking, Merkle Proof Verification, Atomic Persist
+// ---------------------------------------------------------------------------
+
+/// Constructs a new resumable `ChunkTransfer` for a validated `AssetPackManifest`.
+pub fn ChunkTransfer.new(manifest: AssetPackManifest) -> Result<ChunkTransfer, BlobLiveError> {
+    manifest.validate()?
+    let rx = match bm_reach_blobs.BlobReceiver.new(manifest.blob_manifest.clone_manifest()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    .Ok(ChunkTransfer {
+        manifest: manifest.clone_manifest(),
+        receiver: rx,
+        paused: false,
+        persisted: false,
+        tcp_chunks_received: 0u64,
+        udp_chunks_received: 0u64,
+        corrupted_chunks_rejected: 0u64,
+        resume_rounds: 0u64,
+    })
+}
+
+/// Pauses `xfer` mid-transfer; subsequent request/ingest calls fail with `.TransferPaused` until `resume()`.
+pub fn ChunkTransfer.pause(mut xfer: ChunkTransfer) {
+    xfer.paused = true
+}
+
+/// Resumes a paused `ChunkTransfer`, incrementing `resume_rounds` if previously paused.
+pub fn ChunkTransfer.resume(mut xfer: ChunkTransfer) {
+    if xfer.paused {
+        xfer.paused = false
+        xfer.resume_rounds += 1u64
+    }
+}
+
+/// Returns true if chunk `chunk_idx` has been verified and stored in `xfer`'s bitmap.
+pub fn ChunkTransfer.has_chunk(xfer: ChunkTransfer, chunk_idx: u32) -> bool {
+    xfer.receiver.have.has_chunk(chunk_idx)
+}
+
+/// Returns a cloned snapshot of the transfer's `bm_reach_blobs.BlobHaveBitset`.
+pub fn ChunkTransfer.have_bitset(xfer: ChunkTransfer) -> bm_reach_blobs.BlobHaveBitset {
+    xfer.receiver.have_bitset()
+}
+
+/// Returns the number of cryptographically verified chunks currently held by `xfer`.
+pub fn ChunkTransfer.have_count(xfer: ChunkTransfer) -> u32 {
+    xfer.receiver.have.have_count()
+}
+
+/// Returns the number of chunks still missing in `xfer`.
+pub fn ChunkTransfer.missing_count(xfer: ChunkTransfer) -> u32 {
+    xfer.receiver.have.missing_count()
+}
+
+/// Returns true when every chunk in the manifest has passed Merkle proof verification.
+pub fn ChunkTransfer.is_complete(xfer: ChunkTransfer) -> bool {
+    xfer.receiver.is_complete()
+}
+
+/// Returns the next contiguous missing chunk range (capped by `max_count`), skipping already-verified chunks.
+pub fn ChunkTransfer.next_missing_range(
+    xfer: ChunkTransfer,
+    max_count: u32,
+) -> Option<bm_reach_blobs.ChunkRange> {
+    xfer.receiver.next_missing_range(max_count)
+}
+
+/// Builds the next `GetChunks` wire request for missing chunks, or `.None` if complete.
+/// Fails with `.TransferPaused` while paused.
+pub fn ChunkTransfer.next_chunk_request(
+    xfer: ChunkTransfer,
+    max_count: u32,
+) -> Result<Option<bm_reach_blobs.BlobReq>, BlobLiveError> {
+    if xfer.paused {
+        return .Err(.TransferPaused)
+    }
+    match xfer.receiver.next_chunk_request(max_count) {
+        .Ok(opt) => .Ok(opt),
+        .Err(e) => .Err(.CoreError(e.kind)),
+    }
+}
+
+/// Verifies `frame` via `bm_reach_blobs` Merkle inclusion proof before accepting it into `xfer`.
+/// Corrupted or mismatched chunks increment `corrupted_chunks_rejected` and return `.Err(.ChunkRejected)`.
+pub fn ChunkTransfer.accept_chunk(
+    mut xfer: ChunkTransfer,
+    frame: bm_reach_blobs.BlobChunkFrame,
+    transport: TransportKind,
+) -> Result<bm_reach_blobs.AcceptOutcome, BlobLiveError> {
+    if xfer.paused {
+        return .Err(.TransferPaused)
+    }
+    match xfer.receiver.accept_frame(frame) {
+        .Ok(outcome) => {
+            if outcome == .Accepted {
+                match transport {
+                    .Tcp => { xfer.tcp_chunks_received += 1u64 },
+                    .Udp => { xfer.udp_chunks_received += 1u64 },
+                }
+            }
+            .Ok(outcome)
+        },
+        .Err(_) => {
+            xfer.corrupted_chunks_rejected += 1u64
+            .Err(.ChunkRejected)
+        },
+    }
+}
+
+/// Reassembles the completed pack, verifies its full SHA-256 digest matches `manifest.content_sha256`,
+/// and persists both blob and `AssetPackManifest` atomically into `dst_store`.
+pub fn ChunkTransfer.finalize_and_persist(
+    mut xfer: ChunkTransfer,
+    mut dst_store: DiskBlobStore,
+) -> Result<bm_reach_blobs.BlobHash, BlobLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    if !xfer.is_complete() {
+        return .Err(.TransferIncomplete)
+    }
+    let payload = match xfer.receiver.reassemble() {
+        .Ok(bytes) => bytes,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let actual_sha = bm_reach_blobs.sha256(payload)
+    if !bm_reach_blobs.BlobHash.equals(actual_sha, xfer.manifest.content_sha256) {
+        return .Err(.DigestMismatch)
+    }
+    let stored = dst_store.put_pack(
+        xfer.manifest.blob_manifest.pack_name,
+        payload,
+        xfer.manifest.blob_manifest.chunk_size,
+    )?
+    if !bm_reach_blobs.BlobHash.equals(stored.blob_manifest.root_hash, xfer.manifest.blob_manifest.root_hash) {
+        return .Err(.DigestMismatch)
+    }
+    xfer.persisted = true
+    .Ok(actual_sha)
+}
+
+/// Formats `ChunkTransfer` state as deterministic canonical JSON with zero raw IP, port, or host path leakage.
+pub fn ChunkTransfer.snapshot_json(xfer: ChunkTransfer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"component\":\"chunk_transfer\",\"protocol\":")
+    push_json_str(mut out, bm_reach_blobs.ALPN_BLOBS)
+    out.push_str(",\"pack_name\":")
+    push_json_str(mut out, xfer.manifest.blob_manifest.pack_name)
+    out.push_str(",\"total_size\":")
+    out.push_u64(xfer.manifest.blob_manifest.total_size)
+    out.push_str(",\"chunk_size\":")
+    out.push_u64(xfer.manifest.blob_manifest.chunk_size.to_u64())
+    out.push_str(",\"chunk_count\":")
+    out.push_u64(xfer.manifest.blob_manifest.chunk_count.to_u64())
+    out.push_str(",\"root_hash\":")
+    push_json_str(mut out, xfer.manifest.blob_manifest.root_hash.to_hex())
+    out.push_str(",\"content_sha256\":")
+    push_json_str(mut out, xfer.manifest.content_sha256.to_hex())
+    out.push_str(",\"received_chunks\":")
+    out.push_u64(xfer.have_count().to_u64())
+    out.push_str(",\"missing_chunks\":")
+    out.push_u64(xfer.missing_count().to_u64())
+    out.push_str(",\"complete\":")
+    out.push_str(if xfer.is_complete() { "true" } else { "false" })
+    out.push_str(",\"paused\":")
+    out.push_str(if xfer.paused { "true" } else { "false" })
+    out.push_str(",\"persisted\":")
+    out.push_str(if xfer.persisted { "true" } else { "false" })
+    out.push_str(",\"tcp_chunks_received\":")
+    out.push_u64(xfer.tcp_chunks_received)
+    out.push_str(",\"udp_chunks_received\":")
+    out.push_u64(xfer.udp_chunks_received)
+    out.push_str(",\"corrupted_chunks_rejected\":")
+    out.push_u64(xfer.corrupted_chunks_rejected)
+    out.push_str(",\"resume_rounds\":")
+    out.push_u64(xfer.resume_rounds)
+    out.push_str(",\"have_mask_hex\":")
+    push_json_str(mut out, bytes_to_hex(xfer.receiver.have.have_mask))
+    out.push_byte(125u8)
+    bytes_to_str_lossy(out)
+}
+
+// ---------------------------------------------------------------------------
+// Internal Byte, String, and JSON Helpers
+// ---------------------------------------------------------------------------
+
+priv fn copy_u8_vec(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn slice_copy(src: [u8], off: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(src[off + i])
+    }
+    move out
+}
+
+priv fn slice_to_bytes(src: [u8], off: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte(src[off + i])
+    }
+    move out
+}
+
+priv fn vec_to_bytes(src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(src[i])
+    }
+    move out
+}
+
+priv fn bytes_to_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    bytes_to_vec_prefix(b, b.len())
+}
+
+priv fn bytes_to_vec_prefix(b: std.bytes.Bytes, len: u64) -> Vec<u8> {
+    let n = if len < b.len() { len } else { b.len() }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(b.byte(i))
+    }
+    move out
+}
+
+priv fn push_magic_vec(mut out: Vec<u8>, m: [u8; 4]) {
+    out.push(m[0u64])
+    out.push(m[1u64])
+    out.push(m[2u64])
+    out.push(m[3u64])
+}
+
+priv fn slice_has_magic(raw: [u8], m: [u8; 4]) -> bool {
+    raw.len() >= 4u64
+        && raw[0u64] == m[0u64]
+        && raw[1u64] == m[1u64]
+        && raw[2u64] == m[2u64]
+        && raw[3u64] == m[3u64]
+}
+
+priv fn push_hash_vec(mut out: Vec<u8>, h: bm_reach_blobs.BlobHash) {
+    for i in 0u64..32u64 {
+        out.push(h.bytes[i])
+    }
+}
+
+priv fn read_hash_slice(raw: [u8], off: u64) -> bm_reach_blobs.BlobHash {
+    let buf: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        buf[i] = raw[off + i]
+    }
+    bm_reach_blobs.BlobHash { bytes: buf }
+}
+
+priv fn push_u32_be_vec(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn read_u32_be_slice(raw: [u8], off: u64) -> u32 {
+    (raw[off].to_u32() << 24u32)
+        | (raw[off + 1u64].to_u32() << 16u32)
+        | (raw[off + 2u64].to_u32() << 8u32)
+        | raw[off + 3u64].to_u32()
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_cmp(a: str, b: str) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() {
+        -1i32
+    } else if a.len() > b.len() {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0u64 && str_cmp(xs[j - 1u64], key) > 0i32 {
+            let shifted = xs[j - 1u64].clone()
+            xs[j] = shifted
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    if nib < 10u8 { B_ZERO + nib } else { 87u8 + nib }
+}
+
+priv fn bytes_to_hex(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_digit_lower(b & 0x0fu8))
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>",
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < B_SPACE {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}

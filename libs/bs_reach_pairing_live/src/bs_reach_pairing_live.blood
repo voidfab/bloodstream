@@ -1,0 +1,3391 @@
+namespace bs_reach_pairing_live
+
+// Real OS loopback UDP & TCP Reach pairing, nearby owner-approval, canonical
+// attestation exchange, and atomic 0600 on-disk custody/invite persistence
+// adapter over `bm_reach_pairing`.
+//
+// HONESTY / BOUNDARY NOTE (`"framing_only":true`):
+// This adapter provides real loopback UDP/TCP socket I/O, CRC32C wire framing
+// (`RPLV` v1), atomic 0600 on-disk persistence, and fail-closed pairing/custody
+// state machines. It does NOT provide TLS/Noise transport encryption, key
+// exchange, or cryptographic signature verification; callers must supply
+// authenticated transport and verify caller-supplied signature bytes externally.
+
+/// Wire framing protocol version for `RPLV` v1.
+pub const WIRE_VERSION: u8 = 1u8
+/// Fixed `RPLV` v1 header length in bytes (`magic[4] + ver[1] + op[1] + flags[1] + rsv[1] + seq[8] + len[2]`).
+pub const WIRE_HEADER_SIZE: u64 = 18u64
+/// Fixed Castagnoli CRC32C trailer length in bytes.
+pub const WIRE_TRAILER_SIZE: u64 = 4u64
+/// Maximum raw `RPLV` v1 wire frame length accepted by transport receive buffers.
+pub const MAX_WIRE_FRAME_BYTES: u64 = 4096u64
+/// Maximum byte length of caller-supplied attestation signature bytes carried on the wire.
+pub const MAX_SIGNATURE_BYTES: u64 = 256u64
+/// Maximum permitted poll timeout in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+/// Default poll timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+/// Default maximum on-disk custody or invite store file size in bytes (1 MiB).
+pub const DEFAULT_MAX_STORE_BYTES: u64 = 1048576u64
+/// Private POSIX file mode (`0600` octal) for on-disk custody and invite stores.
+pub const FILE_MODE_PRIVATE: u32 = 0x180u32
+/// Private POSIX directory mode (`0700` octal) when creating a new storage directory.
+pub const DIR_MODE_PRIVATE: u32 = 0x1c0u32
+/// File name of the atomic on-disk `CustodyLedger` store inside `storage_dir`.
+pub const CUSTODY_STORE_FILENAME: str = "custody_ledger.bin"
+/// File name of the atomic on-disk `InviteRegistry` store inside `storage_dir`.
+pub const INVITE_STORE_FILENAME: str = "invite_registry.bin"
+/// Explicit framing-only disclaimer emitted in attestation receipts and JSON snapshots.
+pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: no transport encryption or cryptographic signature verification; caller supplies authenticated transport and signature verification"
+
+priv const WIRE_MAGIC_0: u8 = 0x52u8
+priv const WIRE_MAGIC_1: u8 = 0x50u8
+priv const WIRE_MAGIC_2: u8 = 0x4cu8
+priv const WIRE_MAGIC_3: u8 = 0x56u8
+
+priv const CUSTODY_MAGIC_0: u8 = 0x52u8
+priv const CUSTODY_MAGIC_1: u8 = 0x43u8
+priv const CUSTODY_MAGIC_2: u8 = 0x4cu8
+priv const CUSTODY_MAGIC_3: u8 = 0x47u8
+
+priv const INVITE_STORE_MAGIC_0: u8 = 0x52u8
+priv const INVITE_STORE_MAGIC_1: u8 = 0x49u8
+priv const INVITE_STORE_MAGIC_2: u8 = 0x52u8
+priv const INVITE_STORE_MAGIC_3: u8 = 0x47u8
+
+priv const STORE_VERSION: u8 = 1u8
+priv const CRC32C_POLY: u32 = 0x82F63B78u32
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_U64: u64 = 0xffffffffffffffffu64
+priv const LOOP_POLL_TOKEN: u64 = 1u64
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const DEFAULT_TCP_BACKLOG: i32 = 64i32
+priv const MAX_REASON_BYTES: u64 = 128u64
+
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Loopback transport selector used by `PairingClient`.
+@derive(Copy, Eq)
+pub enum TransportKind {
+    Udp,
+    Tcp,
+}
+
+/// Returns the lowercase label for `kind`.
+pub fn TransportKind.as_str(kind: TransportKind) -> str {
+    match kind {
+        .Udp => "udp_loopback",
+        .Tcp => "tcp_loopback",
+    }
+}
+
+/// Wire operation discriminator carried in `RPLV` v1 frame headers.
+@derive(Copy, Eq)
+pub enum PairingOp {
+    InviteMintReq,
+    InviteMintResp,
+    InviteRedeemReq,
+    InviteRedeemResp,
+    InviteRevokeReq,
+    InviteRevokeResp,
+    NearbySubmitReq,
+    NearbySubmitResp,
+    NearbyVerifyReq,
+    NearbyVerifyResp,
+    NearbyDecideReq,
+    NearbyDecideResp,
+    NearbySweepReq,
+    NearbySweepResp,
+    AttestExchangeReq,
+    AttestExchangeResp,
+    ErrorResp,
+}
+
+/// Returns the 1-byte wire tag for `op`.
+pub fn PairingOp.wire_id(op: PairingOp) -> u8 {
+    match op {
+        .InviteMintReq => 1u8,
+        .InviteMintResp => 2u8,
+        .InviteRedeemReq => 3u8,
+        .InviteRedeemResp => 4u8,
+        .InviteRevokeReq => 5u8,
+        .InviteRevokeResp => 6u8,
+        .NearbySubmitReq => 7u8,
+        .NearbySubmitResp => 8u8,
+        .NearbyVerifyReq => 9u8,
+        .NearbyVerifyResp => 10u8,
+        .NearbyDecideReq => 11u8,
+        .NearbyDecideResp => 12u8,
+        .NearbySweepReq => 13u8,
+        .NearbySweepResp => 14u8,
+        .AttestExchangeReq => 15u8,
+        .AttestExchangeResp => 16u8,
+        .ErrorResp => 255u8,
+    }
+}
+
+/// Decodes a 1-byte wire tag into a `PairingOp`, failing closed on unknown values.
+pub fn pairing_op_from_u8(v: u8) -> Option<PairingOp> {
+    if v == 1u8 { .Some(.InviteMintReq) }
+    else if v == 2u8 { .Some(.InviteMintResp) }
+    else if v == 3u8 { .Some(.InviteRedeemReq) }
+    else if v == 4u8 { .Some(.InviteRedeemResp) }
+    else if v == 5u8 { .Some(.InviteRevokeReq) }
+    else if v == 6u8 { .Some(.InviteRevokeResp) }
+    else if v == 7u8 { .Some(.NearbySubmitReq) }
+    else if v == 8u8 { .Some(.NearbySubmitResp) }
+    else if v == 9u8 { .Some(.NearbyVerifyReq) }
+    else if v == 10u8 { .Some(.NearbyVerifyResp) }
+    else if v == 11u8 { .Some(.NearbyDecideReq) }
+    else if v == 12u8 { .Some(.NearbyDecideResp) }
+    else if v == 13u8 { .Some(.NearbySweepReq) }
+    else if v == 14u8 { .Some(.NearbySweepResp) }
+    else if v == 15u8 { .Some(.AttestExchangeReq) }
+    else if v == 16u8 { .Some(.AttestExchangeResp) }
+    else if v == 255u8 { .Some(.ErrorResp) }
+    else { .None }
+}
+
+/// Returns a stable lowercase label for `op`.
+pub fn PairingOp.as_str(op: PairingOp) -> str {
+    match op {
+        .InviteMintReq => "invite_mint_req",
+        .InviteMintResp => "invite_mint_resp",
+        .InviteRedeemReq => "invite_redeem_req",
+        .InviteRedeemResp => "invite_redeem_resp",
+        .InviteRevokeReq => "invite_revoke_req",
+        .InviteRevokeResp => "invite_revoke_resp",
+        .NearbySubmitReq => "nearby_submit_req",
+        .NearbySubmitResp => "nearby_submit_resp",
+        .NearbyVerifyReq => "nearby_verify_req",
+        .NearbyVerifyResp => "nearby_verify_resp",
+        .NearbyDecideReq => "nearby_decide_req",
+        .NearbyDecideResp => "nearby_decide_resp",
+        .NearbySweepReq => "nearby_sweep_req",
+        .NearbySweepResp => "nearby_sweep_resp",
+        .AttestExchangeReq => "attest_exchange_req",
+        .AttestExchangeResp => "attest_exchange_resp",
+        .ErrorResp => "error_resp",
+    }
+}
+
+/// Errors returned by `bs_reach_pairing_live` persistence, framing, and UDP/TCP operations.
+@derive(Copy, Eq)
+pub enum PairingLiveError {
+    EmptyPath,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    NotFound,
+    Denied,
+    NotFile,
+    NotDir,
+    SymlinkRejected,
+    FileTooLarge,
+    InvalidUtf8,
+    InvalidStoreFormat,
+    StoreCorrupted,
+    InvalidParameter,
+    InvalidTimeout,
+    TimedOut,
+    Closed,
+    NetworkError,
+    Eof,
+    BadMagic,
+    BadVersion,
+    BadOp,
+    BadFlags,
+    TruncatedFrame,
+    TrailingBytes,
+    FrameTooLarge,
+    CrcMismatch,
+    InvalidPayload,
+    SensitiveGrantAckRequired,
+    InvalidSignatureLen,
+    KeyNotValid,
+    RemoteRejected { code: u16 },
+    IoFailed { code: i32 },
+    CoreError(bm_reach_pairing.PairingErrorKind),
+}
+
+/// Returns a stable lowercase label for `err`.
+pub fn PairingLiveError.label(err: PairingLiveError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotFile => "not_file",
+        .NotDir => "not_dir",
+        .SymlinkRejected => "symlink_rejected",
+        .FileTooLarge => "file_too_large",
+        .InvalidUtf8 => "invalid_utf8",
+        .InvalidStoreFormat => "invalid_store_format",
+        .StoreCorrupted => "store_corrupted",
+        .InvalidParameter => "invalid_parameter",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .Closed => "closed",
+        .NetworkError => "network_error",
+        .Eof => "eof",
+        .BadMagic => "bad_magic",
+        .BadVersion => "bad_version",
+        .BadOp => "bad_op",
+        .BadFlags => "bad_flags",
+        .TruncatedFrame => "truncated_frame",
+        .TrailingBytes => "trailing_bytes",
+        .FrameTooLarge => "frame_too_large",
+        .CrcMismatch => "crc_mismatch",
+        .InvalidPayload => "invalid_payload",
+        .SensitiveGrantAckRequired => "sensitive_grant_ack_required",
+        .InvalidSignatureLen => "invalid_signature_len",
+        .KeyNotValid => "key_not_valid",
+        .RemoteRejected { code: _ } => "remote_rejected",
+        .IoFailed { code: _ } => "io_failed",
+        .CoreError(_) => "core_error",
+    }
+}
+
+/// Decoded and CRC32C-verified `RPLV` v1 wire frame.
+pub struct WireFrame {
+    pub op: PairingOp,
+    pub req_seq: u64,
+    pub payload: Vec<u8>,
+    pub crc32c: u32,
+}
+
+/// Caller input for minting a one-use pairing invitation locally or over loopback.
+pub struct InviteMintInput {
+    pub invite_id: str,
+    pub short_code: str,
+    pub secret_token: str,
+    pub role: bm_reach_pairing.PairingRole,
+    pub grants_mask: u32,
+    pub attest_required: bool,
+    pub ttl_ms: u64,
+    pub max_attempts: u32,
+}
+
+/// Caller input for submitting a nearby owner-approval pairing request.
+pub struct NearbySubmitInput {
+    pub req_id: str,
+    pub peer_tag: str,
+    pub role: bm_reach_pairing.PairingRole,
+    pub requested_grants: u32,
+    pub attest_required: bool,
+    pub expected_code: str,
+    pub ttl_ms: u64,
+    pub max_attempts: u32,
+}
+
+/// Wire receipt returned when a nearby pairing request is submitted.
+pub struct NearbySubmitReceipt {
+    pub req_id: str,
+    pub peer_tag: str,
+    pub role: bm_reach_pairing.PairingRole,
+    pub requested_grants: u32,
+    pub attest_required: bool,
+    pub sensitive_grant_warning: bool,
+    pub expires_at_ms: u64,
+    pub state: bm_reach_pairing.ApprovalState,
+}
+
+/// Wire receipt returned after verifying a candidate short code on a nearby request.
+pub struct NearbyVerifyReceipt {
+    pub req_id: str,
+    pub verified: bool,
+}
+
+/// Owner decision for a pending nearby pairing request.
+/// Separates standard approval from explicit sensitive-grant acknowledgement so invalid
+/// boolean combinations are unrepresentable at call sites.
+@derive(Copy, Eq)
+pub enum NearbyDecision {
+    Approve,
+    ApproveSensitive,
+    Deny,
+}
+
+/// Wire receipt returned after owner approval or denial of a nearby request.
+pub struct NearbyDecisionReceipt {
+    pub req_id: str,
+    pub peer_tag: str,
+    pub role: bm_reach_pairing.PairingRole,
+    pub requested_grants: u32,
+    pub attest_required: bool,
+    pub sensitive_grant_warning: bool,
+    pub state: bm_reach_pairing.ApprovalState,
+    pub decided_at_ms: u64,
+}
+
+/// Wire receipt returned after canonical `AttestStatement` exchange.
+/// Explicitly framing-only (`framing_only == true`); never claims cryptographic verification.
+pub struct AttestExchangeReceipt {
+    pub framing_only: bool,
+    pub disclaimer: str,
+    pub domain: str,
+    pub peer_tag: str,
+    pub device_class: str,
+    pub issued_at_ms: u64,
+    pub grants_mask: u32,
+    pub key_id: str,
+    pub signature_len: u64,
+    pub canonical_crc32c: u32,
+    pub key_valid_at_exchange: bool,
+}
+
+/// Summary returned after an atomic `0600` on-disk store write.
+pub struct PersistReport {
+    pub path: str,
+    pub entry_count: u64,
+    pub bytes_written: u64,
+    pub crc32c: u32,
+    pub mode: u16,
+}
+
+/// Combined summary returned after saving both `CustodyLedger` and `InviteRegistry`.
+pub struct DaemonPersistReport {
+    pub custody: PersistReport,
+    pub invites: PersistReport,
+}
+
+/// Cumulative telemetry counters tracked by a live `PairingDaemon`.
+@derive(Eq)
+pub struct DaemonMetrics {
+    pub invites_minted: u64,
+    pub invites_redeemed: u64,
+    pub invites_rejected: u64,
+    pub invites_revoked: u64,
+    pub nearby_submitted: u64,
+    pub nearby_verified: u64,
+    pub nearby_approved: u64,
+    pub nearby_denied: u64,
+    pub nearby_expired_swept: u64,
+    pub nearby_rejected: u64,
+    pub attest_exchanged: u64,
+    pub attest_rejected: u64,
+    pub crc_errors: u64,
+    pub invalid_frames: u64,
+    pub disk_saves: u64,
+}
+
+/// Returns zero-initialized `DaemonMetrics`.
+pub fn DaemonMetrics.zero() -> DaemonMetrics {
+    DaemonMetrics {
+        invites_minted: 0u64,
+        invites_redeemed: 0u64,
+        invites_rejected: 0u64,
+        invites_revoked: 0u64,
+        nearby_submitted: 0u64,
+        nearby_verified: 0u64,
+        nearby_approved: 0u64,
+        nearby_denied: 0u64,
+        nearby_expired_swept: 0u64,
+        nearby_rejected: 0u64,
+        attest_exchanged: 0u64,
+        attest_rejected: 0u64,
+        crc_errors: 0u64,
+        invalid_frames: 0u64,
+        disk_saves: 0u64,
+    }
+}
+
+/// Outcome returned by one daemon step (`PairingDaemon.step_udp_once` or `serve_tcp_step`).
+pub struct StepOutcome {
+    pub op: PairingOp,
+    pub req_seq: u64,
+    pub accepted: bool,
+    pub detail: str,
+}
+
+/// Live OS loopback UDP (`127.0.0.1:0`) and TCP (`127.0.0.1:0`) pairing daemon with
+/// atomic `0600` on-disk `CustodyLedger` and `InviteRegistry` persistence.
+pub struct PairingDaemon {
+    udp_fd: i32,
+    udp_port_num: u16,
+    tcp_fd: i32,
+    tcp_port_num: u16,
+    closed: bool,
+    storage_dir: str,
+    pub hub: bm_reach_pairing.PairingHub,
+    pub metrics: DaemonMetrics,
+}
+
+/// Accepted server-side TCP stream handle served by `PairingDaemon.serve_tcp_step`.
+@derive(Copy)
+pub struct PairingTcpPeer {
+    fd: i32,
+    closed: bool,
+}
+
+/// Live OS loopback pairing client supporting either UDP or TCP transport.
+@derive(Copy)
+pub struct PairingClient {
+    pub transport: TransportKind,
+    fd: i32,
+    remote_addr: std.sys.SocketAddr,
+    closed: bool,
+    pub next_seq: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Internal utilities & CRC32C
+// ---------------------------------------------------------------------------
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64 - b { MAX_U64 } else { a + b }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        out.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u16_be(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+priv fn read_u64_be(buf: [u8], off: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        acc = acc | (buf[off + i].to_u64() << shift)
+    }
+    acc
+}
+
+priv fn push_lp_str(mut out: Vec<u8>, s: str) -> Result<(), PairingLiveError> {
+    if s.len() > 65535u64 {
+        return .Err(.InvalidPayload)
+    }
+    push_u16_be(mut out, s.len().to_u16())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    .Ok(())
+}
+
+priv fn read_lp_str(
+    buf: [u8],
+    mut off: u64,
+    max_len: u64,
+) -> Result<str, PairingLiveError> {
+    if off + 2u64 > buf.len() {
+        return .Err(.TruncatedFrame)
+    }
+    let slen = read_u16_be(buf, off).to_u64()
+    off += 2u64
+    if slen > max_len {
+        return .Err(.InvalidPayload)
+    }
+    if off + slen > buf.len() {
+        return .Err(.TruncatedFrame)
+    }
+    let b = std.bytes.Bytes.with_capacity(slen)
+    for i in 0u64..slen {
+        b.push_byte(buf[off + i])
+    }
+    off += slen
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn push_lp_bytes(mut out: Vec<u8>, raw: [u8]) -> Result<(), PairingLiveError> {
+    if raw.len() > 65535u64 {
+        return .Err(.InvalidPayload)
+    }
+    push_u16_be(mut out, raw.len().to_u16())
+    for i in 0u64..raw.len() {
+        out.push(raw[i])
+    }
+    .Ok(())
+}
+
+priv fn read_lp_bytes(
+    buf: [u8],
+    mut off: u64,
+    max_len: u64,
+) -> Result<Vec<u8>, PairingLiveError> {
+    if off + 2u64 > buf.len() {
+        return .Err(.TruncatedFrame)
+    }
+    let blen = read_u16_be(buf, off).to_u64()
+    off += 2u64
+    if blen > max_len {
+        return .Err(.InvalidPayload)
+    }
+    if off + blen > buf.len() {
+        return .Err(.TruncatedFrame)
+    }
+    let out: Vec<u8> = Vec.with_capacity(blen)
+    for i in 0u64..blen {
+        out.push(buf[off + i])
+    }
+    off += blen
+    .Ok(out)
+}
+
+priv fn bytes_from_slice(raw: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        b.push_byte(raw[i])
+    }
+    move b
+}
+
+priv fn vec_from_bytes(b: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        out.push(b.byte(i))
+    }
+    move out
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    let v = nib & 15u8
+    if v < 10u8 { B_ZERO + v } else { B_LOWER_A + (v - 10u8) }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == B_QUOTE {
+            out.push_str("\\\"")
+        } else if ch == B_BSLASH {
+            out.push_str("\\\\")
+        } else if ch == B_LF {
+            out.push_str("\\n")
+        } else if ch == B_CR {
+            out.push_str("\\r")
+        } else if ch == B_TAB {
+            out.push_str("\\t")
+        } else if ch < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(ch >> 4u8))
+            out.push_byte(hex_digit_lower(ch))
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data[start..start+len]`.
+pub fn crc32c_slice(data: [u8], start: u64, len: u64) -> u32 {
+    let crc = 0xffffffffu32
+    let end = start + len
+    for i in start..end {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ CRC32C_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+/// Computes the Castagnoli CRC32C checksum over `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    crc32c_slice(data, 0u64, data.len())
+}
+
+// ---------------------------------------------------------------------------
+// Wire error code mapping (fail-closed)
+// ---------------------------------------------------------------------------
+
+priv fn pairing_error_kind_to_wire(k: bm_reach_pairing.PairingErrorKind) -> u16 {
+    match k {
+        .InvalidShortCode => 1001u16,
+        .InvalidIdentifier => 1002u16,
+        .InvalidPeerTag => 1003u16,
+        .InvalidSecret => 1004u16,
+        .InvalidTtl => 1005u16,
+        .InvalidMaxAttempts => 1006u16,
+        .InvalidGrants => 1007u16,
+        .McpDirectGrantRefused => 1008u16,
+        .SensitiveGrantRequiresAttest => 1009u16,
+        .GrantWidensRole => 1010u16,
+        .DoorMustStandAlone => 1011u16,
+        .DuplicateEntry => 1012u16,
+        .NotFound => 1013u16,
+        .CapacityExceeded => 1014u16,
+        .InviteAlreadyRedeemed => 1015u16,
+        .InviteExpired => 1016u16,
+        .InviteLockedOut => 1017u16,
+        .InviteRevoked => 1018u16,
+        .AttestationRequired => 1019u16,
+        .RequestAlreadyFinalized => 1020u16,
+        .RequestExpired => 1021u16,
+        .RequestLockedOut => 1022u16,
+        .ShortCodeNotVerified => 1023u16,
+        .InvalidDomain => 1024u16,
+        .InvalidNonce => 1025u16,
+        .InvalidFingerprint => 1026u16,
+        .KeyAlreadyRevoked => 1027u16,
+        .ActiveKeyAlreadyExists => 1028u16,
+        .InvalidGraceWindow => 1029u16,
+        .InvalidMagic => 1030u16,
+        .UnsupportedVersion => 1031u16,
+        .TruncatedFrame => 1032u16,
+        .TrailingBytes => 1033u16,
+        .InvalidFrameField => 1034u16,
+    }
+}
+
+priv fn wire_code_to_error(code: u16) -> PairingLiveError {
+    if code == 1001u16 { .CoreError(.InvalidShortCode) }
+    else if code == 1002u16 { .CoreError(.InvalidIdentifier) }
+    else if code == 1003u16 { .CoreError(.InvalidPeerTag) }
+    else if code == 1004u16 { .CoreError(.InvalidSecret) }
+    else if code == 1005u16 { .CoreError(.InvalidTtl) }
+    else if code == 1006u16 { .CoreError(.InvalidMaxAttempts) }
+    else if code == 1007u16 { .CoreError(.InvalidGrants) }
+    else if code == 1008u16 { .CoreError(.McpDirectGrantRefused) }
+    else if code == 1009u16 { .CoreError(.SensitiveGrantRequiresAttest) }
+    else if code == 1010u16 { .CoreError(.GrantWidensRole) }
+    else if code == 1011u16 { .CoreError(.DoorMustStandAlone) }
+    else if code == 1012u16 { .CoreError(.DuplicateEntry) }
+    else if code == 1013u16 { .CoreError(.NotFound) }
+    else if code == 1014u16 { .CoreError(.CapacityExceeded) }
+    else if code == 1015u16 { .CoreError(.InviteAlreadyRedeemed) }
+    else if code == 1016u16 { .CoreError(.InviteExpired) }
+    else if code == 1017u16 { .CoreError(.InviteLockedOut) }
+    else if code == 1018u16 { .CoreError(.InviteRevoked) }
+    else if code == 1019u16 { .CoreError(.AttestationRequired) }
+    else if code == 1020u16 { .CoreError(.RequestAlreadyFinalized) }
+    else if code == 1021u16 { .CoreError(.RequestExpired) }
+    else if code == 1022u16 { .CoreError(.RequestLockedOut) }
+    else if code == 1023u16 { .CoreError(.ShortCodeNotVerified) }
+    else if code == 1024u16 { .CoreError(.InvalidDomain) }
+    else if code == 1025u16 { .CoreError(.InvalidNonce) }
+    else if code == 1026u16 { .CoreError(.InvalidFingerprint) }
+    else if code == 1027u16 { .CoreError(.KeyAlreadyRevoked) }
+    else if code == 1028u16 { .CoreError(.ActiveKeyAlreadyExists) }
+    else if code == 1029u16 { .CoreError(.InvalidGraceWindow) }
+    else if code == 1030u16 { .CoreError(.InvalidMagic) }
+    else if code == 1031u16 { .CoreError(.UnsupportedVersion) }
+    else if code == 1032u16 { .CoreError(.TruncatedFrame) }
+    else if code == 1033u16 { .CoreError(.TrailingBytes) }
+    else if code == 1034u16 { .CoreError(.InvalidFrameField) }
+    else if code == 2001u16 { .SensitiveGrantAckRequired }
+    else if code == 2002u16 { .InvalidSignatureLen }
+    else if code == 2003u16 { .KeyNotValid }
+    else if code == 2004u16 { .CrcMismatch }
+    else if code == 2005u16 { .InvalidPayload }
+    else { .RemoteRejected { code: code } }
+}
+
+priv fn live_error_to_wire_code(err: PairingLiveError) -> u16 {
+    match err {
+        .CoreError(k) => pairing_error_kind_to_wire(k),
+        .SensitiveGrantAckRequired => 2001u16,
+        .InvalidSignatureLen => 2002u16,
+        .KeyNotValid => 2003u16,
+        .CrcMismatch => 2004u16,
+        .InvalidPayload => 2005u16,
+        .RemoteRejected { code } => code,
+        _ => 2099u16,
+    }
+}
+
+priv fn approval_state_wire_id(s: bm_reach_pairing.ApprovalState) -> u8 {
+    match s {
+        .Pending => 1u8,
+        .Approved => 2u8,
+        .Denied => 3u8,
+        .Expired => 4u8,
+        .LockedOut => 5u8,
+    }
+}
+
+priv fn approval_state_from_wire_id(v: u8) -> Option<bm_reach_pairing.ApprovalState> {
+    if v == 1u8 { .Some(.Pending) }
+    else if v == 2u8 { .Some(.Approved) }
+    else if v == 3u8 { .Some(.Denied) }
+    else if v == 4u8 { .Some(.Expired) }
+    else if v == 5u8 { .Some(.LockedOut) }
+    else { .None }
+}
+
+priv fn key_state_wire_id(s: bm_reach_pairing.KeyState) -> u8 {
+    match s {
+        .Active => 1u8,
+        .Rotating => 2u8,
+        .Retired => 3u8,
+        .Revoked => 4u8,
+    }
+}
+
+priv fn key_state_from_wire_id(v: u8) -> Option<bm_reach_pairing.KeyState> {
+    if v == 1u8 { .Some(.Active) }
+    else if v == 2u8 { .Some(.Rotating) }
+    else if v == 3u8 { .Some(.Retired) }
+    else if v == 4u8 { .Some(.Revoked) }
+    else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Path validation, symlink guards, and atomic 0600 file persistence
+// ---------------------------------------------------------------------------
+
+/// Validates a filesystem path, rejecting empty strings, NUL/CR/LF bytes, Windows drives, and `..` traversal.
+pub fn validate_path(path: str) -> Result<str, PairingLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn join_dir_file(dir: str, leaf: str) -> Result<str, PairingLiveError> {
+    let valid_dir = validate_path(dir)?
+    let valid_leaf = validate_path(leaf)?
+    let out = std.bytes.Bytes.with_capacity(valid_dir.len() + 1u64 + valid_leaf.len())
+    out.push_str(valid_dir)
+    if valid_dir.byte(valid_dir.len() - 1u64) != B_SLASH {
+        out.push_byte(B_SLASH)
+    }
+    out.push_str(valid_leaf)
+    validate_path(out.into_str_lossy())
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> PairingLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .IsDir => .NotFile,
+        .Other { code } => .IoFailed { code: code },
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn ensure_safe_dir(dir: str, create_if_missing: bool) -> Result<str, PairingLiveError> needs { std.sys.Fs } {
+    let valid_dir = validate_path(dir)?
+    let st_res: Result<Option<std.sys.Stat>, PairingLiveError> = try {
+        .Ok(.Some(std.sys.Fs.lstat(valid_dir)?))
+    } catch {
+        err => match err.kind {
+            .NotFound => .Ok(.None),
+            _ => .Err(map_io_err(err)),
+        },
+    }
+    match st_res? {
+        .Some(st) => match st.kind {
+            .Dir => .Ok(valid_dir),
+            .Symlink => .Err(.SymlinkRejected),
+            _ => .Err(.NotDir),
+        },
+        .None => {
+            if !create_if_missing {
+                return .Err(.NotFound)
+            }
+            try {
+                std.sys.Fs.create_dir_mode(valid_dir, DIR_MODE_PRIVATE)?
+                .Ok(valid_dir)
+            } catch {
+                e => .Err(map_io_err(e)),
+            }
+        },
+    }
+}
+
+priv fn write_file_atomic_0600(
+    path: str,
+    bytes: Vec<u8>,
+) -> Result<u16, PairingLiveError> needs { std.sys.Fs } {
+    let valid_path = validate_path(path)?
+    let target_check: Result<(), PairingLiveError> = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => .Ok(()),
+            .Symlink => .Err(.SymlinkRejected),
+            _ => .Err(.NotFile),
+        }
+    } catch {
+        err => match err.kind {
+            .NotFound => .Ok(()),
+            _ => .Err(map_io_err(err)),
+        },
+    }
+    target_check?
+    let af_res: Result<std.sys.AtomicFile, PairingLiveError> = try {
+        .Ok(std.sys.AtomicFile.create(valid_path, FILE_MODE_PRIVATE)?)
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let af = af_res?
+    let write_res: Result<(), PairingLiveError> = try {
+        std.sys.AtomicFile.write_all(af, bytes.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let st = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    .Ok(st.mode & 0x0fffu16)
+}
+
+priv fn read_regular_file_nofollow(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, PairingLiveError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let valid_path = validate_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        _ => return .Err(.NotFile),
+    }
+    // Re-verify via O_NOFOLLOW + fstat to close TOCTOU window.
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        _ => return .Err(.NotFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let chunk = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos = pos + got
+        rem = rem - got
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// CustodyLedger and InviteRegistry tamper-evident binary persistence
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_ascii_ident(s: str, max_len: u64) -> bool {
+    if s.len() == 0u64 || s.len() > max_len {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !is_lower && !is_digit && !is_punct {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_fingerprint_hex(s: str) -> bool {
+    if s.len() < bm_reach_pairing.MIN_FINGERPRINT_HEX_LEN
+        || s.len() > bm_reach_pairing.MAX_FINGERPRINT_HEX_LEN
+    {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_hex_lower = b >= 97u8 && b <= 102u8
+        if !is_digit && !is_hex_lower {
+            return false
+        }
+    }
+    true
+}
+
+/// Serializes `CustodyLedger` into a canonical CRC32C-protected `"RCLG"` v1 binary store.
+pub fn serialize_custody_ledger(
+    ledger: bm_reach_pairing.CustodyLedger,
+) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    out.push(CUSTODY_MAGIC_0)
+    out.push(CUSTODY_MAGIC_1)
+    out.push(CUSTODY_MAGIC_2)
+    out.push(CUSTODY_MAGIC_3)
+    out.push(STORE_VERSION)
+    push_u64_be(mut out, ledger.max_keys)
+    push_u64_be(mut out, ledger.next_generation)
+    push_lp_str(mut out, ledger.active_key_id)?
+    push_u32_be(mut out, ledger.keys.len().to_u32())
+    for i in 0u64..ledger.keys.len() {
+        let k = ledger.keys[i]
+        push_lp_str(mut out, k.key_id)?
+        push_u64_be(mut out, k.generation)
+        push_lp_str(mut out, k.fingerprint_hex)?
+        out.push(key_state_wire_id(k.state))
+        push_u64_be(mut out, k.created_at_ms)
+        push_u64_be(mut out, k.grace_end_ms)
+        push_u64_be(mut out, k.revoked_at_ms)
+    }
+    let crc = crc32c(out.view_of())
+    push_u32_be(mut out, crc)
+    .Ok(out)
+}
+
+/// Strictly decodes and validates a `"RCLG"` v1 binary store into a `CustodyLedger`,
+/// failing closed on CRC mismatch, truncation, trailing bytes, or tampered invariants.
+pub fn deserialize_custody_ledger(
+    raw: [u8],
+) -> Result<bm_reach_pairing.CustodyLedger, PairingLiveError> {
+    if raw.len() < 29u64 {
+        return .Err(.InvalidStoreFormat)
+    }
+    if raw[0u64] != CUSTODY_MAGIC_0
+        || raw[1u64] != CUSTODY_MAGIC_1
+        || raw[2u64] != CUSTODY_MAGIC_2
+        || raw[3u64] != CUSTODY_MAGIC_3
+    {
+        return .Err(.InvalidStoreFormat)
+    }
+    if raw[4u64] != STORE_VERSION {
+        return .Err(.InvalidStoreFormat)
+    }
+    let body_len = raw.len() - 4u64
+    let stored_crc = read_u32_be(raw, body_len)
+    let actual_crc = crc32c_slice(raw, 0u64, body_len)
+    if stored_crc != actual_crc {
+        return .Err(.StoreCorrupted)
+    }
+    let off = 5u64
+    let max_keys = read_u64_be(raw, off)
+    off += 8u64
+    if max_keys == 0u64 || max_keys > bm_reach_pairing.MAX_KEYS_CAP {
+        return .Err(.InvalidStoreFormat)
+    }
+    let next_generation = read_u64_be(raw, off)
+    off += 8u64
+    if next_generation == 0u64 {
+        return .Err(.InvalidStoreFormat)
+    }
+    let active_key_id = match read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.InvalidStoreFormat),
+    }
+    if active_key_id.len() > 0u64 && !is_valid_ascii_ident(active_key_id, bm_reach_pairing.MAX_ID_LEN) {
+        return .Err(.InvalidStoreFormat)
+    }
+    if off + 4u64 > body_len {
+        return .Err(.InvalidStoreFormat)
+    }
+    let count = read_u32_be(raw, off).to_u64()
+    off += 4u64
+    if count > max_keys {
+        return .Err(.InvalidStoreFormat)
+    }
+    let keys: Vec<bm_reach_pairing.CustodyKey> = Vec.with_capacity(count)
+    let active_found = false
+    for _i in 0u64..count {
+        let key_id = match read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(.InvalidStoreFormat),
+        }
+        if !is_valid_ascii_ident(key_id, bm_reach_pairing.MAX_ID_LEN) {
+            return .Err(.InvalidStoreFormat)
+        }
+        if off + 8u64 > body_len {
+            return .Err(.InvalidStoreFormat)
+        }
+        let gen = read_u64_be(raw, off)
+        off += 8u64
+        if gen == 0u64 || gen >= next_generation {
+            return .Err(.InvalidStoreFormat)
+        }
+        let fp = match read_lp_str(raw, mut off, bm_reach_pairing.MAX_FINGERPRINT_HEX_LEN) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(.InvalidStoreFormat),
+        }
+        if !is_valid_fingerprint_hex(fp) {
+            return .Err(.InvalidStoreFormat)
+        }
+        if off + 25u64 > body_len {
+            return .Err(.InvalidStoreFormat)
+        }
+        let state = match key_state_from_wire_id(raw[off]) {
+            .Some(s) => s,
+            .None => return .Err(.InvalidStoreFormat),
+        }
+        off += 1u64
+        let created_at_ms = read_u64_be(raw, off)
+        off += 8u64
+        let grace_end_ms = read_u64_be(raw, off)
+        off += 8u64
+        let revoked_at_ms = read_u64_be(raw, off)
+        off += 8u64
+        for j in 0u64..keys.len() {
+            if str_eq(keys[j].key_id, key_id) || keys[j].generation == gen {
+                return .Err(.InvalidStoreFormat)
+            }
+        }
+        if state == .Active {
+            if active_found || !str_eq(active_key_id, key_id) {
+                return .Err(.InvalidStoreFormat)
+            }
+            active_found = true
+        }
+        keys.push(bm_reach_pairing.CustodyKey {
+            key_id: key_id,
+            generation: gen,
+            fingerprint_hex: fp,
+            state: state,
+            created_at_ms: created_at_ms,
+            grace_end_ms: grace_end_ms,
+            revoked_at_ms: revoked_at_ms,
+        })
+    }
+    if off != body_len {
+        return .Err(.InvalidStoreFormat)
+    }
+    if active_key_id.len() > 0u64 && !active_found {
+        return .Err(.InvalidStoreFormat)
+    }
+    .Ok(bm_reach_pairing.CustodyLedger {
+        max_keys: max_keys,
+        next_generation: next_generation,
+        active_key_id: active_key_id,
+        keys: keys,
+    })
+}
+
+/// Atomically persists `ledger` to `<dir>/custody_ledger.bin` with mode `0600`.
+pub fn save_custody_ledger_atomic(
+    dir: str,
+    ledger: bm_reach_pairing.CustodyLedger,
+) -> Result<PersistReport, PairingLiveError> needs { std.sys.Fs } {
+    let valid_dir = ensure_safe_dir(dir, true)?
+    let path = join_dir_file(valid_dir, CUSTODY_STORE_FILENAME)?
+    let raw = serialize_custody_ledger(ledger)?
+    let len = raw.len()
+    let checksum = read_u32_be(raw.view_of(), len - 4u64)
+    let mode = write_file_atomic_0600(path, raw)?
+    .Ok(PersistReport {
+        path: path,
+        entry_count: ledger.keys.len(),
+        bytes_written: len,
+        crc32c: checksum,
+        mode: mode,
+    })
+}
+
+/// Loads and strictly verifies `<dir>/custody_ledger.bin` using `lstat` + `O_NOFOLLOW` + CRC32C.
+pub fn load_custody_ledger(
+    dir: str,
+    max_bytes: u64,
+) -> Result<bm_reach_pairing.CustodyLedger, PairingLiveError> needs { std.sys.Fs } {
+    let valid_dir = ensure_safe_dir(dir, false)?
+    let path = join_dir_file(valid_dir, CUSTODY_STORE_FILENAME)?
+    let raw = read_regular_file_nofollow(path, max_bytes)?
+    deserialize_custody_ledger(raw.view_of())
+}
+
+/// Serializes `InviteRegistry` into a canonical CRC32C-protected `"RIRG"` v1 binary store,
+/// encoding each `InviteToken` via `bm_reach_pairing.InviteToken.encode_wire`.
+pub fn serialize_invite_registry(
+    reg: bm_reach_pairing.InviteRegistry,
+) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    out.push(INVITE_STORE_MAGIC_0)
+    out.push(INVITE_STORE_MAGIC_1)
+    out.push(INVITE_STORE_MAGIC_2)
+    out.push(INVITE_STORE_MAGIC_3)
+    out.push(STORE_VERSION)
+    push_u64_be(mut out, reg.max_entries)
+    push_u32_be(mut out, reg.invites.len().to_u32())
+    for i in 0u64..reg.invites.len() {
+        let tok_bytes = match reg.invites[i].encode_wire() {
+            .Ok(b) => b,
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        let tok_vec = vec_from_bytes(tok_bytes)
+        push_lp_bytes(mut out, tok_vec.view_of())?
+    }
+    let crc = crc32c(out.view_of())
+    push_u32_be(mut out, crc)
+    .Ok(out)
+}
+
+/// Strictly decodes and validates a `"RIRG"` v1 binary store into an `InviteRegistry`,
+/// failing closed on CRC mismatch, duplicate invite IDs, invalid token frames, or trailing bytes.
+pub fn deserialize_invite_registry(
+    raw: [u8],
+) -> Result<bm_reach_pairing.InviteRegistry, PairingLiveError> {
+    if raw.len() < 21u64 {
+        return .Err(.InvalidStoreFormat)
+    }
+    if raw[0u64] != INVITE_STORE_MAGIC_0
+        || raw[1u64] != INVITE_STORE_MAGIC_1
+        || raw[2u64] != INVITE_STORE_MAGIC_2
+        || raw[3u64] != INVITE_STORE_MAGIC_3
+    {
+        return .Err(.InvalidStoreFormat)
+    }
+    if raw[4u64] != STORE_VERSION {
+        return .Err(.InvalidStoreFormat)
+    }
+    let body_len = raw.len() - 4u64
+    let stored_crc = read_u32_be(raw, body_len)
+    let actual_crc = crc32c_slice(raw, 0u64, body_len)
+    if stored_crc != actual_crc {
+        return .Err(.StoreCorrupted)
+    }
+    let off = 5u64
+    let max_entries = read_u64_be(raw, off)
+    off += 8u64
+    if max_entries == 0u64 || max_entries > bm_reach_pairing.MAX_INVITES_CAP {
+        return .Err(.InvalidStoreFormat)
+    }
+    let count = read_u32_be(raw, off).to_u64()
+    off += 4u64
+    if count > max_entries {
+        return .Err(.InvalidStoreFormat)
+    }
+    let invites: Vec<bm_reach_pairing.InviteToken> = Vec.with_capacity(count)
+    for _i in 0u64..count {
+        let tok_raw = match read_lp_bytes(raw, mut off, 2048u64) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(.InvalidStoreFormat),
+        }
+        let tok = match bm_reach_pairing.InviteToken.decode_wire(bytes_from_slice(tok_raw.view_of())) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        for j in 0u64..invites.len() {
+            if str_eq(invites[j].invite_id, tok.invite_id) {
+                return .Err(.InvalidStoreFormat)
+            }
+        }
+        invites.push(tok)
+    }
+    if off != body_len {
+        return .Err(.InvalidStoreFormat)
+    }
+    .Ok(bm_reach_pairing.InviteRegistry {
+        max_entries: max_entries,
+        invites: invites,
+    })
+}
+
+/// Atomically persists `reg` to `<dir>/invite_registry.bin` with mode `0600`.
+pub fn save_invite_registry_atomic(
+    dir: str,
+    reg: bm_reach_pairing.InviteRegistry,
+) -> Result<PersistReport, PairingLiveError> needs { std.sys.Fs } {
+    let valid_dir = ensure_safe_dir(dir, true)?
+    let path = join_dir_file(valid_dir, INVITE_STORE_FILENAME)?
+    let raw = serialize_invite_registry(reg)?
+    let len = raw.len()
+    let checksum = read_u32_be(raw.view_of(), len - 4u64)
+    let mode = write_file_atomic_0600(path, raw)?
+    .Ok(PersistReport {
+        path: path,
+        entry_count: reg.invites.len(),
+        bytes_written: len,
+        crc32c: checksum,
+        mode: mode,
+    })
+}
+
+/// Loads and strictly verifies `<dir>/invite_registry.bin` using `lstat` + `O_NOFOLLOW` + CRC32C.
+pub fn load_invite_registry(
+    dir: str,
+    max_bytes: u64,
+) -> Result<bm_reach_pairing.InviteRegistry, PairingLiveError> needs { std.sys.Fs } {
+    let valid_dir = ensure_safe_dir(dir, false)?
+    let path = join_dir_file(valid_dir, INVITE_STORE_FILENAME)?
+    let raw = read_regular_file_nofollow(path, max_bytes)?
+    deserialize_invite_registry(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `RPLV` v1 CRC32C wire framing & payload codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes a `RPLV` v1 wire frame with Castagnoli CRC32C trailer.
+pub fn encode_wire_frame(
+    op: PairingOp,
+    req_seq: u64,
+    payload: [u8],
+) -> Result<Vec<u8>, PairingLiveError> {
+    let body_len = WIRE_HEADER_SIZE + payload.len()
+    let total_len = body_len + WIRE_TRAILER_SIZE
+    if total_len > MAX_WIRE_FRAME_BYTES || payload.len() > 65535u64 {
+        return .Err(.FrameTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(total_len)
+    out.push(WIRE_MAGIC_0)
+    out.push(WIRE_MAGIC_1)
+    out.push(WIRE_MAGIC_2)
+    out.push(WIRE_MAGIC_3)
+    out.push(WIRE_VERSION)
+    out.push(op.wire_id())
+    out.push(0u8)
+    out.push(0u8)
+    push_u64_be(mut out, req_seq)
+    push_u16_be(mut out, payload.len().to_u16())
+    for i in 0u64..payload.len() {
+        out.push(payload[i])
+    }
+    let crc = crc32c_slice(out.view_of(), 0u64, body_len)
+    push_u32_be(mut out, crc)
+    .Ok(out)
+}
+
+/// Decodes and CRC32C-verifies a `RPLV` v1 wire frame, failing closed on any corruption.
+pub fn decode_wire_frame(raw: [u8]) -> Result<WireFrame, PairingLiveError> {
+    let n = raw.len()
+    if n > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    if n < WIRE_HEADER_SIZE + WIRE_TRAILER_SIZE {
+        return .Err(.TruncatedFrame)
+    }
+    if raw[0u64] != WIRE_MAGIC_0
+        || raw[1u64] != WIRE_MAGIC_1
+        || raw[2u64] != WIRE_MAGIC_2
+        || raw[3u64] != WIRE_MAGIC_3
+    {
+        return .Err(.BadMagic)
+    }
+    if raw[4u64] != WIRE_VERSION {
+        return .Err(.BadVersion)
+    }
+    let op = match pairing_op_from_u8(raw[5u64]) {
+        .Some(k) => k,
+        .None => return .Err(.BadOp),
+    }
+    if raw[6u64] != 0u8 || raw[7u64] != 0u8 {
+        return .Err(.BadFlags)
+    }
+    let req_seq = read_u64_be(raw, 8u64)
+    let payload_len = read_u16_be(raw, 16u64).to_u64()
+    let body_len = WIRE_HEADER_SIZE + payload_len
+    let expected_len = body_len + WIRE_TRAILER_SIZE
+    if expected_len > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    if n < expected_len {
+        return .Err(.TruncatedFrame)
+    }
+    if n > expected_len {
+        return .Err(.TrailingBytes)
+    }
+    let stored_crc = read_u32_be(raw, body_len)
+    let actual_crc = crc32c_slice(raw, 0u64, body_len)
+    if stored_crc != actual_crc {
+        return .Err(.CrcMismatch)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0u64..payload_len {
+        payload.push(raw[WIRE_HEADER_SIZE + i])
+    }
+    .Ok(WireFrame {
+        op: op,
+        req_seq: req_seq,
+        payload: payload,
+        crc32c: stored_crc,
+    })
+}
+
+priv fn encode_error_payload(err: PairingLiveError, reason: str) -> Result<Vec<u8>, PairingLiveError> {
+    let rlen = if reason.len() > MAX_REASON_BYTES { MAX_REASON_BYTES } else { reason.len() }
+    let out: Vec<u8> = Vec.with_capacity(4u64 + rlen)
+    push_u16_be(mut out, live_error_to_wire_code(err))
+    push_u16_be(mut out, rlen.to_u16())
+    for i in 0u64..rlen {
+        out.push(reason.byte(i))
+    }
+    .Ok(out)
+}
+
+priv fn decode_error_payload(raw: [u8]) -> Result<PairingLiveError, PairingLiveError> {
+    if raw.len() < 4u64 {
+        return .Err(.TruncatedFrame)
+    }
+    let code = read_u16_be(raw, 0u64)
+    let off = 2u64
+    let _reason = read_lp_str(raw, mut off, MAX_REASON_BYTES)?
+    if off != raw.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(wire_code_to_error(code))
+}
+
+priv fn encode_invite_mint_req(inp: InviteMintInput) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(128u64)
+    push_lp_str(mut out, inp.invite_id)?
+    push_lp_str(mut out, inp.short_code)?
+    push_lp_str(mut out, inp.secret_token)?
+    out.push(inp.role.wire_id())
+    push_u32_be(mut out, inp.grants_mask)
+    out.push(if inp.attest_required { 1u8 } else { 0u8 })
+    push_u64_be(mut out, inp.ttl_ms)
+    push_u32_be(mut out, inp.max_attempts)
+    .Ok(out)
+}
+
+priv fn decode_invite_mint_req(raw: [u8]) -> Result<InviteMintInput, PairingLiveError> {
+    let off = 0u64
+    let invite_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let short_code = read_lp_str(raw, mut off, 16u64)?
+    let secret_token = read_lp_str(raw, mut off, bm_reach_pairing.MAX_SECRET_LEN)?
+    if off + 18u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let role = match bm_reach_pairing.pairing_role_from_wire_id(raw[off]) {
+        .Some(r) => r,
+        .None => return .Err(.InvalidPayload),
+    }
+    off += 1u64
+    let grants_mask = read_u32_be(raw, off)
+    off += 4u64
+    let attest_b = raw[off]
+    if attest_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    off += 1u64
+    let ttl_ms = read_u64_be(raw, off)
+    off += 8u64
+    let max_attempts = read_u32_be(raw, off)
+    .Ok(InviteMintInput {
+        invite_id: invite_id,
+        short_code: short_code,
+        secret_token: secret_token,
+        role: role,
+        grants_mask: grants_mask,
+        attest_required: attest_b == 1u8,
+        ttl_ms: ttl_ms,
+        max_attempts: max_attempts,
+    })
+}
+
+priv fn encode_redeem_req(inp: bm_reach_pairing.RedeemInput) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(128u64)
+    push_lp_str(mut out, inp.invite_id)?
+    push_lp_str(mut out, inp.candidate_code)?
+    push_lp_str(mut out, inp.candidate_secret)?
+    push_lp_str(mut out, inp.peer_tag)?
+    out.push(if inp.peer_attested { 1u8 } else { 0u8 })
+    .Ok(out)
+}
+
+priv fn decode_redeem_req(raw: [u8]) -> Result<bm_reach_pairing.RedeemInput, PairingLiveError> {
+    let off = 0u64
+    let invite_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let candidate_code = read_lp_str(raw, mut off, 16u64)?
+    let candidate_secret = read_lp_str(raw, mut off, bm_reach_pairing.MAX_SECRET_LEN)?
+    let peer_tag = read_lp_str(raw, mut off, bm_reach_pairing.MAX_PEER_TAG_LEN)?
+    if off + 1u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let att_b = raw[off]
+    if att_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    .Ok(bm_reach_pairing.RedeemInput {
+        invite_id: invite_id,
+        candidate_code: candidate_code,
+        candidate_secret: candidate_secret,
+        peer_tag: peer_tag,
+        peer_attested: att_b == 1u8,
+    })
+}
+
+priv fn encode_redeem_resp(rcp: bm_reach_pairing.RedeemReceipt) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(128u64)
+    push_lp_str(mut out, rcp.invite_id)?
+    push_lp_str(mut out, rcp.peer_tag)?
+    out.push(rcp.role.wire_id())
+    push_u32_be(mut out, rcp.grants_mask)
+    out.push(if rcp.attest_required { 1u8 } else { 0u8 })
+    push_u64_be(mut out, rcp.redeemed_at_ms)
+    .Ok(out)
+}
+
+priv fn decode_redeem_resp(raw: [u8]) -> Result<bm_reach_pairing.RedeemReceipt, PairingLiveError> {
+    let off = 0u64
+    let invite_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let peer_tag = read_lp_str(raw, mut off, bm_reach_pairing.MAX_PEER_TAG_LEN)?
+    if off + 14u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let role = match bm_reach_pairing.pairing_role_from_wire_id(raw[off]) {
+        .Some(r) => r,
+        .None => return .Err(.InvalidPayload),
+    }
+    off += 1u64
+    let grants_mask = read_u32_be(raw, off)
+    off += 4u64
+    let att_b = raw[off]
+    if att_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    off += 1u64
+    let redeemed_at_ms = read_u64_be(raw, off)
+    .Ok(bm_reach_pairing.RedeemReceipt {
+        invite_id: invite_id,
+        peer_tag: peer_tag,
+        role: role,
+        grants_mask: grants_mask,
+        attest_required: att_b == 1u8,
+        redeemed_at_ms: redeemed_at_ms,
+    })
+}
+
+priv fn encode_nearby_submit_req(inp: NearbySubmitInput) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(128u64)
+    push_lp_str(mut out, inp.req_id)?
+    push_lp_str(mut out, inp.peer_tag)?
+    out.push(inp.role.wire_id())
+    push_u32_be(mut out, inp.requested_grants)
+    out.push(if inp.attest_required { 1u8 } else { 0u8 })
+    push_lp_str(mut out, inp.expected_code)?
+    push_u64_be(mut out, inp.ttl_ms)
+    push_u32_be(mut out, inp.max_attempts)
+    .Ok(out)
+}
+
+priv fn decode_nearby_submit_req(raw: [u8]) -> Result<NearbySubmitInput, PairingLiveError> {
+    let off = 0u64
+    let req_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let peer_tag = read_lp_str(raw, mut off, bm_reach_pairing.MAX_PEER_TAG_LEN)?
+    if off + 6u64 > raw.len() {
+        return .Err(.TruncatedFrame)
+    }
+    let role = match bm_reach_pairing.pairing_role_from_wire_id(raw[off]) {
+        .Some(r) => r,
+        .None => return .Err(.InvalidPayload),
+    }
+    off += 1u64
+    let requested_grants = read_u32_be(raw, off)
+    off += 4u64
+    let att_b = raw[off]
+    if att_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    off += 1u64
+    let expected_code = read_lp_str(raw, mut off, 16u64)?
+    if off + 12u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let ttl_ms = read_u64_be(raw, off)
+    off += 8u64
+    let max_attempts = read_u32_be(raw, off)
+    .Ok(NearbySubmitInput {
+        req_id: req_id,
+        peer_tag: peer_tag,
+        role: role,
+        requested_grants: requested_grants,
+        attest_required: att_b == 1u8,
+        expected_code: expected_code,
+        ttl_ms: ttl_ms,
+        max_attempts: max_attempts,
+    })
+}
+
+priv fn encode_nearby_submit_resp(rcp: NearbySubmitReceipt) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(128u64)
+    push_lp_str(mut out, rcp.req_id)?
+    push_lp_str(mut out, rcp.peer_tag)?
+    out.push(rcp.role.wire_id())
+    push_u32_be(mut out, rcp.requested_grants)
+    out.push(if rcp.attest_required { 1u8 } else { 0u8 })
+    out.push(if rcp.sensitive_grant_warning { 1u8 } else { 0u8 })
+    push_u64_be(mut out, rcp.expires_at_ms)
+    out.push(approval_state_wire_id(rcp.state))
+    .Ok(out)
+}
+
+priv fn decode_nearby_submit_resp(raw: [u8]) -> Result<NearbySubmitReceipt, PairingLiveError> {
+    let off = 0u64
+    let req_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let peer_tag = read_lp_str(raw, mut off, bm_reach_pairing.MAX_PEER_TAG_LEN)?
+    if off + 16u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let role = match bm_reach_pairing.pairing_role_from_wire_id(raw[off]) {
+        .Some(r) => r,
+        .None => return .Err(.InvalidPayload),
+    }
+    off += 1u64
+    let requested_grants = read_u32_be(raw, off)
+    off += 4u64
+    let att_b = raw[off]
+    let warn_b = raw[off + 1u64]
+    if att_b > 1u8 || warn_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    off += 2u64
+    let expires_at_ms = read_u64_be(raw, off)
+    off += 8u64
+    let state = match approval_state_from_wire_id(raw[off]) {
+        .Some(s) => s,
+        .None => return .Err(.InvalidPayload),
+    }
+    .Ok(NearbySubmitReceipt {
+        req_id: req_id,
+        peer_tag: peer_tag,
+        role: role,
+        requested_grants: requested_grants,
+        attest_required: att_b == 1u8,
+        sensitive_grant_warning: warn_b == 1u8,
+        expires_at_ms: expires_at_ms,
+        state: state,
+    })
+}
+
+priv fn encode_nearby_verify_req(req_id: str, code: str) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    push_lp_str(mut out, req_id)?
+    push_lp_str(mut out, code)?
+    .Ok(out)
+}
+
+priv fn decode_nearby_verify_req(raw: [u8]) -> Result<(str, str), PairingLiveError> {
+    let off = 0u64
+    let req_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let code = read_lp_str(raw, mut off, 16u64)?
+    if off != raw.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok((req_id, code))
+}
+
+priv fn encode_nearby_verify_resp(rcp: NearbyVerifyReceipt) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    push_lp_str(mut out, rcp.req_id)?
+    out.push(if rcp.verified { 1u8 } else { 0u8 })
+    .Ok(out)
+}
+
+priv fn decode_nearby_verify_resp(raw: [u8]) -> Result<NearbyVerifyReceipt, PairingLiveError> {
+    let off = 0u64
+    let req_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    if off + 1u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let b = raw[off]
+    if b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    .Ok(NearbyVerifyReceipt { req_id: req_id, verified: b == 1u8 })
+}
+
+priv fn encode_nearby_decide_req(
+    req_id: str,
+    approve: bool,
+    acknowledge_sensitive: bool,
+) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    push_lp_str(mut out, req_id)?
+    out.push(if approve { 1u8 } else { 0u8 })
+    out.push(if acknowledge_sensitive { 1u8 } else { 0u8 })
+    .Ok(out)
+}
+
+priv fn decode_nearby_decide_req(raw: [u8]) -> Result<(str, bool, bool), PairingLiveError> {
+    let off = 0u64
+    let req_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    if off + 2u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let app_b = raw[off]
+    let ack_b = raw[off + 1u64]
+    if app_b > 1u8 || ack_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    .Ok((req_id, app_b == 1u8, ack_b == 1u8))
+}
+
+priv fn encode_nearby_decide_resp(rcp: NearbyDecisionReceipt) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(128u64)
+    push_lp_str(mut out, rcp.req_id)?
+    push_lp_str(mut out, rcp.peer_tag)?
+    out.push(rcp.role.wire_id())
+    push_u32_be(mut out, rcp.requested_grants)
+    out.push(if rcp.attest_required { 1u8 } else { 0u8 })
+    out.push(if rcp.sensitive_grant_warning { 1u8 } else { 0u8 })
+    out.push(approval_state_wire_id(rcp.state))
+    push_u64_be(mut out, rcp.decided_at_ms)
+    .Ok(out)
+}
+
+priv fn decode_nearby_decide_resp(raw: [u8]) -> Result<NearbyDecisionReceipt, PairingLiveError> {
+    let off = 0u64
+    let req_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let peer_tag = read_lp_str(raw, mut off, bm_reach_pairing.MAX_PEER_TAG_LEN)?
+    if off + 16u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let role = match bm_reach_pairing.pairing_role_from_wire_id(raw[off]) {
+        .Some(r) => r,
+        .None => return .Err(.InvalidPayload),
+    }
+    off += 1u64
+    let requested_grants = read_u32_be(raw, off)
+    off += 4u64
+    let att_b = raw[off]
+    let warn_b = raw[off + 1u64]
+    if att_b > 1u8 || warn_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    off += 2u64
+    let state = match approval_state_from_wire_id(raw[off]) {
+        .Some(s) => s,
+        .None => return .Err(.InvalidPayload),
+    }
+    off += 1u64
+    let decided_at_ms = read_u64_be(raw, off)
+    .Ok(NearbyDecisionReceipt {
+        req_id: req_id,
+        peer_tag: peer_tag,
+        role: role,
+        requested_grants: requested_grants,
+        attest_required: att_b == 1u8,
+        sensitive_grant_warning: warn_b == 1u8,
+        state: state,
+        decided_at_ms: decided_at_ms,
+    })
+}
+
+priv fn encode_attest_exchange_req(
+    stmt: bm_reach_pairing.AttestStatement,
+    key_id: str,
+    signature_bytes: [u8],
+) -> Result<Vec<u8>, PairingLiveError> {
+    let canon = match stmt.canonical_bytes() {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let canon_vec = vec_from_bytes(canon)
+    let out: Vec<u8> = Vec.with_capacity(canon_vec.len() + key_id.len() + signature_bytes.len() + 16u64)
+    push_lp_bytes(mut out, canon_vec.view_of())?
+    push_lp_str(mut out, key_id)?
+    push_lp_bytes(mut out, signature_bytes)?
+    .Ok(out)
+}
+
+priv fn decode_attest_exchange_req(
+    raw: [u8],
+) -> Result<(Vec<u8>, str, Vec<u8>), PairingLiveError> {
+    let off = 0u64
+    let canon_raw = read_lp_bytes(raw, mut off, 1024u64)?
+    let key_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let sig_raw = read_lp_bytes(raw, mut off, MAX_SIGNATURE_BYTES + 64u64)?
+    if off != raw.len() {
+        return .Err(.TrailingBytes)
+    }
+    .Ok((canon_raw, key_id, sig_raw))
+}
+
+priv fn encode_attest_exchange_resp(rcp: AttestExchangeReceipt) -> Result<Vec<u8>, PairingLiveError> {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    out.push(if rcp.framing_only { 1u8 } else { 0u8 })
+    push_lp_str(mut out, rcp.domain)?
+    push_lp_str(mut out, rcp.peer_tag)?
+    push_lp_str(mut out, rcp.device_class)?
+    push_u64_be(mut out, rcp.issued_at_ms)
+    push_u32_be(mut out, rcp.grants_mask)
+    push_lp_str(mut out, rcp.key_id)?
+    push_u64_be(mut out, rcp.signature_len)
+    push_u32_be(mut out, rcp.canonical_crc32c)
+    out.push(if rcp.key_valid_at_exchange { 1u8 } else { 0u8 })
+    .Ok(out)
+}
+
+priv fn decode_attest_exchange_resp(raw: [u8]) -> Result<AttestExchangeReceipt, PairingLiveError> {
+    if raw.len() < 1u64 {
+        return .Err(.TruncatedFrame)
+    }
+    let fo_b = raw[0u64]
+    if fo_b != 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    let off = 1u64
+    let domain = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    let peer_tag = read_lp_str(raw, mut off, bm_reach_pairing.MAX_PEER_TAG_LEN)?
+    let device_class = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    if off + 12u64 > raw.len() {
+        return .Err(.TruncatedFrame)
+    }
+    let issued_at_ms = read_u64_be(raw, off)
+    off += 8u64
+    let grants_mask = read_u32_be(raw, off)
+    off += 4u64
+    let key_id = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
+    if off + 13u64 != raw.len() {
+        return .Err(.InvalidPayload)
+    }
+    let signature_len = read_u64_be(raw, off)
+    off += 8u64
+    let canonical_crc32c = read_u32_be(raw, off)
+    off += 4u64
+    let kv_b = raw[off]
+    if kv_b > 1u8 {
+        return .Err(.InvalidPayload)
+    }
+    .Ok(AttestExchangeReceipt {
+        framing_only: true,
+        disclaimer: FRAMING_ONLY_DISCLAIMER,
+        domain: domain,
+        peer_tag: peer_tag,
+        device_class: device_class,
+        issued_at_ms: issued_at_ms,
+        grants_mask: grants_mask,
+        key_id: key_id,
+        signature_len: signature_len,
+        canonical_crc32c: canonical_crc32c,
+        key_valid_at_exchange: kv_b == 1u8,
+    })
+}
+
+/// Formats `AttestExchangeReceipt` as redacted JSON with `"framing_only":true` and explicit disclaimer.
+/// Never emits raw nonce, signature bytes, or network IP/port information.
+pub fn AttestExchangeReceipt.snapshot_json(rcp: AttestExchangeReceipt) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"adapter\":\"bs_reach_pairing_live\",\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"domain\":")
+    push_json_str(mut out, rcp.domain)
+    out.push_str(",\"peer_tag\":")
+    push_json_str(mut out, rcp.peer_tag)
+    out.push_str(",\"device_class\":")
+    push_json_str(mut out, rcp.device_class)
+    out.push_str(",\"nonce\":\"[REDACTED]\",\"signature\":\"[REDACTED]\",\"signature_len\":")
+    out.push_u64(rcp.signature_len)
+    out.push_str(",\"issued_at_ms\":")
+    out.push_u64(rcp.issued_at_ms)
+    out.push_str(",\"grants_mask\":")
+    out.push_u64(rcp.grants_mask.to_u64())
+    out.push_str(",\"key_id\":")
+    push_json_str(mut out, rcp.key_id)
+    out.push_str(",\"canonical_crc32c\":")
+    out.push_u64(rcp.canonical_crc32c.to_u64())
+    out.push_str(",\"key_valid_at_exchange\":")
+    out.push_str(if rcp.key_valid_at_exchange { "true" } else { "false" })
+    out.push_byte(B_RBRACE)
+    bytes_to_str_safe(out)
+}
+
+// ---------------------------------------------------------------------------
+// OS non-blocking UDP & TCP loopback socket helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, PairingLiveError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bind_udp_loopback_raw() -> Result<(i32, u16), PairingLiveError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, PairingLiveError> = try {
+        .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, PairingLiveError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        },
+    }
+}
+
+priv fn bind_tcp_loopback_raw() -> Result<(i32, u16), PairingLiveError> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: DEFAULT_TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !cfg_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, PairingLiveError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(port) => .Ok((std.os.into_raw(move listener), port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+priv fn wait_fd_event(
+    raw: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, PairingLiveError> needs { std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: LOOP_POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let result: Result<std.sys.PollEvent, PairingLiveError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == LOOP_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            },
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    result
+}
+
+priv fn send_udp_bytes(
+    raw: i32,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, PairingLiveError> needs { std.sys.Net } {
+    if payload.len() > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let f = std.os.from_raw(raw)
+    let res: Result<u64, PairingLiveError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn recv_udp_bytes(
+    raw: i32,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = max_bytes.wrapping_add(1u64)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(raw)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.FrameTooLarge)
+                }
+                let out: Vec<u8> = Vec.with_capacity(info.len)
+                for i in 0u64..info.len {
+                    out.push(buf.byte(i))
+                }
+                return .Ok((info.addr, out))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_event(raw, false, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn tcp_write_all_raw(
+    raw: i32,
+    data: [u8],
+    timeout_ms: u64,
+) -> Result<(), PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    let tx = bytes_from_slice(data)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                sent = sent + n
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let _ = wait_fd_event(raw, true, bounded_ms)?
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn tcp_read_exact_raw(
+    raw: i32,
+    exact_len: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let out: Vec<u8> = Vec.with_capacity(exact_len)
+    let chunk = std.bytes.Bytes.with_capacity(exact_len)
+    while out.len() < exact_len {
+        let need = exact_len - out.len()
+        chunk.clear()
+        let f = std.os.from_raw(raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Eof)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let _ = wait_fd_event(raw, false, bounded_ms)?
+            },
+        }
+    }
+    .Ok(out)
+}
+
+priv fn tcp_recv_wire_frame_raw(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<WireFrame, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = tcp_read_exact_raw(raw, WIRE_HEADER_SIZE, timeout_ms)?
+    if hdr[0u64] != WIRE_MAGIC_0
+        || hdr[1u64] != WIRE_MAGIC_1
+        || hdr[2u64] != WIRE_MAGIC_2
+        || hdr[3u64] != WIRE_MAGIC_3
+    {
+        return .Err(.BadMagic)
+    }
+    if hdr[4u64] != WIRE_VERSION {
+        return .Err(.BadVersion)
+    }
+    let payload_len = read_u16_be(hdr.view_of(), 16u64).to_u64()
+    let total_len = WIRE_HEADER_SIZE + payload_len + WIRE_TRAILER_SIZE
+    if total_len > MAX_WIRE_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let rest = tcp_read_exact_raw(raw, payload_len + WIRE_TRAILER_SIZE, timeout_ms)?
+    let full: Vec<u8> = Vec.with_capacity(total_len)
+    for i in 0u64..hdr.len() {
+        full.push(hdr[i])
+    }
+    for i in 0u64..rest.len() {
+        full.push(rest[i])
+    }
+    decode_wire_frame(full.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Live loopback PairingDaemon (UDP + TCP + atomic 0600 disk persistence)
+// ---------------------------------------------------------------------------
+
+/// Binds a live loopback UDP (`127.0.0.1:0`) and TCP (`127.0.0.1:0`) `PairingDaemon`
+/// backed by caller-provided `storage_dir` (created with mode `0700` if absent).
+pub fn PairingDaemon.bind_loopback(
+    storage_dir: str,
+) -> Result<PairingDaemon, PairingLiveError> needs { std.sys.Net, std.sys.Fs } {
+    let valid_dir = ensure_safe_dir(storage_dir, true)?
+    let (ufd, uport) = bind_udp_loopback_raw()?
+    let tcp_res = bind_tcp_loopback_raw()
+    let (tfd, tport) = match tcp_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(ufd)
+            return .Err(e)
+        },
+    }
+    .Ok(PairingDaemon {
+        udp_fd: ufd,
+        udp_port_num: uport,
+        tcp_fd: tfd,
+        tcp_port_num: tport,
+        closed: false,
+        storage_dir: valid_dir,
+        hub: bm_reach_pairing.PairingHub.new(),
+        metrics: DaemonMetrics.zero(),
+    })
+}
+
+priv fn clone_custody_ledger(src: bm_reach_pairing.CustodyLedger) -> bm_reach_pairing.CustodyLedger {
+    let keys: Vec<bm_reach_pairing.CustodyKey> = Vec.with_capacity(src.keys.len())
+    for i in 0u64..src.keys.len() {
+        keys.push(src.keys[i].clone_key())
+    }
+    bm_reach_pairing.CustodyLedger {
+        max_keys: src.max_keys,
+        next_generation: src.next_generation,
+        active_key_id: src.active_key_id.clone(),
+        keys: keys,
+    }
+}
+
+priv fn clone_invite_registry(src: bm_reach_pairing.InviteRegistry) -> bm_reach_pairing.InviteRegistry {
+    let invites: Vec<bm_reach_pairing.InviteToken> = Vec.with_capacity(src.invites.len())
+    for i in 0u64..src.invites.len() {
+        invites.push(src.invites[i].clone_token())
+    }
+    bm_reach_pairing.InviteRegistry {
+        max_entries: src.max_entries,
+        invites: invites,
+    }
+}
+
+/// Cold-starts a live loopback `PairingDaemon` by loading existing `custody_ledger.bin`
+/// and/or `invite_registry.bin` from `storage_dir` (failing closed on symlink or tamper).
+pub fn PairingDaemon.load_or_init_loopback(
+    storage_dir: str,
+    max_store_bytes: u64,
+) -> Result<PairingDaemon, PairingLiveError> needs { std.sys.Net, std.sys.Fs } {
+    let valid_dir = ensure_safe_dir(storage_dir, true)?
+    let custody = match load_custody_ledger(valid_dir, max_store_bytes) {
+        .Ok(ledger) => clone_custody_ledger(ledger),
+        .Err(.NotFound) => bm_reach_pairing.CustodyLedger.new(),
+        .Err(e) => return .Err(e),
+    }
+    let invites = match load_invite_registry(valid_dir, max_store_bytes) {
+        .Ok(reg) => clone_invite_registry(reg),
+        .Err(.NotFound) => bm_reach_pairing.InviteRegistry.new(),
+        .Err(e) => return .Err(e),
+    }
+    let hub = bm_reach_pairing.PairingHub {
+        invites: invites,
+        nearby: bm_reach_pairing.NearbyApprovalQueue.new(),
+        custody: custody,
+    }
+    let (ufd, uport) = bind_udp_loopback_raw()?
+    let tcp_res = bind_tcp_loopback_raw()
+    let (tfd, tport) = match tcp_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(ufd)
+            return .Err(e)
+        },
+    }
+    .Ok(PairingDaemon {
+        udp_fd: ufd,
+        udp_port_num: uport,
+        tcp_fd: tfd,
+        tcp_port_num: tport,
+        closed: false,
+        storage_dir: valid_dir,
+        hub: hub,
+        metrics: DaemonMetrics.zero(),
+    })
+}
+
+/// Returns the bound local loopback UDP port.
+pub fn PairingDaemon.udp_port(d: PairingDaemon) -> u16 {
+    d.udp_port_num
+}
+
+/// Returns the bound local loopback TCP port.
+pub fn PairingDaemon.tcp_port(d: PairingDaemon) -> u16 {
+    d.tcp_port_num
+}
+
+/// Closes both UDP and TCP sockets owned by `d`.
+pub fn PairingDaemon.close(mut d: PairingDaemon) needs { std.sys.Net } {
+    if !d.closed {
+        close_raw_fd(d.udp_fd)
+        close_raw_fd(d.tcp_fd)
+        d.udp_fd = -1i32
+        d.tcp_fd = -1i32
+        d.closed = true
+    }
+}
+
+/// Atomically saves `d.hub.custody` to `<storage_dir>/custody_ledger.bin` with mode `0600`.
+pub fn PairingDaemon.save_custody(
+    mut d: PairingDaemon,
+) -> Result<PersistReport, PairingLiveError> needs { std.sys.Fs } {
+    let rep = save_custody_ledger_atomic(d.storage_dir, d.hub.custody)?
+    d.metrics.disk_saves = sat_add_u64(d.metrics.disk_saves, 1u64)
+    .Ok(rep)
+}
+
+/// Atomically saves `d.hub.invites` to `<storage_dir>/invite_registry.bin` with mode `0600`.
+pub fn PairingDaemon.save_invites(
+    mut d: PairingDaemon,
+) -> Result<PersistReport, PairingLiveError> needs { std.sys.Fs } {
+    let rep = save_invite_registry_atomic(d.storage_dir, d.hub.invites)?
+    d.metrics.disk_saves = sat_add_u64(d.metrics.disk_saves, 1u64)
+    .Ok(rep)
+}
+
+/// Atomically saves both `CustodyLedger` and `InviteRegistry` to `d.storage_dir` with mode `0600`.
+pub fn PairingDaemon.save_state(
+    mut d: PairingDaemon,
+) -> Result<DaemonPersistReport, PairingLiveError> needs { std.sys.Fs } {
+    let c_rep = d.save_custody()?
+    let i_rep = d.save_invites()?
+    .Ok(DaemonPersistReport { custody: c_rep, invites: i_rep })
+}
+
+/// Mints a validated one-use `InviteToken` locally and persists `InviteRegistry` atomically.
+pub fn PairingDaemon.mint_invite(
+    mut d: PairingDaemon,
+    inp: InviteMintInput,
+    now_ms: u64,
+) -> Result<bm_reach_pairing.InviteToken, PairingLiveError> needs { std.sys.Fs } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    let tok = match d.hub.invites.mint(
+        inp.invite_id,
+        inp.short_code,
+        inp.secret_token,
+        inp.role,
+        inp.grants_mask,
+        inp.attest_required,
+        now_ms,
+        inp.ttl_ms,
+        inp.max_attempts,
+    ) {
+        .Ok(t) => t,
+        .Err(e) => {
+            d.metrics.invites_rejected = sat_add_u64(d.metrics.invites_rejected, 1u64)
+            return .Err(.CoreError(e.kind))
+        },
+    }
+    d.metrics.invites_minted = sat_add_u64(d.metrics.invites_minted, 1u64)
+    let _ = d.save_invites()?
+    .Ok(tok)
+}
+
+/// Revokes an active invite locally and persists `InviteRegistry` atomically.
+pub fn PairingDaemon.revoke_invite(
+    mut d: PairingDaemon,
+    invite_id: str,
+) -> Result<(), PairingLiveError> needs { std.sys.Fs } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    match d.hub.invites.revoke(invite_id) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    d.metrics.invites_revoked = sat_add_u64(d.metrics.invites_revoked, 1u64)
+    let _ = d.save_invites()?
+    .Ok(())
+}
+
+/// Registers the initial active custody key and atomically persists `CustodyLedger`.
+pub fn PairingDaemon.register_initial_key(
+    mut d: PairingDaemon,
+    key_id: str,
+    fingerprint_hex: str,
+    now_ms: u64,
+) -> Result<bm_reach_pairing.CustodyKey, PairingLiveError> needs { std.sys.Fs } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    let k = match d.hub.custody.register_initial(key_id, fingerprint_hex, now_ms) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let _ = d.save_custody()?
+    .Ok(k)
+}
+
+/// Rotates custody to `new_key_id` with overlap grace window and atomically persists `CustodyLedger`.
+pub fn PairingDaemon.rotate_key(
+    mut d: PairingDaemon,
+    new_key_id: str,
+    new_fingerprint_hex: str,
+    grace_window_ms: u64,
+    now_ms: u64,
+) -> Result<bm_reach_pairing.CustodyKey, PairingLiveError> needs { std.sys.Fs } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    let k = match d.hub.custody.rotate(new_key_id, new_fingerprint_hex, grace_window_ms, now_ms) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let _ = d.save_custody()?
+    .Ok(k)
+}
+
+/// Immediately and irrevocably revokes `key_id` and atomically persists `CustodyLedger`.
+pub fn PairingDaemon.revoke_key(
+    mut d: PairingDaemon,
+    key_id: str,
+    now_ms: u64,
+) -> Result<(), PairingLiveError> needs { std.sys.Fs } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    match d.hub.custody.revoke_key(key_id, now_ms) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let _ = d.save_custody()?
+    .Ok(())
+}
+
+/// Retires expired rotating custody keys and atomically persists `CustodyLedger` if any retired.
+pub fn PairingDaemon.retire_expired_keys(
+    mut d: PairingDaemon,
+    now_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Fs } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    let n = d.hub.custody.retire_expired(now_ms)
+    if n > 0u64 {
+        let _ = d.save_custody()?
+    }
+    .Ok(n)
+}
+
+/// Returns true if `key_id` is currently valid in `d.hub.custody` at `now_ms`.
+pub fn PairingDaemon.is_key_valid(
+    d: PairingDaemon,
+    key_id: str,
+    now_ms: u64,
+) -> bool {
+    d.hub.custody.is_key_valid(key_id, now_ms)
+}
+
+priv fn dispatch_wire_frame(
+    mut d: PairingDaemon,
+    frame: WireFrame,
+    now_ms: u64,
+) -> Result<(Vec<u8>, StepOutcome), PairingLiveError> needs { std.sys.Fs } {
+    match frame.op {
+        .InviteMintReq => {
+            let inp = match decode_invite_mint_req(frame.payload.view_of()) {
+                .Ok(v) => v,
+                .Err(err) => {
+                    d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .InviteMintReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+            match d.mint_invite(inp, now_ms) {
+                .Ok(tok) => {
+                    let wire_tok = match tok.encode_wire() {
+                        .Ok(b) => vec_from_bytes(b),
+                        .Err(e) => return .Err(.CoreError(e.kind)),
+                    }
+                    let rf = encode_wire_frame(.InviteMintResp, frame.req_seq, wire_tok.view_of())?
+                    .Ok((rf, StepOutcome { op: .InviteMintReq, req_seq: frame.req_seq, accepted: true, detail: "invite_minted" }))
+                },
+                .Err(err) => {
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    .Ok((rf, StepOutcome { op: .InviteMintReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+        },
+        .InviteRedeemReq => {
+            let inp = match decode_redeem_req(frame.payload.view_of()) {
+                .Ok(v) => v,
+                .Err(err) => {
+                    d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .InviteRedeemReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+            match d.hub.invites.redeem(inp, now_ms) {
+                .Ok(rcp) => {
+                    d.metrics.invites_redeemed = sat_add_u64(d.metrics.invites_redeemed, 1u64)
+                    let _ = d.save_invites()?
+                    let rp = encode_redeem_resp(rcp)?
+                    let rf = encode_wire_frame(.InviteRedeemResp, frame.req_seq, rp.view_of())?
+                    .Ok((rf, StepOutcome { op: .InviteRedeemReq, req_seq: frame.req_seq, accepted: true, detail: "invite_redeemed" }))
+                },
+                .Err(e) => {
+                    d.metrics.invites_rejected = sat_add_u64(d.metrics.invites_rejected, 1u64)
+                    let _ = d.save_invites()?
+                    let err = PairingLiveError.CoreError(e.kind)
+                    let ep = encode_error_payload(err, e.message)?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    .Ok((rf, StepOutcome { op: .InviteRedeemReq, req_seq: frame.req_seq, accepted: false, detail: e.message }))
+                },
+            }
+        },
+        .InviteRevokeReq => {
+            let off = 0u64
+            let invite_id = match read_lp_str(frame.payload.view_of(), mut off, bm_reach_pairing.MAX_ID_LEN) {
+                .Ok(s) => {
+                    if off != frame.payload.len() {
+                        d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                        let ep = encode_error_payload(.TrailingBytes, "trailing_bytes")?
+                        let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                        return .Ok((rf, StepOutcome { op: .InviteRevokeReq, req_seq: frame.req_seq, accepted: false, detail: "trailing_bytes" }))
+                    }
+                    s
+                },
+                .Err(err) => {
+                    d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .InviteRevokeReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+            match d.revoke_invite(invite_id) {
+                .Ok(()) => {
+                    let ok_p: Vec<u8> = [1u8]
+                    let rf = encode_wire_frame(.InviteRevokeResp, frame.req_seq, ok_p.view_of())?
+                    .Ok((rf, StepOutcome { op: .InviteRevokeReq, req_seq: frame.req_seq, accepted: true, detail: "invite_revoked" }))
+                },
+                .Err(err) => {
+                    d.metrics.invites_rejected = sat_add_u64(d.metrics.invites_rejected, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    .Ok((rf, StepOutcome { op: .InviteRevokeReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+        },
+        .NearbySubmitReq => {
+            let inp = match decode_nearby_submit_req(frame.payload.view_of()) {
+                .Ok(v) => v,
+                .Err(err) => {
+                    d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .NearbySubmitReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+            match d.hub.nearby.submit(
+                inp.req_id,
+                inp.peer_tag,
+                inp.role,
+                inp.requested_grants,
+                inp.attest_required,
+                inp.expected_code,
+                now_ms,
+                inp.ttl_ms,
+                inp.max_attempts,
+            ) {
+                .Ok(req) => {
+                    d.metrics.nearby_submitted = sat_add_u64(d.metrics.nearby_submitted, 1u64)
+                    let rcp = NearbySubmitReceipt {
+                        req_id: req.req_id,
+                        peer_tag: req.peer_tag,
+                        role: req.role,
+                        requested_grants: req.requested_grants,
+                        attest_required: req.attest_required,
+                        sensitive_grant_warning: bm_reach_pairing.has_sensitive_grants(req.requested_grants),
+                        expires_at_ms: req.expires_at_ms,
+                        state: req.state,
+                    }
+                    let rp = encode_nearby_submit_resp(rcp)?
+                    let rf = encode_wire_frame(.NearbySubmitResp, frame.req_seq, rp.view_of())?
+                    .Ok((rf, StepOutcome { op: .NearbySubmitReq, req_seq: frame.req_seq, accepted: true, detail: "nearby_submitted" }))
+                },
+                .Err(e) => {
+                    d.metrics.nearby_rejected = sat_add_u64(d.metrics.nearby_rejected, 1u64)
+                    let err = PairingLiveError.CoreError(e.kind)
+                    let ep = encode_error_payload(err, e.message)?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    .Ok((rf, StepOutcome { op: .NearbySubmitReq, req_seq: frame.req_seq, accepted: false, detail: e.message }))
+                },
+            }
+        },
+        .NearbyVerifyReq => {
+            let (req_id, code) = match decode_nearby_verify_req(frame.payload.view_of()) {
+                .Ok(pair) => pair,
+                .Err(err) => {
+                    d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .NearbyVerifyReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+            match d.hub.nearby.verify_code(req_id, code, now_ms) {
+                .Ok(verified) => {
+                    d.metrics.nearby_verified = sat_add_u64(d.metrics.nearby_verified, 1u64)
+                    let rp = encode_nearby_verify_resp(NearbyVerifyReceipt { req_id: req_id, verified: verified })?
+                    let rf = encode_wire_frame(.NearbyVerifyResp, frame.req_seq, rp.view_of())?
+                    .Ok((rf, StepOutcome { op: .NearbyVerifyReq, req_seq: frame.req_seq, accepted: true, detail: "nearby_verified" }))
+                },
+                .Err(e) => {
+                    d.metrics.nearby_rejected = sat_add_u64(d.metrics.nearby_rejected, 1u64)
+                    let err = PairingLiveError.CoreError(e.kind)
+                    let ep = encode_error_payload(err, e.message)?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    .Ok((rf, StepOutcome { op: .NearbyVerifyReq, req_seq: frame.req_seq, accepted: false, detail: e.message }))
+                },
+            }
+        },
+        .NearbyDecideReq => {
+            let (req_id, approve, ack_sensitive) = match decode_nearby_decide_req(frame.payload.view_of()) {
+                .Ok(t) => t,
+                .Err(err) => {
+                    d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .NearbyDecideReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+            if approve {
+                match d.hub.nearby.get(req_id) {
+                    .Some(existing) => {
+                        if bm_reach_pairing.has_sensitive_grants(existing.requested_grants) && !ack_sensitive {
+                            d.metrics.nearby_rejected = sat_add_u64(d.metrics.nearby_rejected, 1u64)
+                            let ep = encode_error_payload(.SensitiveGrantAckRequired, "sensitive_grant_ack_required")?
+                            let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                            return .Ok((rf, StepOutcome { op: .NearbyDecideReq, req_seq: frame.req_seq, accepted: false, detail: "sensitive_grant_ack_required" }))
+                        }
+                    },
+                    .None => {},
+                }
+                match d.hub.nearby.approve(req_id, now_ms) {
+                    .Ok(req) => {
+                        d.metrics.nearby_approved = sat_add_u64(d.metrics.nearby_approved, 1u64)
+                        let rcp = NearbyDecisionReceipt {
+                            req_id: req.req_id,
+                            peer_tag: req.peer_tag,
+                            role: req.role,
+                            requested_grants: req.requested_grants,
+                            attest_required: req.attest_required,
+                            sensitive_grant_warning: bm_reach_pairing.has_sensitive_grants(req.requested_grants),
+                            state: req.state,
+                            decided_at_ms: req.decided_at_ms,
+                        }
+                        let rp = encode_nearby_decide_resp(rcp)?
+                        let rf = encode_wire_frame(.NearbyDecideResp, frame.req_seq, rp.view_of())?
+                        .Ok((rf, StepOutcome { op: .NearbyDecideReq, req_seq: frame.req_seq, accepted: true, detail: "nearby_approved" }))
+                    },
+                    .Err(e) => {
+                        d.metrics.nearby_rejected = sat_add_u64(d.metrics.nearby_rejected, 1u64)
+                        let err = PairingLiveError.CoreError(e.kind)
+                        let ep = encode_error_payload(err, e.message)?
+                        let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                        .Ok((rf, StepOutcome { op: .NearbyDecideReq, req_seq: frame.req_seq, accepted: false, detail: e.message }))
+                    },
+                }
+            } else {
+                match d.hub.nearby.deny(req_id, now_ms) {
+                    .Ok(req) => {
+                        d.metrics.nearby_denied = sat_add_u64(d.metrics.nearby_denied, 1u64)
+                        let rcp = NearbyDecisionReceipt {
+                            req_id: req.req_id,
+                            peer_tag: req.peer_tag,
+                            role: req.role,
+                            requested_grants: req.requested_grants,
+                            attest_required: req.attest_required,
+                            sensitive_grant_warning: bm_reach_pairing.has_sensitive_grants(req.requested_grants),
+                            state: req.state,
+                            decided_at_ms: req.decided_at_ms,
+                        }
+                        let rp = encode_nearby_decide_resp(rcp)?
+                        let rf = encode_wire_frame(.NearbyDecideResp, frame.req_seq, rp.view_of())?
+                        .Ok((rf, StepOutcome { op: .NearbyDecideReq, req_seq: frame.req_seq, accepted: true, detail: "nearby_denied" }))
+                    },
+                    .Err(e) => {
+                        d.metrics.nearby_rejected = sat_add_u64(d.metrics.nearby_rejected, 1u64)
+                        let err = PairingLiveError.CoreError(e.kind)
+                        let ep = encode_error_payload(err, e.message)?
+                        let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                        .Ok((rf, StepOutcome { op: .NearbyDecideReq, req_seq: frame.req_seq, accepted: false, detail: e.message }))
+                    },
+                }
+            }
+        },
+        .NearbySweepReq => {
+            if frame.payload.len() != 0u64 {
+                d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+                let ep = encode_error_payload(.TrailingBytes, "trailing_bytes")?
+                let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                return .Ok((rf, StepOutcome { op: .NearbySweepReq, req_seq: frame.req_seq, accepted: false, detail: "trailing_bytes" }))
+            }
+            let swept = d.hub.nearby.sweep_expired(now_ms)
+            d.metrics.nearby_expired_swept = sat_add_u64(d.metrics.nearby_expired_swept, swept)
+            let rp: Vec<u8> = Vec.with_capacity(8u64)
+            push_u64_be(mut rp, swept)
+            let rf = encode_wire_frame(.NearbySweepResp, frame.req_seq, rp.view_of())?
+            .Ok((rf, StepOutcome { op: .NearbySweepReq, req_seq: frame.req_seq, accepted: true, detail: "nearby_swept" }))
+        },
+        .AttestExchangeReq => {
+            let (canon_raw, key_id, sig_raw) = match decode_attest_exchange_req(frame.payload.view_of()) {
+                .Ok(t) => t,
+                .Err(err) => {
+                    d.metrics.attest_rejected = sat_add_u64(d.metrics.attest_rejected, 1u64)
+                    let ep = encode_error_payload(err, err.label())?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: err.label() }))
+                },
+            }
+            let stmt = match bm_reach_pairing.AttestStatement.decode_canonical(bytes_from_slice(canon_raw.view_of())) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    d.metrics.attest_rejected = sat_add_u64(d.metrics.attest_rejected, 1u64)
+                    let err = PairingLiveError.CoreError(e.kind)
+                    let ep = encode_error_payload(err, e.message)?
+                    let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                    return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: e.message }))
+                },
+            }
+            if sig_raw.len() == 0u64 || sig_raw.len() > MAX_SIGNATURE_BYTES {
+                d.metrics.attest_rejected = sat_add_u64(d.metrics.attest_rejected, 1u64)
+                let ep = encode_error_payload(.InvalidSignatureLen, "invalid_signature_len")?
+                let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: "invalid_signature_len" }))
+            }
+            if !d.hub.custody.is_key_valid(key_id, now_ms) {
+                d.metrics.attest_rejected = sat_add_u64(d.metrics.attest_rejected, 1u64)
+                let ep = encode_error_payload(.KeyNotValid, "key_not_valid")?
+                let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: "key_not_valid" }))
+            }
+            d.metrics.attest_exchanged = sat_add_u64(d.metrics.attest_exchanged, 1u64)
+            let rcp = AttestExchangeReceipt {
+                framing_only: true,
+                disclaimer: FRAMING_ONLY_DISCLAIMER,
+                domain: stmt.domain,
+                peer_tag: stmt.peer_tag,
+                device_class: stmt.device_class,
+                issued_at_ms: stmt.issued_at_ms,
+                grants_mask: stmt.grants_mask,
+                key_id: key_id,
+                signature_len: sig_raw.len(),
+                canonical_crc32c: crc32c(canon_raw.view_of()),
+                key_valid_at_exchange: true,
+            }
+            let rp = encode_attest_exchange_resp(rcp)?
+            let rf = encode_wire_frame(.AttestExchangeResp, frame.req_seq, rp.view_of())?
+            .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: true, detail: "attest_exchanged_framing_only" }))
+        },
+        _ => {
+            d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+            let ep = encode_error_payload(.InvalidPayload, "unexpected_op")?
+            let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+            .Ok((rf, StepOutcome { op: frame.op, req_seq: frame.req_seq, accepted: false, detail: "unexpected_op" }))
+        },
+    }
+}
+
+/// Processes one incoming UDP `RPLV` v1 request frame on `d`'s loopback UDP socket.
+pub fn PairingDaemon.step_udp_once(
+    mut d: PairingDaemon,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<StepOutcome, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    let (peer, raw) = recv_udp_bytes(d.udp_fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
+    let frame = match decode_wire_frame(raw.view_of()) {
+        .Ok(f) => f,
+        .Err(err) => {
+            if err == .CrcMismatch {
+                d.metrics.crc_errors = sat_add_u64(d.metrics.crc_errors, 1u64)
+            } else {
+                d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+            }
+            let ep = encode_error_payload(err, err.label())?
+            let rf = encode_wire_frame(.ErrorResp, 0u64, ep.view_of())?
+            let _ = send_udp_bytes(d.udp_fd, peer, rf.view_of())
+            return .Err(err)
+        },
+    }
+    let (resp_frame, outcome) = dispatch_wire_frame(mut d, frame, now_ms)?
+    let _ = send_udp_bytes(d.udp_fd, peer, resp_frame.view_of())?
+    .Ok(outcome)
+}
+
+/// Accepts one incoming loopback TCP connection on `d`'s TCP listener within `timeout_ms`.
+pub fn PairingDaemon.accept_tcp(
+    mut d: PairingDaemon,
+    timeout_ms: u64,
+) -> Result<PairingTcpPeer, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if d.closed {
+        return .Err(.Closed)
+    }
+    let timeout_ns = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    loop {
+        let l = std.os.from_raw(d.tcp_fd)
+        let res: Result<Option<i32>, std.sys.IoError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_err: Option<std.sys.IoError> = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                .None
+            } catch {
+                err => .Some(err),
+            }
+            match nb_err {
+                .Some(e) => {
+                    std.sys.Net.close_quiet(move client)
+                    .Err(e)
+                },
+                .None => .Ok(.Some(std.os.into_raw(move client))),
+            }
+        } catch {
+            err => {
+                if is_would_block(err) {
+                    .Ok(.None)
+                } else {
+                    .Err(err)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match res {
+            .Ok(.Some(cfd)) => return .Ok(PairingTcpPeer { fd: cfd, closed: false }),
+            .Ok(.None) => {
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns.wrapping_add(NS_PER_MS.wrapping_sub(1u64))) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let _ = wait_fd_event(d.tcp_fd, false, bounded_ms)?
+            },
+            .Err(_) => return .Err(.NetworkError),
+        }
+    }
+}
+
+/// Closes an accepted server-side `PairingTcpPeer` stream.
+pub fn PairingTcpPeer.close(mut p: PairingTcpPeer) needs { std.sys.Net } {
+    if !p.closed {
+        close_raw_fd(p.fd)
+        p.fd = -1i32
+        p.closed = true
+    }
+}
+
+/// Processes one incoming `RPLV` v1 request frame on an accepted TCP peer connection.
+pub fn PairingDaemon.serve_tcp_step(
+    mut d: PairingDaemon,
+    mut peer: PairingTcpPeer,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<StepOutcome, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if d.closed || peer.closed {
+        return .Err(.Closed)
+    }
+    let frame = match tcp_recv_wire_frame_raw(peer.fd, timeout_ms) {
+        .Ok(f) => f,
+        .Err(err) => {
+            if err == .CrcMismatch {
+                d.metrics.crc_errors = sat_add_u64(d.metrics.crc_errors, 1u64)
+            } else {
+                d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
+            }
+            let ep = encode_error_payload(err, err.label())?
+            let rf = encode_wire_frame(.ErrorResp, 0u64, ep.view_of())?
+            let _ = tcp_write_all_raw(peer.fd, rf.view_of(), timeout_ms)
+            return .Err(err)
+        },
+    }
+    let (resp_frame, outcome) = dispatch_wire_frame(mut d, frame, now_ms)?
+    tcp_write_all_raw(peer.fd, resp_frame.view_of(), timeout_ms)?
+    .Ok(outcome)
+}
+
+priv fn push_metrics_json(mut out: std.bytes.Bytes, m: DaemonMetrics) {
+    out.push_str("{\"invites_minted\":")
+    out.push_u64(m.invites_minted)
+    out.push_str(",\"invites_redeemed\":")
+    out.push_u64(m.invites_redeemed)
+    out.push_str(",\"invites_rejected\":")
+    out.push_u64(m.invites_rejected)
+    out.push_str(",\"invites_revoked\":")
+    out.push_u64(m.invites_revoked)
+    out.push_str(",\"nearby_submitted\":")
+    out.push_u64(m.nearby_submitted)
+    out.push_str(",\"nearby_verified\":")
+    out.push_u64(m.nearby_verified)
+    out.push_str(",\"nearby_approved\":")
+    out.push_u64(m.nearby_approved)
+    out.push_str(",\"nearby_denied\":")
+    out.push_u64(m.nearby_denied)
+    out.push_str(",\"nearby_expired_swept\":")
+    out.push_u64(m.nearby_expired_swept)
+    out.push_str(",\"nearby_rejected\":")
+    out.push_u64(m.nearby_rejected)
+    out.push_str(",\"attest_exchanged\":")
+    out.push_u64(m.attest_exchanged)
+    out.push_str(",\"attest_rejected\":")
+    out.push_u64(m.attest_rejected)
+    out.push_str(",\"crc_errors\":")
+    out.push_u64(m.crc_errors)
+    out.push_str(",\"invalid_frames\":")
+    out.push_u64(m.invalid_frames)
+    out.push_str(",\"disk_saves\":")
+    out.push_u64(m.disk_saves)
+    out.push_byte(B_RBRACE)
+}
+
+/// Formats `PairingDaemon` state as deterministic redacted JSON with `"framing_only":true`
+/// and explicit disclaimer. Never leaks raw `short_code`, `secret_token`, `expected_code`,
+/// `nonce`, filesystem paths, or raw IP/port numbers.
+pub fn PairingDaemon.snapshot_json(d: PairingDaemon) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"adapter\":\"bs_reach_pairing_live\",\"framing_only\":true,\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str(",\"transport\":\"loopback_udp_tcp\",\"wire_magic\":\"RPLV\",\"wire_version\":")
+    out.push_u64(WIRE_VERSION.to_u64())
+    out.push_str(",\"endpoint\":\"[REDACTED]\",\"storage_dir\":\"[REDACTED]\",\"udp_bound\":")
+    out.push_str(if !d.closed && d.udp_port_num > 0u16 { "true" } else { "false" })
+    out.push_str(",\"tcp_bound\":")
+    out.push_str(if !d.closed && d.tcp_port_num > 0u16 { "true" } else { "false" })
+    out.push_str(",\"metrics\":")
+    push_metrics_json(mut out, d.metrics)
+    out.push_str(",\"hub\":")
+    out.push_str(bm_reach_pairing.snapshot_json(d.hub))
+    out.push_byte(B_RBRACE)
+    bytes_to_str_safe(out)
+}
+
+/// Top-level convenience snapshot helper for `PairingDaemon` emitting redacted JSON with `"framing_only":true`.
+pub fn snapshot_json(daemon: PairingDaemon) -> str {
+    PairingDaemon.snapshot_json(daemon)
+}
+
+// ---------------------------------------------------------------------------
+// Live loopback PairingClient (UDP and TCP)
+// ---------------------------------------------------------------------------
+
+/// Binds a non-blocking loopback (`127.0.0.1:0`) UDP `PairingClient` targeting `127.0.0.1:server_port`.
+pub fn PairingClient.connect_udp(
+    server_port: u16,
+) -> Result<PairingClient, PairingLiveError> needs { std.sys.Net } {
+    if server_port == 0u16 {
+        return .Err(.InvalidParameter)
+    }
+    let (fd, _local_port) = bind_udp_loopback_raw()?
+    .Ok(PairingClient {
+        transport: .Udp,
+        fd: fd,
+        remote_addr: std.sys.SocketAddr.localhost(server_port),
+        closed: false,
+        next_seq: 1u64,
+    })
+}
+
+/// Connects a non-blocking loopback TCP `PairingClient` to `127.0.0.1:server_port`.
+pub fn PairingClient.connect_tcp(
+    server_port: u16,
+    timeout_ms: u64,
+) -> Result<PairingClient, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if server_port == 0u16 {
+        return .Err(.InvalidParameter)
+    }
+    let started = try {
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(server_port))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err(.NetworkError),
+    }
+    let raw_fd = match started {
+        .Connected { fd } => {
+            let ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            std.os.into_raw(move fd)
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            match wait_fd_event(raw, true, timeout_ms) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    close_raw_fd(raw)
+                    return .Err(e)
+                },
+            }
+            let f = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let raw_after = std.os.into_raw(move f)
+            if !ok {
+                close_raw_fd(raw_after)
+                return .Err(.NetworkError)
+            }
+            raw_after
+        },
+    }
+    .Ok(PairingClient {
+        transport: .Tcp,
+        fd: raw_fd,
+        remote_addr: std.sys.SocketAddr.localhost(server_port),
+        closed: false,
+        next_seq: 1u64,
+    })
+}
+
+/// Closes the underlying UDP or TCP client socket.
+pub fn PairingClient.close(mut c: PairingClient) needs { std.sys.Net } {
+    if !c.closed {
+        close_raw_fd(c.fd)
+        c.fd = -1i32
+        c.closed = true
+    }
+}
+
+priv fn client_send_frame(
+    mut c: PairingClient,
+    op: PairingOp,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.Closed)
+    }
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    let frame = encode_wire_frame(op, seq, payload)?
+    match c.transport {
+        .Udp => {
+            let _ = send_udp_bytes(c.fd, c.remote_addr, frame.view_of())?
+            .Ok(seq)
+        },
+        .Tcp => {
+            tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)?
+            .Ok(seq)
+        },
+    }
+}
+
+/// Sends raw wire bytes over `c` (for negative framing/CRC tamper tests).
+pub fn PairingClient.send_raw(
+    mut c: PairingClient,
+    raw: [u8],
+    timeout_ms: u64,
+) -> Result<(), PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.Closed)
+    }
+    match c.transport {
+        .Udp => {
+            let _ = send_udp_bytes(c.fd, c.remote_addr, raw)?
+            .Ok(())
+        },
+        .Tcp => tcp_write_all_raw(c.fd, raw, timeout_ms),
+    }
+}
+
+/// Receives and CRC32C-verifies one `RPLV` v1 wire frame on `c`.
+pub fn PairingClient.recv_frame(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<WireFrame, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.Closed)
+    }
+    match c.transport {
+        .Udp => {
+            let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
+            decode_wire_frame(raw.view_of())
+        },
+        .Tcp => tcp_recv_wire_frame_raw(c.fd, timeout_ms),
+    }
+}
+
+/// Sends an `InviteMintReq` frame over loopback UDP or TCP.
+pub fn PairingClient.send_mint_invite(
+    mut c: PairingClient,
+    inp: InviteMintInput,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload = encode_invite_mint_req(inp)?
+    client_send_frame(mut c, .InviteMintReq, payload.view_of(), timeout_ms)
+}
+
+/// Receives an `InviteMintResp` (`InviteToken`) or structured fail-closed error.
+pub fn PairingClient.recv_mint_invite(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<bm_reach_pairing.InviteToken, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .InviteMintResp => {
+            match bm_reach_pairing.InviteToken.decode_wire(bytes_from_slice(frame.payload.view_of())) {
+                .Ok(t) => .Ok(t),
+                .Err(e) => .Err(.CoreError(e.kind)),
+            }
+        },
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends an `InviteRedeemReq` frame over loopback UDP or TCP.
+pub fn PairingClient.send_redeem_invite(
+    mut c: PairingClient,
+    inp: bm_reach_pairing.RedeemInput,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload = encode_redeem_req(inp)?
+    client_send_frame(mut c, .InviteRedeemReq, payload.view_of(), timeout_ms)
+}
+
+/// Receives an `InviteRedeemResp` (`RedeemReceipt`) or structured fail-closed error.
+pub fn PairingClient.recv_redeem_invite(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<bm_reach_pairing.RedeemReceipt, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .InviteRedeemResp => decode_redeem_resp(frame.payload.view_of()),
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends an `InviteRevokeReq` frame over loopback UDP or TCP.
+pub fn PairingClient.send_revoke_invite(
+    mut c: PairingClient,
+    invite_id: str,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload: Vec<u8> = Vec.with_capacity(invite_id.len() + 2u64)
+    push_lp_str(mut payload, invite_id)?
+    client_send_frame(mut c, .InviteRevokeReq, payload.view_of(), timeout_ms)
+}
+
+/// Receives an `InviteRevokeResp` or structured fail-closed error.
+pub fn PairingClient.recv_revoke_invite(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<(), PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .InviteRevokeResp => .Ok(()),
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `NearbySubmitReq` frame over loopback UDP or TCP.
+pub fn PairingClient.send_nearby_submit(
+    mut c: PairingClient,
+    inp: NearbySubmitInput,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload = encode_nearby_submit_req(inp)?
+    client_send_frame(mut c, .NearbySubmitReq, payload.view_of(), timeout_ms)
+}
+
+/// Receives a `NearbySubmitResp` (`NearbySubmitReceipt`) or structured fail-closed error.
+pub fn PairingClient.recv_nearby_submit(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<NearbySubmitReceipt, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .NearbySubmitResp => decode_nearby_submit_resp(frame.payload.view_of()),
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `NearbyVerifyReq` frame over loopback UDP or TCP.
+pub fn PairingClient.send_nearby_verify(
+    mut c: PairingClient,
+    req_id: str,
+    candidate_code: str,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload = encode_nearby_verify_req(req_id, candidate_code)?
+    client_send_frame(mut c, .NearbyVerifyReq, payload.view_of(), timeout_ms)
+}
+
+/// Receives a `NearbyVerifyResp` (`NearbyVerifyReceipt`) or structured fail-closed error.
+pub fn PairingClient.recv_nearby_verify(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<NearbyVerifyReceipt, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .NearbyVerifyResp => decode_nearby_verify_resp(frame.payload.view_of()),
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `NearbyDecideReq` (`Approve`, `ApproveSensitive`, or `Deny`) over loopback UDP or TCP.
+pub fn PairingClient.send_nearby_decide(
+    mut c: PairingClient,
+    req_id: str,
+    decision: NearbyDecision,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (approve, ack_sensitive) = match decision {
+        .Approve => (true, false),
+        .ApproveSensitive => (true, true),
+        .Deny => (false, false),
+    }
+    let payload = encode_nearby_decide_req(req_id, approve, ack_sensitive)?
+    client_send_frame(mut c, .NearbyDecideReq, payload.view_of(), timeout_ms)
+}
+
+/// Receives a `NearbyDecideResp` (`NearbyDecisionReceipt`) or structured fail-closed error.
+pub fn PairingClient.recv_nearby_decide(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<NearbyDecisionReceipt, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .NearbyDecideResp => decode_nearby_decide_resp(frame.payload.view_of()),
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a `NearbySweepReq` frame to sweep expired nearby requests over loopback UDP or TCP.
+pub fn PairingClient.send_nearby_sweep(
+    mut c: PairingClient,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let empty: Vec<u8> = []
+    client_send_frame(mut c, .NearbySweepReq, empty.view_of(), timeout_ms)
+}
+
+/// Receives a `NearbySweepResp` returning the number of newly expired requests.
+pub fn PairingClient.recv_nearby_sweep(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .NearbySweepResp => {
+            if frame.payload.len() != 8u64 {
+                return .Err(.InvalidPayload)
+            }
+            .Ok(read_u64_be(frame.payload.view_of(), 0u64))
+        },
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
+
+/// Sends a canonical `AttestStatement` + `key_id` + caller-supplied signature bytes (framing-only).
+pub fn PairingClient.send_attest_exchange(
+    mut c: PairingClient,
+    stmt: bm_reach_pairing.AttestStatement,
+    key_id: str,
+    signature_bytes: [u8],
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload = encode_attest_exchange_req(stmt, key_id, signature_bytes)?
+    client_send_frame(mut c, .AttestExchangeReq, payload.view_of(), timeout_ms)
+}
+
+/// Sends raw attestation exchange payload bytes (for negative malformed `"RATT"` tests).
+pub fn PairingClient.send_attest_exchange_raw(
+    mut c: PairingClient,
+    canon_bytes: [u8],
+    key_id: str,
+    signature_bytes: [u8],
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let payload: Vec<u8> = Vec.with_capacity(canon_bytes.len() + key_id.len() + signature_bytes.len() + 16u64)
+    push_lp_bytes(mut payload, canon_bytes)?
+    push_lp_str(mut payload, key_id)?
+    push_lp_bytes(mut payload, signature_bytes)?
+    client_send_frame(mut c, .AttestExchangeReq, payload.view_of(), timeout_ms)
+}
+
+/// Receives an `AttestExchangeResp` (`AttestExchangeReceipt`) or structured fail-closed error.
+pub fn PairingClient.recv_attest_exchange(
+    c: PairingClient,
+    timeout_ms: u64,
+) -> Result<AttestExchangeReceipt, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let frame = c.recv_frame(timeout_ms)?
+    match frame.op {
+        .AttestExchangeResp => decode_attest_exchange_resp(frame.payload.view_of()),
+        .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
+        _ => .Err(.InvalidPayload),
+    }
+}
