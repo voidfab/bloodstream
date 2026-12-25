@@ -1,0 +1,757 @@
+namespace bs_fec_stream_live
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit = n - m + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn make_pattern_payload(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let b = ((i * 37u64 + seed.to_u64() * 13u64 + 17u64) & 0xffu64).to_u8()
+        out.push(b)
+    }
+    out
+}
+
+priv fn vec_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn make_temp_path(tag: str, ext: str) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_fec_stream_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    out.push_str(ext)
+    out.into_str_lossy()
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn write_raw_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        _ => { assert false }
+    }
+}
+
+test "on-disk BFEC RS(255,223) clean multi-block roundtrip preserves payload and CRC-16" {
+    provide { std.sys.Host } {
+        let path = make_temp_path("rs_clean", ".bfec")
+        defer remove_file_quiet(path)
+        let payload = make_pattern_payload(300u64, 7u8)
+
+        let rep = match write_bfec_file_atomic(path, 11u32, .Rs255_223, false, payload.view_of()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.seq == 11u32
+        assert rep.mode == .Rs255_223
+        assert !rep.scrambled
+        assert rep.payload_bytes == 300u64
+        assert rep.encoded_bytes == 510u64
+        assert rep.total_bytes == BFEC_HEADER_SIZE + 510u64
+
+        let dec = match read_bfec_file_safe(path) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.seq == 11u32
+        assert dec.mode == .Rs255_223
+        assert !dec.scrambled
+        assert dec.symbols_corrected == 0u64
+        assert dec.bits_corrected == 0u64
+        assert dec.payload_crc16 == rep.payload_crc16
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+    }
+}
+
+test "on-disk BFEC RS(255,223) heals deliberate 12-byte bitrot corruption" {
+    provide { std.sys.Host } {
+        let path = make_temp_path("rs_heal12", ".bfec")
+        defer remove_file_quiet(path)
+        let payload = make_pattern_payload(200u64, 19u8)
+        assert write_bfec_file_atomic(path, 22u32, .Rs255_223, false, payload.view_of()) is .Ok(_)
+
+        let offsets: Vec<u64> = []
+        let masks: Vec<u8> = []
+        for i in 0u64..12u64 {
+            offsets.push(i * 19u64 + 3u64)
+            masks.push((0xa5u64 ^ (i + 1u64)).to_u8())
+        }
+        assert corrupt_bfec_file_body(path, offsets.view_of(), masks.view_of()) is .Ok(_)
+
+        let dec = match read_bfec_file_safe(path) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.symbols_corrected == 12u64
+        assert dec.bits_corrected >= 12u64
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+    }
+}
+
+test "on-disk BFEC RS(255,223) rejects 17-byte corruption with TooManyErrors" {
+    provide { std.sys.Host } {
+        let path = make_temp_path("rs_reject17", ".bfec")
+        defer remove_file_quiet(path)
+        let payload = make_pattern_payload(180u64, 23u8)
+        assert write_bfec_file_atomic(path, 23u32, .Rs255_223, false, payload.view_of()) is .Ok(_)
+
+        let offsets: Vec<u64> = []
+        let masks: Vec<u8> = []
+        for i in 0u64..17u64 {
+            offsets.push(i * 11u64 + 2u64)
+            masks.push(0xffu8)
+        }
+        assert corrupt_bfec_file_body(path, offsets.view_of(), masks.view_of()) is .Ok(_)
+
+        assert match read_bfec_file_safe(path) {
+            .Err(.TooManyErrors) => true,
+            _ => false,
+        }
+    }
+}
+
+test "on-disk BFEC SECDED(72,64) heals 1-bit corruption across data and check bits" {
+    provide { std.sys.Host } {
+        let path = make_temp_path("secded_heal", ".bfec")
+        defer remove_file_quiet(path)
+        let payload = make_pattern_payload(24u64, 31u8)
+        assert write_bfec_file_atomic(path, 31u32, .Secded72_64, false, payload.view_of()) is .Ok(_)
+
+        // Word 0: flip 1 data bit (offset 2); Word 1: flip 1 Hamming check bit (offset 17); Word 2: flip overall parity (offset 26, bit 7).
+        let offsets: Vec<u64> = [2u64, 17u64, 26u64]
+        let masks: Vec<u8> = [0x08u8, 0x04u8, 0x80u8]
+        assert corrupt_bfec_file_body(path, offsets.view_of(), masks.view_of()) is .Ok(_)
+
+        let dec = match read_bfec_file_safe(path) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.mode == .Secded72_64
+        assert dec.symbols_corrected == 3u64
+        assert dec.bits_corrected == 3u64
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+    }
+}
+
+test "on-disk BFEC SECDED(72,64) detects 2-bit corruption with DoubleBitError" {
+    provide { std.sys.Host } {
+        let path = make_temp_path("secded_double", ".bfec")
+        defer remove_file_quiet(path)
+        let payload = make_pattern_payload(16u64, 41u8)
+        assert write_bfec_file_atomic(path, 41u32, .Secded72_64, false, payload.view_of()) is .Ok(_)
+
+        // Flip two bits in codeword 0.
+        let offsets: Vec<u64> = [0u64, 3u64]
+        let masks: Vec<u8> = [0x01u8, 0x10u8]
+        assert corrupt_bfec_file_body(path, offsets.view_of(), masks.view_of()) is .Ok(_)
+
+        assert match read_bfec_file_safe(path) {
+            .Err(.DoubleBitError) => true,
+            _ => false,
+        }
+    }
+}
+
+test "on-disk BFEC K=7 Viterbi heals scattered channel bit flips" {
+    provide { std.sys.Host } {
+        let path = make_temp_path("viterbi_disk", ".bfec")
+        defer remove_file_quiet(path)
+        let payload = make_pattern_payload(48u64, 53u8)
+        assert write_bfec_file_atomic(path, 53u32, .ViterbiK7, false, payload.view_of()) is .Ok(_)
+
+        // Flip 4 well-separated single bits in the rate-1/2 K=7 encoded body.
+        let offsets: Vec<u64> = [4u64, 24u64, 52u64, 78u64]
+        let masks: Vec<u8> = [0x40u8, 0x04u8, 0x20u8, 0x02u8]
+        assert corrupt_bfec_file_body(path, offsets.view_of(), masks.view_of()) is .Ok(_)
+
+        let dec = match read_bfec_file_safe(path) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.mode == .ViterbiK7
+        assert dec.bits_corrected == 4u64
+        assert dec.viterbi_metric == 4u32
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+    }
+}
+
+test "CCSDS LFSR scramble and 32-bit sync-word recovery across noisy prefixed stream" {
+    let payload = make_pattern_payload(120u64, 61u8)
+    let plain = match encode_bfec_frame(61u32, .Rs255_223, false, payload.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let scrambled = match encode_bfec_frame(61u32, .Rs255_223, true, payload.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    assert !vec_eq(plain.view_of(), scrambled.view_of())
+
+    // Corrupt 6 bytes inside the scrambled RS body.
+    let offsets: Vec<u64> = [5u64, 33u64, 77u64, 120u64, 190u64, 240u64]
+    let masks: Vec<u8> = [0x11u8, 0x22u8, 0x44u8, 0x88u8, 0x55u8, 0xaau8]
+    let noisy_frame = match inject_body_corruption(scrambled.view_of(), offsets.view_of(), masks.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    // Also flip 1 bit in the 32-bit sync marker and prepend junk bytes.
+    noisy_frame[1u64] = noisy_frame[1u64] ^ 0x01u8
+    let stream: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x00u8, 0x13u8, 0x37u8]
+    for i in 0u64..noisy_frame.len() {
+        stream.push(noisy_frame[i])
+    }
+    stream.push(0x99u8)
+
+    let (sync_m, dec) = match recover_bfec_from_stream(stream.view_of(), 2u32) {
+        .Ok(pair) => pair,
+        .Err(_) => { assert false; return },
+    }
+    assert sync_m.bit_offset == 7u64 * 8u64
+    assert sync_m.distance == 1u32
+    assert dec.scrambled
+    assert dec.lfsr_seed == bm_fec_codec.CCSDS_LFSR_SEED
+    assert dec.symbols_corrected == 6u64
+    assert vec_eq(dec.payload.view_of(), payload.view_of())
+}
+
+test "live UDP loopback RS(255,223) recovers full 16-byte contiguous burst corruption" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let payload = make_pattern_payload(210u64, 71u8)
+        let offsets: Vec<u64> = []
+        let masks: Vec<u8> = []
+        for i in 0u64..16u64 {
+            offsets.push(64u64 + i)
+            masks.push((0x5au64 ^ (i * 7u64 + 1u64)).to_u8())
+        }
+        assert FecUdpEndpoint.send_frame_with_corruption(
+            mut tx,
+            101u32,
+            .Rs255_223,
+            true,
+            payload.view_of(),
+            offsets.view_of(),
+            masks.view_of(),
+        ) is .Ok(_)
+
+        let (peer, dec) = match FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return },
+        }
+        let peer_port = match peer {
+            .V4 { ip: _, port } => port,
+            .V6 { ip: _, port } => port,
+        }
+        assert peer_port == FecUdpEndpoint.local_port(tx)
+        assert dec.seq == 101u32
+        assert dec.mode == .Rs255_223
+        assert dec.scrambled
+        assert dec.symbols_corrected == 16u64
+        assert dec.bits_corrected >= 16u64
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+    }
+}
+
+test "live UDP loopback RS(255,223) rejects 17-byte burst corruption with TooManyErrors" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let payload = make_pattern_payload(190u64, 73u8)
+        let offsets: Vec<u64> = []
+        let masks: Vec<u8> = []
+        for i in 0u64..17u64 {
+            offsets.push(40u64 + i)
+            masks.push(0xeeu8)
+        }
+        assert FecUdpEndpoint.send_frame_with_corruption(
+            mut tx,
+            102u32,
+            .Rs255_223,
+            false,
+            payload.view_of(),
+            offsets.view_of(),
+            masks.view_of(),
+        ) is .Ok(_)
+
+        assert match FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Err(.TooManyErrors) => true,
+            _ => false,
+        }
+        let r = FecUdpEndpoint.recovery_receipt(rx)
+        assert r.frames_ok == 0u64
+        assert r.frames_rejected == 1u64
+        assert r.uncorrectable_frames == 1u64
+    }
+}
+
+test "live UDP loopback SECDED(72,64) heals 1-bit flip and rejects 2-bit flip" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let payload = make_pattern_payload(32u64, 83u8)
+        let off1: Vec<u64> = [1u64, 12u64]
+        let mask1: Vec<u8> = [0x02u8, 0x40u8]
+        assert FecUdpEndpoint.send_frame_with_corruption(
+            mut tx,
+            201u32,
+            .Secded72_64,
+            false,
+            payload.view_of(),
+            off1.view_of(),
+            mask1.view_of(),
+        ) is .Ok(_)
+
+        let (_peer1, dec) = match FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.symbols_corrected == 2u64
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+
+        // Now flip 2 bits in codeword 1 (bytes 9..17).
+        let off2: Vec<u64> = [9u64, 14u64]
+        let mask2: Vec<u8> = [0x01u8, 0x04u8]
+        assert FecUdpEndpoint.send_frame_with_corruption(
+            mut tx,
+            202u32,
+            .Secded72_64,
+            false,
+            payload.view_of(),
+            off2.view_of(),
+            mask2.view_of(),
+        ) is .Ok(_)
+
+        assert match FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Err(.DoubleBitError) => true,
+            _ => false,
+        }
+    }
+}
+
+test "live UDP loopback K=7 Viterbi heals channel bit flips" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let payload = make_pattern_payload(64u64, 97u8)
+        let offsets: Vec<u64> = [5u64, 30u64, 65u64, 95u64, 118u64]
+        let masks: Vec<u8> = [0x80u8, 0x10u8, 0x08u8, 0x02u8, 0x01u8]
+        assert FecUdpEndpoint.send_frame_with_corruption(
+            mut tx,
+            301u32,
+            .ViterbiK7,
+            true,
+            payload.view_of(),
+            offsets.view_of(),
+            masks.view_of(),
+        ) is .Ok(_)
+
+        let (_peer, dec) = match FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return },
+        }
+        assert dec.mode == .ViterbiK7
+        assert dec.scrambled
+        assert dec.bits_corrected == 5u64
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+    }
+}
+
+test "live UDP loopback CRC-16 verification rejects header and payload CRC mismatches" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let payload = make_pattern_payload(64u64, 101u8)
+        let good = match encode_bfec_frame(401u32, .Rs255_223, false, payload.view_of()) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+
+        // Case 1: flip seq byte in header without updating header_crc16.
+        let bad_hdr = good.clone()
+        bad_hdr[8u64] = bad_hdr[8u64] ^ 0x01u8
+        assert FecUdpEndpoint.send_raw(mut tx, bad_hdr.view_of()) is .Ok(_)
+        assert match FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Err(.HeaderCrcMismatch) => true,
+            _ => false,
+        }
+
+        // Case 2: flip payload_crc16 AND recompute header_crc16 so FEC succeeds but payload CRC fails.
+        let bad_pcrc = good.clone()
+        bad_pcrc[20u64] = bad_pcrc[20u64] ^ 0x01u8
+        let hdr_b = std.bytes.Bytes.with_capacity(22u64)
+        for i in 0u64..22u64 {
+            hdr_b.push_byte(bad_pcrc[i])
+        }
+        let new_hcrc = bm_fec_codec.crc16_ccitt(hdr_b)
+        bad_pcrc[22u64] = (new_hcrc & 0xffu16).to_u8()
+        bad_pcrc[23u64] = ((new_hcrc >> 8u16) & 0xffu16).to_u8()
+        assert FecUdpEndpoint.send_raw(mut tx, bad_pcrc.view_of()) is .Ok(_)
+        assert match FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Err(.PayloadCrcMismatch) => true,
+            _ => false,
+        }
+    }
+}
+
+test "live UDP loopback sync-word stream recovery heals prefixed scrambled RS datagram" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let payload = make_pattern_payload(96u64, 107u8)
+        let frame = match encode_bfec_frame(501u32, .Rs255_223, true, payload.view_of()) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let offsets: Vec<u64> = [10u64, 50u64, 110u64, 200u64]
+        let masks: Vec<u8> = [0x33u8, 0x66u8, 0x99u8, 0xccu8]
+        let noisy = match inject_body_corruption(frame.view_of(), offsets.view_of(), masks.view_of()) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let wire: Vec<u8> = [0xaau8, 0x55u8, 0x12u8, 0x34u8]
+        for i in 0u64..noisy.len() {
+            wire.push(noisy[i])
+        }
+        assert FecUdpEndpoint.send_raw(mut tx, wire.view_of()) is .Ok(_)
+
+        let (_peer, got) = match FecUdpEndpoint.recv_raw(mut rx, DEFAULT_TIMEOUT_MS) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return },
+        }
+        let (m, dec) = match recover_bfec_from_stream(got.view_of(), 0u32) {
+            .Ok(pair) => pair,
+            .Err(_) => { assert false; return },
+        }
+        assert m.bit_offset == 32u64
+        assert m.distance == 0u32
+        assert dec.symbols_corrected == 4u64
+        assert vec_eq(dec.payload.view_of(), payload.view_of())
+    }
+}
+
+test "live UDP endpoint enforces timeout, remote-not-set, and closed-socket guards" {
+    provide { std.sys.Host } {
+        let ep = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let payload = make_pattern_payload(16u64, 3u8)
+        assert match FecUdpEndpoint.send_frame(mut ep, 1u32, .Rs255_223, false, payload.view_of()) {
+            .Err(.RemoteNotSet) => true,
+            _ => false,
+        }
+        assert match FecUdpEndpoint.recv_frame(mut ep, MAX_TIMEOUT_MS + 1u64) {
+            .Err(.InvalidTimeout) => true,
+            _ => false,
+        }
+        assert match FecUdpEndpoint.recv_frame(mut ep, 20u64) {
+            .Err(.TimedOut) => true,
+            _ => false,
+        }
+        FecUdpEndpoint.close(mut ep)
+        assert match FecUdpEndpoint.recv_frame(mut ep, 20u64) {
+            .Err(.SessionClosed) => true,
+            _ => false,
+        }
+        assert match FecUdpEndpoint.send_frame(mut ep, 2u32, .Rs255_223, false, payload.view_of()) {
+            .Err(.SessionClosed) => true,
+            _ => false,
+        }
+    }
+}
+
+test "path-traversal guards and O_NOFOLLOW reject unsafe paths and symlinks" {
+    assert match validate_path("") { .Err(.EmptyPath) => true, _ => false }
+    assert match validate_path("../escape.bfec") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_path("/tmp/../etc/passwd") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_path("a\\..\\b.bfec") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_path("C:/data/frame.bfec") { .Err(.WindowsDrivePath) => true, _ => false }
+    assert match validate_path("/tmp/bad\nname.bfec") { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_path("/tmp/trailing/") { .Err(.InvalidPathByte) => true, _ => false }
+    let nul = std.bytes.Bytes.new()
+    nul.push_str("/tmp/nul")
+    nul.push_byte(0u8)
+    nul.push_str(".bfec")
+    assert match validate_path(nul.into_str_lossy()) { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_path("/tmp/valid..v1.bfec") { .Ok(_) => true, _ => false }
+
+    provide { std.sys.Host } {
+        let real_path = make_temp_path("sym_real", ".bfec")
+        let link_path = make_temp_path("sym_link", ".bfec")
+        defer remove_file_quiet(real_path)
+        defer remove_file_quiet(link_path)
+
+        let payload = make_pattern_payload(32u64, 5u8)
+        assert write_bfec_file_atomic(real_path, 9u32, .Rs255_223, false, payload.view_of()) is .Ok(_)
+        assert match write_bfec_file_atomic("/tmp/../evil.bfec", 9u32, .Rs255_223, false, payload.view_of()) {
+            .Err(.PathTraversal) => true,
+            _ => false,
+        }
+        try {
+            std.sys.Fs.symlink(real_path, link_path)?
+        } catch {
+            _ => { assert false }
+        }
+        assert match read_bfec_file_safe(link_path) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match read_receipt_json_safe(link_path) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert FecStreamError.label(.SymlinkRejected) == "symlink_rejected"
+    }
+}
+
+test "truncated, bad-magic, bad-version, bad-mode, bad-flags, and trailing-byte files rejected" {
+    provide { std.sys.Host } {
+        let path = make_temp_path("malformed", ".bfec")
+        defer remove_file_quiet(path)
+
+        let payload = make_pattern_payload(40u64, 13u8)
+        let good = match encode_bfec_frame(77u32, .Rs255_223, false, payload.view_of()) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+
+        // Truncated header
+        let short_hdr: Vec<u8> = [0x42u8, 0x46u8, 0x45u8, 0x43u8]
+        write_raw_file(path, short_hdr)
+        assert match read_bfec_file_safe(path) { .Err(.TruncatedFrame) => true, _ => false }
+
+        // Bad magic
+        let bad_magic = good.clone()
+        bad_magic[0u64] = 0x58u8
+        write_raw_file(path, bad_magic)
+        assert match read_bfec_file_safe(path) { .Err(.BadMagic) => true, _ => false }
+
+        // Bad version
+        let bad_ver = good.clone()
+        bad_ver[4u64] = 9u8
+        write_raw_file(path, bad_ver)
+        assert match read_bfec_file_safe(path) { .Err(.BadVersion) => true, _ => false }
+
+        // Bad mode
+        let bad_mode = good.clone()
+        bad_mode[5u64] = 99u8
+        write_raw_file(path, bad_mode)
+        assert match read_bfec_file_safe(path) { .Err(.BadMode) => true, _ => false }
+
+        // Bad flags
+        let bad_flags = good.clone()
+        bad_flags[6u64] = 0x80u8
+        write_raw_file(path, bad_flags)
+        assert match read_bfec_file_safe(path) { .Err(.BadFlags) => true, _ => false }
+
+        // Truncated body
+        let trunc_body: Vec<u8> = []
+        for i in 0u64..(good.len() - 10u64) {
+            trunc_body.push(good[i])
+        }
+        write_raw_file(path, trunc_body)
+        assert match read_bfec_file_safe(path) { .Err(.TruncatedFrame) => true, _ => false }
+
+        // Trailing bytes
+        let trailing = good.clone()
+        trailing.push(0x00u8)
+        write_raw_file(path, trailing)
+        assert match read_bfec_file_safe(path) { .Err(.TrailingBytes) => true, _ => false }
+    }
+}
+
+test "atomic JSON recovery/BER receipt export and O_NOFOLLOW reload" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let p1 = make_pattern_payload(80u64, 11u8)
+        let off_rs: Vec<u64> = [2u64, 18u64, 55u64]
+        let mask_rs: Vec<u8> = [0x01u8, 0x02u8, 0x04u8]
+        assert FecUdpEndpoint.send_frame_with_corruption(
+            mut tx,
+            10u32,
+            .Rs255_223,
+            true,
+            p1.view_of(),
+            off_rs.view_of(),
+            mask_rs.view_of(),
+        ) is .Ok(_)
+        assert FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        let p2 = make_pattern_payload(16u64, 22u8)
+        assert FecUdpEndpoint.send_frame(mut tx, 11u32, .Secded72_64, false, p2.view_of()) is .Ok(_)
+        assert FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        let receipt_path = make_temp_path("receipt", ".json")
+        defer remove_file_quiet(receipt_path)
+        let written = match FecUdpEndpoint.export_receipt_atomic(rx, receipt_path) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        assert written > 100u64
+
+        let json = match read_receipt_json_safe(receipt_path) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert json.len() == written
+        assert str_contains(json, "\"schema\":\"bs_fec_stream_live.receipt.v1\"")
+        assert str_contains(json, "\"frames_ok\":2")
+        assert str_contains(json, "\"frames_healed\":1")
+        assert str_contains(json, "\"frames_rejected\":0")
+        assert str_contains(json, "\"symbols_corrected\":3")
+        assert str_contains(json, "\"bits_corrected\":3")
+        assert str_contains(json, "\"rs_frames\":1")
+        assert str_contains(json, "\"secded_frames\":1")
+        assert str_contains(json, "\"scrambled_frames\":1")
+        assert str_contains(json, "\"estimated_ber\":")
+        assert str_contains(json, "\"last_seq\":11")
+        assert str_contains(json, "\"last_mode\":\"secded_72_64\"")
+    }
+}
+
+test "snapshot_json reports deterministic endpoint counters, BER, and embedded codec metadata" {
+    provide { std.sys.Host } {
+        let rx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut rx)
+        let tx = match FecUdpEndpoint.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FecUdpEndpoint.close(mut tx)
+        FecUdpEndpoint.set_remote(mut tx, FecUdpEndpoint.local_addr(rx))
+
+        let p = make_pattern_payload(32u64, 9u8)
+        let off: Vec<u64> = [4u64, 28u64]
+        let mask: Vec<u8> = [0x01u8, 0x08u8]
+        assert FecUdpEndpoint.send_frame_with_corruption(
+            mut tx,
+            88u32,
+            .ViterbiK7,
+            false,
+            p.view_of(),
+            off.view_of(),
+            mask.view_of(),
+        ) is .Ok(_)
+        assert FecUdpEndpoint.recv_frame(mut rx, DEFAULT_TIMEOUT_MS) is .Ok(_)
+
+        let snap = FecUdpEndpoint.snapshot_json(rx)
+        assert str_contains(snap, "\"schema\":\"bs_fec_stream_live.endpoint.v1\"")
+        assert str_contains(snap, "\"rx_frames\":1")
+        assert str_contains(snap, "\"rx_healed\":1")
+        assert str_contains(snap, "\"rx_rejected\":0")
+        assert str_contains(snap, "\"bits_corrected\":2")
+        assert str_contains(snap, "\"estimated_ber\":")
+        assert str_contains(snap, "\"last_seq\":88")
+        assert str_contains(snap, "\"last_mode\":\"viterbi_k7\"")
+        assert str_contains(snap, "\"codec\":{\"codec\":\"bm_fec_codec\"")
+    }
+}

@@ -63,6 +63,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_graph_dot_live` | `[.Fs, .Clock]` | `bm_graph_algos` | Real on-disk Graphviz DOT & edge-list loader/writer (`O_NOFOLLOW`, atomic write) running Tarjan SCC, Kahn topo, Dijkstra/Bellman-Ford, Kruskal MST & Dinic max-flow |
 | `libs/bs_cron_daemon_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_cron_sched` | Real on-disk crontab loader/reloader (`O_NOFOLLOW`, atomic swap), real-clock tick/next-fire scheduler & loopback HTTP API (`/healthz`, `/v1/jobs`, `/v1/next`, `/v1/reload`, `/v1/snapshot`) |
 | `libs/bs_schema_http_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_schema_valid` | Real on-disk JSON Schema loader/reloader (`O_NOFOLLOW`, atomic swap) & loopback HTTP validation gateway (`200`/`422`/`400`/`413`, RFC 6901 errors, JSONL audit) |
+| `libs/bs_rf_iq_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_rf_dsp` | Real on-disk `.cf32`/`.cu8` IQ file I/O (`O_NOFOLLOW`, atomic write) & `BRFQ` v1 CRC32C UDP IQ streamer wired to NCO DDC, FIR decimation, Welch PSD & FM/AM/2-FSK demod |
+| `libs/bs_fec_stream_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_fec_codec` | Real on-disk `BFEC` v1 container & loopback UDP FEC streamer recovering live 16-byte bursts (`RS(255,223)`), 1-bit flips (`SECDED`), and channel errors (`K=7` Viterbi) |
+| `libs/bs_ble_scan_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_ble_gatt` | Real on-disk `BBLE`/`.pcap` (DLT 256) BLE capture I/O, UDP BLE-over-IP beacon tracker & TCP ATT/GATT proxy (`"framing_only":true` — no radio hardware or SMP crypto) |
+| `libs/bs_can_log_live` | `[.Net, .Fs, .Clock]` (`needs std.sys.Poll`) | `bm_can_bus` | Real on-disk SocketCAN `candump` classic & CAN-FD (`##1`) log I/O & `BCAN` v1 CRC32C UDP bridge with live DBC Intel/Motorola decoding, ISO-TP reassembly & bus-load receipts |
 
 ## Runnable CLI Examples
 
@@ -138,6 +142,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_policy_cli`, `bs_token_audit_cli`, `bs_rate_cli`, and `bs_mesh_cli` exercise end-to-end loopback HTTP policy gating + atomic reload, framing-only redacted JWS audit receipts (`"framing_only":true`), loopback rate limiting + AIMD shedding, and L4 mesh routing + circuit-breaker fallback.
 - Automated tests in `bs_peg_file_live`, `bs_graph_dot_live`, `bs_cron_daemon_live`, and `bs_schema_http_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback sockets verifying `O_NOFOLLOW`, traversal guards, atomic reloads preserving active state, left-recursion/fuel limits, DOT/JSON analysis exports, cron scheduling/HTTP control, and RFC 6901 HTTP schema validation (`200`/`422`/`400`/`413`).
 - Automated tests in `bs_peg_cli`, `bs_graph_cli`, `bs_cron_cli`, and `bs_schema_cli` exercise end-to-end batch PEG parsing + JSON/JSONL export, DOT/edge-list graph analysis roundtrips, loopback HTTP cron scheduling + atomic reload, and loopback HTTP JSON Schema validation (`200`/`422`/`400`/`413`) + `$ref` cycle guards.
+- Automated tests in `bs_rf_iq_live`, `bs_fec_stream_live`, `bs_ble_scan_live`, and `bs_can_log_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback UDP/TCP sockets verifying `.cf32`/`.cu8` IQ + `BRFQ` PSD/demod, live `RS(255,223)`/`SECDED`/`Viterbi` corruption healing, framing-only `BBLE`/`.pcap` DLT 256 & ATT/GATT roundtrips (`"framing_only":true`), and `candump`/CAN-FD DBC + ISO-TP reassembly.
 
 ## License
 
