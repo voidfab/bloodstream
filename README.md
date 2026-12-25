@@ -173,6 +173,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_nmea_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_nmea_serial_live`, `bm_nmea_gnss` | `blood run bs_nmea_cli.main -- --self-test` (`--human`; framing-only, redacted coords) |
 | `examples/bs_otlp_cef_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_otlp_cef_live`, `bm_syslog_cef` | `blood run bs_otlp_cef_cli.main -- --self-test` (`--human`; 5-class PII redacted) |
 | `examples/bs_gcode_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_gcode_sim_live`, `bm_gcode_cnc` | `blood run bs_gcode_cli.main -- --self-test` (`--human`) |
+| `examples/bs_lufs_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_lufs_meter_live`, `bm_audio_lufs`, `bm_audio_codec_pcm` | `blood run bs_lufs_cli.main -- --self-test` (`--human`) |
+| `examples/bs_denoise_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_denoise_wav_live`, `bm_audio_denoise`, `bm_audio_codec_pcm` | `blood run bs_denoise_cli.main -- --self-test` (`--human`) |
+| `examples/bs_reverb_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_reverb_render_live`, `bm_audio_reverb`, `bm_audio_codec_pcm` | `blood run bs_reverb_cli.main -- --self-test` (`--human`) |
+| `examples/bs_bwf_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_audio_bwf_live`, `bm_audio_codec_pcm` | `blood run bs_bwf_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -233,6 +237,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_modbus_tcp_live`, `bs_nmea_serial_live`, `bs_otlp_cef_live`, and `bs_gcode_sim_live` bind real `127.0.0.1:0` TCP/UDP sockets and `/tmp/` files (`defer` cleaned) verifying MBAP/RTU-CRC16 Modbus (`"framing_only":true`), redacted NMEA/UBX GNSS replay, 5-class pre-storage PII redaction + W3C trace waterfalls, and G-code soft-limit/arc-bulge + XY SVG plotting.
 - Automated tests in `bs_modbus_cli`, `bs_nmea_cli`, `bs_otlp_cef_cli`, and `bs_gcode_cli` exercise end-to-end TCP MBAP/UDP RTU Modbus (`0` value leaks), UDP NMEA/UBX GNSS replay (`[REDACTED]` coords), UDP/TCP SIEM 5-class PII redaction + W3C waterfalls (`0` disk leaks), and CNC G-code lookahead CSV/SVG/checksum receipts.
 - Automated tests in `bs_lufs_meter_live`, `bs_denoise_wav_live`, `bs_reverb_render_live`, and `bs_audio_bwf_live` use `/tmp/` WAV/RF64/AIFF/`.blac` files (`defer` cleaned) verifying ITU-R BS.1770-4 normalization + `bext` writeback, `>= 6 dB` STFT Wiener/de-esser/de-clicker restoration, 8x8 FDN IR/RT60 + EDC SVG plots, and bit-exact Fixed-LPC+Rice lossless CRC-16 archives.
+- Automated tests in `bs_lufs_cli`, `bs_denoise_cli`, `bs_reverb_cli`, and `bs_bwf_cli` exercise end-to-end EBU R128/VoiceAssistant loudness normalization + `bext` writeback, `+14 dB` voice cleanup receipts, 8x8 FDN Hall/StudioBooth IR RT60 + EDC SVG plots, and BWF/RF64/AIFF/`.blac` bit-exact lossless & G.711/IMA-ADPCM receipts.
 
 ## License
 

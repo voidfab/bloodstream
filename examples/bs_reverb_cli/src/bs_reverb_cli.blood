@@ -1,0 +1,918 @@
+/// `bs_reverb_cli`: runnable live 8x8 Hadamard FDN mastering reverb & IR pipeline CLI
+/// composing `bs_reverb_render_live`, `bm_audio_reverb`, and `bm_audio_codec_pcm`.
+namespace bs_reverb_cli
+
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+
+/// Sample rate in Hz used by the live mastering reverb self-test pipeline.
+pub const SELF_TEST_SAMPLE_RATE: u32 = 24000u32
+/// Frame count for the dry stereo excitation WAV written during `--self-test`.
+pub const SELF_TEST_DRY_FRAMES: u64 = 3600u64
+/// Frame count for the algorithmic `Hall` stereo impulse-response WAV (4.5 s at 24 kHz).
+pub const SELF_TEST_HALL_IR_FRAMES: u64 = 108000u64
+/// Frame count for the algorithmic `StudioBooth` stereo impulse-response WAV (1.0 s at 24 kHz).
+pub const SELF_TEST_STUDIO_IR_FRAMES: u64 = 24000u64
+
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const B_LF: u8 = 10u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_LOWER_E: u8 = 101u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_reverb_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured deterministic telemetry emitted by the live mastering reverb self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub sample_rate: u32,
+    pub dry_frames: u64,
+    pub dry_bytes: u64,
+    pub dry_verified: bool,
+    pub hall_wet_frames: u64,
+    pub hall_wet_bytes: u64,
+    pub hall_wet_peak: f64,
+    pub hall_tail_energy_left: f64,
+    pub hall_tail_energy_right: f64,
+    pub hall_early_taps: u64,
+    pub hall_wet_verified: bool,
+    pub studio_wet_frames: u64,
+    pub studio_wet_bytes: u64,
+    pub studio_wet_peak: f64,
+    pub studio_tail_energy_left: f64,
+    pub studio_tail_energy_right: f64,
+    pub studio_early_taps: u64,
+    pub studio_wet_verified: bool,
+    pub hall_ir_frames: u64,
+    pub hall_ir_bytes: u64,
+    pub hall_ir_rt60_s: f64,
+    pub hall_ir_t30_s: f64,
+    pub hall_ir_edt_s: f64,
+    pub hall_ir_icc: f64,
+    pub hall_ir_audit_verified: bool,
+    pub studio_ir_frames: u64,
+    pub studio_ir_bytes: u64,
+    pub studio_ir_rt60_s: f64,
+    pub studio_ir_t30_s: f64,
+    pub studio_ir_edt_s: f64,
+    pub studio_ir_icc: f64,
+    pub studio_ir_audit_verified: bool,
+    pub rt60_order_verified: bool,
+    pub edc_svg_bytes: u64,
+    pub edc_svg_polylines: u64,
+    pub edc_svg_plotted_points: u64,
+    pub edc_svg_verified: bool,
+    pub receipt_zero_leak: bool,
+    pub traversal_guard_rejected: bool,
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_reverb_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e6f64 || ax < 1.0e-4f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let whole = std.f64.floor(mant).to_u64()
+        let rem = mant - whole.to_f64()
+        let frac = std.f64.round(rem * 1.0e9f64).to_u64()
+        if frac >= 1000000000u64 {
+            frac = 0u64
+            whole += 1u64
+        }
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 9u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let whole = std.f64.floor(ax).to_u64()
+    let rem = ax - whole.to_f64()
+    let frac = std.f64.round(rem * 1.0e9f64).to_u64()
+    if frac >= 1000000000u64 {
+        frac = 0u64
+        whole += 1u64
+    }
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 9u64)
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, val: u64) {
+    let shift = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((val >> shift) & 0x0fu64).to_u8()
+        if nib < 10u8 {
+            out.push_byte(B_ZERO + nib)
+        } else {
+            out.push_byte(87u8 + nib)
+        }
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_reverb_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    push_hex_u64(mut buf, std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn read_raw_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("read_failed: ${kind.message()}"),
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(raw.byte(i))
+    }
+    .Ok(move out)
+}
+
+priv fn read_raw_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("read_text_failed: ${kind.message()}"),
+        std.Malformed { .. } => return .Err("malformed_utf8"),
+    }
+    .Ok(text)
+}
+
+/// Synthesizes a deterministic stereo windowed multi-harmonic dry excitation burst.
+pub fn build_dry_stereo_signal(frames: u64, sample_rate: u32) -> (Vec<f64>, Vec<f64>) {
+    let left: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let right: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let sr_f = sample_rate.to_f64()
+    let burst_frames = if frames > 1200u64 { frames / 2u64 } else { frames }
+    let burst_f = burst_frames.to_f64()
+    for i in 0u64..frames {
+        if i < burst_frames {
+            let t = i.to_f64() / sr_f
+            let env = 0.5f64 * (1.0f64 - std.f64.cos(TAU_F64 * i.to_f64() / burst_f))
+            let l_sig = 0.42f64 * std.f64.sin(TAU_F64 * 261.625565f64 * t)
+                + 0.20f64 * std.f64.sin(TAU_F64 * 523.251131f64 * t)
+            let r_sig = 0.42f64 * std.f64.sin(TAU_F64 * 329.627557f64 * t)
+                + 0.20f64 * std.f64.sin(TAU_F64 * 659.255114f64 * t)
+            left.push(env * l_sig)
+            right.push(env * r_sig)
+        } else {
+            left.push(0.0f64)
+            right.push(0.0f64)
+        }
+    }
+    (move left, move right)
+}
+
+/// Verifies WAV container headers and frame counts directly via `bm_audio_codec_pcm.decode_wav`.
+pub fn verify_wav_container(
+    path: str,
+    expected_sr: u32,
+    expected_channels: u16,
+    expected_frames: u64,
+    expected_fmt: bm_audio_codec_pcm.AudioFormat,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let raw = read_raw_bytes(path)?
+    let wav = match bm_audio_codec_pcm.decode_wav(raw) {
+        .Ok(w) => w,
+        .Err(_) => return .Ok(false),
+    }
+    let ok = wav.sample_rate == expected_sr
+        && wav.channels == expected_channels
+        && wav.frame_count() == expected_frames
+        && wav.format == expected_fmt
+    .Ok(ok)
+}
+
+priv fn has_zero_path_leak(text: str) -> bool {
+    !text.contains("/tmp/")
+        && !text.contains("/var/")
+        && !text.contains("/private/")
+        && !text.contains("bs_reverb_cli_")
+}
+
+priv fn verify_stereo_tail_decay(
+    wet_path: str,
+    input_frames: u64,
+    expected_frames: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let (meta, data) = match bs_reverb_render_live.read_wav_file(
+        wet_path,
+        bs_reverb_render_live.ReverbLimits.default(),
+    ) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    if meta.channels != 2u16 || data.frames != expected_frames || expected_frames <= input_frames + 2048u64 {
+        return .Ok(false)
+    }
+    let tail_len = expected_frames - input_frames
+    let win = if tail_len / 4u64 > 512u64 { tail_len / 4u64 } else { 512u64 }
+    let early_e = data.tail_energy_left(input_frames) - data.tail_energy_left(input_frames + win)
+    let late_e = data.tail_energy_left(expected_frames - win)
+    let diff_limit = if tail_len < 4096u64 { tail_len } else { 4096u64 }
+    let diff_lr = 0.0f64
+    for i in input_frames..(input_frames + diff_limit) {
+        diff_lr += std.f64.abs(data.left[i] - data.right[i])
+    }
+    .Ok(early_e > late_e * 2.0f64 && diff_lr > 0.1f64)
+}
+
+priv fn check_traversal_guard(valid_dry_path: str, valid_ir_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let lim = bs_reverb_render_live.ReverbLimits.default()
+    let sample_sig: Vec<f64> = [0.1f64, -0.1f64, 0.05f64, -0.05f64]
+    let sample_r: Vec<f64> = [0.1f64, -0.1f64, 0.05f64, -0.05f64]
+
+    let v1 = bs_reverb_render_live.validate_file_path("/tmp/../etc/passwd") is .Err(.PathTraversal)
+    let v2 = bs_reverb_render_live.validate_file_path("a\\..\\b.wav") is .Err(.PathTraversal)
+    let v3 = bs_reverb_render_live.validate_file_path("../escape.wav") is .Err(.PathTraversal)
+    let v4 = bs_reverb_render_live.validate_file_path("") is .Err(.EmptyPath)
+    let v5 = bs_reverb_render_live.validate_file_path("C:/audio/escape.wav") is .Err(.WindowsDrivePath)
+    let r1 = bs_reverb_render_live.read_wav_file("/tmp/../escape.wav", lim) is .Err(.PathTraversal)
+    let w1 = bs_reverb_render_live.write_mono_wav_atomic(
+        "/tmp/../escape_mono.wav",
+        sample_sig,
+        SELF_TEST_SAMPLE_RATE,
+        .Float32,
+        bs_reverb_render_live.DEFAULT_MAX_SAMPLE_PEAK,
+    ) is .Err(.PathTraversal)
+    let w2 = bs_reverb_render_live.write_stereo_wav_atomic(
+        "/tmp/../escape_stereo.wav",
+        sample_sig,
+        sample_r,
+        SELF_TEST_SAMPLE_RATE,
+        .Float32,
+        bs_reverb_render_live.DEFAULT_MAX_SAMPLE_PEAK,
+    ) is .Err(.PathTraversal)
+    let w3 = bs_reverb_render_live.write_receipt_json_atomic("/tmp/../receipt.json", "{\"ok\":true}") is .Err(.PathTraversal)
+    let ren1 = bs_reverb_render_live.render_reverb_wav_atomic(
+        "/tmp/../escape.wav",
+        valid_dry_path,
+        bs_reverb_render_live.ReverbRenderConfig.from_preset(bm_audio_reverb.ReverbPreset.Hall, .Float32),
+    ) is .Err(.PathTraversal)
+    let ren2 = bs_reverb_render_live.render_reverb_wav_atomic(
+        valid_dry_path,
+        "/tmp/../escape_wet.wav",
+        bs_reverb_render_live.ReverbRenderConfig.from_preset(bm_audio_reverb.ReverbPreset.StudioBooth, .Float32),
+    ) is .Err(.PathTraversal)
+    let ir1 = bs_reverb_render_live.render_ir_wav_atomic(
+        "/tmp/../escape_ir.wav",
+        bs_reverb_render_live.IrRenderConfig.from_preset(
+            bm_audio_reverb.ReverbPreset.StudioBooth,
+            SELF_TEST_SAMPLE_RATE,
+            4096u64,
+            .Float32,
+        ),
+    ) is .Err(.PathTraversal)
+    let m1 = bs_reverb_render_live.measure_ir_wav_rt60("/tmp/../escape_ir.wav", lim) is .Err(.PathTraversal)
+    let s1 = bs_reverb_render_live.export_edc_svg_atomic(
+        "/tmp/../escape_ir.wav",
+        valid_ir_path,
+        "HALL_EDC",
+        lim,
+    ) is .Err(.PathTraversal)
+    let s2 = bs_reverb_render_live.export_edc_svg_atomic(
+        valid_ir_path,
+        "/tmp/../escape_edc.svg",
+        "HALL_EDC",
+        lim,
+    ) is .Err(.PathTraversal)
+    let s3 = bs_reverb_render_live.verify_edc_svg_on_disk("/tmp/../escape_edc.svg") is .Err(.PathTraversal)
+
+    v1 && v2 && v3 && v4 && v5 && r1 && w1 && w2 && w3 && ren1 && ren2 && ir1 && m1 && s1 && s2 && s3
+}
+
+/// Runs the live end-to-end 8x8 Hadamard FDN mastering reverb & IR pipeline with `/tmp/` cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let lim = bs_reverb_render_live.ReverbLimits.default()
+
+    // 1. Write dry stereo excitation WAV atomically and verify container on disk.
+    let dry_path = join_path(tmp_dir, "dry_stereo.wav")
+    let (dry_l, dry_r) = build_dry_stereo_signal(SELF_TEST_DRY_FRAMES, SELF_TEST_SAMPLE_RATE)
+    let dry_bytes = match bs_reverb_render_live.write_stereo_wav_atomic(
+        dry_path,
+        dry_l,
+        dry_r,
+        SELF_TEST_SAMPLE_RATE,
+        .Float32,
+        bs_reverb_render_live.DEFAULT_MAX_SAMPLE_PEAK,
+    ) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    let dry_hdr_ok = verify_wav_container(
+        dry_path,
+        SELF_TEST_SAMPLE_RATE,
+        2u16,
+        SELF_TEST_DRY_FRAMES,
+        bm_audio_codec_pcm.AudioFormat.IeeeF32,
+    )?
+    let dry_ok = dry_bytes > 44u64 && dry_hdr_ok
+
+    // 2. Render wet `Hall` & `StudioBooth` stereo WAVs atomically and verify tail decay.
+    let hall_wet_path = join_path(tmp_dir, "wet_hall.wav")
+    let studio_wet_path = join_path(tmp_dir, "wet_studio_booth.wav")
+    let hall_wet_rec = match bs_reverb_render_live.render_reverb_wav_atomic(
+        dry_path,
+        hall_wet_path,
+        bs_reverb_render_live.ReverbRenderConfig.from_preset(bm_audio_reverb.ReverbPreset.Hall, .Float32),
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    let studio_wet_rec = match bs_reverb_render_live.render_reverb_wav_atomic(
+        dry_path,
+        studio_wet_path,
+        bs_reverb_render_live.ReverbRenderConfig.from_preset(bm_audio_reverb.ReverbPreset.StudioBooth, .Float32),
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+
+    let hall_wet_hdr_ok = verify_wav_container(
+        hall_wet_path,
+        SELF_TEST_SAMPLE_RATE,
+        2u16,
+        hall_wet_rec.output_frames,
+        bm_audio_codec_pcm.AudioFormat.IeeeF32,
+    )?
+    let studio_wet_hdr_ok = verify_wav_container(
+        studio_wet_path,
+        SELF_TEST_SAMPLE_RATE,
+        2u16,
+        studio_wet_rec.output_frames,
+        bm_audio_codec_pcm.AudioFormat.IeeeF32,
+    )?
+    let hall_decay_ok = verify_stereo_tail_decay(hall_wet_path, hall_wet_rec.input_frames, hall_wet_rec.output_frames)?
+    let studio_decay_ok = verify_stereo_tail_decay(studio_wet_path, studio_wet_rec.input_frames, studio_wet_rec.output_frames)?
+
+    let hall_wet_ok = hall_wet_hdr_ok
+        && hall_decay_ok
+        && hall_wet_rec.preset_label == "hall"
+        && hall_wet_rec.bytes_written > 44u64
+        && hall_wet_rec.non_finite_count == 0u64
+        && hall_wet_rec.early_tap_count >= 6u64
+        && hall_wet_rec.peak > 0.05f64
+        && hall_wet_rec.peak < bs_reverb_render_live.DEFAULT_MAX_SAMPLE_PEAK
+        && hall_wet_rec.tail_energy_left > 0.01f64
+        && hall_wet_rec.tail_energy_right > 0.01f64
+        && hall_wet_rec.output_frames > studio_wet_rec.output_frames
+
+    let studio_wet_ok = studio_wet_hdr_ok
+        && studio_decay_ok
+        && studio_wet_rec.preset_label == "studio_booth"
+        && studio_wet_rec.bytes_written > 44u64
+        && studio_wet_rec.non_finite_count == 0u64
+        && studio_wet_rec.early_tap_count >= 6u64
+        && studio_wet_rec.peak > 0.05f64
+        && studio_wet_rec.peak < bs_reverb_render_live.DEFAULT_MAX_SAMPLE_PEAK
+        && studio_wet_rec.tail_energy_left > 0.0005f64
+        && studio_wet_rec.tail_energy_right > 0.0005f64
+
+    // 3. Generate algorithmic stereo IR WAVs (`Hall` and `StudioBooth`) atomically.
+    let hall_ir_path = join_path(tmp_dir, "ir_hall.wav")
+    let studio_ir_path = join_path(tmp_dir, "ir_studio_booth.wav")
+    let hall_ir_rec = match bs_reverb_render_live.render_ir_wav_atomic(
+        hall_ir_path,
+        bs_reverb_render_live.IrRenderConfig.from_preset(
+            bm_audio_reverb.ReverbPreset.Hall,
+            SELF_TEST_SAMPLE_RATE,
+            SELF_TEST_HALL_IR_FRAMES,
+            .Float32,
+        ),
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    let studio_ir_rec = match bs_reverb_render_live.render_ir_wav_atomic(
+        studio_ir_path,
+        bs_reverb_render_live.IrRenderConfig.from_preset(
+            bm_audio_reverb.ReverbPreset.StudioBooth,
+            SELF_TEST_SAMPLE_RATE,
+            SELF_TEST_STUDIO_IR_FRAMES,
+            .Float32,
+        ),
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+
+    // 4. Cold-start `measure_ir_wav_rt60` on both IR WAVs verifying T30/RT60 & stereo decorrelation.
+    let hall_audit = match bs_reverb_render_live.measure_ir_wav_rt60(hall_ir_path, lim) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    let studio_audit = match bs_reverb_render_live.measure_ir_wav_rt60(studio_ir_path, lim) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+
+    let hall_ir_ok = hall_ir_rec.bytes_written > 44u64
+        && hall_audit.meta.channels == 2u16
+        && hall_audit.meta.sample_rate == SELF_TEST_SAMPLE_RATE
+        && hall_audit.meta.frames == SELF_TEST_HALL_IR_FRAMES
+        && hall_audit.metrics.rt60_s >= 1.90f64
+        && hall_audit.metrics.rt60_s <= 3.60f64
+        && hall_audit.metrics.t30_s >= 1.80f64
+        && hall_audit.metrics.t30_s <= 3.70f64
+        && std.f64.abs(hall_audit.metrics.rt60_s - hall_ir_rec.metrics.rt60_s) < 0.02f64
+        && std.f64.abs(hall_audit.metrics.t30_s - hall_ir_rec.metrics.t30_s) < 0.02f64
+        && std.f64.abs(hall_audit.metrics.inter_channel_corr) < 0.85f64
+        && hall_audit.metrics.edc_end_db < -25.0f64
+
+    let studio_ir_ok = studio_ir_rec.bytes_written > 44u64
+        && studio_audit.meta.channels == 2u16
+        && studio_audit.meta.sample_rate == SELF_TEST_SAMPLE_RATE
+        && studio_audit.meta.frames == SELF_TEST_STUDIO_IR_FRAMES
+        && studio_audit.metrics.rt60_s >= 0.20f64
+        && studio_audit.metrics.rt60_s <= 0.60f64
+        && studio_audit.metrics.t30_s >= 0.15f64
+        && studio_audit.metrics.t30_s <= 0.65f64
+        && std.f64.abs(studio_audit.metrics.rt60_s - studio_ir_rec.metrics.rt60_s) < 0.02f64
+        && std.f64.abs(studio_audit.metrics.t30_s - studio_ir_rec.metrics.t30_s) < 0.02f64
+        && std.f64.abs(studio_audit.metrics.inter_channel_corr) < 0.85f64
+        && studio_audit.metrics.edc_end_db < -25.0f64
+
+    let rt60_order_ok = hall_audit.metrics.rt60_s > studio_audit.metrics.rt60_s * 3.0f64
+        && hall_audit.metrics.t30_s > studio_audit.metrics.t30_s * 3.0f64
+
+    // 5. Export & cold-start verify PostIndustrial Schroeder EDC decay SVG.
+    let svg_path = join_path(tmp_dir, "hall_edc.svg")
+    let svg_rec = match bs_reverb_render_live.export_edc_svg_atomic(
+        hall_ir_path,
+        svg_path,
+        "HALL_MASTER_24K",
+        lim,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    let svg_ver = match bs_reverb_render_live.verify_edc_svg_on_disk(svg_path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    let svg_raw = read_raw_text(svg_path)?
+    let edc_svg_ok = svg_ver.is_safe
+        && svg_ver.has_post_industrial_palette
+        && svg_ver.has_reference_grid
+        && svg_ver.polyline_count == 2u64
+        && svg_ver.bytes_read == svg_rec.bytes_written
+        && svg_rec.plotted_points >= 128u64
+        && svg_raw.contains("HALL_MASTER_24K")
+        && has_zero_path_leak(svg_raw)
+
+    // 6. Verify sanitized JSON receipts contain zero `/tmp/` path leakage and persist cleanly.
+    let hall_wet_json = hall_wet_rec.snapshot_json()
+    let studio_wet_json = studio_wet_rec.snapshot_json()
+    let hall_ir_json = hall_ir_rec.snapshot_json()
+    let hall_audit_json = hall_audit.snapshot_json()
+    let svg_rec_json = svg_rec.snapshot_json()
+    let receipt_path = join_path(tmp_dir, "hall_audit_receipt.json")
+    let receipt_written = match bs_reverb_render_live.write_receipt_json_atomic(receipt_path, hall_audit_json) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_reverb_render_live.ReverbLiveError.label(e)),
+    }
+    let receipt_disk = read_raw_text(receipt_path)?
+    let receipt_zero_leak = receipt_written == hall_audit_json.len()
+        && receipt_disk == hall_audit_json
+        && has_zero_path_leak(hall_wet_json)
+        && has_zero_path_leak(studio_wet_json)
+        && has_zero_path_leak(hall_ir_json)
+        && has_zero_path_leak(hall_audit_json)
+        && has_zero_path_leak(svg_rec_json)
+
+    // 7. Verify path-traversal guard across all live endpoints.
+    let traversal_ok = check_traversal_guard(dry_path, hall_ir_path)
+
+    let ok = dry_ok
+        && hall_wet_ok
+        && studio_wet_ok
+        && hall_ir_ok
+        && studio_ir_ok
+        && rt60_order_ok
+        && edc_svg_ok
+        && receipt_zero_leak
+        && traversal_ok
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        sample_rate: SELF_TEST_SAMPLE_RATE,
+        dry_frames: SELF_TEST_DRY_FRAMES,
+        dry_bytes: dry_bytes,
+        dry_verified: dry_ok,
+        hall_wet_frames: hall_wet_rec.output_frames,
+        hall_wet_bytes: hall_wet_rec.bytes_written,
+        hall_wet_peak: hall_wet_rec.peak,
+        hall_tail_energy_left: hall_wet_rec.tail_energy_left,
+        hall_tail_energy_right: hall_wet_rec.tail_energy_right,
+        hall_early_taps: hall_wet_rec.early_tap_count,
+        hall_wet_verified: hall_wet_ok,
+        studio_wet_frames: studio_wet_rec.output_frames,
+        studio_wet_bytes: studio_wet_rec.bytes_written,
+        studio_wet_peak: studio_wet_rec.peak,
+        studio_tail_energy_left: studio_wet_rec.tail_energy_left,
+        studio_tail_energy_right: studio_wet_rec.tail_energy_right,
+        studio_early_taps: studio_wet_rec.early_tap_count,
+        studio_wet_verified: studio_wet_ok,
+        hall_ir_frames: hall_ir_rec.frames,
+        hall_ir_bytes: hall_ir_rec.bytes_written,
+        hall_ir_rt60_s: hall_audit.metrics.rt60_s,
+        hall_ir_t30_s: hall_audit.metrics.t30_s,
+        hall_ir_edt_s: hall_audit.metrics.edt_s,
+        hall_ir_icc: hall_audit.metrics.inter_channel_corr,
+        hall_ir_audit_verified: hall_ir_ok,
+        studio_ir_frames: studio_ir_rec.frames,
+        studio_ir_bytes: studio_ir_rec.bytes_written,
+        studio_ir_rt60_s: studio_audit.metrics.rt60_s,
+        studio_ir_t30_s: studio_audit.metrics.t30_s,
+        studio_ir_edt_s: studio_audit.metrics.edt_s,
+        studio_ir_icc: studio_audit.metrics.inter_channel_corr,
+        studio_ir_audit_verified: studio_ir_ok,
+        rt60_order_verified: rt60_order_ok,
+        edc_svg_bytes: svg_ver.bytes_read,
+        edc_svg_polylines: svg_ver.polyline_count,
+        edc_svg_plotted_points: svg_rec.plotted_points,
+        edc_svg_verified: edc_svg_ok,
+        receipt_zero_leak: receipt_zero_leak,
+        traversal_guard_rejected: traversal_ok,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object (`schema: "bs_reverb_cli.v1"`).
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1280u64)
+    out.push_str("{\"schema\":\"bs_reverb_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"sample_rate\":")
+    out.push_u64(r.sample_rate.to_u64())
+    out.push_str(",\"dry_frames\":")
+    out.push_u64(r.dry_frames)
+    out.push_str(",\"dry_bytes\":")
+    out.push_u64(r.dry_bytes)
+    out.push_str(",\"dry_verified\":")
+    push_json_bool(mut out, r.dry_verified)
+    out.push_str(",\"hall_wet_frames\":")
+    out.push_u64(r.hall_wet_frames)
+    out.push_str(",\"hall_wet_bytes\":")
+    out.push_u64(r.hall_wet_bytes)
+    out.push_str(",\"hall_wet_peak\":")
+    push_json_f64(mut out, r.hall_wet_peak)
+    out.push_str(",\"hall_tail_energy_left\":")
+    push_json_f64(mut out, r.hall_tail_energy_left)
+    out.push_str(",\"hall_tail_energy_right\":")
+    push_json_f64(mut out, r.hall_tail_energy_right)
+    out.push_str(",\"hall_early_taps\":")
+    out.push_u64(r.hall_early_taps)
+    out.push_str(",\"hall_wet_verified\":")
+    push_json_bool(mut out, r.hall_wet_verified)
+    out.push_str(",\"studio_wet_frames\":")
+    out.push_u64(r.studio_wet_frames)
+    out.push_str(",\"studio_wet_bytes\":")
+    out.push_u64(r.studio_wet_bytes)
+    out.push_str(",\"studio_wet_peak\":")
+    push_json_f64(mut out, r.studio_wet_peak)
+    out.push_str(",\"studio_tail_energy_left\":")
+    push_json_f64(mut out, r.studio_tail_energy_left)
+    out.push_str(",\"studio_tail_energy_right\":")
+    push_json_f64(mut out, r.studio_tail_energy_right)
+    out.push_str(",\"studio_early_taps\":")
+    out.push_u64(r.studio_early_taps)
+    out.push_str(",\"studio_wet_verified\":")
+    push_json_bool(mut out, r.studio_wet_verified)
+    out.push_str(",\"hall_ir_frames\":")
+    out.push_u64(r.hall_ir_frames)
+    out.push_str(",\"hall_ir_bytes\":")
+    out.push_u64(r.hall_ir_bytes)
+    out.push_str(",\"hall_ir_rt60_s\":")
+    push_json_f64(mut out, r.hall_ir_rt60_s)
+    out.push_str(",\"hall_ir_t30_s\":")
+    push_json_f64(mut out, r.hall_ir_t30_s)
+    out.push_str(",\"hall_ir_edt_s\":")
+    push_json_f64(mut out, r.hall_ir_edt_s)
+    out.push_str(",\"hall_ir_icc\":")
+    push_json_f64(mut out, r.hall_ir_icc)
+    out.push_str(",\"hall_ir_audit_verified\":")
+    push_json_bool(mut out, r.hall_ir_audit_verified)
+    out.push_str(",\"studio_ir_frames\":")
+    out.push_u64(r.studio_ir_frames)
+    out.push_str(",\"studio_ir_bytes\":")
+    out.push_u64(r.studio_ir_bytes)
+    out.push_str(",\"studio_ir_rt60_s\":")
+    push_json_f64(mut out, r.studio_ir_rt60_s)
+    out.push_str(",\"studio_ir_t30_s\":")
+    push_json_f64(mut out, r.studio_ir_t30_s)
+    out.push_str(",\"studio_ir_edt_s\":")
+    push_json_f64(mut out, r.studio_ir_edt_s)
+    out.push_str(",\"studio_ir_icc\":")
+    push_json_f64(mut out, r.studio_ir_icc)
+    out.push_str(",\"studio_ir_audit_verified\":")
+    push_json_bool(mut out, r.studio_ir_audit_verified)
+    out.push_str(",\"rt60_order_verified\":")
+    push_json_bool(mut out, r.rt60_order_verified)
+    out.push_str(",\"edc_svg_bytes\":")
+    out.push_u64(r.edc_svg_bytes)
+    out.push_str(",\"edc_svg_polylines\":")
+    out.push_u64(r.edc_svg_polylines)
+    out.push_str(",\"edc_svg_plotted_points\":")
+    out.push_u64(r.edc_svg_plotted_points)
+    out.push_str(",\"edc_svg_verified\":")
+    push_json_bool(mut out, r.edc_svg_verified)
+    out.push_str(",\"receipt_zero_leak\":")
+    push_json_bool(mut out, r.receipt_zero_leak)
+    out.push_str(",\"traversal_guard_rejected\":")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary with zero path leakage.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("bs_reverb_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str(" sr=")
+    out.push_u64(r.sample_rate.to_u64())
+    out.push_str(" dry_frames=")
+    out.push_u64(r.dry_frames)
+    out.push_str(" dry_bytes=")
+    out.push_u64(r.dry_bytes)
+    out.push_str(" dry_ok=")
+    push_json_bool(mut out, r.dry_verified)
+    out.push_str("\nwet_hall: frames=")
+    out.push_u64(r.hall_wet_frames)
+    out.push_str(" bytes=")
+    out.push_u64(r.hall_wet_bytes)
+    out.push_str(" peak=")
+    push_json_f64(mut out, r.hall_wet_peak)
+    out.push_str(" tail_l=")
+    push_json_f64(mut out, r.hall_tail_energy_left)
+    out.push_str(" tail_r=")
+    push_json_f64(mut out, r.hall_tail_energy_right)
+    out.push_str(" taps=")
+    out.push_u64(r.hall_early_taps)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.hall_wet_verified)
+    out.push_str("\nwet_studio_booth: frames=")
+    out.push_u64(r.studio_wet_frames)
+    out.push_str(" bytes=")
+    out.push_u64(r.studio_wet_bytes)
+    out.push_str(" peak=")
+    push_json_f64(mut out, r.studio_wet_peak)
+    out.push_str(" tail_l=")
+    push_json_f64(mut out, r.studio_tail_energy_left)
+    out.push_str(" tail_r=")
+    push_json_f64(mut out, r.studio_tail_energy_right)
+    out.push_str(" taps=")
+    out.push_u64(r.studio_early_taps)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.studio_wet_verified)
+    out.push_str("\nir_hall: frames=")
+    out.push_u64(r.hall_ir_frames)
+    out.push_str(" bytes=")
+    out.push_u64(r.hall_ir_bytes)
+    out.push_str(" rt60_s=")
+    push_json_f64(mut out, r.hall_ir_rt60_s)
+    out.push_str(" t30_s=")
+    push_json_f64(mut out, r.hall_ir_t30_s)
+    out.push_str(" edt_s=")
+    push_json_f64(mut out, r.hall_ir_edt_s)
+    out.push_str(" icc=")
+    push_json_f64(mut out, r.hall_ir_icc)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.hall_ir_audit_verified)
+    out.push_str("\nir_studio_booth: frames=")
+    out.push_u64(r.studio_ir_frames)
+    out.push_str(" bytes=")
+    out.push_u64(r.studio_ir_bytes)
+    out.push_str(" rt60_s=")
+    push_json_f64(mut out, r.studio_ir_rt60_s)
+    out.push_str(" t30_s=")
+    push_json_f64(mut out, r.studio_ir_t30_s)
+    out.push_str(" edt_s=")
+    push_json_f64(mut out, r.studio_ir_edt_s)
+    out.push_str(" icc=")
+    push_json_f64(mut out, r.studio_ir_icc)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.studio_ir_audit_verified)
+    out.push_str("\nedc_svg: bytes=")
+    out.push_u64(r.edc_svg_bytes)
+    out.push_str(" polylines=")
+    out.push_u64(r.edc_svg_polylines)
+    out.push_str(" points=")
+    out.push_u64(r.edc_svg_plotted_points)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.edc_svg_verified)
+    out.push_str("\nguards: rt60_order=")
+    push_json_bool(mut out, r.rt60_order_verified)
+    out.push_str(" zero_leak=")
+    push_json_bool(mut out, r.receipt_zero_leak)
+    out.push_str(" traversal_rejected=")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return 1u8
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !write_stdout_line(body) {
+        return 1u8
+    }
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

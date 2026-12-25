@@ -1,0 +1,810 @@
+/// `bs_lufs_cli`: runnable live broadcast loudness metering, atomic WAV/AIFF target
+/// normalization with EBU Tech 3285 v2 `bext` writeback and cold-start verification,
+/// directory QC auditing, and path-traversal guard self-test CLI.
+namespace bs_lufs_cli
+
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const B_LF: u8 = 10u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_LOWER_E: u8 = 101u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_lufs_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured telemetry emitted by the live broadcast loudness & normalization self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub wav_bytes: u64,
+    pub wav_integrated_lufs: f64,
+    pub wav_momentary_max_lufs: f64,
+    pub wav_short_term_max_lufs: f64,
+    pub wav_lra_lu: f64,
+    pub wav_true_peak_dbtp: f64,
+    pub aiff_bytes: u64,
+    pub aiff_integrated_lufs: f64,
+    pub aiff_momentary_max_lufs: f64,
+    pub aiff_short_term_max_lufs: f64,
+    pub aiff_lra_lu: f64,
+    pub aiff_true_peak_dbtp: f64,
+    pub ebu_output_bytes: u64,
+    pub ebu_gain_db: f64,
+    pub ebu_after_lufs: f64,
+    pub ebu_after_dbtp: f64,
+    pub ebu_bext_loudness: i16,
+    pub ebu_bext_true_peak: i16,
+    pub ebu_cold_verified: bool,
+    pub ebu_compliant: bool,
+    pub va_output_bytes: u64,
+    pub va_gain_db: f64,
+    pub va_after_lufs: f64,
+    pub va_after_dbtp: f64,
+    pub va_bext_loudness: i16,
+    pub va_bext_true_peak: i16,
+    pub va_cold_verified: bool,
+    pub va_compliant: bool,
+    pub audit_total_files: u64,
+    pub audit_compliant_files: u64,
+    pub audit_non_compliant_files: u64,
+    pub audit_report_bytes: u64,
+    pub audit_zero_leak: bool,
+    pub traversal_guard_rejected: bool,
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_lufs_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-12f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e6f64 || ax < 1.0e-4f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let whole = std.f64.floor(mant).to_u64()
+        let rem = mant - whole.to_f64()
+        let frac = std.f64.round(rem * 1.0e6f64).to_u64()
+        if frac >= 1000000u64 {
+            frac = 0u64
+            whole += 1u64
+        }
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 6u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let whole = std.f64.floor(ax).to_u64()
+    let rem = ax - whole.to_f64()
+    let frac = std.f64.round(rem * 1.0e6f64).to_u64()
+    if frac >= 1000000u64 {
+        frac = 0u64
+        whole += 1u64
+    }
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 6u64)
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, val: u64) {
+    let shift = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((val >> shift) & 0x0fu64).to_u8()
+        if nib < 10u8 {
+            out.push_byte(B_ZERO + nib)
+        } else {
+            out.push_byte(87u8 + nib)
+        }
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_lufs_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    push_hex_u64(mut buf, std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn create_sub_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+priv fn write_raw_bytes(path: str, data: Vec<u8>) -> Result<u64, str> needs { std.sys.Fs } {
+    let len = data.len()
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write_failed: ${kind.message()}"),
+    }
+    .Ok(len)
+}
+
+priv fn read_raw_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("read_failed: ${kind.message()}"),
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(raw[i])
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn f64_to_pcm16(x: f64) -> i16 {
+    let clamped = if x > 1.0f64 { 1.0f64 } else if x < -1.0f64 { -1.0f64 } else { x }
+    let neg = clamped < 0.0f64
+    let mag = if neg { -clamped } else { clamped }
+    let scaled = std.f64.floor(mag * 32768.0f64 + 0.5f64).to_u64()
+    if neg {
+        if scaled >= 32768u64 { -32768i16 } else { -(scaled.to_i32()).to_i16() }
+    } else {
+        if scaled >= 32767u64 { 32767i16 } else { scaled.to_i32().to_i16() }
+    }
+}
+
+priv fn f64_to_pcm24(x: f64) -> i32 {
+    let clamped = if x > 1.0f64 { 1.0f64 } else if x < -1.0f64 { -1.0f64 } else { x }
+    let neg = clamped < 0.0f64
+    let mag = if neg { -clamped } else { clamped }
+    let scaled = std.f64.floor(mag * 8388608.0f64 + 0.5f64).to_u64()
+    if neg {
+        if scaled >= 8388608u64 { -8388608i32 } else { -(scaled.to_i32()) }
+    } else {
+        if scaled >= 8388607u64 { 8388607i32 } else { scaled.to_i32() }
+    }
+}
+
+/// Synthesizes a multi-level stereo broadcast test signal of `duration_ms` milliseconds so
+/// integrated (`I`), momentary (`M`), short-term (`S`), loudness range (`LRA`), and 4x true-peak
+/// (`dBTP`) are measurable for durations >= 3400 ms.
+pub fn synthesize_stereo_program(
+    sample_rate: u32,
+    duration_ms: u64,
+    low_amp: f64,
+    high_amp: f64,
+    freq_l_hz: f64,
+    freq_r_hz: f64,
+) -> Vec<f64> {
+    let sr_u = sample_rate.to_u64()
+    let frames = (sr_u * duration_ms) / 1000u64
+    let switch_frame = (frames * 75u64) / 100u64
+    let sr = sample_rate.to_f64()
+    let out: Vec<f64> = Vec.with_capacity<f64>(frames * 2u64)
+    for f in 0u64..frames {
+        let amp = if f < switch_frame { low_amp } else { high_amp }
+        let t = f.to_f64() / sr
+        let sl = amp * std.f64.sin(TAU_F64 * freq_l_hz * t)
+        let sr_s = amp * std.f64.sin(TAU_F64 * freq_r_hz * t)
+        out.push(sl)
+        out.push(sr_s)
+    }
+    out
+}
+
+/// Encodes interleaved stereo `samples` as a 24-bit PCM RIFF WAV and writes it to `path`.
+pub fn write_stereo_wav_master(
+    path: str,
+    sample_rate: u32,
+    samples: Vec<f64>,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let s24: Vec<i32> = Vec.with_capacity<i32>(samples.len())
+    for i in 0u64..samples.len() {
+        s24.push(f64_to_pcm24(samples[i]))
+    }
+    let wav = bm_audio_codec_pcm.BroadcastWav.from_pcm24(sample_rate, 2u16, s24)
+    let encoded = match bm_audio_codec_pcm.encode_wav(wav) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("encode_wav_failed"),
+    }
+    write_raw_bytes(path, encoded)
+}
+
+/// Encodes interleaved stereo `samples` as a 16-bit PCM AIFF and writes it to `path`.
+pub fn write_stereo_aiff_master(
+    path: str,
+    sample_rate: u32,
+    samples: Vec<f64>,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let s16: Vec<i16> = Vec.with_capacity<i16>(samples.len())
+    for i in 0u64..samples.len() {
+        s16.push(f64_to_pcm16(samples[i]))
+    }
+    let wav = bm_audio_codec_pcm.BroadcastWav.from_pcm16(sample_rate, 2u16, s16)
+    let encoded = match bm_audio_codec_pcm.encode_aiff(wav) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("encode_aiff_failed"),
+    }
+    write_raw_bytes(path, encoded)
+}
+
+priv fn check_traversal_guard(
+    audit_rep: bs_lufs_meter_live.DirAuditReport,
+    ok_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = bs_lufs_meter_live.NormalizeConfig.for_target(.EbuR128)
+    let v1 = bs_lufs_meter_live.validate_file_path("/tmp/../etc/passwd") is .Err(.PathTraversal)
+    let v2 = bs_lufs_meter_live.validate_file_path("a\\..\\b.wav") is .Err(.PathTraversal)
+    let v3 = bs_lufs_meter_live.validate_file_path("") is .Err(.EmptyPath)
+    let v4 = bs_lufs_meter_live.validate_file_path("C:/audio/clip.wav") is .Err(.WindowsDrivePath)
+    let m1 = bs_lufs_meter_live.measure_audio_file_lufs(
+        "/tmp/../escape.wav",
+        .EbuR128,
+        bs_lufs_meter_live.DEFAULT_MAX_FILE_BYTES,
+    ) is .Err(.PathTraversal)
+    let n1 = bs_lufs_meter_live.normalize_audio_file_atomic("/tmp/../escape.wav", ok_path, cfg) is .Err(.PathTraversal)
+    let n2 = bs_lufs_meter_live.normalize_audio_file_atomic(ok_path, "/tmp/../escape.wav", cfg) is .Err(.PathTraversal)
+    let a1 = bs_lufs_meter_live.audit_lufs_dir(
+        "/tmp/../escape_dir",
+        .EbuR128,
+        bs_lufs_meter_live.DEFAULT_MAX_FILE_BYTES,
+        bs_lufs_meter_live.DEFAULT_MAX_DIR_FILES,
+    ) is .Err(.PathTraversal)
+    let e1 = bs_lufs_meter_live.export_lufs_report_atomic("/tmp/../escape_report.json", audit_rep) is .Err(.PathTraversal)
+    v1 && v2 && v3 && v4 && m1 && n1 && n2 && a1 && e1
+}
+
+/// Runs the live end-to-end on-disk broadcast loudness, normalization, `bext` writeback,
+/// cold-start verification, directory audit, and traversal-guard self-test with `/tmp/`
+/// cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let audit_dir = join_path(tmp_dir, "audit")
+    create_sub_dir(audit_dir)?
+
+    // 1. Synthesize & write stereo WAV (48 kHz PCM24) and stereo AIFF (44.1 kHz PCM16) masters.
+    let wav_path = join_path(audit_dir, "02_broadcast_hot.wav")
+    let aiff_path = join_path(audit_dir, "03_voice_quiet.aiff")
+    let wav_sig = synthesize_stereo_program(48000u32, 3400u64, 0.08f64, 0.42f64, 997.0f64, 1009.0f64)
+    let aiff_sig = synthesize_stereo_program(44100u32, 3400u64, 0.02f64, 0.09f64, 700.0f64, 710.0f64)
+    let wav_bytes = write_stereo_wav_master(wav_path, 48000u32, wav_sig)?
+    let aiff_bytes = write_stereo_aiff_master(aiff_path, 44100u32, aiff_sig)?
+
+    // 2. Measure ITU-R BS.1770-4 I / M / S / LRA / dBTP on both masters.
+    let wav_m = match bs_lufs_meter_live.measure_audio_file_lufs(
+        wav_path,
+        .EbuR128,
+        bs_lufs_meter_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+    let aiff_m = match bs_lufs_meter_live.measure_audio_file_lufs(
+        aiff_path,
+        .VoiceAssistant,
+        bs_lufs_meter_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+    let masters_ok = wav_m.container == .RiffWav
+        && wav_m.format == .Pcm24
+        && !wav_m.report.gated_empty
+        && std.f64.is_finite(wav_m.report.integrated_lufs)
+        && std.f64.is_finite(wav_m.report.momentary_max_lufs)
+        && std.f64.is_finite(wav_m.report.short_term_max_lufs)
+        && wav_m.report.lra_lu > 1.0f64
+        && std.f64.is_finite(wav_m.report.true_peak_dbtp)
+        && !wav_m.compliance.compliant
+        && aiff_m.container == .Aiff
+        && aiff_m.format == .Pcm16
+        && !aiff_m.report.gated_empty
+        && std.f64.is_finite(aiff_m.report.integrated_lufs)
+        && std.f64.is_finite(aiff_m.report.momentary_max_lufs)
+        && std.f64.is_finite(aiff_m.report.short_term_max_lufs)
+        && aiff_m.report.lra_lu > 1.0f64
+        && std.f64.is_finite(aiff_m.report.true_peak_dbtp)
+        && !aiff_m.compliance.compliant
+
+    // 3. Atomically normalize WAV -> EbuR128 (-23 LUFS, -1.0 dBTP) and AIFF -> VoiceAssistant (-16 LUFS, -1.0 dBTP) with bext writeback.
+    let ebu_out_path = join_path(audit_dir, "01_ebu_r128_master.wav")
+    let ebu_cfg = bs_lufs_meter_live.NormalizeConfig.for_target(.EbuR128)
+    let ebu_norm = match bs_lufs_meter_live.normalize_audio_file_atomic(wav_path, ebu_out_path, ebu_cfg) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+
+    let va_out_path = join_path(tmp_dir, "voice_assistant_master.wav")
+    let va_cfg = bs_lufs_meter_live.NormalizeConfig.for_target(.VoiceAssistant)
+    let va_norm = match bs_lufs_meter_live.normalize_audio_file_atomic(aiff_path, va_out_path, va_cfg) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+
+    // 4. Cold-start re-measure both outputs from disk confirming compliance, -1.0 dBTP ceiling, and bext writeback.
+    let ebu_cold = match bs_lufs_meter_live.measure_audio_file_lufs(
+        ebu_out_path,
+        .EbuR128,
+        bs_lufs_meter_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+    let ebu_bext_ok = ebu_cold.has_bext
+        && match ebu_cold.bext_loudness_value {
+            .Some(lv) => lv == ebu_norm.bext.loudness_value && lv >= -2320i16 && lv <= -2280i16,
+            .None => false,
+        }
+        && match ebu_cold.bext_max_true_peak_level {
+            .Some(tp) => tp == ebu_norm.bext.max_true_peak_level && tp <= -100i16,
+            .None => false,
+        }
+    let ebu_cold_verified = ebu_norm.verified_cold_start
+        && ebu_norm.bext.version == 2u16
+        && ebu_cold.compliance.compliant
+        && std.f64.abs(ebu_cold.report.integrated_lufs - (-23.0f64)) < 0.25f64
+        && ebu_cold.report.true_peak_dbtp <= -1.0f64
+        && ebu_bext_ok
+
+    let va_target_lufs = bm_audio_lufs.LoudnessTarget.target_lufs(.VoiceAssistant)
+    let va_max_tp = bm_audio_lufs.LoudnessTarget.max_true_peak_dbtp(.VoiceAssistant)
+    let va_bext_target = -std.f64.round(std.f64.abs(va_target_lufs) * 100.0f64).to_u64().to_i32().to_i16()
+    let va_bext_max_tp = -std.f64.round(std.f64.abs(va_max_tp) * 100.0f64).to_u64().to_i32().to_i16()
+    let va_cold = match bs_lufs_meter_live.measure_audio_file_lufs(
+        va_out_path,
+        .VoiceAssistant,
+        bs_lufs_meter_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+    let va_bext_ok = va_cold.has_bext
+        && match va_cold.bext_loudness_value {
+            .Some(lv) => lv == va_norm.bext.loudness_value
+                && lv >= va_bext_target - 20i16
+                && lv <= va_bext_target + 20i16,
+            .None => false,
+        }
+        && match va_cold.bext_max_true_peak_level {
+            .Some(tp) => tp == va_norm.bext.max_true_peak_level && tp <= va_bext_max_tp && tp <= -100i16,
+            .None => false,
+        }
+    let va_cold_verified = va_norm.verified_cold_start
+        && va_norm.bext.version == 2u16
+        && va_cold.compliance.compliant
+        && std.f64.abs(va_cold.report.integrated_lufs - va_target_lufs) < 0.25f64
+        && va_cold.report.true_peak_dbtp <= va_max_tp
+        && va_cold.report.true_peak_dbtp <= -1.0f64
+        && va_bext_ok
+
+    // 5. Run audit_lufs_dir + export_lufs_report_atomic and verify zero path leakage.
+    let audit_rep = match bs_lufs_meter_live.audit_lufs_dir(
+        audit_dir,
+        .EbuR128,
+        bs_lufs_meter_live.DEFAULT_MAX_FILE_BYTES,
+        bs_lufs_meter_live.DEFAULT_MAX_DIR_FILES,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+    let report_path = join_path(tmp_dir, "lufs_qc_report.json")
+    let audit_report_bytes = match bs_lufs_meter_live.export_lufs_report_atomic(report_path, audit_rep) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_lufs_meter_live.LufsLiveError.label(e)),
+    }
+    let report_raw = read_raw_text(report_path)?
+    let audit_zero_leak = !report_raw.contains("/tmp/")
+        && !report_raw.contains("/var/")
+        && !report_raw.contains("/private/")
+        && !report_raw.contains("bs_lufs_cli_")
+        && report_raw.contains("\"file_name\":\"01_ebu_r128_master.wav\"")
+        && report_raw.contains("\"file_name\":\"02_broadcast_hot.wav\"")
+        && report_raw.contains("\"file_name\":\"03_voice_quiet.aiff\"")
+    let audit_ok = audit_rep.total_files == 3u64
+        && audit_rep.compliant_files == 1u64
+        && audit_rep.non_compliant_files == 2u64
+        && audit_rep.entries.len() == 3u64
+        && audit_rep.entries[0u64].file_name == "01_ebu_r128_master.wav"
+        && audit_rep.entries[0u64].compliance.compliant
+        && audit_rep.entries[1u64].file_name == "02_broadcast_hot.wav"
+        && !audit_rep.entries[1u64].compliance.compliant
+        && audit_rep.entries[2u64].file_name == "03_voice_quiet.aiff"
+        && !audit_rep.entries[2u64].compliance.compliant
+        && audit_report_bytes == report_raw.len()
+        && audit_zero_leak
+
+    // 6. Verify path traversal and path validation guards across all live APIs.
+    let traversal_ok = check_traversal_guard(audit_rep, ebu_out_path)
+
+    let ok = masters_ok && ebu_cold_verified && va_cold_verified && audit_ok && traversal_ok
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        wav_bytes: wav_bytes,
+        wav_integrated_lufs: wav_m.report.integrated_lufs,
+        wav_momentary_max_lufs: wav_m.report.momentary_max_lufs,
+        wav_short_term_max_lufs: wav_m.report.short_term_max_lufs,
+        wav_lra_lu: wav_m.report.lra_lu,
+        wav_true_peak_dbtp: wav_m.report.true_peak_dbtp,
+        aiff_bytes: aiff_bytes,
+        aiff_integrated_lufs: aiff_m.report.integrated_lufs,
+        aiff_momentary_max_lufs: aiff_m.report.momentary_max_lufs,
+        aiff_short_term_max_lufs: aiff_m.report.short_term_max_lufs,
+        aiff_lra_lu: aiff_m.report.lra_lu,
+        aiff_true_peak_dbtp: aiff_m.report.true_peak_dbtp,
+        ebu_output_bytes: ebu_norm.output_bytes,
+        ebu_gain_db: ebu_norm.plan.applied_gain_db,
+        ebu_after_lufs: ebu_cold.report.integrated_lufs,
+        ebu_after_dbtp: ebu_cold.report.true_peak_dbtp,
+        ebu_bext_loudness: ebu_norm.bext.loudness_value,
+        ebu_bext_true_peak: ebu_norm.bext.max_true_peak_level,
+        ebu_cold_verified: ebu_cold_verified,
+        ebu_compliant: ebu_cold.compliance.compliant,
+        va_output_bytes: va_norm.output_bytes,
+        va_gain_db: va_norm.plan.applied_gain_db,
+        va_after_lufs: va_cold.report.integrated_lufs,
+        va_after_dbtp: va_cold.report.true_peak_dbtp,
+        va_bext_loudness: va_norm.bext.loudness_value,
+        va_bext_true_peak: va_norm.bext.max_true_peak_level,
+        va_cold_verified: va_cold_verified,
+        va_compliant: va_cold.compliance.compliant,
+        audit_total_files: audit_rep.total_files,
+        audit_compliant_files: audit_rep.compliant_files,
+        audit_non_compliant_files: audit_rep.non_compliant_files,
+        audit_report_bytes: audit_report_bytes,
+        audit_zero_leak: audit_zero_leak,
+        traversal_guard_rejected: traversal_ok,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1280u64)
+    out.push_str("{\"schema\":\"bs_lufs_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"wav_bytes\":")
+    out.push_u64(r.wav_bytes)
+    out.push_str(",\"wav_integrated_lufs\":")
+    push_json_f64(mut out, r.wav_integrated_lufs)
+    out.push_str(",\"wav_momentary_max_lufs\":")
+    push_json_f64(mut out, r.wav_momentary_max_lufs)
+    out.push_str(",\"wav_short_term_max_lufs\":")
+    push_json_f64(mut out, r.wav_short_term_max_lufs)
+    out.push_str(",\"wav_lra_lu\":")
+    push_json_f64(mut out, r.wav_lra_lu)
+    out.push_str(",\"wav_true_peak_dbtp\":")
+    push_json_f64(mut out, r.wav_true_peak_dbtp)
+    out.push_str(",\"aiff_bytes\":")
+    out.push_u64(r.aiff_bytes)
+    out.push_str(",\"aiff_integrated_lufs\":")
+    push_json_f64(mut out, r.aiff_integrated_lufs)
+    out.push_str(",\"aiff_momentary_max_lufs\":")
+    push_json_f64(mut out, r.aiff_momentary_max_lufs)
+    out.push_str(",\"aiff_short_term_max_lufs\":")
+    push_json_f64(mut out, r.aiff_short_term_max_lufs)
+    out.push_str(",\"aiff_lra_lu\":")
+    push_json_f64(mut out, r.aiff_lra_lu)
+    out.push_str(",\"aiff_true_peak_dbtp\":")
+    push_json_f64(mut out, r.aiff_true_peak_dbtp)
+    out.push_str(",\"ebu_output_bytes\":")
+    out.push_u64(r.ebu_output_bytes)
+    out.push_str(",\"ebu_gain_db\":")
+    push_json_f64(mut out, r.ebu_gain_db)
+    out.push_str(",\"ebu_after_lufs\":")
+    push_json_f64(mut out, r.ebu_after_lufs)
+    out.push_str(",\"ebu_after_dbtp\":")
+    push_json_f64(mut out, r.ebu_after_dbtp)
+    out.push_str(",\"ebu_bext_loudness\":")
+    push_i64_dec(mut out, r.ebu_bext_loudness.to_i64())
+    out.push_str(",\"ebu_bext_true_peak\":")
+    push_i64_dec(mut out, r.ebu_bext_true_peak.to_i64())
+    out.push_str(",\"ebu_cold_verified\":")
+    push_json_bool(mut out, r.ebu_cold_verified)
+    out.push_str(",\"ebu_compliant\":")
+    push_json_bool(mut out, r.ebu_compliant)
+    out.push_str(",\"va_output_bytes\":")
+    out.push_u64(r.va_output_bytes)
+    out.push_str(",\"va_gain_db\":")
+    push_json_f64(mut out, r.va_gain_db)
+    out.push_str(",\"va_after_lufs\":")
+    push_json_f64(mut out, r.va_after_lufs)
+    out.push_str(",\"va_after_dbtp\":")
+    push_json_f64(mut out, r.va_after_dbtp)
+    out.push_str(",\"va_bext_loudness\":")
+    push_i64_dec(mut out, r.va_bext_loudness.to_i64())
+    out.push_str(",\"va_bext_true_peak\":")
+    push_i64_dec(mut out, r.va_bext_true_peak.to_i64())
+    out.push_str(",\"va_cold_verified\":")
+    push_json_bool(mut out, r.va_cold_verified)
+    out.push_str(",\"va_compliant\":")
+    push_json_bool(mut out, r.va_compliant)
+    out.push_str(",\"audit_total_files\":")
+    out.push_u64(r.audit_total_files)
+    out.push_str(",\"audit_compliant_files\":")
+    out.push_u64(r.audit_compliant_files)
+    out.push_str(",\"audit_non_compliant_files\":")
+    out.push_u64(r.audit_non_compliant_files)
+    out.push_str(",\"audit_report_bytes\":")
+    out.push_u64(r.audit_report_bytes)
+    out.push_str(",\"audit_zero_leak\":")
+    push_json_bool(mut out, r.audit_zero_leak)
+    out.push_str(",\"traversal_guard_rejected\":")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary with zero path leakage.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("bs_lufs_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str("\nwav_master: bytes=")
+    out.push_u64(r.wav_bytes)
+    out.push_str(" I=")
+    push_json_f64(mut out, r.wav_integrated_lufs)
+    out.push_str(" M=")
+    push_json_f64(mut out, r.wav_momentary_max_lufs)
+    out.push_str(" S=")
+    push_json_f64(mut out, r.wav_short_term_max_lufs)
+    out.push_str(" LRA=")
+    push_json_f64(mut out, r.wav_lra_lu)
+    out.push_str(" dBTP=")
+    push_json_f64(mut out, r.wav_true_peak_dbtp)
+    out.push_str("\naiff_master: bytes=")
+    out.push_u64(r.aiff_bytes)
+    out.push_str(" I=")
+    push_json_f64(mut out, r.aiff_integrated_lufs)
+    out.push_str(" M=")
+    push_json_f64(mut out, r.aiff_momentary_max_lufs)
+    out.push_str(" S=")
+    push_json_f64(mut out, r.aiff_short_term_max_lufs)
+    out.push_str(" LRA=")
+    push_json_f64(mut out, r.aiff_lra_lu)
+    out.push_str(" dBTP=")
+    push_json_f64(mut out, r.aiff_true_peak_dbtp)
+    out.push_str("\nebu_r128: bytes=")
+    out.push_u64(r.ebu_output_bytes)
+    out.push_str(" gain_db=")
+    push_json_f64(mut out, r.ebu_gain_db)
+    out.push_str(" I=")
+    push_json_f64(mut out, r.ebu_after_lufs)
+    out.push_str(" dBTP=")
+    push_json_f64(mut out, r.ebu_after_dbtp)
+    out.push_str(" bext_I=")
+    push_i64_dec(mut out, r.ebu_bext_loudness.to_i64())
+    out.push_str(" bext_tp=")
+    push_i64_dec(mut out, r.ebu_bext_true_peak.to_i64())
+    out.push_str(" verified=")
+    push_json_bool(mut out, r.ebu_cold_verified)
+    out.push_str(" compliant=")
+    push_json_bool(mut out, r.ebu_compliant)
+    out.push_str("\nvoice_assistant: bytes=")
+    out.push_u64(r.va_output_bytes)
+    out.push_str(" gain_db=")
+    push_json_f64(mut out, r.va_gain_db)
+    out.push_str(" I=")
+    push_json_f64(mut out, r.va_after_lufs)
+    out.push_str(" dBTP=")
+    push_json_f64(mut out, r.va_after_dbtp)
+    out.push_str(" bext_I=")
+    push_i64_dec(mut out, r.va_bext_loudness.to_i64())
+    out.push_str(" bext_tp=")
+    push_i64_dec(mut out, r.va_bext_true_peak.to_i64())
+    out.push_str(" verified=")
+    push_json_bool(mut out, r.va_cold_verified)
+    out.push_str(" compliant=")
+    push_json_bool(mut out, r.va_compliant)
+    out.push_str("\naudit_dir: total=")
+    out.push_u64(r.audit_total_files)
+    out.push_str(" compliant=")
+    out.push_u64(r.audit_compliant_files)
+    out.push_str(" non_compliant=")
+    out.push_u64(r.audit_non_compliant_files)
+    out.push_str(" report_bytes=")
+    out.push_u64(r.audit_report_bytes)
+    out.push_str(" zero_leak=")
+    push_json_bool(mut out, r.audit_zero_leak)
+    out.push_str("\nguards: traversal_rejected=")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return 1u8
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !write_stdout_line(body) {
+        return 1u8
+    }
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
