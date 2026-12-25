@@ -1,0 +1,1770 @@
+// SPDX-License-Identifier: MIT
+/// `bs_ssh_sig_live`: live on-disk OpenSSH `authorized_keys`, `SSHSIG` (`.sig`), and
+/// OpenSSH Certificate (`-cert.pub`) framing auditor, SHA-256 fingerprint calculator,
+/// and canonical signing-blob builder backed by `bm_ssh_wire`.
+///
+/// Framing-only (`"framing_only":true`): cryptographic Ed25519 signature verification
+/// must be supplied by OS `ssh-keygen -Y verify` or an SSH agent. Defaults to strict
+/// redaction (`redact: true`), masking `comment`, `key_id`, `principals`, `serial`,
+/// raw key/signature bytes, nonces, and host paths as `"[REDACTED]"`.
+namespace bs_ssh_sig_live
+
+/// Canonical protocol identifier emitted in live SSH audit JSON snapshots.
+pub const ADAPTER_PROTOCOL: str = "bs_ssh_sig_live.v1"
+/// Explicit framing-only disclaimer emitted in every audit JSON report.
+pub const FRAMING_ONLY_DISCLAIMER: str = "OpenSSH authorized_keys, SSHSIG (.sig), and certificate (-cert.pub) disk framing auditor, SHA-256 fingerprint calculator, and canonical signing-blob builder only; cryptographic Ed25519 signature verification must be supplied by OS ssh-keygen -Y verify or an SSH agent."
+/// Replacement token emitted in place of redacted metadata, raw bytes, and host paths.
+pub const REDACTED_VALUE: str = bm_ssh_wire.REDACTED_VALUE
+/// Maximum permitted filesystem path length in bytes.
+pub const MAX_PATH_BYTES: u64 = 4096u64
+/// Default maximum `authorized_keys` file size in bytes (1 MiB).
+pub const DEFAULT_MAX_KEY_FILE_BYTES: u64 = 1048576u64
+/// Default maximum armored `SSHSIG` (`.sig`) file size in bytes (256 KiB).
+pub const DEFAULT_MAX_SIG_FILE_BYTES: u64 = 262144u64
+/// Default maximum OpenSSH certificate (`-cert.pub`) file size in bytes (256 KiB).
+pub const DEFAULT_MAX_CERT_FILE_BYTES: u64 = 262144u64
+/// Default maximum target payload file size for `SSHSIG` signing-blob construction (16 MiB).
+pub const DEFAULT_MAX_PAYLOAD_FILE_BYTES: u64 = 16777216u64
+/// Default maximum audit JSON file size in bytes (4 MiB).
+pub const DEFAULT_MAX_AUDIT_JSON_BYTES: u64 = 4194304u64
+/// Default maximum number of key entries permitted in an `authorized_keys` file.
+pub const DEFAULT_MAX_AUTHORIZED_KEYS: u64 = 4096u64
+
+priv const FILE_IO_CHUNK_BYTES: u64 = 65536u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_HASH: u8 = 35u8
+priv const B_COMMA: u8 = 44u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_COLON: u8 = 58u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_DEL: u8 = 127u8
+
+/// Categorized errors returned by `bs_ssh_sig_live` disk auditing and atomic write operations.
+@derive(Copy, Eq)
+pub enum SshSigLiveError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    WindowsDrivePath,
+    SymlinkRejected,
+    NotRegularFile,
+    IsDir,
+    NotDir,
+    NotFound,
+    Denied,
+    FileTooLarge,
+    InvalidUtf8,
+    InvalidParameter,
+    EmptyAuthorizedKeys,
+    TooManyKeys,
+    MalformedAuthorizedKeyLine { line: u64 },
+    DuplicateKey { line: u64 },
+    NamespaceMismatch,
+    UnsupportedHashAlgorithm,
+    SignerNotAuthorized,
+    CertNotYetValid,
+    CertExpired,
+    CertInvalidWindow,
+    PrincipalNotAllowed,
+    RedactionViolation,
+    WireError(bm_ssh_wire.SshWireErrorKind),
+    IoFailed { code: i32 },
+}
+
+/// Returns a stable snake_case diagnostic label for `err`.
+pub fn SshSigLiveError.label(err: SshSigLiveError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .WindowsDrivePath => "windows_drive_path",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .IsDir => "is_dir",
+        .NotDir => "not_dir",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .FileTooLarge => "file_too_large",
+        .InvalidUtf8 => "invalid_utf8",
+        .InvalidParameter => "invalid_parameter",
+        .EmptyAuthorizedKeys => "empty_authorized_keys",
+        .TooManyKeys => "too_many_keys",
+        .MalformedAuthorizedKeyLine { line: _ } => "malformed_authorized_key_line",
+        .DuplicateKey { line: _ } => "duplicate_key",
+        .NamespaceMismatch => "namespace_mismatch",
+        .UnsupportedHashAlgorithm => "unsupported_hash_algorithm",
+        .SignerNotAuthorized => "signer_not_authorized",
+        .CertNotYetValid => "cert_not_yet_valid",
+        .CertExpired => "cert_expired",
+        .CertInvalidWindow => "cert_invalid_window",
+        .PrincipalNotAllowed => "principal_not_allowed",
+        .RedactionViolation => "redaction_violation",
+        .WireError(k) => bm_ssh_wire.SshWireErrorKind.label(k),
+        .IoFailed { code: _ } => "io_failed",
+    }
+}
+
+/// Configuration controlling bounded disk reads, duplicate-key handling, and privacy redaction.
+@derive(Copy, Eq)
+pub struct SshAuditConfig {
+    pub redact: bool,
+    pub reject_duplicates: bool,
+    pub max_key_file_bytes: u64,
+    pub max_sig_file_bytes: u64,
+    pub max_cert_file_bytes: u64,
+    pub max_payload_file_bytes: u64,
+    pub max_audit_json_bytes: u64,
+    pub max_authorized_keys: u64,
+}
+
+/// Returns the default `SshAuditConfig` (`redact: true`, `reject_duplicates: false`, bounded limits).
+pub fn SshAuditConfig.defaults() -> SshAuditConfig {
+    SshAuditConfig {
+        redact: true,
+        reject_duplicates: false,
+        max_key_file_bytes: DEFAULT_MAX_KEY_FILE_BYTES,
+        max_sig_file_bytes: DEFAULT_MAX_SIG_FILE_BYTES,
+        max_cert_file_bytes: DEFAULT_MAX_CERT_FILE_BYTES,
+        max_payload_file_bytes: DEFAULT_MAX_PAYLOAD_FILE_BYTES,
+        max_audit_json_bytes: DEFAULT_MAX_AUDIT_JSON_BYTES,
+        max_authorized_keys: DEFAULT_MAX_AUTHORIZED_KEYS,
+    }
+}
+
+/// Returns a copy of `cfg` with `redact` updated.
+pub fn SshAuditConfig.with_redaction(cfg: SshAuditConfig, redact: bool) -> SshAuditConfig {
+    SshAuditConfig {
+        redact: redact,
+        reject_duplicates: cfg.reject_duplicates,
+        max_key_file_bytes: cfg.max_key_file_bytes,
+        max_sig_file_bytes: cfg.max_sig_file_bytes,
+        max_cert_file_bytes: cfg.max_cert_file_bytes,
+        max_payload_file_bytes: cfg.max_payload_file_bytes,
+        max_audit_json_bytes: cfg.max_audit_json_bytes,
+        max_authorized_keys: cfg.max_authorized_keys,
+    }
+}
+
+/// Returns a copy of `cfg` with `reject_duplicates` updated.
+pub fn SshAuditConfig.with_reject_duplicates(
+    cfg: SshAuditConfig,
+    reject_duplicates: bool,
+) -> SshAuditConfig {
+    SshAuditConfig {
+        redact: cfg.redact,
+        reject_duplicates: reject_duplicates,
+        max_key_file_bytes: cfg.max_key_file_bytes,
+        max_sig_file_bytes: cfg.max_sig_file_bytes,
+        max_cert_file_bytes: cfg.max_cert_file_bytes,
+        max_payload_file_bytes: cfg.max_payload_file_bytes,
+        max_audit_json_bytes: cfg.max_audit_json_bytes,
+        max_authorized_keys: cfg.max_authorized_keys,
+    }
+}
+
+/// Returns a validated copy of `cfg` with `max_key_file_bytes` updated.
+pub fn SshAuditConfig.with_max_key_file_bytes(
+    cfg: SshAuditConfig,
+    max_bytes: u64,
+) -> Result<SshAuditConfig, SshSigLiveError> {
+    if max_bytes == 0u64 || max_bytes > DEFAULT_MAX_PAYLOAD_FILE_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SshAuditConfig {
+        redact: cfg.redact,
+        reject_duplicates: cfg.reject_duplicates,
+        max_key_file_bytes: max_bytes,
+        max_sig_file_bytes: cfg.max_sig_file_bytes,
+        max_cert_file_bytes: cfg.max_cert_file_bytes,
+        max_payload_file_bytes: cfg.max_payload_file_bytes,
+        max_audit_json_bytes: cfg.max_audit_json_bytes,
+        max_authorized_keys: cfg.max_authorized_keys,
+    })
+}
+
+/// Returns a validated copy of `cfg` with `max_sig_file_bytes` updated.
+pub fn SshAuditConfig.with_max_sig_file_bytes(
+    cfg: SshAuditConfig,
+    max_bytes: u64,
+) -> Result<SshAuditConfig, SshSigLiveError> {
+    if max_bytes == 0u64 || max_bytes > DEFAULT_MAX_PAYLOAD_FILE_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SshAuditConfig {
+        redact: cfg.redact,
+        reject_duplicates: cfg.reject_duplicates,
+        max_key_file_bytes: cfg.max_key_file_bytes,
+        max_sig_file_bytes: max_bytes,
+        max_cert_file_bytes: cfg.max_cert_file_bytes,
+        max_payload_file_bytes: cfg.max_payload_file_bytes,
+        max_audit_json_bytes: cfg.max_audit_json_bytes,
+        max_authorized_keys: cfg.max_authorized_keys,
+    })
+}
+
+/// Returns a validated copy of `cfg` with `max_cert_file_bytes` updated.
+pub fn SshAuditConfig.with_max_cert_file_bytes(
+    cfg: SshAuditConfig,
+    max_bytes: u64,
+) -> Result<SshAuditConfig, SshSigLiveError> {
+    if max_bytes == 0u64 || max_bytes > DEFAULT_MAX_PAYLOAD_FILE_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SshAuditConfig {
+        redact: cfg.redact,
+        reject_duplicates: cfg.reject_duplicates,
+        max_key_file_bytes: cfg.max_key_file_bytes,
+        max_sig_file_bytes: cfg.max_sig_file_bytes,
+        max_cert_file_bytes: max_bytes,
+        max_payload_file_bytes: cfg.max_payload_file_bytes,
+        max_audit_json_bytes: cfg.max_audit_json_bytes,
+        max_authorized_keys: cfg.max_authorized_keys,
+    })
+}
+
+/// Returns a validated copy of `cfg` with `max_payload_file_bytes` updated.
+pub fn SshAuditConfig.with_max_payload_file_bytes(
+    cfg: SshAuditConfig,
+    max_bytes: u64,
+) -> Result<SshAuditConfig, SshSigLiveError> {
+    if max_bytes == 0u64 || max_bytes > DEFAULT_MAX_PAYLOAD_FILE_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SshAuditConfig {
+        redact: cfg.redact,
+        reject_duplicates: cfg.reject_duplicates,
+        max_key_file_bytes: cfg.max_key_file_bytes,
+        max_sig_file_bytes: cfg.max_sig_file_bytes,
+        max_cert_file_bytes: cfg.max_cert_file_bytes,
+        max_payload_file_bytes: max_bytes,
+        max_audit_json_bytes: cfg.max_audit_json_bytes,
+        max_authorized_keys: cfg.max_authorized_keys,
+    })
+}
+
+/// Returns a validated copy of `cfg` with `max_authorized_keys` updated.
+pub fn SshAuditConfig.with_max_authorized_keys(
+    cfg: SshAuditConfig,
+    max_keys: u64,
+) -> Result<SshAuditConfig, SshSigLiveError> {
+    if max_keys == 0u64 || max_keys > DEFAULT_MAX_AUTHORIZED_KEYS {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(SshAuditConfig {
+        redact: cfg.redact,
+        reject_duplicates: cfg.reject_duplicates,
+        max_key_file_bytes: cfg.max_key_file_bytes,
+        max_sig_file_bytes: cfg.max_sig_file_bytes,
+        max_cert_file_bytes: cfg.max_cert_file_bytes,
+        max_payload_file_bytes: cfg.max_payload_file_bytes,
+        max_audit_json_bytes: cfg.max_audit_json_bytes,
+        max_authorized_keys: max_keys,
+    })
+}
+
+/// Receipt returned after an atomic filesystem write.
+@derive(Copy, Eq)
+pub struct FileWriteReceipt {
+    pub bytes_written: u64,
+    pub crc32c: u32,
+    pub framing_only: bool,
+    pub redacted: bool,
+}
+
+/// Single parsed entry from an OpenSSH `authorized_keys` file.
+pub struct AuthorizedKeyEntry {
+    pub line_number: u64,
+    pub key: bm_ssh_wire.SshPublicKey,
+    pub fingerprint_sha256: str,
+    pub is_duplicate: bool,
+    pub duplicate_of_line: u64,
+}
+
+/// Audit result returned by `load_authorized_keys_file`.
+pub struct AuthorizedKeysAudit {
+    pub source_path: str,
+    pub bytes_read: u64,
+    pub crc32c: u32,
+    pub total_lines: u64,
+    pub skipped_lines: u64,
+    pub key_count: u64,
+    pub unique_key_count: u64,
+    pub duplicate_count: u64,
+    pub entries: Vec<AuthorizedKeyEntry>,
+}
+
+/// Parameters for inspecting an on-disk `SSHSIG` (`.sig`) file against a payload and optional `authorized_keys`.
+pub struct SshSigInspectRequest {
+    pub sig_path: str,
+    pub payload_path: str,
+    pub expected_namespace: str,
+    pub authorized_keys_path: str,
+}
+
+/// Inspection result returned by `inspect_sshsig_file`.
+pub struct SshSigInspection {
+    pub sig_path: str,
+    pub payload_path: str,
+    pub authorized_keys_path: str,
+    pub sig_bytes_read: u64,
+    pub payload_bytes_read: u64,
+    pub sig: bm_ssh_wire.SshSig,
+    pub signer_fingerprint_sha256: str,
+    pub expected_namespace: str,
+    pub namespace_matched: bool,
+    pub hash_algorithm_supported: bool,
+    pub authorized_keys_checked: bool,
+    pub signer_authorized: bool,
+    pub matched_key_line: u64,
+    pub payload_sha256: std.bytes.Bytes,
+    pub payload_sha256_hex: str,
+    pub signing_blob: std.bytes.Bytes,
+    pub signing_blob_sha256_hex: str,
+    pub framing_only: bool,
+}
+
+/// Validity window classification for an OpenSSH certificate at `now_unix`.
+@derive(Copy, Eq)
+pub enum CertValidityStatus {
+    Active,
+    NotYetValid,
+    Expired,
+    InvalidWindow,
+}
+
+/// Returns a stable snake_case label for `status`.
+pub fn CertValidityStatus.label(status: CertValidityStatus) -> str {
+    match status {
+        .Active => "active",
+        .NotYetValid => "not_yet_valid",
+        .Expired => "expired",
+        .InvalidWindow => "invalid_window",
+    }
+}
+
+/// Inspection result returned by `inspect_ssh_cert_file`.
+pub struct SshCertInspection {
+    pub cert_path: str,
+    pub bytes_read: u64,
+    pub crc32c: u32,
+    pub cert: bm_ssh_wire.SshCertificate,
+    pub subject_key_fingerprint_sha256: str,
+    pub ca_key_fingerprint_sha256: str,
+    pub cert_blob_fingerprint_sha256: str,
+    pub tbs_sha256_hex: str,
+    pub now_unix: u64,
+    pub validity_status: CertValidityStatus,
+    pub is_valid_at_now: bool,
+    pub required_principal: str,
+    pub principal_checked: bool,
+    pub principal_allowed: bool,
+    pub framing_only: bool,
+}
+
+/// Combined SSH audit report suitable for atomic redacted JSON serialization.
+pub struct SshAuditReport {
+    pub authorized_keys: Option<AuthorizedKeysAudit>,
+    pub sshsig: Option<SshSigInspection>,
+    pub cert: Option<SshCertInspection>,
+}
+
+/// Creates an empty `SshAuditReport`.
+pub fn SshAuditReport.new() -> SshAuditReport {
+    SshAuditReport {
+        authorized_keys: .None,
+        sshsig: .None,
+        cert: .None,
+    }
+}
+
+/// Attaches an `AuthorizedKeysAudit` section to `report`.
+pub fn SshAuditReport.with_authorized_keys(
+    mut report: SshAuditReport,
+    move audit: AuthorizedKeysAudit,
+) {
+    report.authorized_keys = .Some(move audit)
+}
+
+/// Attaches an `SshSigInspection` section to `report`.
+pub fn SshAuditReport.with_sshsig(
+    mut report: SshAuditReport,
+    move insp: SshSigInspection,
+) {
+    report.sshsig = .Some(move insp)
+}
+
+/// Attaches an `SshCertInspection` section to `report`.
+pub fn SshAuditReport.with_cert(
+    mut report: SshAuditReport,
+    move insp: SshCertInspection,
+) {
+    report.cert = .Some(move insp)
+}
+
+// ============================================================================
+// Path Validation & Safe Filesystem Helpers (lstat + O_NOFOLLOW + Atomic Write)
+// ============================================================================
+
+/// Validates a host path, rejecting empty paths, oversized paths, control bytes,
+/// trailing directory separators, Windows drive prefixes, and `..` traversal segments.
+pub fn validate_safe_path(path: str) -> Result<str, SshSigLiveError> {
+    let n = path.len()
+    if n == 0u64 {
+        return .Err(.EmptyPath)
+    }
+    if n > MAX_PATH_BYTES {
+        return .Err(.PathTooLong)
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPathByte)
+        }
+    }
+    if path.byte(n - 1u64) == B_SLASH || path.byte(n - 1u64) == B_BSLASH {
+        return .Err(.InvalidPathByte)
+    }
+    if n >= 2u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == B_COLON {
+        return .Err(.WindowsDrivePath)
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let is_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            b == B_SLASH || b == B_BSLASH
+        }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == B_DOT
+                && path.byte(seg_start + 1u64) == B_DOT
+            {
+                return .Err(.PathTraversal)
+            }
+            seg_start = i + 1u64
+        }
+    }
+    .Ok(path.clone())
+}
+
+priv fn validate_config(cfg: SshAuditConfig) -> Result<(), SshSigLiveError> {
+    if cfg.max_key_file_bytes == 0u64
+        || cfg.max_sig_file_bytes == 0u64
+        || cfg.max_cert_file_bytes == 0u64
+        || cfg.max_payload_file_bytes == 0u64
+        || cfg.max_audit_json_bytes == 0u64
+        || cfg.max_authorized_keys == 0u64
+    {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> SshSigLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn reject_target_if_symlink_or_dir(valid_path: str) -> Result<(), SshSigLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 2i32 {
+        return .Err(.IsDir)
+    }
+    if status == 3i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn compute_crc32c(data: Vec<u8>) -> u32 {
+    if data.len() == 0u64 {
+        return 0u32
+    }
+    std.hash.crc32c(data[0u64..data.len()])
+}
+
+priv fn make_tmp_path(target: str, now_ns: u64, nonce: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+    b.push_str(target)
+    b.push_str(".bs_ssh_tmp.")
+    b.push_u64(now_ns)
+    b.push_str(".")
+    b.push_u64(nonce.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn read_regular_file_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SshSigLiveError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let clean = validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(clean)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(clean, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(move out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(FILE_IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > FILE_IO_CHUNK_BYTES { FILE_IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.FileTooLarge)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(move out)
+}
+
+priv fn write_bytes_atomic(
+    path: str,
+    data: Vec<u8>,
+    max_bytes: u64,
+) -> Result<(u64, u32), SshSigLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let clean = validate_safe_path(path)?
+    reject_target_if_symlink_or_dir(clean)?
+    let len = data.len()
+    if len > max_bytes {
+        return .Err(.FileTooLarge)
+    }
+    let crc = compute_crc32c(data)
+    let tmp_path = make_tmp_path(clean, std.sys.Clock.now(), crc)
+    let fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    let write_res: Result<(), SshSigLiveError> = try {
+        if len > 0u64 {
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    let close_res: Result<(), SshSigLiveError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(map_io_err(e)),
+    }
+    match write_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match close_res {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match reject_target_if_symlink_or_dir(clean) {
+        .Err(e) => {
+            remove_quiet(tmp_path)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, clean)?
+    } catch {
+        e => {
+            remove_quiet(tmp_path)
+            return .Err(map_io_err(e))
+        }
+    }
+    .Ok((len, crc))
+}
+
+// ============================================================================
+// authorized_keys Disk Auditor & Atomic Writer
+// ============================================================================
+
+/// Loads and audits an OpenSSH `authorized_keys` file from disk using `lstat`+`O_NOFOLLOW`
+/// bounded reads. Skips blank lines and `#` comment lines, validates every key via
+/// `bm_ssh_wire.parse_authorized_key_line`, computes `SHA256:...` fingerprints, detects
+/// duplicate keys (and rejects them when `config.reject_duplicates` is `true`), and rejects
+/// malformed lines with `.MalformedAuthorizedKeyLine { line }`.
+pub fn load_authorized_keys_file(
+    path: str,
+    config: SshAuditConfig,
+) -> Result<AuthorizedKeysAudit, SshSigLiveError> needs { std.sys.Fs } {
+    validate_config(config)?
+    let clean = validate_safe_path(path)?
+    let raw = read_regular_file_bounded(clean, config.max_key_file_bytes)?
+    let bytes_read = raw.len()
+    let crc = compute_crc32c(raw)
+    let text = vec_to_str_strict(raw)?
+    let lines = split_lines_raw(text)
+
+    let entries: Vec<AuthorizedKeyEntry> = []
+    let skipped = 0u64
+    let dup_count = 0u64
+
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1u64
+        let ln = lines[idx]
+        if is_blank_or_comment_line(ln) {
+            skipped += 1u64
+            continue
+        }
+        if entries.len() >= config.max_authorized_keys {
+            return .Err(.TooManyKeys)
+        }
+        let key = match bm_ssh_wire.parse_authorized_key_line(ln) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(.MalformedAuthorizedKeyLine { line: line_no }),
+        }
+        let fp = bm_ssh_wire.ssh_fingerprint_sha256(key.key_blob)
+        let dup_line = 0u64
+        for j in 0u64..entries.len() {
+            if bm_ssh_wire.bytes_equal(entries[j].key.key_blob, key.key_blob) {
+                dup_line = entries[j].line_number
+                break
+            }
+        }
+        let is_dup = dup_line != 0u64
+        if is_dup {
+            if config.reject_duplicates {
+                return .Err(.DuplicateKey { line: line_no })
+            }
+            dup_count += 1u64
+        }
+        entries.push(AuthorizedKeyEntry {
+            line_number: line_no,
+            key: move key,
+            fingerprint_sha256: fp,
+            is_duplicate: is_dup,
+            duplicate_of_line: dup_line,
+        })
+    }
+
+    if entries.len() == 0u64 {
+        return .Err(.EmptyAuthorizedKeys)
+    }
+
+    let key_count = entries.len()
+    let unique_count = key_count - dup_count
+    .Ok(AuthorizedKeysAudit {
+        source_path: clean,
+        bytes_read: bytes_read,
+        crc32c: crc,
+        total_lines: lines.len(),
+        skipped_lines: skipped,
+        key_count: key_count,
+        unique_key_count: unique_count,
+        duplicate_count: dup_count,
+        entries: move entries,
+    })
+}
+
+/// Returns `true` when `audit` contains a key matching `fingerprint`.
+pub fn AuthorizedKeysAudit.contains_fingerprint(
+    audit: AuthorizedKeysAudit,
+    fingerprint: str,
+) -> bool {
+    for i in 0u64..audit.entries.len() {
+        if str_eq(audit.entries[i].fingerprint_sha256, fingerprint) {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the first `AuthorizedKeyEntry` in `audit` matching `fingerprint`.
+pub fn AuthorizedKeysAudit.find_by_fingerprint(
+    audit: AuthorizedKeysAudit,
+    fingerprint: str,
+) -> Option<AuthorizedKeyEntry> {
+    for i in 0u64..audit.entries.len() {
+        if str_eq(audit.entries[i].fingerprint_sha256, fingerprint) {
+            return .Some(clone_authorized_key_entry(audit.entries[i]))
+        }
+    }
+    .None
+}
+
+/// Atomically writes a list of OpenSSH public keys to an `authorized_keys` file on disk.
+pub fn write_authorized_keys_file(
+    path: str,
+    keys: Vec<bm_ssh_wire.SshPublicKey>,
+) -> Result<FileWriteReceipt, SshSigLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    if keys.len() == 0u64 {
+        return .Err(.EmptyAuthorizedKeys)
+    }
+    if keys.len() > DEFAULT_MAX_AUTHORIZED_KEYS {
+        return .Err(.TooManyKeys)
+    }
+    let out = std.bytes.Bytes.with_capacity(keys.len() * 128u64)
+    for i in 0u64..keys.len() {
+        if has_line_control_byte(keys[i].comment) {
+            return .Err(.InvalidParameter)
+        }
+        let line = bm_ssh_wire.format_authorized_key_line(keys[i])
+        out.push_str(line)
+        out.push_byte(B_LF)
+        if out.len() > DEFAULT_MAX_KEY_FILE_BYTES {
+            return .Err(.FileTooLarge)
+        }
+    }
+    let raw = bytes_to_vec(out)
+    let (written, crc) = write_bytes_atomic(path, raw, DEFAULT_MAX_KEY_FILE_BYTES)?
+    .Ok(FileWriteReceipt {
+        bytes_written: written,
+        crc32c: crc,
+        framing_only: true,
+        redacted: false,
+    })
+}
+
+// ============================================================================
+// SSHSIG (.sig) Disk Envelope Writer & Inspector
+// ============================================================================
+
+/// Atomically writes a PEM-armored `PROTOCOL.sshsig` detached signature file (`.sig`) to disk.
+pub fn write_sshsig_file(
+    path: str,
+    sig: bm_ssh_wire.SshSig,
+) -> Result<FileWriteReceipt, SshSigLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let armored = match bm_ssh_wire.encode_sshsig_armored(sig) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let raw = str_to_vec(armored)
+    let (written, crc) = write_bytes_atomic(path, raw, DEFAULT_MAX_SIG_FILE_BYTES)?
+    .Ok(FileWriteReceipt {
+        bytes_written: written,
+        crc32c: crc,
+        framing_only: true,
+        redacted: false,
+    })
+}
+
+/// Inspects an armored `SSHSIG` (`.sig`) file and target payload file on disk:
+/// - Safely reads both files via `lstat` + `O_NOFOLLOW` bounded I/O.
+/// - Parses `-----BEGIN SSH SIGNATURE-----` armor via `bm_ssh_wire.decode_sshsig_armored`.
+/// - Checks namespace against `expected_namespace` (when non-empty) and enforces `"sha256"` hash support.
+/// - Computes the signer `SHA256:...` fingerprint and optionally matches it against `authorized_keys_path`.
+/// - Builds the exact canonical `SSHSIG` signing blob for the on-disk payload via
+///   `bm_ssh_wire.build_sshsig_signing_data_sha256`.
+pub fn inspect_sshsig_file(
+    req: SshSigInspectRequest,
+    config: SshAuditConfig,
+) -> Result<SshSigInspection, SshSigLiveError> needs { std.sys.Fs } {
+    validate_config(config)?
+    let clean_sig = validate_safe_path(req.sig_path)?
+    let clean_payload = validate_safe_path(req.payload_path)?
+
+    let sig_raw = read_regular_file_bounded(clean_sig, config.max_sig_file_bytes)?
+    let sig_bytes_read = sig_raw.len()
+    let sig_text = vec_to_str_strict(sig_raw)?
+    let sig = match bm_ssh_wire.decode_sshsig_armored(sig_text) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+
+    if !str_eq(sig.hash_algorithm, "sha256") {
+        return .Err(.UnsupportedHashAlgorithm)
+    }
+
+    let payload_raw = read_regular_file_bounded(clean_payload, config.max_payload_file_bytes)?
+    let payload_bytes_read = payload_raw.len()
+    let payload_bytes = vec_to_bytes(payload_raw)
+    let payload_sha256 = bm_ssh_wire.sha256_bytes(payload_bytes)
+    let payload_sha256_hex = hex_lower_bytes(payload_sha256)
+
+    let signing_blob = match bm_ssh_wire.build_sshsig_signing_data_sha256(sig.sig_namespace, payload_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let signing_blob_sha256_hex = hex_lower_bytes(bm_ssh_wire.sha256_bytes(signing_blob))
+
+    let signer_fp = bm_ssh_wire.ssh_fingerprint_sha256(sig.public_key.key_blob)
+    let ns_matched = if req.expected_namespace.len() == 0u64 {
+        true
+    } else {
+        str_eq(sig.sig_namespace, req.expected_namespace)
+    }
+
+    let auth_checked = false
+    let signer_auth = false
+    let matched_line = 0u64
+    let clean_auth_path = ""
+    if req.authorized_keys_path.len() > 0u64 {
+        clean_auth_path = validate_safe_path(req.authorized_keys_path)?
+        let ak = load_authorized_keys_file(clean_auth_path, config)?
+        auth_checked = true
+        match ak.find_by_fingerprint(signer_fp) {
+            .Some(entry) => {
+                signer_auth = true
+                matched_line = entry.line_number
+            }
+            .None => {}
+        }
+    }
+
+    .Ok(SshSigInspection {
+        sig_path: clean_sig,
+        payload_path: clean_payload,
+        authorized_keys_path: clean_auth_path,
+        sig_bytes_read: sig_bytes_read,
+        payload_bytes_read: payload_bytes_read,
+        sig: move sig,
+        signer_fingerprint_sha256: signer_fp,
+        expected_namespace: req.expected_namespace.clone(),
+        namespace_matched: ns_matched,
+        hash_algorithm_supported: true,
+        authorized_keys_checked: auth_checked,
+        signer_authorized: signer_auth,
+        matched_key_line: matched_line,
+        payload_sha256: move payload_sha256,
+        payload_sha256_hex: payload_sha256_hex,
+        signing_blob: move signing_blob,
+        signing_blob_sha256_hex: signing_blob_sha256_hex,
+        framing_only: true,
+    })
+}
+
+/// Enforces framing policy on an `SshSigInspection` (namespace match, hash algorithm support,
+/// and authorized signer when an `authorized_keys` file was checked).
+pub fn require_sshsig_policy(insp: SshSigInspection) -> Result<(), SshSigLiveError> {
+    if !insp.hash_algorithm_supported {
+        return .Err(.UnsupportedHashAlgorithm)
+    }
+    if !insp.namespace_matched {
+        return .Err(.NamespaceMismatch)
+    }
+    if insp.authorized_keys_checked && !insp.signer_authorized {
+        return .Err(.SignerNotAuthorized)
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// OpenSSH Certificate (-cert.pub) Disk Writer & Auditor
+// ============================================================================
+
+/// Atomically writes an OpenSSH `ssh-ed25519-cert-v01@openssh.com` (`-cert.pub`) file to disk.
+pub fn write_ssh_cert_file(
+    path: str,
+    cert: bm_ssh_wire.SshCertificate,
+) -> Result<FileWriteReceipt, SshSigLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    if has_line_control_byte(cert.comment) {
+        return .Err(.InvalidParameter)
+    }
+    let line = match bm_ssh_wire.format_cert_line(cert) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte(B_LF)
+    let raw = bytes_to_vec(out)
+    let (written, crc) = write_bytes_atomic(path, raw, DEFAULT_MAX_CERT_FILE_BYTES)?
+    .Ok(FileWriteReceipt {
+        bytes_written: written,
+        crc32c: crc,
+        framing_only: true,
+        redacted: false,
+    })
+}
+
+/// Loads and audits an OpenSSH `ssh-ed25519-cert-v01@openssh.com` (`-cert.pub`) file from disk:
+/// - Safely reads via `lstat` + `O_NOFOLLOW` bounded I/O.
+/// - Parses the single certificate line via `bm_ssh_wire.parse_cert_line`.
+/// - Evaluates validity window at `now_unix`, checks `required_principal` authorization,
+///   and computes subject key, CA key, certificate blob fingerprints, and TBS SHA-256 digest.
+pub fn inspect_ssh_cert_file(
+    cert_path: str,
+    now_unix: u64,
+    required_principal: str,
+    config: SshAuditConfig,
+) -> Result<SshCertInspection, SshSigLiveError> needs { std.sys.Fs } {
+    validate_config(config)?
+    let clean = validate_safe_path(cert_path)?
+    let raw = read_regular_file_bounded(clean, config.max_cert_file_bytes)?
+    let bytes_read = raw.len()
+    let crc = compute_crc32c(raw)
+    let text = vec_to_str_strict(raw)?
+
+    let lines = split_lines_raw(text)
+    let cert_idx = 0u64
+    let found_count = 0u64
+    for i in 0u64..lines.len() {
+        if is_blank_line(lines[i]) {
+            continue
+        }
+        found_count += 1u64
+        if found_count > 1u64 {
+            return .Err(.WireError(.TrailingBytes))
+        }
+        cert_idx = i
+    }
+    if found_count == 0u64 {
+        return .Err(.WireError(.EmptyInput))
+    }
+
+    let cert = match bm_ssh_wire.parse_cert_line(lines[cert_idx]) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let subj_key = match bm_ssh_wire.SshPublicKey.new_ed25519(cert.public_key_bytes, "") {
+        .Ok(k) => k,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let subject_fp = bm_ssh_wire.ssh_fingerprint_sha256(subj_key.key_blob)
+    let ca_fp = bm_ssh_wire.ssh_fingerprint_sha256(cert.signature_key.key_blob)
+    let cert_blob = match bm_ssh_wire.encode_cert_blob(cert) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let cert_blob_fp = bm_ssh_wire.ssh_fingerprint_sha256(cert_blob)
+    let tbs = match bm_ssh_wire.encode_cert_tbs(cert) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.WireError(e.kind)),
+    }
+    let tbs_sha256_hex = hex_lower_bytes(bm_ssh_wire.sha256_bytes(tbs))
+
+    let validity_status: CertValidityStatus = if cert.valid_after >= cert.valid_before {
+        .InvalidWindow
+    } else if now_unix < cert.valid_after {
+        .NotYetValid
+    } else if now_unix >= cert.valid_before {
+        .Expired
+    } else {
+        .Active
+    }
+    let is_valid = cert.is_valid_at(now_unix)
+
+    let principal_checked = required_principal.len() > 0u64
+    let principal_allowed = if principal_checked {
+        cert.allows_principal(required_principal)
+    } else {
+        true
+    }
+
+    .Ok(SshCertInspection {
+        cert_path: clean,
+        bytes_read: bytes_read,
+        crc32c: crc,
+        cert: move cert,
+        subject_key_fingerprint_sha256: subject_fp,
+        ca_key_fingerprint_sha256: ca_fp,
+        cert_blob_fingerprint_sha256: cert_blob_fp,
+        tbs_sha256_hex: tbs_sha256_hex,
+        now_unix: now_unix,
+        validity_status: validity_status,
+        is_valid_at_now: is_valid,
+        required_principal: required_principal.clone(),
+        principal_checked: principal_checked,
+        principal_allowed: principal_allowed,
+        framing_only: true,
+    })
+}
+
+/// Enforces certificate validity-window and principal policy on an `SshCertInspection`.
+pub fn require_ssh_cert_policy(insp: SshCertInspection) -> Result<(), SshSigLiveError> {
+    match insp.validity_status {
+        .Active => {}
+        .InvalidWindow => return .Err(.CertInvalidWindow),
+        .NotYetValid => return .Err(.CertNotYetValid),
+        .Expired => return .Err(.CertExpired),
+    }
+    if insp.principal_checked && !insp.principal_allowed {
+        return .Err(.PrincipalNotAllowed)
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Atomic Redacted Audit JSON Rendering & Fail-Closed Leak Verification
+// ============================================================================
+
+/// Renders a canonical JSON audit report with `"framing_only":true`.
+/// When `redact` is `true` (default), masks `comment`, `key_id`, `principals`, `serial`,
+/// `required_principal`, raw key/signature/nonce bytes, and all host paths as `"[REDACTED]"`.
+pub fn render_ssh_audit_json(report: SshAuditReport, redact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"framing_only\":true,\"redacted\":")
+    push_bool(mut out, redact)
+    out.push_str(",\"paths_redacted\":")
+    push_bool(mut out, redact)
+    out.push_str(",\"protocol\":")
+    push_json_str(mut out, ADAPTER_PROTOCOL)
+    out.push_str(",\"disclaimer\":")
+    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+
+    out.push_str(",\"authorized_keys\":")
+    match report.authorized_keys {
+        .None => out.push_str("null"),
+        .Some(ak) => push_authorized_keys_json(mut out, ak, redact),
+    }
+
+    out.push_str(",\"sshsig\":")
+    match report.sshsig {
+        .None => out.push_str("null"),
+        .Some(si) => push_sshsig_inspection_json(mut out, si, redact),
+    }
+
+    out.push_str(",\"cert\":")
+    match report.cert {
+        .None => out.push_str("null"),
+        .Some(ci) => push_cert_inspection_json(mut out, ci, redact),
+    }
+
+    out.push_str("}\n")
+    bytes_to_str_lossy(out)
+}
+
+/// Atomically writes an SSH audit JSON report to `path`.
+/// Always verifies `"framing_only":true`. When `config.redact` is `true` (default),
+/// verifies fail-closed that zero raw `comment`, `key_id`, `principals`, `serial`,
+/// raw key/signature/nonce bytes, or host paths appear in the serialized JSON before writing.
+pub fn write_ssh_audit_json(
+    path: str,
+    report: SshAuditReport,
+    config: SshAuditConfig,
+) -> Result<FileWriteReceipt, SshSigLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_config(config)?
+    let clean = validate_safe_path(path)?
+    let json = render_ssh_audit_json(report, config.redact)
+    if !str_contains(json, "\"framing_only\":true") {
+        return .Err(.RedactionViolation)
+    }
+    if config.redact {
+        verify_redacted_audit_no_leaks(json, report, clean)?
+    }
+    let raw = str_to_vec(json)
+    let (written, crc) = write_bytes_atomic(clean, raw, config.max_audit_json_bytes)?
+    .Ok(FileWriteReceipt {
+        bytes_written: written,
+        crc32c: crc,
+        framing_only: true,
+        redacted: config.redact,
+    })
+}
+
+/// Safely reads back a bounded SSH audit JSON file from disk (`lstat` + `O_NOFOLLOW`).
+pub fn read_ssh_audit_json(
+    path: str,
+    max_bytes: u64,
+) -> Result<str, SshSigLiveError> needs { std.sys.Fs } {
+    let raw = read_regular_file_bounded(path, max_bytes)?
+    vec_to_str_strict(raw)
+}
+
+priv fn push_authorized_keys_json(
+    mut out: std.bytes.Bytes,
+    ak: AuthorizedKeysAudit,
+    redact: bool,
+) {
+    out.push_str("{\"path\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, ak.source_path)
+    }
+    out.push_str(",\"bytes_read\":")
+    out.push_u64(ak.bytes_read)
+    out.push_str(",\"crc32c\":")
+    out.push_u64(ak.crc32c.to_u64())
+    out.push_str(",\"total_lines\":")
+    out.push_u64(ak.total_lines)
+    out.push_str(",\"skipped_lines\":")
+    out.push_u64(ak.skipped_lines)
+    out.push_str(",\"key_count\":")
+    out.push_u64(ak.key_count)
+    out.push_str(",\"unique_key_count\":")
+    out.push_u64(ak.unique_key_count)
+    out.push_str(",\"duplicate_count\":")
+    out.push_u64(ak.duplicate_count)
+    out.push_str(",\"entries\":[")
+    for i in 0u64..ak.entries.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        let e = ak.entries[i]
+        out.push_str("{\"line_number\":")
+        out.push_u64(e.line_number)
+        out.push_str(",\"key_type\":")
+        push_json_str(mut out, e.key.key_type)
+        out.push_str(",\"fingerprint\":")
+        push_json_str(mut out, e.fingerprint_sha256)
+        out.push_str(",\"comment\":")
+        if redact {
+            push_json_str(mut out, REDACTED_VALUE)
+        } else {
+            push_json_str(mut out, e.key.comment)
+        }
+        out.push_str(",\"raw_key\":")
+        if redact {
+            push_json_str(mut out, REDACTED_VALUE)
+        } else {
+            push_json_str(mut out, hex_lower_bytes(e.key.raw_key_bytes))
+        }
+        out.push_str(",\"is_duplicate\":")
+        push_bool(mut out, e.is_duplicate)
+        out.push_str(",\"duplicate_of_line\":")
+        out.push_u64(e.duplicate_of_line)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+}
+
+priv fn push_sshsig_inspection_json(
+    mut out: std.bytes.Bytes,
+    si: SshSigInspection,
+    redact: bool,
+) {
+    out.push_str("{\"framing_only\":true,\"sig_path\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, si.sig_path)
+    }
+    out.push_str(",\"payload_path\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, si.payload_path)
+    }
+    out.push_str(",\"authorized_keys_path\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, si.authorized_keys_path)
+    }
+    out.push_str(",\"sig_bytes_read\":")
+    out.push_u64(si.sig_bytes_read)
+    out.push_str(",\"payload_bytes_read\":")
+    out.push_u64(si.payload_bytes_read)
+    out.push_str(",\"version\":")
+    out.push_u64(si.sig.version.to_u64())
+    out.push_str(",\"namespace\":")
+    push_json_str(mut out, si.sig.sig_namespace)
+    out.push_str(",\"expected_namespace\":")
+    push_json_str(mut out, si.expected_namespace)
+    out.push_str(",\"namespace_matched\":")
+    push_bool(mut out, si.namespace_matched)
+    out.push_str(",\"hash_algorithm\":")
+    push_json_str(mut out, si.sig.hash_algorithm)
+    out.push_str(",\"hash_algorithm_supported\":")
+    push_bool(mut out, si.hash_algorithm_supported)
+    out.push_str(",\"key_type\":")
+    push_json_str(mut out, si.sig.public_key.key_type)
+    out.push_str(",\"signer_fingerprint\":")
+    push_json_str(mut out, si.signer_fingerprint_sha256)
+    out.push_str(",\"authorized_keys_checked\":")
+    push_bool(mut out, si.authorized_keys_checked)
+    out.push_str(",\"signer_authorized\":")
+    push_bool(mut out, si.signer_authorized)
+    out.push_str(",\"matched_key_line\":")
+    out.push_u64(si.matched_key_line)
+    out.push_str(",\"payload_sha256\":")
+    push_json_str(mut out, si.payload_sha256_hex)
+    out.push_str(",\"signing_blob_len\":")
+    out.push_u64(si.signing_blob.len())
+    out.push_str(",\"signing_blob_sha256\":")
+    push_json_str(mut out, si.signing_blob_sha256_hex)
+    out.push_str(",\"comment\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, si.sig.public_key.comment)
+    }
+    out.push_str(",\"raw_key\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, hex_lower_bytes(si.sig.public_key.raw_key_bytes))
+    }
+    out.push_str(",\"signature\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, hex_lower_bytes(si.sig.signature_blob))
+    }
+    out.push_str(",\"signature_len\":")
+    out.push_u64(si.sig.signature_blob.len())
+    out.push_str("}")
+}
+
+priv fn push_cert_inspection_json(
+    mut out: std.bytes.Bytes,
+    ci: SshCertInspection,
+    redact: bool,
+) {
+    out.push_str("{\"framing_only\":true,\"cert_path\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, ci.cert_path)
+    }
+    out.push_str(",\"bytes_read\":")
+    out.push_u64(ci.bytes_read)
+    out.push_str(",\"crc32c\":")
+    out.push_u64(ci.crc32c.to_u64())
+    out.push_str(",\"cert_type_name\":")
+    push_json_str(mut out, ci.cert.cert_type_name)
+    out.push_str(",\"cert_type\":")
+    push_json_str(mut out, ci.cert.cert_type.label())
+    out.push_str(",\"subject_key_fingerprint\":")
+    push_json_str(mut out, ci.subject_key_fingerprint_sha256)
+    out.push_str(",\"ca_key_fingerprint\":")
+    push_json_str(mut out, ci.ca_key_fingerprint_sha256)
+    out.push_str(",\"cert_blob_fingerprint\":")
+    push_json_str(mut out, ci.cert_blob_fingerprint_sha256)
+    out.push_str(",\"tbs_sha256\":")
+    push_json_str(mut out, ci.tbs_sha256_hex)
+    out.push_str(",\"serial\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        out.push_u64(ci.cert.serial)
+    }
+    out.push_str(",\"key_id\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, ci.cert.key_id)
+    }
+    out.push_str(",\"comment\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, ci.cert.comment)
+    }
+    out.push_str(",\"principals\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        out.push_str("[")
+        for i in 0u64..ci.cert.valid_principals.len() {
+            if i > 0u64 {
+                out.push_byte(B_COMMA)
+            }
+            push_json_str(mut out, ci.cert.valid_principals[i])
+        }
+        out.push_str("]")
+    }
+    out.push_str(",\"principal_count\":")
+    out.push_u64(ci.cert.valid_principals.len())
+    out.push_str(",\"required_principal\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, ci.required_principal)
+    }
+    out.push_str(",\"principal_checked\":")
+    push_bool(mut out, ci.principal_checked)
+    out.push_str(",\"principal_allowed\":")
+    push_bool(mut out, ci.principal_allowed)
+    out.push_str(",\"now_unix\":")
+    out.push_u64(ci.now_unix)
+    out.push_str(",\"valid_after\":")
+    out.push_u64(ci.cert.valid_after)
+    out.push_str(",\"valid_before\":")
+    out.push_u64(ci.cert.valid_before)
+    out.push_str(",\"validity_status\":")
+    push_json_str(mut out, ci.validity_status.label())
+    out.push_str(",\"is_valid_at_now\":")
+    push_bool(mut out, ci.is_valid_at_now)
+    out.push_str(",\"critical_option_count\":")
+    out.push_u64(ci.cert.critical_options.len())
+    out.push_str(",\"extension_count\":")
+    out.push_u64(ci.cert.extensions.len())
+    out.push_str(",\"nonce\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, hex_lower_bytes(ci.cert.nonce))
+    }
+    out.push_str(",\"raw_key\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, hex_lower_bytes(ci.cert.public_key_bytes))
+    }
+    out.push_str(",\"ca_raw_key\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, hex_lower_bytes(ci.cert.signature_key.raw_key_bytes))
+    }
+    out.push_str(",\"signature\":")
+    if redact {
+        push_json_str(mut out, REDACTED_VALUE)
+    } else {
+        push_json_str(mut out, hex_lower_bytes(ci.cert.signature))
+    }
+    out.push_str("}")
+}
+
+priv fn check_no_secret_leak(json: str, secret: str) -> Result<(), SshSigLiveError> {
+    if secret.len() >= 4u64 && str_contains(json, secret) {
+        return .Err(.RedactionViolation)
+    }
+    .Ok(())
+}
+
+priv fn verify_redacted_audit_no_leaks(
+    json: str,
+    report: SshAuditReport,
+    output_path: str,
+) -> Result<(), SshSigLiveError> {
+    if !str_contains(json, "\"framing_only\":true")
+        || !str_contains(json, "\"redacted\":true")
+        || !str_contains(json, "\"paths_redacted\":true")
+    {
+        return .Err(.RedactionViolation)
+    }
+    check_no_secret_leak(json, output_path)?
+
+    match report.authorized_keys {
+        .None => {}
+        .Some(ak) => {
+            if !str_contains(json, "\"path\":\"[REDACTED]\"") {
+                return .Err(.RedactionViolation)
+            }
+            check_no_secret_leak(json, ak.source_path)?
+            for i in 0u64..ak.entries.len() {
+                let e = ak.entries[i]
+                check_no_secret_leak(json, e.key.comment)?
+                check_no_secret_leak(json, hex_lower_bytes(e.key.raw_key_bytes))?
+                check_no_secret_leak(json, bm_ssh_wire.encode_base64(e.key.key_blob, true))?
+            }
+        }
+    }
+
+    match report.sshsig {
+        .None => {}
+        .Some(si) => {
+            if !str_contains(json, "\"sig_path\":\"[REDACTED]\"")
+                || !str_contains(json, "\"payload_path\":\"[REDACTED]\"")
+                || !str_contains(json, "\"authorized_keys_path\":\"[REDACTED]\"")
+            {
+                return .Err(.RedactionViolation)
+            }
+            check_no_secret_leak(json, si.sig_path)?
+            check_no_secret_leak(json, si.payload_path)?
+            check_no_secret_leak(json, si.authorized_keys_path)?
+            check_no_secret_leak(json, si.sig.public_key.comment)?
+            check_no_secret_leak(json, hex_lower_bytes(si.sig.public_key.raw_key_bytes))?
+            check_no_secret_leak(json, hex_lower_bytes(si.sig.signature_blob))?
+        }
+    }
+
+    match report.cert {
+        .None => {}
+        .Some(ci) => {
+            if !str_contains(json, "\"cert_path\":\"[REDACTED]\"")
+                || !str_contains(json, "\"serial\":\"[REDACTED]\"")
+                || !str_contains(json, "\"key_id\":\"[REDACTED]\"")
+                || !str_contains(json, "\"principals\":\"[REDACTED]\"")
+                || !str_contains(json, "\"required_principal\":\"[REDACTED]\"")
+                || !str_contains(json, "\"nonce\":\"[REDACTED]\"")
+                || !str_contains(json, "\"ca_raw_key\":\"[REDACTED]\"")
+            {
+                return .Err(.RedactionViolation)
+            }
+            check_no_secret_leak(json, ci.cert_path)?
+            check_no_secret_leak(json, ci.cert.key_id)?
+            check_no_secret_leak(json, ci.cert.comment)?
+            check_no_secret_leak(json, ci.required_principal)?
+            if ci.cert.serial >= 1000u64 {
+                check_no_secret_leak(json, u64_to_dec(ci.cert.serial))?
+            }
+            for i in 0u64..ci.cert.valid_principals.len() {
+                check_no_secret_leak(json, ci.cert.valid_principals[i])?
+            }
+            check_no_secret_leak(json, hex_lower_bytes(ci.cert.nonce))?
+            check_no_secret_leak(json, hex_lower_bytes(ci.cert.public_key_bytes))?
+            check_no_secret_leak(json, hex_lower_bytes(ci.cert.signature_key.raw_key_bytes))?
+            check_no_secret_leak(json, hex_lower_bytes(ci.cert.signature))?
+        }
+    }
+
+    let expected_comment_fields = 0u64
+    let expected_raw_key_fields = 0u64
+    let expected_sig_fields = 0u64
+    match report.authorized_keys {
+        .None => {}
+        .Some(ak) => {
+            expected_comment_fields += ak.entries.len()
+            expected_raw_key_fields += ak.entries.len()
+        }
+    }
+    match report.sshsig {
+        .None => {}
+        .Some(_) => {
+            expected_comment_fields += 1u64
+            expected_raw_key_fields += 1u64
+            expected_sig_fields += 1u64
+        }
+    }
+    match report.cert {
+        .None => {}
+        .Some(_) => {
+            expected_comment_fields += 1u64
+            expected_raw_key_fields += 1u64
+            expected_sig_fields += 1u64
+        }
+    }
+    if count_occurrences(json, "\"comment\":\"[REDACTED]\"") != expected_comment_fields {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"raw_key\":\"[REDACTED]\"") != expected_raw_key_fields {
+        return .Err(.RedactionViolation)
+    }
+    if count_occurrences(json, "\"signature\":\"[REDACTED]\"") != expected_sig_fields {
+        return .Err(.RedactionViolation)
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Pure Byte, String & Clone Helpers
+// ============================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn is_space_or_tab(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB
+}
+
+priv fn is_blank_line(line: str) -> bool {
+    for i in 0u64..line.len() {
+        if !is_space_or_tab(line.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_blank_or_comment_line(line: str) -> bool {
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if is_space_or_tab(b) {
+            continue
+        }
+        return b == B_HASH
+    }
+    true
+}
+
+priv fn has_line_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_NUL || b == B_LF || b == B_CR {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn split_lines_raw(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == B_LF {
+            let end = if i > start && s.byte(i - 1u64) == B_CR { i - 1u64 } else { i }
+            out.push(slice_str(s, start, end))
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let end = if n > start && s.byte(n - 1u64) == B_CR { n - 1u64 } else { n }
+        out.push(slice_str(s, start, end))
+    }
+    move out
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || haystack.len() < needle.len() {
+        return 0u64
+    }
+    let count = 0u64
+    let i = 0u64
+    let limit = haystack.len() - needle.len() + 1u64
+    while i < limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn clone_bytes(src: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(src.byte(i))
+    }
+    move out
+}
+
+priv fn clone_public_key(k: bm_ssh_wire.SshPublicKey) -> bm_ssh_wire.SshPublicKey {
+    bm_ssh_wire.SshPublicKey {
+        key_type: k.key_type.clone(),
+        key_blob: clone_bytes(k.key_blob),
+        raw_key_bytes: clone_bytes(k.raw_key_bytes),
+        curve_or_app: k.curve_or_app.clone(),
+        comment: k.comment.clone(),
+    }
+}
+
+priv fn clone_authorized_key_entry(e: AuthorizedKeyEntry) -> AuthorizedKeyEntry {
+    AuthorizedKeyEntry {
+        line_number: e.line_number,
+        key: clone_public_key(e.key),
+        fingerprint_sha256: e.fingerprint_sha256.clone(),
+        is_duplicate: e.is_duplicate,
+        duplicate_of_line: e.duplicate_of_line,
+    }
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    move out
+}
+
+priv fn bytes_to_vec(src: std.bytes.Bytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src.byte(i))
+    }
+    move out
+}
+
+priv fn vec_to_bytes(src: Vec<u8>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(src[i])
+    }
+    move out
+}
+
+priv fn vec_to_str_strict(data: Vec<u8>) -> Result<str, SshSigLiveError> {
+    let b = vec_to_bytes(data)
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>",
+    }
+}
+
+priv fn hex_lower_bytes(data: std.bytes.Bytes) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data.byte(i)
+        let hi = (b >> 4u8) & 0x0fu8
+        let lo = b & 0x0fu8
+        out.push_byte(if hi < 10u8 { B_ZERO + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { B_ZERO + lo } else { 87u8 + lo })
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn u64_to_dec(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    b.push_u64(v)
+    b.into_str_lossy()
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(B_QUOTE)
+}
