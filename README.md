@@ -157,6 +157,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_mpeg_ts_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_mpeg_ts_live`, `bm_mpeg_ts` | `blood run bs_mpeg_ts_cli.main -- --self-test` (`--human`) |
 | `examples/bs_abr_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_abr_http_live`, `bm_dash_hls` | `blood run bs_abr_cli.main -- --self-test` (`--human`) |
 | `examples/bs_osc_dmx_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_osc_dmx_live`, `bm_osc_dmx` | `blood run bs_osc_dmx_cli.main -- --self-test` (`--human`; framing-only, redacted) |
+| `examples/bs_build_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_build_runner_live`, `bm_build_dag` | `blood run bs_build_cli.main -- --self-test` (`--human`) |
+| `examples/bs_workflow_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_workflow_wal_live`, `bm_workflow_fsm` | `blood run bs_workflow_cli.main -- --self-test` (`--human`) |
+| `examples/bs_config_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_config_watch_live`, `bm_config_toml` | `blood run bs_config_cli.main -- --self-test` (`--human`; redacted secrets) |
+| `examples/bs_template_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_template_gen_live`, `bm_template_ast` | `blood run bs_template_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -213,6 +217,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_mp4_mux_live`, `bs_mpeg_ts_live`, `bs_abr_http_live`, and `bs_osc_dmx_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying CMAF `.mp4`/`.m4s` box/seek/tamper audits, 7x188B UDP MPEG-2 TS PAT/PMT/PES/CC streaming, loopback HTTP HLS/DASH ABR (`<!DOCTYPE` XXE guard), and UDP OSC -> Art-Net 4 / sACN E1.31 arbitration (`"framing_only":true`, redacted).
 - Automated tests in `bs_mp4_cli`, `bs_mpeg_ts_cli`, `bs_abr_cli`, and `bs_osc_dmx_cli` exercise end-to-end CMAF init/fragment seek & tamper audits, 7x188B UDP MPEG-2 TS PTS-wrap & CC-drop streaming + `.ts` reload, loopback HTTP HLS/DASH BOLA+EWMA ABR sessions (`0` rebuffers), and UDP OSC `#bundle`/glob -> Art-Net 4 / sACN priority arbitration receipts (`"framing_only":true`, redacted).
 - Automated tests in `bs_build_runner_live`, `bs_workflow_wal_live`, `bs_config_watch_live`, and `bs_template_gen_live` use `/tmp/` dirs (`defer` cleaned) verifying direct-`argv` content-addressed wave builds & 0-spawn cache hits, crash-recovery CRC32C WAL + LIFO Saga rollbacks, fail-closed TOML/dotenv hot-reload preserving last-known-good state (`[REDACTED]` secrets), and idempotent two-phase auto-escaped template generation.
+- Automated tests in `bs_build_cli`, `bs_workflow_cli`, `bs_config_cli`, and `bs_template_cli` exercise end-to-end 100%-hit warm rebuilds & partial invalidation, mid-crash fork/join & LIFO Saga WAL recovery, live TOML/dotenv diff & duplicate-key rollback (`0` secret leaks), and idempotent XSS-safe batch template generation receipts.
 
 ## License
 

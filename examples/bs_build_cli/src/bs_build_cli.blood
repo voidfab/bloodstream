@@ -1,0 +1,712 @@
+/// `bs_build_cli`: runnable live content-addressed multi-wave DAG build runner
+/// self-test CLI composing `bs_build_runner_live` and `bm_build_dag`.
+namespace bs_build_cli
+
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+priv const B_LF: u8 = 10u8
+priv const B_ZERO: u8 = 48u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_build_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured telemetry emitted by the live wave build self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub input_files_hashed: u64,
+    pub task_count: u64,
+    pub wave_count: u64,
+    pub cold_spawned: u64,
+    pub cold_executed: u64,
+    pub cold_cache_hits: u64,
+    pub cold_cache_entries: u64,
+    pub cold_ok: bool,
+    pub warm_cache_hits: u64,
+    pub warm_spawned: u64,
+    pub warm_reload_entries: u64,
+    pub warm_hit_pct: u64,
+    pub warm_ok: bool,
+    pub mutated_cache_hits: u64,
+    pub mutated_spawned: u64,
+    pub mutated_util_hit: bool,
+    pub mutated_rebuilt_downstream: bool,
+    pub partial_invalidation_ok: bool,
+    pub fail_pass_succeeded: u64,
+    pub fail_pass_failed: u64,
+    pub fail_pass_blocked: u64,
+    pub fail_pass_spawned: u64,
+    pub fail_pass_blocked_ok: bool,
+    pub cyclic_dag_rejected: bool,
+    pub disallowed_program_rejected: bool,
+    pub traversal_guard_rejected: bool,
+    pub plan_json_bytes: u64,
+    pub dot_graph_bytes: u64,
+    pub exports_sanitized_ok: bool,
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_build_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(B_ZERO + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_u64_hex16(mut out: std.bytes.Bytes, val: u64) {
+    let shift = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((val >> shift) & 0x0fu64).to_u8()
+        push_hex_nibble(mut out, nib)
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_build_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    push_u64_hex16(mut buf, std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn write_text_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        raw.push(text.byte(i))
+    }
+    try {
+        std.sys.Fs.write(path, raw)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write_failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+/// Builds a 4-task, 3-wave diamond DAG whose inputs are hashed from real disk files.
+pub fn build_diamond_graph(
+    core_disk_path: str,
+    util_disk_path: str,
+    app_disk_path: str,
+) -> Result<bm_build_dag.BuildGraph, str> needs { std.sys.Fs } {
+    let inp_core = match bs_build_runner_live.hash_input_file(core_disk_path, "src/core.txt") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let inp_util = match bs_build_runner_live.hash_input_file(util_disk_path, "src/util.txt") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let inp_app = match bs_build_runner_live.hash_input_file(app_disk_path, "src/app.txt") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+
+    let g = bm_build_dag.BuildGraph.new()
+
+    let t_core = bm_build_dag.BuildTask.new(
+        "compile_core",
+        ["/bin/echo", "core-compiled"],
+        40u64,
+    )
+    t_core.add_input(inp_core)
+
+    let t_util = bm_build_dag.BuildTask.new(
+        "compile_util",
+        ["/usr/bin/printf", "util:%s", "ready"],
+        20u64,
+    )
+    t_util.add_input(inp_util)
+
+    let t_mid = bm_build_dag.BuildTask.new(
+        "compile_mid",
+        ["/usr/bin/printf", "mid:%s", "ok"],
+        30u64,
+    )
+    t_mid.add_dep("compile_core")
+
+    let t_link = bm_build_dag.BuildTask.new(
+        "link_app",
+        ["/bin/echo", "linked-app"],
+        15u64,
+    )
+    t_link.add_input(inp_app)
+    t_link.add_dep("compile_mid")
+    t_link.add_dep("compile_util")
+
+    match g.add_task(t_core) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(t_util) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(t_mid) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(t_link) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    .Ok(move g)
+}
+
+/// Builds a 4-task DAG where an upstream task exits non-zero to block downstream tasks.
+pub fn build_failure_graph() -> Result<bm_build_dag.BuildGraph, str> {
+    let g = bm_build_dag.BuildGraph.new()
+    let t_ok = bm_build_dag.BuildTask.new("sibling_ok", ["/usr/bin/true"], 10u64)
+    let t_fail = bm_build_dag.BuildTask.new("upstream_fail", ["/usr/bin/false"], 10u64)
+    let t_mid = bm_build_dag.BuildTask.new("mid_dep", ["/bin/echo", "blocked-mid"], 10u64)
+    t_mid.add_dep("upstream_fail")
+    let t_leaf = bm_build_dag.BuildTask.new("leaf_dep", ["/bin/echo", "blocked-leaf"], 10u64)
+    t_leaf.add_dep("mid_dep")
+    t_leaf.add_dep("sibling_ok")
+
+    match g.add_task(t_ok) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(t_fail) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(t_mid) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(t_leaf) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    .Ok(move g)
+}
+
+/// Builds a 3-node cyclic DAG (`a -> b -> c -> a`) for fail-closed cycle rejection checks.
+pub fn build_cyclic_graph() -> Result<bm_build_dag.BuildGraph, str> {
+    let g = bm_build_dag.BuildGraph.new()
+    let a = bm_build_dag.BuildTask.new("cycle_a", ["/bin/echo", "a"], 10u64)
+    a.add_dep("cycle_b")
+    let b = bm_build_dag.BuildTask.new("cycle_b", ["/bin/echo", "b"], 10u64)
+    b.add_dep("cycle_c")
+    let c = bm_build_dag.BuildTask.new("cycle_c", ["/bin/echo", "c"], 10u64)
+    c.add_dep("cycle_a")
+    match g.add_task(a) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(b) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g.add_task(c) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    .Ok(move g)
+}
+
+/// Verifies fail-closed path-traversal and option-injection rejections across entry points.
+pub fn check_traversal_guards(
+    real_input_path: str,
+    plan: bm_build_dag.BuildPlan,
+    temp_root: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v1 = bs_build_runner_live.validate_path("/tmp/../etc/passwd") is .Err(.PathTraversal)
+    let v2 = bs_build_runner_live.validate_path("build\\..\\escape.json") is .Err(.PathTraversal)
+    let v3 = bs_build_runner_live.validate_path("-rf") is .Err(.OptionInjection)
+    let h1 = bs_build_runner_live.hash_input_file("/tmp/../etc/passwd", "src/ok.txt") is .Err(.PathTraversal)
+    let h2 = bs_build_runner_live.hash_input_file(real_input_path, "../escape.txt") is .Err(.PathTraversal)
+    let c1 = bs_build_runner_live.DiskArtifactCache.open("/tmp/../bad_cache") is .Err(.PathTraversal)
+    let e1 = bs_build_runner_live.export_plan_json_atomic("/tmp/../plan.json", plan) is .Err(.PathTraversal)
+    let e2 = bs_build_runner_live.export_plan_json_sanitized_atomic("/tmp/../plan.json", plan, temp_root) is .Err(.PathTraversal)
+    let e3 = bs_build_runner_live.export_dot_atomic("/tmp/../dag.dot", plan) is .Err(.PathTraversal)
+    let e4 = bs_build_runner_live.export_dot_sanitized_atomic("/tmp/../dag.dot", plan, temp_root) is .Err(.PathTraversal)
+    v1 && v2 && v3 && h1 && h2 && c1 && e1 && e2 && e3 && e4
+}
+
+priv fn status_is(
+    rep: bs_build_runner_live.BuildRunReport,
+    task_id: str,
+    expected: bs_build_runner_live.TaskRunStatus,
+    expected_spawned: bool,
+) -> bool {
+    match rep.result_for(task_id) {
+        .Some(rec) => rec.status == expected && rec.spawned == expected_spawned,
+        .None => false,
+    }
+}
+
+/// Runs the live end-to-end content-addressed wave build self-test with `/tmp/` cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let src_dir = join_path(tmp_dir, "src")
+    let cache_dir = join_path(tmp_dir, "cache")
+    let fail_cache_dir = join_path(tmp_dir, "fail_cache")
+    let cyc_cache_dir = join_path(tmp_dir, "cyc_cache")
+    let disallow_cache_dir = join_path(tmp_dir, "disallow_cache")
+    try {
+        std.sys.Fs.create_dir(src_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_src_dir_failed: ${kind.message()}"),
+    }
+
+    let core_path = join_path(src_dir, "core.txt")
+    let util_path = join_path(src_dir, "util.txt")
+    let app_path = join_path(src_dir, "app.txt")
+    write_text_file(core_path, "core-v1\n")?
+    write_text_file(util_path, "util-v1\n")?
+    write_text_file(app_path, "app-v1\n")?
+
+    let runner = bs_build_runner_live.BuildRunner.new()
+
+    // Stage 1: Hash real disk files -> cold multi-wave build spawning allowlisted OS commands.
+    let g_cold = build_diamond_graph(core_path, util_path, app_path)?
+    let cache = match bs_build_runner_live.DiskArtifactCache.open(cache_dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let cold_rep = match runner.execute(g_cold, mut cache) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let cold_ok = cold_rep.all_succeeded
+        && cold_rep.task_count == 4u64
+        && cold_rep.wave_count == 3u64
+        && cold_rep.cache_hit_count == 0u64
+        && cold_rep.executed_count == 4u64
+        && cold_rep.spawned_count == 4u64
+        && cold_rep.succeeded_count == 4u64
+        && cold_rep.failed_count == 0u64
+        && cold_rep.blocked_count == 0u64
+        && cache.len() == 4u64
+        && status_is(cold_rep, "compile_core", .ExecutedOk, true)
+        && status_is(cold_rep, "compile_util", .ExecutedOk, true)
+        && status_is(cold_rep, "compile_mid", .ExecutedOk, true)
+        && status_is(cold_rep, "link_app", .ExecutedOk, true)
+
+    // Stage 2: Cold-start reload disk cache -> warm rebuild achieving 100% cache Hit with 0 spawns.
+    let reloaded_cache = match bs_build_runner_live.DiskArtifactCache.open(cache_dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let warm_reload_entries = reloaded_cache.len()
+    let g_warm = build_diamond_graph(core_path, util_path, app_path)?
+    let warm_rep = match runner.execute(g_warm, mut reloaded_cache) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let warm_hit_pct = if warm_rep.task_count > 0u64 {
+        (warm_rep.cache_hit_count * 100u64) / warm_rep.task_count
+    } else {
+        0u64
+    }
+    let warm_ok = warm_rep.all_succeeded
+        && warm_reload_entries == 4u64
+        && warm_rep.cache_hit_count == 4u64
+        && warm_rep.executed_count == 0u64
+        && warm_rep.spawned_count == 0u64
+        && warm_hit_pct == 100u64
+        && status_is(warm_rep, "compile_core", .CacheHit, false)
+        && status_is(warm_rep, "compile_util", .CacheHit, false)
+        && status_is(warm_rep, "compile_mid", .CacheHit, false)
+        && status_is(warm_rep, "link_app", .CacheHit, false)
+
+    // Stage 3: Mutate 1 byte of upstream core.txt -> partial invalidation (util stays Hit, 3 rebuild).
+    write_text_file(core_path, "core-v2\n")?
+    let g_mut = build_diamond_graph(core_path, util_path, app_path)?
+    let mut_rep = match runner.execute(g_mut, mut reloaded_cache) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let mutated_util_hit = status_is(mut_rep, "compile_util", .CacheHit, false)
+    let mutated_rebuilt_downstream = status_is(mut_rep, "compile_core", .ExecutedOk, true)
+        && status_is(mut_rep, "compile_mid", .ExecutedOk, true)
+        && status_is(mut_rep, "link_app", .ExecutedOk, true)
+    let partial_invalidation_ok = mut_rep.all_succeeded
+        && mut_rep.cache_hit_count == 1u64
+        && mut_rep.spawned_count == 3u64
+        && mut_rep.executed_count == 3u64
+        && mutated_util_hit
+        && mutated_rebuilt_downstream
+
+    // Stage 4: Failing-task pass verifying downstream BlockedByFailure without spawning dependents.
+    let g_fail = build_failure_graph()?
+    let fail_cache = match bs_build_runner_live.DiskArtifactCache.open(fail_cache_dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let fail_rep = match runner.execute(g_fail, mut fail_cache) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let fail_exit_nonzero = match fail_rep.result_for("upstream_fail") {
+        .Some(rec) => rec.status == .ExecutedFailed && rec.spawned && rec.exit_code != 0u8,
+        .None => false,
+    }
+    let fail_pass_blocked_ok = !fail_rep.all_succeeded
+        && fail_rep.succeeded_count == 1u64
+        && fail_rep.failed_count == 1u64
+        && fail_rep.blocked_count == 2u64
+        && fail_rep.spawned_count == 2u64
+        && fail_cache.len() == 1u64
+        && status_is(fail_rep, "sibling_ok", .ExecutedOk, true)
+        && fail_exit_nonzero
+        && status_is(fail_rep, "mid_dep", .BlockedByFailure, false)
+        && status_is(fail_rep, "leaf_dep", .BlockedByFailure, false)
+
+    // Stage 5: Cyclic DAG and disallowed program fail-closed rejections before spawning.
+    let g_cyc = build_cyclic_graph()?
+    let cyc_cache = match bs_build_runner_live.DiskArtifactCache.open(cyc_cache_dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let cyc_exec_rejected = match runner.execute(g_cyc, mut cyc_cache) {
+        .Err(.DagRejected { kind: .CycleDetected, .. }) => true,
+        _ => false,
+    }
+    let cyc_plan_rejected = match runner.plan_dry_run(g_cyc) {
+        .Err(.DagRejected { kind: .CycleDetected, .. }) => true,
+        _ => false,
+    }
+    let cyclic_dag_rejected = cyc_exec_rejected && cyc_plan_rejected && cyc_cache.len() == 0u64
+
+    let g_disallow = bm_build_dag.BuildGraph.new()
+    let d0 = bm_build_dag.BuildTask.new("wave0_ok", ["/bin/echo", "ok"], 10u64)
+    let d1 = bm_build_dag.BuildTask.new("wave1_shell", ["/bin/sh", "-c", "true"], 10u64)
+    d1.add_dep("wave0_ok")
+    match g_disallow.add_task(d0) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    match g_disallow.add_task(d1) { .Ok(()) => {}, .Err(e) => return .Err(bm_build_dag.dag_error_message(e)) }
+    let disallow_cache = match bs_build_runner_live.DiskArtifactCache.open(disallow_cache_dir) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let disallowed_program_rejected = match runner.execute(g_disallow, mut disallow_cache) {
+        .Err(.ProgramNotAllowed { task_id: "wave1_shell", program: "/bin/sh" }) => disallow_cache.len() == 0u64,
+        _ => false,
+    }
+
+    // Stage 6: Sanitized plan JSON & DOT graph export + zero temp-path leakage verification.
+    let plan = match runner.plan_dry_run(g_mut) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let plan_path = join_path(tmp_dir, "plan_sanitized.json")
+    let dot_path = join_path(tmp_dir, "dag_sanitized.dot")
+    let plan_json_bytes = match bs_build_runner_live.export_plan_json_sanitized_atomic(plan_path, plan, tmp_dir) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let dot_graph_bytes = match bs_build_runner_live.export_dot_sanitized_atomic(dot_path, plan, tmp_dir) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let plan_text = match bs_build_runner_live.load_text_safe(plan_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let dot_text = match bs_build_runner_live.load_text_safe(dot_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_build_runner_live.BuildLiveError.label(e)),
+    }
+    let scrubbed = bs_build_runner_live.sanitize_temp_paths("${tmp_dir}/src/core.txt", tmp_dir)
+    let exports_sanitized_ok = plan_json_bytes == plan_text.len()
+        && dot_graph_bytes == dot_text.len()
+        && plan_text.contains("\"schema\":\"bm.build.plan.v1\"")
+        && plan_text.contains("\"task_count\":4")
+        && !plan_text.contains("/tmp")
+        && !plan_text.contains(tmp_dir)
+        && dot_text.contains("digraph build_dag {")
+        && dot_text.contains("\"compile_core\" -> \"compile_mid\"")
+        && dot_text.contains("\"compile_mid\" -> \"link_app\"")
+        && dot_text.contains("\"compile_util\" -> \"link_app\"")
+        && !dot_text.contains("/tmp")
+        && !dot_text.contains(tmp_dir)
+        && scrubbed == "<WORK_ROOT>/src/core.txt"
+        && !scrubbed.contains("/tmp")
+
+    // Stage 7: Path-traversal & option-injection fail-closed guards.
+    let traversal_guard_rejected = check_traversal_guards(core_path, plan, tmp_dir)
+
+    let ok = cold_ok
+        && warm_ok
+        && partial_invalidation_ok
+        && fail_pass_blocked_ok
+        && cyclic_dag_rejected
+        && disallowed_program_rejected
+        && traversal_guard_rejected
+        && exports_sanitized_ok
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        input_files_hashed: 3u64,
+        task_count: cold_rep.task_count,
+        wave_count: cold_rep.wave_count,
+        cold_spawned: cold_rep.spawned_count,
+        cold_executed: cold_rep.executed_count,
+        cold_cache_hits: cold_rep.cache_hit_count,
+        cold_cache_entries: cache.len(),
+        cold_ok: cold_ok,
+        warm_cache_hits: warm_rep.cache_hit_count,
+        warm_spawned: warm_rep.spawned_count,
+        warm_reload_entries: warm_reload_entries,
+        warm_hit_pct: warm_hit_pct,
+        warm_ok: warm_ok,
+        mutated_cache_hits: mut_rep.cache_hit_count,
+        mutated_spawned: mut_rep.spawned_count,
+        mutated_util_hit: mutated_util_hit,
+        mutated_rebuilt_downstream: mutated_rebuilt_downstream,
+        partial_invalidation_ok: partial_invalidation_ok,
+        fail_pass_succeeded: fail_rep.succeeded_count,
+        fail_pass_failed: fail_rep.failed_count,
+        fail_pass_blocked: fail_rep.blocked_count,
+        fail_pass_spawned: fail_rep.spawned_count,
+        fail_pass_blocked_ok: fail_pass_blocked_ok,
+        cyclic_dag_rejected: cyclic_dag_rejected,
+        disallowed_program_rejected: disallowed_program_rejected,
+        traversal_guard_rejected: traversal_guard_rejected,
+        plan_json_bytes: plan_json_bytes,
+        dot_graph_bytes: dot_graph_bytes,
+        exports_sanitized_ok: exports_sanitized_ok,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object without temp paths.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":\"bs_build_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"input_files_hashed\":")
+    out.push_u64(r.input_files_hashed)
+    out.push_str(",\"task_count\":")
+    out.push_u64(r.task_count)
+    out.push_str(",\"wave_count\":")
+    out.push_u64(r.wave_count)
+    out.push_str(",\"cold_spawned\":")
+    out.push_u64(r.cold_spawned)
+    out.push_str(",\"cold_executed\":")
+    out.push_u64(r.cold_executed)
+    out.push_str(",\"cold_cache_hits\":")
+    out.push_u64(r.cold_cache_hits)
+    out.push_str(",\"cold_cache_entries\":")
+    out.push_u64(r.cold_cache_entries)
+    out.push_str(",\"cold_ok\":")
+    push_json_bool(mut out, r.cold_ok)
+    out.push_str(",\"warm_cache_hits\":")
+    out.push_u64(r.warm_cache_hits)
+    out.push_str(",\"warm_spawned\":")
+    out.push_u64(r.warm_spawned)
+    out.push_str(",\"warm_reload_entries\":")
+    out.push_u64(r.warm_reload_entries)
+    out.push_str(",\"warm_hit_pct\":")
+    out.push_u64(r.warm_hit_pct)
+    out.push_str(",\"warm_ok\":")
+    push_json_bool(mut out, r.warm_ok)
+    out.push_str(",\"mutated_cache_hits\":")
+    out.push_u64(r.mutated_cache_hits)
+    out.push_str(",\"mutated_spawned\":")
+    out.push_u64(r.mutated_spawned)
+    out.push_str(",\"mutated_util_hit\":")
+    push_json_bool(mut out, r.mutated_util_hit)
+    out.push_str(",\"mutated_rebuilt_downstream\":")
+    push_json_bool(mut out, r.mutated_rebuilt_downstream)
+    out.push_str(",\"partial_invalidation_ok\":")
+    push_json_bool(mut out, r.partial_invalidation_ok)
+    out.push_str(",\"fail_pass_succeeded\":")
+    out.push_u64(r.fail_pass_succeeded)
+    out.push_str(",\"fail_pass_failed\":")
+    out.push_u64(r.fail_pass_failed)
+    out.push_str(",\"fail_pass_blocked\":")
+    out.push_u64(r.fail_pass_blocked)
+    out.push_str(",\"fail_pass_spawned\":")
+    out.push_u64(r.fail_pass_spawned)
+    out.push_str(",\"fail_pass_blocked_ok\":")
+    push_json_bool(mut out, r.fail_pass_blocked_ok)
+    out.push_str(",\"cyclic_dag_rejected\":")
+    push_json_bool(mut out, r.cyclic_dag_rejected)
+    out.push_str(",\"disallowed_program_rejected\":")
+    push_json_bool(mut out, r.disallowed_program_rejected)
+    out.push_str(",\"traversal_guard_rejected\":")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_str(",\"plan_json_bytes\":")
+    out.push_u64(r.plan_json_bytes)
+    out.push_str(",\"dot_graph_bytes\":")
+    out.push_u64(r.dot_graph_bytes)
+    out.push_str(",\"exports_sanitized_ok\":")
+    push_json_bool(mut out, r.exports_sanitized_ok)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary without temp paths.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("bs_build_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str(" inputs=")
+    out.push_u64(r.input_files_hashed)
+    out.push_str(" tasks=")
+    out.push_u64(r.task_count)
+    out.push_str(" waves=")
+    out.push_u64(r.wave_count)
+    out.push_str("\ncold_build: spawned=")
+    out.push_u64(r.cold_spawned)
+    out.push_str(" executed=")
+    out.push_u64(r.cold_executed)
+    out.push_str(" hits=")
+    out.push_u64(r.cold_cache_hits)
+    out.push_str(" cache_entries=")
+    out.push_u64(r.cold_cache_entries)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.cold_ok)
+    out.push_str("\nwarm_rebuild: hits=")
+    out.push_u64(r.warm_cache_hits)
+    out.push_str(" spawned=")
+    out.push_u64(r.warm_spawned)
+    out.push_str(" reloaded=")
+    out.push_u64(r.warm_reload_entries)
+    out.push_str(" hit_pct=")
+    out.push_u64(r.warm_hit_pct)
+    out.push_str("% ok=")
+    push_json_bool(mut out, r.warm_ok)
+    out.push_str("\npartial_invalidation: hits=")
+    out.push_u64(r.mutated_cache_hits)
+    out.push_str(" spawned=")
+    out.push_u64(r.mutated_spawned)
+    out.push_str(" util_hit=")
+    push_json_bool(mut out, r.mutated_util_hit)
+    out.push_str(" downstream_rebuilt=")
+    push_json_bool(mut out, r.mutated_rebuilt_downstream)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.partial_invalidation_ok)
+    out.push_str("\nfailure_pass: succeeded=")
+    out.push_u64(r.fail_pass_succeeded)
+    out.push_str(" failed=")
+    out.push_u64(r.fail_pass_failed)
+    out.push_str(" blocked=")
+    out.push_u64(r.fail_pass_blocked)
+    out.push_str(" spawned=")
+    out.push_u64(r.fail_pass_spawned)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.fail_pass_blocked_ok)
+    out.push_str("\nguards: cyclic_rejected=")
+    push_json_bool(mut out, r.cyclic_dag_rejected)
+    out.push_str(" disallowed_rejected=")
+    push_json_bool(mut out, r.disallowed_program_rejected)
+    out.push_str(" traversal_rejected=")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_str("\nexports: plan_json_bytes=")
+    out.push_u64(r.plan_json_bytes)
+    out.push_str(" dot_graph_bytes=")
+    out.push_u64(r.dot_graph_bytes)
+    out.push_str(" sanitized_ok=")
+    push_json_bool(mut out, r.exports_sanitized_ok)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return 1u8
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !write_stdout_line(body) {
+        return 1u8
+    }
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

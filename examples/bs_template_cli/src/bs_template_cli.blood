@@ -1,0 +1,720 @@
+/// `bs_template_cli`: runnable live on-disk sandboxed template renderer and batch
+/// directory generator, idempotent zero-rewrite verifier, deterministic `GenManifest`
+/// save/reload auditor, strict-undefined and fuel-exhaustion fail-closed verifier,
+/// and path-traversal / root-containment guard self-test CLI composing
+/// `bs_template_gen_live` and `bm_template_ast`.
+namespace bs_template_cli
+
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+priv const B_LF: u8 = 10u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_ZERO: u8 = 48u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_template_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured telemetry emitted by the live sandboxed template generation self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub batch_file_count: u64,
+    pub batch_written_count: u64,
+    pub batch_unchanged_count: u64,
+    pub batch_total_bytes: u64,
+    pub batch_steps_used: u64,
+    pub batch_escapes_applied: u64,
+    pub batch_vars_resolved: u64,
+    pub html_xss_escaped_ok: bool,
+    pub html_crc32c: u32,
+    pub json_escaped_ok: bool,
+    pub json_crc32c: u32,
+    pub plain_rendered_ok: bool,
+    pub plain_crc32c: u32,
+    pub rerun_written_count: u64,
+    pub rerun_unchanged_count: u64,
+    pub rerun_idempotent_ok: bool,
+    pub manifest_bytes: u64,
+    pub manifest_entries: u64,
+    pub manifest_roundtrip_ok: bool,
+    pub receipt_export_sanitized_ok: bool,
+    pub strict_undefined_fail_closed_ok: bool,
+    pub fuel_exhaustion_fail_closed_ok: bool,
+    pub traversal_containment_rejected: bool,
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_template_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(B_ZERO + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_u64_hex16(mut out: std.bytes.Bytes, val: u64) {
+    let shift = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((val >> shift) & 0x0fu64).to_u8()
+        push_hex_nibble(mut out, nib)
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+priv fn push_u32_hex8_quoted(mut out: std.bytes.Bytes, val: u32) {
+    out.push_byte(B_QUOTE)
+    let shift = 28u32
+    for _i in 0u64..8u64 {
+        let nib = ((val >> shift) & 0x0fu32).to_u8()
+        push_hex_nibble(mut out, nib)
+        if shift >= 4u32 {
+            shift -= 4u32
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_template_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    push_u64_hex16(mut buf, std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn create_sub_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn write_text_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, str_to_vec_u8(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write_failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+priv fn crc32c_of_str(s: str) -> u32 {
+    let raw = str_to_vec_u8(s)
+    std.hash.crc32c(raw[0u64..raw.len()])
+}
+
+priv fn is_valid_json(text: str) -> bool {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    let ok: bool = try {
+        let _cur = std.json.Cursor.new(b.view_of())
+        let _fmt = std.json.format_pretty(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    ok
+}
+
+/// Builds the deterministic template context used by the live self-test scenario.
+pub fn build_scenario_context() -> bm_template_ast.TemplateContext {
+    let ctx = bm_template_ast.TemplateContext.new()
+    ctx.set_str("title", "Template Sandbox")
+    ctx.set_str("payload", "<script>alert(\"xss\")</script>'&")
+    ctx.set_str("json_note", "line1\n\"quoted\"\\slash")
+    ctx.set_str("raw_tag", "<plain & raw>")
+    ctx.set_path_str("site.name", "render-edge")
+    ctx.set_path_int("site.port", 8443i64)
+    ctx.set_path_bool("site.tls", true)
+    let t0 = ctx.push_str("alpha")
+    let t1 = ctx.push_str("beta")
+    let t2 = ctx.push_str("gamma")
+    let tags: Vec<u32> = [t0, t1, t2]
+    let list_id = ctx.push_list(tags)
+    ctx.set("tags", list_id)
+    ctx
+}
+
+/// Populates a sandboxed batch template source tree with HTML, JSON, plain-text, and ignored sidecar files.
+pub fn populate_batch_source_dir(src_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let pages_dir = join_path(src_dir, "pages")
+    let api_dir = join_path(src_dir, "api")
+    create_sub_dir(pages_dir)?
+    create_sub_dir(api_dir)?
+
+    write_text_file(
+        join_path(pages_dir, "index.html.tmpl"),
+        "<h1>{{ title }}</h1><p>{{ payload }}</p><ul>{% for tag in tags %}<li>{{ tag }}</li>{% endfor %}</ul>",
+    )?
+    write_text_file(
+        join_path(api_dir, "config.json.tmpl"),
+        "{\"service\":\"{{ site.name }}\",\"note\":\"{{ json_note }}\",\"port\":{{ site.port }},\"tls\":{{ site.tls }}}",
+    )?
+    write_text_file(
+        join_path(src_dir, "notes.txt.tmpl"),
+        "SERVICE={{ site.name }} RAW={{ raw_tag }}",
+    )?
+    write_text_file(
+        join_path(src_dir, "ignored.md"),
+        "sidecar file ignored by batch template generator",
+    )?
+    .Ok(())
+}
+
+priv fn check_traversal_and_containment_guards(
+    src_dir: str,
+    out_dir: str,
+    gen: bs_template_gen_live.TemplateGen,
+    manifest: bs_template_gen_live.GenManifest,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v_parent = bs_template_gen_live.validate_safe_path("/tmp/../etc/passwd") is .Err(.PathTraversal)
+    let v_bslash = bs_template_gen_live.validate_safe_path("templates\\..\\escape.html.tmpl") is .Err(.PathTraversal)
+    let v_rel_up = bs_template_gen_live.validate_rel_subpath("../escape.html") is .Err(.PathTraversal)
+    let v_rel_dot = bs_template_gen_live.validate_rel_subpath("pages/./index.html") is .Err(.PathTraversal)
+    let v_rel_abs = bs_template_gen_live.validate_rel_subpath("/etc/passwd") is .Err(.PathOutsideRoot)
+    let v_rel_drv = bs_template_gen_live.validate_rel_subpath("C:escape.html") is .Err(.PathOutsideRoot)
+    let r_trav = bs_template_gen_live.resolve_contained_path(src_dir, "../escape.tmpl") is .Err(.PathTraversal)
+    let r_abs = bs_template_gen_live.resolve_contained_path(out_dir, "/etc/shadow") is .Err(.PathOutsideRoot)
+    let g_bad_src = bs_template_gen_live.TemplateGen.new("/tmp/../bad_src", out_dir) is .Err(.PathTraversal)
+    let g_bad_out = bs_template_gen_live.TemplateGen.new(src_dir, "/tmp/../bad_out") is .Err(.PathTraversal)
+    let rf_src_trav = gen.render_file("../escape.html.tmpl", "safe.html", build_scenario_context()) is .Err(.PathTraversal)
+    let rf_dst_trav = gen.render_file("notes.txt.tmpl", "../escape.txt", build_scenario_context()) is .Err(.PathTraversal)
+    let rf_dst_abs = gen.render_file("notes.txt.tmpl", "/tmp/outside.txt", build_scenario_context()) is .Err(.PathOutsideRoot)
+    let sm_trav = gen.save_manifest("../escape_manifest.json", manifest) is .Err(.PathTraversal)
+    let lm_abs = gen.load_manifest("/etc/passwd") is .Err(.PathOutsideRoot)
+    let lmf_trav = bs_template_gen_live.load_manifest_file("/tmp/../escape_manifest.json") is .Err(.PathTraversal)
+
+    v_parent
+        && v_bslash
+        && v_rel_up
+        && v_rel_dot
+        && v_rel_abs
+        && v_rel_drv
+        && r_trav
+        && r_abs
+        && g_bad_src
+        && g_bad_out
+        && rf_src_trav
+        && rf_dst_trav
+        && rf_dst_abs
+        && sm_trav
+        && lm_abs
+        && lmf_trav
+}
+
+/// Runs the live end-to-end sandboxed template generation self-test with `/tmp/` cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let src_dir = join_path(tmp_dir, "src")
+    let out_dir = join_path(tmp_dir, "out")
+    let guard_src = join_path(tmp_dir, "guard_src")
+    let guard_out = join_path(tmp_dir, "guard_out")
+    create_sub_dir(src_dir)?
+    create_sub_dir(guard_src)?
+    create_sub_dir(guard_out)?
+
+    // Stage 1: Populate and generate batch directory (.html.tmpl, .json.tmpl, plain .tmpl + ignored sidecar)
+    populate_batch_source_dir(src_dir)?
+
+    let gen = match bs_template_gen_live.TemplateGen.new(src_dir, out_dir) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let first_run = match gen.generate_dir(build_scenario_context()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+
+    let html_disk = match bs_template_gen_live.read_text_file_bounded(
+        join_path(out_dir, "pages/index.html"),
+        bs_template_gen_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let json_disk = match bs_template_gen_live.read_text_file_bounded(
+        join_path(out_dir, "api/config.json"),
+        bs_template_gen_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let plain_disk = match bs_template_gen_live.read_text_file_bounded(
+        join_path(out_dir, "notes.txt"),
+        bs_template_gen_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let sidecar_absent = try {
+        !std.sys.Fs.exists(join_path(out_dir, "ignored.md"))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("exists_failed: ${kind.message()}"),
+    }
+
+    let entries_ordered = first_run.manifest.entries.len() == 3u64
+        && first_run.manifest.entries[0u64].rel_dst == "api/config.json"
+        && first_run.manifest.entries[0u64].escape_mode == .Json
+        && first_run.manifest.entries[1u64].rel_dst == "notes.txt"
+        && first_run.manifest.entries[1u64].escape_mode == .None
+        && first_run.manifest.entries[2u64].rel_dst == "pages/index.html"
+        && first_run.manifest.entries[2u64].escape_mode == .Html
+
+    let html_crc = crc32c_of_str(html_disk)
+    let json_crc = crc32c_of_str(json_disk)
+    let plain_crc = crc32c_of_str(plain_disk)
+
+    let html_xss_escaped_ok = entries_ordered
+        && !html_disk.contains("<script>")
+        && !html_disk.contains("</script>")
+        && html_disk.contains("&lt;script&gt;")
+        && html_disk.contains("&quot;xss&quot;")
+        && html_disk.contains("&amp;")
+        && html_disk.contains("<li>alpha</li><li>beta</li><li>gamma</li>")
+        && first_run.manifest.entries[2u64].escapes_applied > 0u64
+        && first_run.manifest.entries[2u64].crc32c == html_crc
+
+    let expected_json = "{\"service\":\"render-edge\",\"note\":\"line1\\n\\\"quoted\\\"\\\\slash\",\"port\":8443,\"tls\":true}"
+    let json_escaped_ok = entries_ordered
+        && json_disk == expected_json
+        && is_valid_json(json_disk)
+        && first_run.manifest.entries[0u64].escapes_applied > 0u64
+        && first_run.manifest.entries[0u64].crc32c == json_crc
+
+    let expected_plain = "SERVICE=render-edge RAW=<plain & raw>"
+    let plain_rendered_ok = entries_ordered
+        && plain_disk == expected_plain
+        && sidecar_absent
+        && first_run.manifest.entries[1u64].escapes_applied == 0u64
+        && first_run.manifest.entries[1u64].crc32c == plain_crc
+
+    // Stage 2: Re-run verifying idempotent 0 rewrites (unchanged_count == file_count)
+    let second_run = match gen.generate_dir(build_scenario_context()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let third_run = match gen.generate_dir(build_scenario_context()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let rerun_entries_match = second_run.manifest.entries.len() == first_run.manifest.entries.len()
+        && for i in 0u64..second_run.manifest.entries.len() {
+            let e1 = first_run.manifest.entries[i]
+            let e2 = second_run.manifest.entries[i]
+            if e2.written || e2.crc32c != e1.crc32c || e2.bytes != e1.bytes {
+                break false
+            }
+        } else {
+            true
+        }
+    let rerun_idempotent_ok = second_run.file_count == first_run.file_count
+        && second_run.written_count == 0u64
+        && second_run.unchanged_count == second_run.file_count
+        && second_run.total_bytes == first_run.total_bytes
+        && rerun_entries_match
+        && third_run.written_count == 0u64
+        && third_run.unchanged_count == third_run.file_count
+        && !third_run.manifest_written
+        && third_run.manifest.snapshot_json() == second_run.manifest.snapshot_json()
+
+    // Stage 3: Save & reload deterministic GenManifest and verify zero /tmp leaks in exported JSON
+    let loaded_default = match gen.load_manifest(bs_template_gen_live.DEFAULT_MANIFEST_REL) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let saved_manifest_rel = "meta/saved_manifest.json"
+    let saved_bytes = match gen.save_manifest(saved_manifest_rel, loaded_default) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let reloaded_saved = match gen.load_manifest(saved_manifest_rel) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let reloaded_direct = match bs_template_gen_live.load_manifest_file(join_path(out_dir, saved_manifest_rel)) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let manifest_json = reloaded_saved.snapshot_json()
+    let manifest_roundtrip_ok = reloaded_saved.version == bs_template_gen_live.FORMAT_VERSION
+        && reloaded_saved.file_count == 3u64
+        && reloaded_saved.written_count == 0u64
+        && reloaded_saved.unchanged_count == 3u64
+        && reloaded_saved.entries.len() == 3u64
+        && saved_bytes == manifest_json.len()
+        && manifest_json == second_run.manifest.snapshot_json()
+        && manifest_json == reloaded_direct.snapshot_json()
+        && is_valid_json(manifest_json)
+        && !manifest_json.contains("/tmp")
+
+    let receipt_san = first_run.snapshot_json(bs_template_gen_live.JsonExportOptions.sanitized())
+    let receipt_base = first_run.snapshot_json(bs_template_gen_live.JsonExportOptions.basename_only())
+    let receipt_export_sanitized_ok = is_valid_json(receipt_san)
+        && is_valid_json(receipt_base)
+        && !receipt_san.contains("/tmp")
+        && !receipt_base.contains("/tmp")
+        && receipt_san.contains("\"src_root\":null")
+        && receipt_base.contains("\"src_root\":\"src\"")
+
+    // Stage 4: Strict-undefined & fuel-exhaustion fail-closed preserving existing disk output
+    write_text_file(join_path(guard_src, "01_good.html.tmpl"), "<p>GOOD_V1 {{ title }}</p>")?
+    write_text_file(join_path(guard_src, "02_target.html.tmpl"), "<p>TARGET_V1</p>")?
+    let guard_gen = match bs_template_gen_live.TemplateGen.new(guard_src, guard_out) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let _baseline = match guard_gen.generate_dir(build_scenario_context()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+
+    // Mutate 01 to v2 and break 02 with an undefined variable; two-phase batch must fail closed and keep both v1 files.
+    write_text_file(join_path(guard_src, "01_good.html.tmpl"), "<p>SHOULD_NOT_WRITE</p>")?
+    write_text_file(join_path(guard_src, "02_target.html.tmpl"), "<p>{{ undefined_symbol }}</p>")?
+    let undef_err_ok = match guard_gen.generate_dir(build_scenario_context()) {
+        .Err(.Template { kind, line: _, col: _ }) => kind == .UndefinedVariable,
+        _ => false,
+    }
+    let kept_good = match bs_template_gen_live.read_text_file_bounded(
+        join_path(guard_out, "01_good.html"),
+        bs_template_gen_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let kept_target = match bs_template_gen_live.read_text_file_bounded(
+        join_path(guard_out, "02_target.html"),
+        bs_template_gen_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let strict_undefined_fail_closed_ok = undef_err_ok
+        && kept_good == "<p>GOOD_V1 Template Sandbox</p>"
+        && kept_target == "<p>TARGET_V1</p>"
+
+    // Fuel exhaustion on nested loops must fail closed and preserve prior disk output.
+    write_text_file(
+        join_path(guard_src, "02_target.html.tmpl"),
+        "{% for a in tags %}{% for b in tags %}{{ a }}-{{ b }}{% endfor %}{% endfor %}",
+    )?
+    let fuel_cfg = bs_template_gen_live.GenConfig.defaults()
+    fuel_cfg.limits.max_fuel = 5u64
+    let fuel_gen = match bs_template_gen_live.TemplateGen.with_config(guard_src, guard_out, fuel_cfg) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let fuel_err_ok = match fuel_gen.render_file("02_target.html.tmpl", "02_target.html", build_scenario_context()) {
+        .Err(.Template { kind, line: _, col: _ }) => kind == .FuelExhausted,
+        _ => false,
+    }
+    let kept_after_fuel = match bs_template_gen_live.read_text_file_bounded(
+        join_path(guard_out, "02_target.html"),
+        bs_template_gen_live.DEFAULT_MAX_FILE_BYTES,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_template_gen_live.TemplateGenError.label(e)),
+    }
+    let fuel_exhaustion_fail_closed_ok = fuel_err_ok && kept_after_fuel == "<p>TARGET_V1</p>"
+
+    // Stage 5: Path-traversal and root-containment rejection across all entrypoints
+    let traversal_ok = check_traversal_and_containment_guards(src_dir, out_dir, gen, reloaded_saved)
+
+    let ok = first_run.file_count == 3u64
+        && first_run.written_count == 3u64
+        && first_run.unchanged_count == 0u64
+        && first_run.manifest_written
+        && html_xss_escaped_ok
+        && json_escaped_ok
+        && plain_rendered_ok
+        && rerun_idempotent_ok
+        && manifest_roundtrip_ok
+        && receipt_export_sanitized_ok
+        && strict_undefined_fail_closed_ok
+        && fuel_exhaustion_fail_closed_ok
+        && traversal_ok
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        batch_file_count: first_run.file_count,
+        batch_written_count: first_run.written_count,
+        batch_unchanged_count: first_run.unchanged_count,
+        batch_total_bytes: first_run.total_bytes,
+        batch_steps_used: first_run.steps_used,
+        batch_escapes_applied: first_run.escapes_applied,
+        batch_vars_resolved: first_run.vars_resolved,
+        html_xss_escaped_ok: html_xss_escaped_ok,
+        html_crc32c: html_crc,
+        json_escaped_ok: json_escaped_ok,
+        json_crc32c: json_crc,
+        plain_rendered_ok: plain_rendered_ok,
+        plain_crc32c: plain_crc,
+        rerun_written_count: second_run.written_count,
+        rerun_unchanged_count: second_run.unchanged_count,
+        rerun_idempotent_ok: rerun_idempotent_ok,
+        manifest_bytes: saved_bytes,
+        manifest_entries: reloaded_saved.file_count,
+        manifest_roundtrip_ok: manifest_roundtrip_ok,
+        receipt_export_sanitized_ok: receipt_export_sanitized_ok,
+        strict_undefined_fail_closed_ok: strict_undefined_fail_closed_ok,
+        fuel_exhaustion_fail_closed_ok: fuel_exhaustion_fail_closed_ok,
+        traversal_containment_rejected: traversal_ok,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object without temp paths.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":\"bs_template_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"batch_file_count\":")
+    out.push_u64(r.batch_file_count)
+    out.push_str(",\"batch_written_count\":")
+    out.push_u64(r.batch_written_count)
+    out.push_str(",\"batch_unchanged_count\":")
+    out.push_u64(r.batch_unchanged_count)
+    out.push_str(",\"batch_total_bytes\":")
+    out.push_u64(r.batch_total_bytes)
+    out.push_str(",\"batch_steps_used\":")
+    out.push_u64(r.batch_steps_used)
+    out.push_str(",\"batch_escapes_applied\":")
+    out.push_u64(r.batch_escapes_applied)
+    out.push_str(",\"batch_vars_resolved\":")
+    out.push_u64(r.batch_vars_resolved)
+    out.push_str(",\"html_xss_escaped_ok\":")
+    push_json_bool(mut out, r.html_xss_escaped_ok)
+    out.push_str(",\"html_crc32c\":")
+    out.push_u64(r.html_crc32c.to_u64())
+    out.push_str(",\"html_crc32c_hex\":")
+    push_u32_hex8_quoted(mut out, r.html_crc32c)
+    out.push_str(",\"json_escaped_ok\":")
+    push_json_bool(mut out, r.json_escaped_ok)
+    out.push_str(",\"json_crc32c\":")
+    out.push_u64(r.json_crc32c.to_u64())
+    out.push_str(",\"json_crc32c_hex\":")
+    push_u32_hex8_quoted(mut out, r.json_crc32c)
+    out.push_str(",\"plain_rendered_ok\":")
+    push_json_bool(mut out, r.plain_rendered_ok)
+    out.push_str(",\"plain_crc32c\":")
+    out.push_u64(r.plain_crc32c.to_u64())
+    out.push_str(",\"plain_crc32c_hex\":")
+    push_u32_hex8_quoted(mut out, r.plain_crc32c)
+    out.push_str(",\"rerun_written_count\":")
+    out.push_u64(r.rerun_written_count)
+    out.push_str(",\"rerun_unchanged_count\":")
+    out.push_u64(r.rerun_unchanged_count)
+    out.push_str(",\"rerun_idempotent_ok\":")
+    push_json_bool(mut out, r.rerun_idempotent_ok)
+    out.push_str(",\"manifest_bytes\":")
+    out.push_u64(r.manifest_bytes)
+    out.push_str(",\"manifest_entries\":")
+    out.push_u64(r.manifest_entries)
+    out.push_str(",\"manifest_roundtrip_ok\":")
+    push_json_bool(mut out, r.manifest_roundtrip_ok)
+    out.push_str(",\"receipt_export_sanitized_ok\":")
+    push_json_bool(mut out, r.receipt_export_sanitized_ok)
+    out.push_str(",\"strict_undefined_fail_closed_ok\":")
+    push_json_bool(mut out, r.strict_undefined_fail_closed_ok)
+    out.push_str(",\"fuel_exhaustion_fail_closed_ok\":")
+    push_json_bool(mut out, r.fuel_exhaustion_fail_closed_ok)
+    out.push_str(",\"traversal_containment_rejected\":")
+    push_json_bool(mut out, r.traversal_containment_rejected)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary without temp paths.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_template_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str(" files=")
+    out.push_u64(r.batch_file_count)
+    out.push_str(" written=")
+    out.push_u64(r.batch_written_count)
+    out.push_str(" unchanged=")
+    out.push_u64(r.batch_unchanged_count)
+    out.push_str(" bytes=")
+    out.push_u64(r.batch_total_bytes)
+    out.push_str("\nescaping: html_xss_ok=")
+    push_json_bool(mut out, r.html_xss_escaped_ok)
+    out.push_str(" json_ok=")
+    push_json_bool(mut out, r.json_escaped_ok)
+    out.push_str(" plain_ok=")
+    push_json_bool(mut out, r.plain_rendered_ok)
+    out.push_str(" escapes=")
+    out.push_u64(r.batch_escapes_applied)
+    out.push_str(" vars=")
+    out.push_u64(r.batch_vars_resolved)
+    out.push_str(" steps=")
+    out.push_u64(r.batch_steps_used)
+    out.push_str("\nidempotency: rerun_written=")
+    out.push_u64(r.rerun_written_count)
+    out.push_str(" rerun_unchanged=")
+    out.push_u64(r.rerun_unchanged_count)
+    out.push_str(" ok=")
+    push_json_bool(mut out, r.rerun_idempotent_ok)
+    out.push_str("\nmanifest: bytes=")
+    out.push_u64(r.manifest_bytes)
+    out.push_str(" entries=")
+    out.push_u64(r.manifest_entries)
+    out.push_str(" roundtrip_ok=")
+    push_json_bool(mut out, r.manifest_roundtrip_ok)
+    out.push_str(" sanitized_ok=")
+    push_json_bool(mut out, r.receipt_export_sanitized_ok)
+    out.push_str("\nfail_closed: strict_undefined_ok=")
+    push_json_bool(mut out, r.strict_undefined_fail_closed_ok)
+    out.push_str(" fuel_exhaustion_ok=")
+    push_json_bool(mut out, r.fuel_exhaustion_fail_closed_ok)
+    out.push_str("\nguards: traversal_containment_rejected=")
+    push_json_bool(mut out, r.traversal_containment_rejected)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return 1u8
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !write_stdout_line(body) {
+        return 1u8
+    }
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
