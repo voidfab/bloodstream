@@ -1,0 +1,633 @@
+/// `bs_pdf_cli`: runnable live PDF emit, verification, tamper audit, and export
+/// self-test CLI composing `bs_pdf_export_live` and `bm_pdf_mini`.
+namespace bs_pdf_cli
+
+/// Exit code returned for invalid or unknown CLI flags.
+pub const EXIT_USAGE: u8 = 2u8
+priv const B_LF: u8 = 10u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Output encoding selected for CLI receipts.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json,
+    Human,
+}
+
+/// Parsed command-line configuration for `bs_pdf_cli`.
+@derive(Copy)
+pub struct CliConfig {
+    pub format: OutputFormat,
+    pub self_test: bool,
+    pub show_help: bool,
+}
+
+/// Error returned when parsing invalid CLI arguments.
+pub struct CliError {
+    pub code: u8,
+    pub message: str,
+}
+
+/// Structured telemetry emitted by the live PDF self-test.
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub pdf_version: str,
+    pub pdf_header_ok: bool,
+    pub multipage_bytes: u64,
+    pub multipage_crc32c: u32,
+    pub multipage_pages: u64,
+    pub multipage_objects: u64,
+    pub multipage_xref_offset: u64,
+    pub multipage_xref_entries: u64,
+    pub extracted_text_runs: u64,
+    pub text_extract_ok: bool,
+    pub audit_total_files: u64,
+    pub audit_valid_files: u64,
+    pub audit_invalid_files: u64,
+    pub audit_io_failed_files: u64,
+    pub audit_total_pages: u64,
+    pub tampered_xref_detected: bool,
+    pub json_report_bytes: u64,
+    pub jsonl_report_bytes: u64,
+    pub jsonl_lines: u64,
+    pub json_roundtrip_ok: bool,
+    pub jsonl_roundtrip_ok: bool,
+    pub traversal_guard_rejected: bool,
+}
+
+/// Returns concise CLI usage text for `--help` / `-h`.
+pub fn usage_text() -> str {
+    "Usage: bs_pdf_cli [--self-test] [--human] [-h|--help]\n"
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CliConfig`.
+pub fn parse_args(args: [str]) -> Result<CliConfig, CliError> {
+    let format = OutputFormat.Json
+    let self_test = false
+    let show_help = false
+    for i in 0u64..args.len() {
+        let arg = args[i]
+        if arg == "--self-test" {
+            self_test = true
+        } else if arg == "--human" {
+            format = OutputFormat.Human
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+        } else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                message: "unknown flag: ${arg}",
+            })
+        }
+    }
+    if !show_help {
+        self_test = true
+    }
+    .Ok(CliConfig {
+        format: format,
+        self_test: self_test,
+        show_help: show_help,
+    })
+}
+
+priv fn push_hex_nibble(mut out: std.bytes.Bytes, n: u8) {
+    if n < 10u8 {
+        out.push_byte(48u8 + n)
+    } else {
+        out.push_byte(87u8 + n)
+    }
+}
+
+priv fn push_u64_hex16(mut out: std.bytes.Bytes, val: u64) {
+    let shift = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((val >> shift) & 0x0fu64).to_u8()
+        push_hex_nibble(mut out, nib)
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+priv fn push_u32_hex8_quoted(mut out: std.bytes.Bytes, val: u32) {
+    out.push_byte(B_QUOTE)
+    let shift = 28u32
+    for _i in 0u64..8u64 {
+        let nib = ((val >> shift) & 0x0fu32).to_u8()
+        push_hex_nibble(mut out, nib)
+        if shift >= 4u32 {
+            shift -= 4u32
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    out.push_str(s)
+    out.push_byte(B_QUOTE)
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_temp_dir(tag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("/tmp/bs_pdf_cli_")
+    buf.push_str(tag)
+    buf.push_str("_")
+    push_u64_hex16(mut buf, std.sys.Clock.now())
+    let dir = buf.into_str_lossy()
+    remove_dir_quiet(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_dir_failed: ${kind.message()}"),
+    }
+    .Ok(dir)
+}
+
+priv fn write_raw_bytes(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write_failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+priv fn write_text_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let data: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0u64..text.len() {
+        data.push(text.byte(i))
+    }
+    write_raw_bytes(path, data)
+}
+
+priv fn split_lines_nonempty(s: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == B_LF {
+            if i > start {
+                let b = std.bytes.Bytes.with_capacity(i - start)
+                for j in start..i {
+                    b.push_byte(s.byte(j))
+                }
+                lines.push(b.into_str_lossy())
+            }
+            start = i + 1u64
+        }
+    }
+    if start < s.len() {
+        let b = std.bytes.Bytes.with_capacity(s.len() - start)
+        for j in start..s.len() {
+            b.push_byte(s.byte(j))
+        }
+        lines.push(b.into_str_lossy())
+    }
+    move lines
+}
+
+priv fn has_pdf14_header(raw: Vec<u8>) -> bool {
+    let hdr = "%PDF-1.4"
+    if raw.len() < hdr.len() {
+        return false
+    }
+    for i in 0u64..hdr.len() {
+        if raw[i] != hdr.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds a deterministic two-page vector PDF report with chart bars, polyline, and text runs.
+pub fn build_multipage_vector_doc() -> Result<bm_pdf_mini.PdfDoc, bm_pdf_mini.PdfError> {
+    let body: Vec<str> = [
+        "Throughput: 18,400 ops/sec",
+        "Integrity: xref verified",
+        "Status: nominal",
+    ]
+    let bars: Vec<f64> = [14.0f64, 26.5f64, 19.0f64, 33.0f64, 28.5f64]
+    let spec = bs_pdf_export_live.VectorReportSpec {
+        title: "Stream Vector Report",
+        author: "PdfCli",
+        subtitle: "Page 1 Telemetry Snapshot",
+        body_lines: body,
+        chart_values: bars,
+        page_size: .A4,
+    }
+    let doc = bs_pdf_export_live.build_vector_report_doc(spec)?
+
+    let p2 = bm_pdf_mini.PdfPage.letter()
+    p2.save_state()?
+    p2.set_stroke_rgb(0.20f64, 0.32f64, 0.48f64)?
+    p2.set_line_width(1.25f64)?
+    p2.draw_rect(48.0f64, 660.0f64, 516.0f64, 84.0f64, .Stroke)?
+    p2.set_fill_rgb(0.10f64, 0.12f64, 0.16f64)?
+    p2.draw_text(.HelveticaBold, 14.0f64, 62.0f64, 718.0f64, "Page 2 Audit Summary")?
+    p2.draw_text(.Courier, 10.0f64, 62.0f64, 694.0f64, "Check: exact xref offsets & Tj text")?
+    p2.draw_line(48.0f64, 646.0f64, 564.0f64, 646.0f64)?
+    p2.restore_state()?
+    doc.add_page(move p2)?
+    .Ok(doc)
+}
+
+priv fn build_appendix_doc() -> Result<bm_pdf_mini.PdfDoc, bm_pdf_mini.PdfError> {
+    let doc = bm_pdf_mini.PdfDoc.new("Appendix", "PdfCli")
+    let page = bm_pdf_mini.PdfPage.a4()
+    page.draw_text(.Helvetica, 12.0f64, 54.0f64, 740.0f64, "Appendix Verified Entry")?
+    doc.add_page(move page)?
+    .Ok(doc)
+}
+
+/// Shifts entry 1's 10-digit `xref` byte offset by 1 to produce a deterministically tampered PDF.
+pub fn tamper_xref_entry1(src: Vec<u8>, xref_offset: u64) -> Result<Vec<u8>, str> {
+    let n = src.len()
+    if xref_offset >= n {
+        return .Err("xref_offset_out_of_bounds")
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(src[i])
+    }
+    let nl_seen = 0u64
+    let entry1_start = for i in xref_offset..n {
+        if out[i] == B_LF {
+            nl_seen += 1u64
+            if nl_seen == 3u64 {
+                break i + 1u64
+            }
+        }
+    } else {
+        return .Err("xref_entry1_not_found")
+    }
+    if entry1_start + 10u64 > n {
+        return .Err("xref_entry1_not_found")
+    }
+    let digit_idx = entry1_start + 9u64
+    let orig = out[digit_idx]
+    if orig < B_ZERO || orig > B_NINE {
+        return .Err("xref_entry1_not_digit")
+    }
+    out[digit_idx] = if orig == B_NINE { B_ZERO } else { orig + 1u8 }
+    .Ok(out)
+}
+
+priv fn verify_expected_text_runs(texts: Vec<str>) -> bool {
+    texts.len() == 7u64
+        && texts[0u64] == "Stream Vector Report"
+        && texts[1u64] == "Page 1 Telemetry Snapshot"
+        && texts[2u64] == "Throughput: 18,400 ops/sec"
+        && texts[3u64] == "Integrity: xref verified"
+        && texts[4u64] == "Status: nominal"
+        && texts[5u64] == "Page 2 Audit Summary"
+        && texts[6u64] == "Check: exact xref offsets & Tj text"
+}
+
+priv fn check_traversal_guard(dummy_report: bs_pdf_export_live.BatchPdfAuditReport) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let doc = match build_appendix_doc() {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let v = bs_pdf_export_live.validate_path("/tmp/../etc/passwd") is .Err(.PathTraversal)
+    let w = bs_pdf_export_live.write_pdf_atomic("/tmp/../escape.pdf", doc) is .Err(.PathTraversal)
+    let vf = bs_pdf_export_live.verify_pdf_file("/tmp/../escape.pdf") is .Err(.PathTraversal)
+    let d = bs_pdf_export_live.audit_pdf_dir("/tmp/../escape_dir") is .Err(.PathTraversal)
+    let j = bs_pdf_export_live.write_audit_report_json("/tmp/../escape.json", dummy_report) is .Err(.PathTraversal)
+    let jl = bs_pdf_export_live.write_audit_report_jsonl("/tmp/../escape.jsonl", dummy_report) is .Err(.PathTraversal)
+    v && w && vf && d && j && jl
+}
+
+/// Runs the live end-to-end PDF emit, verify, tamper audit, export, and guard self-test with `/tmp/` cleanup via `defer`.
+pub fn run_self_test() -> Result<SelfTestReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let tmp_dir = make_temp_dir("selftest")?
+    defer remove_dir_quiet(tmp_dir)
+
+    let batch_dir = join_path(tmp_dir, "batch")
+    try {
+        std.sys.Fs.create_dir(batch_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("create_batch_dir_failed: ${kind.message()}"),
+    }
+
+    let report_pdf = join_path(batch_dir, "01_vector_report.pdf")
+    let appendix_pdf = join_path(batch_dir, "02_appendix.pdf")
+    let tampered_pdf = join_path(batch_dir, "03_tampered_xref.pdf")
+    let ignored_txt = join_path(batch_dir, "notes.txt")
+
+    let multi_doc = match build_multipage_vector_doc() {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bm_pdf_mini.PdfError.as_str(e)),
+    }
+    let write_rec = match bs_pdf_export_live.write_pdf_atomic(report_pdf, multi_doc) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+
+    let raw_report = match bs_pdf_export_live.read_regular_file_bounded(report_pdf, bs_pdf_export_live.DEFAULT_MAX_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+    let pdf_header_ok = has_pdf14_header(raw_report)
+
+    let verified = match bs_pdf_export_live.verify_pdf_file(report_pdf) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+    let extracted = match bs_pdf_export_live.extract_pdf_text_file(report_pdf) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+    let text_extract_ok = verify_expected_text_runs(extracted)
+
+    let app_doc = match build_appendix_doc() {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bm_pdf_mini.PdfError.as_str(e)),
+    }
+    match bs_pdf_export_live.write_pdf_atomic(appendix_pdf, app_doc) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+
+    let tampered_bytes = tamper_xref_entry1(raw_report, verified.report.xref_offset)?
+    write_raw_bytes(tampered_pdf, tampered_bytes)?
+    write_text_file(ignored_txt, "non-pdf file ignored by audit_pdf_dir")?
+
+    let audit = match bs_pdf_export_live.audit_pdf_dir(batch_dir) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+
+    let tampered_xref_detected = audit.records.len() == 3u64
+        && audit.records[0u64].valid
+        && audit.records[1u64].valid
+        && !audit.records[2u64].valid
+        && match audit.records[2u64].pdf_error {
+            .Some(e) => e == .XrefOffsetMismatch,
+            .None => false,
+        }
+
+    let json_path = join_path(tmp_dir, "audit_report.json")
+    let jsonl_path = join_path(tmp_dir, "audit_report.jsonl")
+    let expected_json = audit.snapshot_json()
+    let json_written = match bs_pdf_export_live.write_audit_report_json(json_path, audit) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+    let reloaded_json = match bs_pdf_export_live.read_text_file_bounded(json_path, bs_pdf_export_live.DEFAULT_MAX_EXPORT_BYTES) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+    let json_rt_ok = json_written == expected_json.len()
+        && reloaded_json == expected_json
+        && reloaded_json.contains("\"total_files\":3")
+        && reloaded_json.contains("\"valid_files\":2")
+        && reloaded_json.contains("\"invalid_files\":1")
+        && reloaded_json.contains("\"pdf_error\":\"xref_offset_mismatch\"")
+
+    let jsonl_written = match bs_pdf_export_live.write_audit_report_jsonl(jsonl_path, audit) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+    let reloaded_jsonl = match bs_pdf_export_live.read_text_file_bounded(jsonl_path, bs_pdf_export_live.DEFAULT_MAX_EXPORT_BYTES) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_pdf_export_live.PdfExportError.label(e)),
+    }
+    let lines = split_lines_nonempty(reloaded_jsonl)
+    let jsonl_rt_ok = jsonl_written > 0u64
+        && reloaded_jsonl.len() == jsonl_written
+        && lines.len() == audit.total_files
+        && lines[0u64] == audit.records[0u64].snapshot_json()
+        && lines[1u64] == audit.records[1u64].snapshot_json()
+        && lines[2u64] == audit.records[2u64].snapshot_json()
+
+    let traversal_ok = check_traversal_guard(audit)
+
+    let verify_ok = verified.report.valid
+        && verified.report.version == "1.4"
+        && verified.file_bytes == write_rec.bytes_written
+        && verified.crc32c == write_rec.crc32c
+        && verified.report.page_count == 2u64
+        && verified.report.xref_offset == write_rec.report.xref_offset
+        && verified.report.xref_entries_verified == verified.report.object_count
+
+    let ok = pdf_header_ok
+        && verify_ok
+        && text_extract_ok
+        && audit.total_files == 3u64
+        && audit.valid_files == 2u64
+        && audit.invalid_files == 1u64
+        && audit.io_failed_files == 0u64
+        && audit.total_pages == 3u64
+        && tampered_xref_detected
+        && json_rt_ok
+        && jsonl_rt_ok
+        && traversal_ok
+
+    .Ok(SelfTestReceipt {
+        ok: ok,
+        pdf_version: verified.report.version,
+        pdf_header_ok: pdf_header_ok,
+        multipage_bytes: verified.file_bytes,
+        multipage_crc32c: verified.crc32c,
+        multipage_pages: verified.report.page_count,
+        multipage_objects: verified.report.object_count,
+        multipage_xref_offset: verified.report.xref_offset,
+        multipage_xref_entries: verified.report.xref_entries_verified,
+        extracted_text_runs: extracted.len(),
+        text_extract_ok: text_extract_ok,
+        audit_total_files: audit.total_files,
+        audit_valid_files: audit.valid_files,
+        audit_invalid_files: audit.invalid_files,
+        audit_io_failed_files: audit.io_failed_files,
+        audit_total_pages: audit.total_pages,
+        tampered_xref_detected: tampered_xref_detected,
+        json_report_bytes: json_written,
+        jsonl_report_bytes: jsonl_written,
+        jsonl_lines: lines.len(),
+        json_roundtrip_ok: json_rt_ok,
+        jsonl_roundtrip_ok: jsonl_rt_ok,
+        traversal_guard_rejected: traversal_ok,
+    })
+}
+
+/// Renders a `SelfTestReceipt` as a deterministic single-line JSON object.
+pub fn render_json(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"schema\":\"bs_pdf_cli.v1\",\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"pdf_version\":")
+    push_json_str(mut out, r.pdf_version)
+    out.push_str(",\"pdf_header_ok\":")
+    push_json_bool(mut out, r.pdf_header_ok)
+    out.push_str(",\"multipage_bytes\":")
+    out.push_u64(r.multipage_bytes)
+    out.push_str(",\"multipage_crc32c\":")
+    out.push_u64(r.multipage_crc32c.to_u64())
+    out.push_str(",\"multipage_crc32c_hex\":")
+    push_u32_hex8_quoted(mut out, r.multipage_crc32c)
+    out.push_str(",\"multipage_pages\":")
+    out.push_u64(r.multipage_pages)
+    out.push_str(",\"multipage_objects\":")
+    out.push_u64(r.multipage_objects)
+    out.push_str(",\"multipage_xref_offset\":")
+    out.push_u64(r.multipage_xref_offset)
+    out.push_str(",\"multipage_xref_entries\":")
+    out.push_u64(r.multipage_xref_entries)
+    out.push_str(",\"extracted_text_runs\":")
+    out.push_u64(r.extracted_text_runs)
+    out.push_str(",\"text_extract_ok\":")
+    push_json_bool(mut out, r.text_extract_ok)
+    out.push_str(",\"audit_total_files\":")
+    out.push_u64(r.audit_total_files)
+    out.push_str(",\"audit_valid_files\":")
+    out.push_u64(r.audit_valid_files)
+    out.push_str(",\"audit_invalid_files\":")
+    out.push_u64(r.audit_invalid_files)
+    out.push_str(",\"audit_io_failed_files\":")
+    out.push_u64(r.audit_io_failed_files)
+    out.push_str(",\"audit_total_pages\":")
+    out.push_u64(r.audit_total_pages)
+    out.push_str(",\"tampered_xref_detected\":")
+    push_json_bool(mut out, r.tampered_xref_detected)
+    out.push_str(",\"json_report_bytes\":")
+    out.push_u64(r.json_report_bytes)
+    out.push_str(",\"jsonl_report_bytes\":")
+    out.push_u64(r.jsonl_report_bytes)
+    out.push_str(",\"jsonl_lines\":")
+    out.push_u64(r.jsonl_lines)
+    out.push_str(",\"json_roundtrip_ok\":")
+    push_json_bool(mut out, r.json_roundtrip_ok)
+    out.push_str(",\"jsonl_roundtrip_ok\":")
+    push_json_bool(mut out, r.jsonl_roundtrip_ok)
+    out.push_str(",\"traversal_guard_rejected\":")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Renders a `SelfTestReceipt` as a concise human-readable summary.
+pub fn render_human(r: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(448u64)
+    out.push_str("bs_pdf_cli ok=")
+    push_json_bool(mut out, r.ok)
+    out.push_str(" pdf_version=")
+    out.push_str(r.pdf_version)
+    out.push_str(" header_ok=")
+    push_json_bool(mut out, r.pdf_header_ok)
+    out.push_str("\nmultipage: bytes=")
+    out.push_u64(r.multipage_bytes)
+    out.push_str(" pages=")
+    out.push_u64(r.multipage_pages)
+    out.push_str(" objects=")
+    out.push_u64(r.multipage_objects)
+    out.push_str(" xref_offset=")
+    out.push_u64(r.multipage_xref_offset)
+    out.push_str(" xref_entries=")
+    out.push_u64(r.multipage_xref_entries)
+    out.push_str(" text_runs=")
+    out.push_u64(r.extracted_text_runs)
+    out.push_str(" text_ok=")
+    push_json_bool(mut out, r.text_extract_ok)
+    out.push_str("\naudit: files=")
+    out.push_u64(r.audit_total_files)
+    out.push_str(" valid=")
+    out.push_u64(r.audit_valid_files)
+    out.push_str(" invalid=")
+    out.push_u64(r.audit_invalid_files)
+    out.push_str(" io_failed=")
+    out.push_u64(r.audit_io_failed_files)
+    out.push_str(" pages=")
+    out.push_u64(r.audit_total_pages)
+    out.push_str(" tampered_xref=")
+    push_json_bool(mut out, r.tampered_xref_detected)
+    out.push_str("\nexports: json_bytes=")
+    out.push_u64(r.json_report_bytes)
+    out.push_str(" json_ok=")
+    push_json_bool(mut out, r.json_roundtrip_ok)
+    out.push_str(" jsonl_bytes=")
+    out.push_u64(r.jsonl_report_bytes)
+    out.push_str(" jsonl_lines=")
+    out.push_u64(r.jsonl_lines)
+    out.push_str(" jsonl_ok=")
+    push_json_bool(mut out, r.jsonl_roundtrip_ok)
+    out.push_str("\nguards: traversal_rejected=")
+    push_json_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    buf.push_str(text)
+    buf.push_byte(B_LF)
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Runs the CLI against `args` (excluding `argv[0]`) and returns a process exit code.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            write_stderr_line(err.message)
+            write_stderr_line(usage_text())
+            return err.code
+        },
+    }
+    if cfg.show_help {
+        return if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+    }
+    let receipt = match run_self_test() {
+        .Ok(r) => r,
+        .Err(msg) => {
+            write_stderr_line("self-test failed: ${msg}")
+            return 1u8
+        },
+    }
+    let body = match cfg.format {
+        .Json => render_json(receipt),
+        .Human => render_human(receipt),
+    }
+    if !write_stdout_line(body) {
+        return 1u8
+    }
+    if receipt.ok { 0u8 } else { 1u8 }
+}
+
+/// CLI entrypoint returning `0` on success, `2` on invalid arguments, and `1` on runtime errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

@@ -109,6 +109,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_fec_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_fec_stream_live`, `bm_fec_codec` | `blood run bs_fec_cli.main -- --self-test` (`--human`) |
 | `examples/bs_ble_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_ble_scan_live`, `bm_ble_gatt` | `blood run bs_ble_cli.main -- --self-test` (`--human`; framing-only, no radio/crypto) |
 | `examples/bs_can_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_can_log_live`, `bm_can_bus` | `blood run bs_can_cli.main -- --self-test` (`--human`) |
+| `examples/bs_cv_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_image_cv_live`, `bm_image_cv` | `blood run bs_cv_cli.main -- --self-test` (`--human`) |
+| `examples/bs_qr_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_qr_code_live`, `bm_qr_barcode` | `blood run bs_qr_cli.main -- --self-test` (`--human`) |
+| `examples/bs_pdf_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pdf_export_live`, `bm_pdf_mini` | `blood run bs_pdf_cli.main -- --self-test` (`--human`) |
+| `examples/bs_color_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_color_lut_live`, `bm_color_profile` | `blood run bs_color_cli.main -- --self-test` (`--human`) |
 
 ## Requirements
 
@@ -153,6 +157,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_rf_iq_live`, `bs_fec_stream_live`, `bs_ble_scan_live`, and `bs_can_log_live` use `/tmp/` files cleaned via `defer` and `127.0.0.1:0` loopback UDP/TCP sockets verifying `.cf32`/`.cu8` IQ + `BRFQ` PSD/demod, live `RS(255,223)`/`SECDED`/`Viterbi` corruption healing, framing-only `BBLE`/`.pcap` DLT 256 & ATT/GATT roundtrips (`"framing_only":true`), and `candump`/CAN-FD DBC + ISO-TP reassembly.
 - Automated tests in `bs_rf_cli`, `bs_fec_cli`, `bs_ble_cli`, and `bs_can_cli` exercise end-to-end `.cf32`/`.cu8` + `BRFQ` UDP RF pipelines, disk & UDP `RS(255,223)`/`SECDED`/`Viterbi` healing, framing-only BLE capture + UDP/TCP ATT receipts (`"framing_only":true`), and `candump`/CAN-FD + ISO-TP SN-wrap reassembly.
 - Automated tests in `bs_image_cv_live`, `bs_qr_code_live`, `bs_pdf_export_live`, and `bs_color_lut_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`, traversal guards, Netpbm CV overlays, QR/barcode disk roundtrips & RS/BCH recovery, PDF `xref` verification/tamper rejection, `.cube` 3D LUT PPM grading, and WCAG/APCA/DeltaE2000 palette audits.
+- Automated tests in `bs_cv_cli`, `bs_qr_cli`, `bs_pdf_cli`, and `bs_color_cli` exercise end-to-end PGM/PPM CV overlay pipelines, V3-M QR + RS/BCH recovery + EAN-13/Code-128B label sheets, multi-page `%PDF-1.4` generation + tampered `xref` directory audits, and `.cube` 3D LUT grading + PostIndustrial WCAG/APCA/DeltaE2000 audits.
 
 ## License
 
