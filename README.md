@@ -99,6 +99,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_nmea_serial_live` | `[.Net, .Fs, .Clock]` | `bm_nmea_gnss` | Real OS loopback UDP NMEA-0183 (`GGA`/`RMC`/`GSA`/`GSV`/`VTG`) & u-blox UBX `NAV-PVT` receiver + atomic `.nmea`/`.ubx` cold-start replay & sky-plot (`"framing_only":true`, redacted coords) |
 | `libs/bs_otlp_cef_live` | `[.Net, .Fs, .Clock]` | `bm_syslog_cef` | Real OS loopback UDP/TCP ArcSight CEF/LEEF & W3C `traceparent` span waterfall collector with pre-storage `O(N)` 5-class PII/secret redaction & atomic SIEM export (`0` leaks on disk) |
 | `libs/bs_gcode_sim_live` | `[.Fs, .Clock]` | `bm_gcode_cnc` | Real on-disk `.gcode`/`.nc` loader/soft-limit/arc-bulge auditor (`O_NOFOLLOW`, atomic rename), `*XX` checksummed emitter, lookahead CSV/JSONL & PostIndustrial XY SVG toolpath plotter |
+| `libs/bs_lufs_meter_live` | `[.Fs, .Clock]` | `bm_audio_lufs`, `bm_audio_codec_pcm` | Real on-disk WAV/RF64/AIFF ITU-R BS.1770-4 / EBU R128 loudness meter & atomic target normalizer (`-23/-24/-14/-16 LUFS`, `-1.0 dBTP` ceiling, `bext` loudness writeback & batch QC) |
+| `libs/bs_denoise_wav_live` | `[.Fs, .Clock]` | `bm_audio_denoise`, `bm_audio_codec_pcm` | Real on-disk voice restoration WAV pipeline (`O_NOFOLLOW`, atomic rename): impulsive de-clicker, room-tone/auto STFT Wiener/MMSE denoiser (`>= 6 dB` SNR gain) & split-band `5–9 kHz` de-esser |
+| `libs/bs_reverb_render_live` | `[.Fs, .Clock]` | `bm_audio_reverb`, `bm_audio_codec_pcm` | Real on-disk 8x8 Hadamard FDN stereo mastering reverb & 6-preset IR WAV renderer (`O_NOFOLLOW`, atomic rename), cold-start Schroeder `T30`/`RT60` auditor & PostIndustrial EDC SVG plotter |
+| `libs/bs_audio_bwf_live` | `[.Fs, .Clock]` | `bm_audio_codec_pcm` | Real on-disk Broadcast Wave (`BWF`/`RF64`/`AIFF` preserving `bext`+`cue`) transcoder, `.blac` Fixed-LPC+Rice bit-exact lossless archiver (`CRC-16/IBM`) & G.711/IMA-ADPCM telecom codec |
 
 ## Runnable CLI Examples
 
@@ -228,6 +232,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_build_cli`, `bs_workflow_cli`, `bs_config_cli`, and `bs_template_cli` exercise end-to-end 100%-hit warm rebuilds & partial invalidation, mid-crash fork/join & LIFO Saga WAL recovery, live TOML/dotenv diff & duplicate-key rollback (`0` secret leaks), and idempotent XSS-safe batch template generation receipts.
 - Automated tests in `bs_modbus_tcp_live`, `bs_nmea_serial_live`, `bs_otlp_cef_live`, and `bs_gcode_sim_live` bind real `127.0.0.1:0` TCP/UDP sockets and `/tmp/` files (`defer` cleaned) verifying MBAP/RTU-CRC16 Modbus (`"framing_only":true`), redacted NMEA/UBX GNSS replay, 5-class pre-storage PII redaction + W3C trace waterfalls, and G-code soft-limit/arc-bulge + XY SVG plotting.
 - Automated tests in `bs_modbus_cli`, `bs_nmea_cli`, `bs_otlp_cef_cli`, and `bs_gcode_cli` exercise end-to-end TCP MBAP/UDP RTU Modbus (`0` value leaks), UDP NMEA/UBX GNSS replay (`[REDACTED]` coords), UDP/TCP SIEM 5-class PII redaction + W3C waterfalls (`0` disk leaks), and CNC G-code lookahead CSV/SVG/checksum receipts.
+- Automated tests in `bs_lufs_meter_live`, `bs_denoise_wav_live`, `bs_reverb_render_live`, and `bs_audio_bwf_live` use `/tmp/` WAV/RF64/AIFF/`.blac` files (`defer` cleaned) verifying ITU-R BS.1770-4 normalization + `bext` writeback, `>= 6 dB` STFT Wiener/de-esser/de-clicker restoration, 8x8 FDN IR/RT60 + EDC SVG plots, and bit-exact Fixed-LPC+Rice lossless CRC-16 archives.
 
 ## License
 

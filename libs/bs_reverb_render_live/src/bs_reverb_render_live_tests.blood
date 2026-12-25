@@ -1,0 +1,793 @@
+namespace bs_reverb_render_live
+
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+
+priv fn str_contains_t(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_reverb_render_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let path = out.into_str_lossy()
+    let _pre = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+    try { std.sys.Fs.create_dir(path)? } catch { _ => { assert false } }
+    path
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _rm = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn read_text_t(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn write_raw_t(path: str, bytes: Vec<u8>) needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, bytes)? } catch { _ => { assert false } }
+}
+
+priv fn write_text_t(path: str, text: str) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    for i in 0u64..text.len() {
+        bytes.push(text.byte(i))
+    }
+    write_raw_t(path, bytes)
+}
+
+priv fn make_burst(freq_hz: f64, sr: u32, burst_len: u64, total_len: u64, amp: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(total_len)
+    let w = TAU_F64 * freq_hz / sr.to_f64()
+    for i in 0u64..total_len {
+        if i < burst_len {
+            let env = 0.5f64 * (1.0f64 - std.f64.cos(TAU_F64 * i.to_f64() / burst_len.to_f64()))
+            out.push(amp * env * std.f64.sin(w * i.to_f64()))
+        } else {
+            out.push(0.0f64)
+        }
+    }
+    out
+}
+
+priv fn make_chirp_stereo(frames: u64, sr: u32, amp: f64) -> (Vec<f64>, Vec<f64>) {
+    let l: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let r: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let sr_f = sr.to_f64()
+    for i in 0u64..frames {
+        let t = i.to_f64() / sr_f
+        let env = 0.5f64 * (1.0f64 - std.f64.cos(TAU_F64 * i.to_f64() / frames.to_f64()))
+        l.push(amp * env * std.f64.sin(TAU_F64 * 330.0f64 * t))
+        r.push(amp * env * std.f64.sin(TAU_F64 * 660.0f64 * t))
+    }
+    (l, r)
+}
+
+priv fn assert_preset_ir_cold_start(
+    root: str,
+    preset: bm_audio_reverb.ReverbPreset,
+    sr: u32,
+    frames: u64,
+    min_rt60: f64,
+    max_rt60: f64,
+) -> f64 needs { std.sys.Fs, std.sys.Clock } {
+    let name = std.bytes.Bytes.new()
+    name.push_str(preset.as_str())
+    name.push_str("_ir.wav")
+    let ir_path = join_path(root, name.into_str_lossy())
+    let ir_cfg = IrRenderConfig.from_preset(preset, sr, frames, .Float32)
+    let rec = match render_ir_wav_atomic(ir_path, ir_cfg) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return 0.0f64
+        },
+    }
+    assert rec.bytes_written > 44u64
+    assert rec.preset_label == preset.as_str()
+    assert rec.sample_rate == sr
+    assert rec.metrics.rt60_s >= min_rt60 && rec.metrics.rt60_s <= max_rt60
+    assert rec.metrics.t30_s > 0.0f64
+    assert std.f64.abs(rec.metrics.inter_channel_corr) < 0.85f64
+
+    let audit = match measure_ir_wav_rt60(ir_path, ReverbLimits.default()) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            return 0.0f64
+        },
+    }
+    assert audit.meta.channels == 2u16
+    assert audit.meta.sample_rate == sr
+    assert audit.meta.frames == rec.frames
+    assert std.f64.abs(audit.metrics.rt60_s - rec.metrics.rt60_s) < 0.02f64
+    assert std.f64.abs(audit.metrics.t30_s - rec.metrics.t30_s) < 0.02f64
+    assert std.f64.abs(audit.metrics.inter_channel_corr) < 0.85f64
+    assert audit.metrics.edc_end_db < -25.0f64
+
+    let rec_json = rec.snapshot_json()
+    let audit_json = audit.snapshot_json()
+    assert !str_contains_t(rec_json, "/tmp/")
+    assert !str_contains_t(audit_json, "/tmp/")
+    assert str_contains_t(rec_json, preset.as_str())
+    audit.metrics.rt60_s
+}
+
+test "validate_file_path rejects empty, control bytes, drive prefixes, and traversal" {
+    assert match validate_file_path("") { .Err(.EmptyPath) => true, _ => false }
+    assert match validate_file_path("a\0b.wav") { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_file_path("a\nb.wav") { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_file_path("a\rb.wav") { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_file_path("C:/audio/in.wav") { .Err(.WindowsDrivePath) => true, _ => false }
+    assert match validate_file_path("../secret.wav") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_file_path("/tmp/sub/../secret.wav") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_file_path("sub\\..\\secret.wav") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_file_path("/tmp/reverb/valid_ir.wav") { .Ok(_) => true, _ => false }
+}
+
+test "lstat and O_NOFOLLOW reject symlinks and directories on read and atomic write" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("symlink_guard")
+        defer remove_dir_quiet(root)
+
+        let real_wav = join_path(root, "real.wav")
+        let link_wav = join_path(root, "link.wav")
+        let sub_dir = join_path(root, "subdir")
+        let out_wav = join_path(root, "out.wav")
+        let sig = make_burst(440.0f64, 48000u32, 256u64, 512u64, 0.5f64)
+        assert match write_mono_wav_atomic(real_wav, sig, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Ok(_) => true,
+            _ => false,
+        }
+        try {
+            std.sys.Fs.symlink(real_wav, link_wav)?
+            std.sys.Fs.create_dir(sub_dir)?
+        } catch {
+            _ => { assert false; return }
+        }
+
+        assert match read_wav_file(link_wav, ReverbLimits.default()) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match read_wav_file(sub_dir, ReverbLimits.default()) {
+            .Err(.IsDir) => true,
+            _ => false,
+        }
+        assert match measure_ir_wav_rt60(link_wav, ReverbLimits.default()) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match write_mono_wav_atomic(link_wav, sig, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match write_mono_wav_atomic(sub_dir, sig, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Err(.IsDir) => true,
+            _ => false,
+        }
+        let cfg = ReverbRenderConfig.from_preset(.Room, .Float32)
+        assert match render_reverb_wav_atomic(link_wav, out_wav, cfg) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        let cfg2 = ReverbRenderConfig.from_preset(.Room, .Float32)
+        assert match render_reverb_wav_atomic(real_wav, link_wav, cfg2) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+    }
+}
+
+test "max_file_bytes and max_frames limits guard WAV reads and renders" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("limits_guard")
+        defer remove_dir_quiet(root)
+
+        let wav_p = join_path(root, "dry.wav")
+        let sig = make_burst(440.0f64, 48000u32, 512u64, 1024u64, 0.4f64)
+        assert match write_mono_wav_atomic(wav_p, sig, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Ok(_) => true,
+            _ => false,
+        }
+        let tight_bytes = ReverbLimits {
+            max_file_bytes: 128u64,
+            max_frames: DEFAULT_MAX_FRAMES,
+            max_peak: DEFAULT_MAX_SAMPLE_PEAK,
+        }
+        assert match read_wav_file(wav_p, tight_bytes) {
+            .Err(.FileTooLarge) => true,
+            _ => false,
+        }
+        let tight_frames = ReverbLimits {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_frames: 256u64,
+            max_peak: DEFAULT_MAX_SAMPLE_PEAK,
+        }
+        assert match read_wav_file(wav_p, tight_frames) {
+            .Err(.TooManyFrames) => true,
+            _ => false,
+        }
+    }
+}
+
+test "bad WAV magic, truncation, unsupported channels, and invalid sample rate rejected" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("bad_wav")
+        defer remove_dir_quiet(root)
+
+        let p_junk = join_path(root, "junk.wav")
+        let junk: Vec<u8> = Vec.filled<u8>(48u64, 77u8)
+        write_raw_t(p_junk, junk)
+        assert match read_wav_file(p_junk, ReverbLimits.default()) {
+            .Err(.BadWav { detail: _ }) => true,
+            _ => false,
+        }
+
+        let p_missing = join_path(root, "missing.wav")
+        assert match read_wav_file(p_missing, ReverbLimits.default()) {
+            .Err(.NotFound) => true,
+            _ => false,
+        }
+
+        let p_3ch = join_path(root, "three_ch.wav")
+        let three_samples: Vec<i16> = [0i16, 100i16, -100i16, 200i16, -200i16, 50i16]
+        let wav3 = bm_audio_codec_pcm.BroadcastWav.from_pcm16(48000u32, 3u16, three_samples)
+        let bytes3 = match bm_audio_codec_pcm.encode_wav(wav3) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        write_raw_t(p_3ch, bytes3)
+        assert match read_wav_file(p_3ch, ReverbLimits.default()) {
+            .Err(.InvalidChannels) => true,
+            _ => false,
+        }
+
+        let p_sr = join_path(root, "low_sr.wav")
+        let low_samples: Vec<i16> = [0i16, 1000i16, -1000i16, 0i16]
+        let wav_low = bm_audio_codec_pcm.BroadcastWav.from_pcm16(4000u32, 1u16, low_samples)
+        let bytes_low = match bm_audio_codec_pcm.encode_wav(wav_low) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        write_raw_t(p_sr, bytes_low)
+        assert match read_wav_file(p_sr, ReverbLimits.default()) {
+            .Err(.InvalidSampleRate) => true,
+            _ => false,
+        }
+    }
+}
+
+test "stereo WAV atomic roundtrip across PCM16, PCM24, and Float32" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("wav_roundtrip")
+        defer remove_dir_quiet(root)
+
+        let (src_l, src_r) = make_chirp_stereo(1024u64, 48000u32, 0.7f64)
+        let p16 = join_path(root, "rt16.wav")
+        let p24 = join_path(root, "rt24.wav")
+        let p32 = join_path(root, "rt32.wav")
+
+        assert match write_stereo_wav_atomic(p16, src_l, src_r, 48000u32, .Pcm16, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Ok(n) => n > 44u64,
+            _ => false,
+        }
+        assert match write_stereo_wav_atomic(p24, src_l, src_r, 48000u32, .Pcm24, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Ok(n) => n > 44u64,
+            _ => false,
+        }
+        assert match write_stereo_wav_atomic(p32, src_l, src_r, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Ok(n) => n > 44u64,
+            _ => false,
+        }
+
+        let (m16, d16) = match read_wav_file(p16, ReverbLimits.default()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        let (m24, d24) = match read_wav_file(p24, ReverbLimits.default()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        let (m32, d32) = match read_wav_file(p32, ReverbLimits.default()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        assert m16.encoding == "pcm16" && d16.frames == 1024u64
+        assert m24.encoding == "pcm24" && d24.frames == 1024u64
+        assert m32.encoding == "f32" && d32.frames == 1024u64
+        for i in 0u64..1024u64 {
+            assert std.f64.abs(d16.left[i] - src_l[i]) < 0.001f64
+            assert std.f64.abs(d24.right[i] - src_r[i]) < 0.0001f64
+            assert std.f64.abs(d32.left[i] - src_l[i]) < 0.00001f64
+        }
+    }
+}
+
+test "StudioBooth preset IR WAV generation and cold-start Schroeder RT60 audit" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("preset_studio")
+        defer remove_dir_quiet(root)
+        let rt = assert_preset_ir_cold_start(root, .StudioBooth, 48000u32, 32000u64, 0.20f64, 0.55f64)
+        assert rt > 0.20f64
+    }
+}
+
+test "Room preset IR WAV generation and cold-start Schroeder RT60 audit" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("preset_room")
+        defer remove_dir_quiet(root)
+        let rt = assert_preset_ir_cold_start(root, .Room, 48000u32, 68000u64, 0.55f64, 1.15f64)
+        assert rt > 0.55f64
+    }
+}
+
+test "Chamber preset IR WAV generation and cold-start Schroeder RT60 audit" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("preset_chamber")
+        defer remove_dir_quiet(root)
+        let rt = assert_preset_ir_cold_start(root, .Chamber, 24000u32, 56000u64, 1.00f64, 1.90f64)
+        assert rt > 1.00f64
+    }
+}
+
+test "Plate preset IR WAV generation and cold-start Schroeder RT60 audit" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("preset_plate")
+        defer remove_dir_quiet(root)
+        let rt = assert_preset_ir_cold_start(root, .Plate, 24000u32, 82000u64, 1.50f64, 2.70f64)
+        assert rt > 1.50f64
+    }
+}
+
+test "Hall preset IR WAV generation and cold-start Schroeder RT60 audit" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("preset_hall")
+        defer remove_dir_quiet(root)
+        let rt = assert_preset_ir_cold_start(root, .Hall, 24000u32, 108000u64, 1.90f64, 3.60f64)
+        assert rt > 1.90f64
+    }
+}
+
+test "Cathedral preset IR WAV generation and cold-start Schroeder RT60 audit" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("preset_cathedral")
+        defer remove_dir_quiet(root)
+        let rt = assert_preset_ir_cold_start(root, .Cathedral, 16000u32, 144000u64, 3.80f64, 6.80f64)
+        assert rt > 3.80f64
+    }
+}
+
+test "all 6 presets exhibit strictly increasing cold-start RT60 order on disk" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("preset_order")
+        defer remove_dir_quiet(root)
+        let r_studio = assert_preset_ir_cold_start(root, .StudioBooth, 16000u32, 0u64, 0.15f64, 0.60f64)
+        let r_room = assert_preset_ir_cold_start(root, .Room, 16000u32, 0u64, 0.50f64, 1.20f64)
+        let r_chamber = assert_preset_ir_cold_start(root, .Chamber, 16000u32, 0u64, 0.95f64, 2.00f64)
+        let r_plate = assert_preset_ir_cold_start(root, .Plate, 16000u32, 0u64, 1.40f64, 2.80f64)
+        let r_hall = assert_preset_ir_cold_start(root, .Hall, 16000u32, 0u64, 1.80f64, 3.70f64)
+        let r_cath = assert_preset_ir_cold_start(root, .Cathedral, 16000u32, 0u64, 3.60f64, 7.00f64)
+        assert r_studio < r_room
+        assert r_room < r_chamber
+        assert r_chamber < r_plate
+        assert r_plate < r_hall
+        assert r_hall < r_cath
+    }
+}
+
+test "cold-start RT60 precision on calibrated custom FdnConfig matches target within 8%" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("custom_rt60")
+        defer remove_dir_quiet(root)
+
+        let target_rt60 = 1.25f64
+        let cfg = bm_audio_reverb.FdnConfig {
+            sample_rate: 48000.0f64,
+            rt60_s: target_rt60,
+            hf_damping: 0.0f64,
+            wet: 1.0f64,
+            dry: 0.0f64,
+            pre_delay_ms: 0.0f64,
+            diffusion: 0.85f64,
+            mod_depth_ms: 0.0f64,
+            mod_rate_hz: 0.0f64,
+            er_mix: 0.0f64,
+            base_scale: 0.80f64,
+            room_dims: bm_audio_reverb.RoomDims { width_m: 8.0f64, depth_m: 10.0f64, height_m: 4.0f64, absorption: 0.30f64 },
+        }
+        let ir_p = join_path(root, "cal_1250ms.wav")
+        let ir_cfg = IrRenderConfig.from_config(cfg, 96000u64, .Float32)
+        let rec = match render_ir_wav_atomic(ir_p, ir_cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rec.preset_label == "custom"
+        let audit = match measure_ir_wav_rt60(ir_p, ReverbLimits.default()) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        let rel_rt60 = std.f64.abs(audit.metrics.rt60_s - target_rt60) / target_rt60
+        let rel_t30 = std.f64.abs(audit.metrics.t30_s - target_rt60) / target_rt60
+        assert rel_rt60 < 0.08f64
+        assert rel_t30 < 0.08f64
+        assert std.f64.abs(audit.metrics.inter_channel_corr) < 0.65f64
+    }
+}
+
+test "render_reverb_wav_atomic renders dry mono WAV into stereo wet WAV with natural tail decay" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("dry_mono_wet")
+        defer remove_dir_quiet(root)
+
+        let dry_p = join_path(root, "dry_mono.wav")
+        let wet_p = join_path(root, "wet_room.wav")
+        let dry_sig = make_burst(440.0f64, 48000u32, 2400u64, 4800u64, 0.6f64)
+        assert match write_mono_wav_atomic(dry_p, dry_sig, 48000u32, .Pcm16, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Ok(_) => true,
+            _ => false,
+        }
+
+        let cfg = ReverbRenderConfig.from_preset(.Room, .Float32)
+        let rec = match render_reverb_wav_atomic(dry_p, wet_p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rec.input_meta.channels == 1u16
+        assert rec.input_frames == 4800u64
+        assert rec.tail_frames > 24000u64
+        assert rec.output_frames == rec.input_frames + rec.tail_frames
+        assert rec.early_tap_count == 6u64
+        assert rec.non_finite_count == 0u64
+        assert rec.peak > 0.05f64 && rec.peak < 8.0f64
+        assert rec.tail_energy_left > 0.01f64
+        assert rec.tail_energy_right > 0.01f64
+
+        // Cold-start reload wet WAV and verify tail decays over time and L != R (true stereo).
+        let (wmeta, wdata) = match read_wav_file(wet_p, ReverbLimits.default()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        assert wmeta.channels == 2u16
+        assert wdata.frames == rec.output_frames
+        let early_tail = wdata.tail_energy_left(rec.input_frames) - wdata.tail_energy_left(rec.input_frames + 12000u64)
+        let late_tail = wdata.tail_energy_left(rec.output_frames - 12000u64)
+        assert early_tail > late_tail * 4.0f64
+        let diff_lr = 0.0f64
+        for i in rec.input_frames..(rec.input_frames + 4096u64) {
+            diff_lr += std.f64.abs(wdata.left[i] - wdata.right[i])
+        }
+        assert diff_lr > 1.0f64
+    }
+}
+
+test "render_reverb_wav_atomic applies custom FdnConfig and RoomDims early reflections on stereo WAV" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("custom_stereo")
+        defer remove_dir_quiet(root)
+
+        let dry_p = join_path(root, "dry_stereo.wav")
+        let wet_p = join_path(root, "wet_custom.wav")
+        let (sl, sr_ch) = make_chirp_stereo(4000u64, 48000u32, 0.5f64)
+        assert match write_stereo_wav_atomic(dry_p, sl, sr_ch, 48000u32, .Pcm24, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Ok(_) => true,
+            _ => false,
+        }
+
+        let custom = bm_audio_reverb.FdnConfig {
+            sample_rate: 48000.0f64,
+            rt60_s: 1.1f64,
+            hf_damping: 0.35f64,
+            wet: 0.55f64,
+            dry: 0.70f64,
+            pre_delay_ms: 14.0f64,
+            diffusion: 0.88f64,
+            mod_depth_ms: 0.40f64,
+            mod_rate_hz: 0.70f64,
+            er_mix: 0.40f64,
+            base_scale: 0.90f64,
+            room_dims: bm_audio_reverb.RoomDims { width_m: 11.0f64, depth_m: 14.0f64, height_m: 5.5f64, absorption: 0.25f64 },
+        }
+        let rcfg = ReverbRenderConfig.from_config(custom, 0.75f64, .Pcm24)
+        let rec = match render_reverb_wav_atomic(dry_p, wet_p, rcfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rec.preset_label == "custom"
+        assert rec.output_encoding == "pcm24"
+        assert rec.input_frames == 4000u64
+        assert rec.tail_frames == 36000u64
+        assert rec.early_tap_count == 6u64
+        assert rec.tail_energy_left > 0.005f64
+        assert rec.tail_energy_right > 0.005f64
+
+        let (m, d) = match read_wav_file(wet_p, ReverbLimits.default()) {
+            .Ok(x) => x,
+            .Err(_) => { assert false; return },
+        }
+        assert m.encoding == "pcm24" && d.frames == 40000u64
+        assert d.peak() > 0.05f64 && d.peak() <= 1.0f64
+    }
+}
+
+test "HF damping comparison on disk WAVs attenuates 7 kHz tail faster than 220 Hz and undamped" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("hf_damp")
+        defer remove_dir_quiet(root)
+
+        let sr = 48000u32
+        let lf_p = join_path(root, "lf_220.wav")
+        let hf_p = join_path(root, "hf_7000.wav")
+        let out_lf_damp = join_path(root, "wet_lf_damp.wav")
+        let out_hf_damp = join_path(root, "wet_hf_damp.wav")
+        let out_hf_bright = join_path(root, "wet_hf_bright.wav")
+
+        let lf = make_burst(220.0f64, sr, 2400u64, 4800u64, 0.7f64)
+        let hf = make_burst(7000.0f64, sr, 2400u64, 4800u64, 0.7f64)
+        assert match write_mono_wav_atomic(lf_p, lf, sr, .Float32, DEFAULT_MAX_SAMPLE_PEAK) { .Ok(_) => true, _ => false }
+        assert match write_mono_wav_atomic(hf_p, hf, sr, .Float32, DEFAULT_MAX_SAMPLE_PEAK) { .Ok(_) => true, _ => false }
+
+        let damped_cfg = bm_audio_reverb.FdnConfig {
+            sample_rate: 48000.0f64,
+            rt60_s: 1.5f64,
+            hf_damping: 0.85f64,
+            wet: 1.0f64,
+            dry: 0.0f64,
+            pre_delay_ms: 0.0f64,
+            diffusion: 0.80f64,
+            mod_depth_ms: 0.0f64,
+            mod_rate_hz: 0.0f64,
+            er_mix: 0.0f64,
+            base_scale: 0.80f64,
+            room_dims: bm_audio_reverb.RoomDims { width_m: 8.0f64, depth_m: 10.0f64, height_m: 4.0f64, absorption: 0.30f64 },
+        }
+        let bright_cfg = bm_audio_reverb.FdnConfig {
+            sample_rate: 48000.0f64,
+            rt60_s: 1.5f64,
+            hf_damping: 0.0f64,
+            wet: 1.0f64,
+            dry: 0.0f64,
+            pre_delay_ms: 0.0f64,
+            diffusion: 0.80f64,
+            mod_depth_ms: 0.0f64,
+            mod_rate_hz: 0.0f64,
+            er_mix: 0.0f64,
+            base_scale: 0.80f64,
+            room_dims: bm_audio_reverb.RoomDims { width_m: 8.0f64, depth_m: 10.0f64, height_m: 4.0f64, absorption: 0.30f64 },
+        }
+
+        assert match render_reverb_wav_atomic(lf_p, out_lf_damp, ReverbRenderConfig.from_config(damped_cfg, 0.65f64, .Float32)) {
+            .Ok(_) => true,
+            _ => false,
+        }
+        let damped_cfg2 = bm_audio_reverb.FdnConfig {
+            sample_rate: 48000.0f64,
+            rt60_s: 1.5f64,
+            hf_damping: 0.85f64,
+            wet: 1.0f64,
+            dry: 0.0f64,
+            pre_delay_ms: 0.0f64,
+            diffusion: 0.80f64,
+            mod_depth_ms: 0.0f64,
+            mod_rate_hz: 0.0f64,
+            er_mix: 0.0f64,
+            base_scale: 0.80f64,
+            room_dims: bm_audio_reverb.RoomDims { width_m: 8.0f64, depth_m: 10.0f64, height_m: 4.0f64, absorption: 0.30f64 },
+        }
+        assert match render_reverb_wav_atomic(hf_p, out_hf_damp, ReverbRenderConfig.from_config(damped_cfg2, 0.65f64, .Float32)) {
+            .Ok(_) => true,
+            _ => false,
+        }
+        assert match render_reverb_wav_atomic(hf_p, out_hf_bright, ReverbRenderConfig.from_config(bright_cfg, 0.65f64, .Float32)) {
+            .Ok(_) => true,
+            _ => false,
+        }
+
+        let (_, d_lf) = match read_wav_file(out_lf_damp, ReverbLimits.default()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let (_, d_hf) = match read_wav_file(out_hf_damp, ReverbLimits.default()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let (_, d_hf_b) = match read_wav_file(out_hf_bright, ReverbLimits.default()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+
+        let e_lf = d_lf.tail_energy_left(16000u64)
+        let e_hf = d_hf.tail_energy_left(16000u64)
+        let e_hf_bright = d_hf_b.tail_energy_left(16000u64)
+        assert e_lf > e_hf * 8.0f64
+        assert e_hf_bright > e_hf * 8.0f64
+    }
+}
+
+test "export_edc_svg_atomic writes PostIndustrial EDC SVG and verify_edc_svg_on_disk passes" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("edc_svg")
+        defer remove_dir_quiet(root)
+
+        let ir_p = join_path(root, "plate_ir.wav")
+        let svg_p = join_path(root, "plate_edc.svg")
+        let rec_ir = match render_ir_wav_atomic(ir_p, IrRenderConfig.from_preset(.Plate, 24000u32, 64000u64, .Float32)) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rec_ir.bytes_written > 44u64
+
+        let rec_svg = match export_edc_svg_atomic(ir_p, svg_p, "PLATE_MASTER_24K", ReverbLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rec_svg.bytes_written > 500u64
+        assert rec_svg.plotted_points == 320u64
+        assert rec_svg.label == "PLATE_MASTER_24K"
+
+        let ver = match verify_edc_svg_on_disk(svg_p) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert ver.is_safe
+        assert ver.has_post_industrial_palette
+        assert ver.has_reference_grid
+        assert ver.polyline_count == 2u64
+        assert ver.bytes_read == rec_svg.bytes_written
+
+        let svg_raw = read_text_t(svg_p)
+        assert str_contains_t(svg_raw, "#050607")
+        assert str_contains_t(svg_raw, "#ff713d")
+        assert str_contains_t(svg_raw, "#38bdf8")
+        assert str_contains_t(svg_raw, "PLATE_MASTER_24K")
+        assert !str_contains_t(svg_raw, "/tmp/")
+    }
+}
+
+test "verify_edc_svg_on_disk rejects malformed, script-injected, href, and /tmp/-leaking SVGs" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("bad_svg")
+        defer remove_dir_quiet(root)
+
+        let p_script = join_path(root, "script.svg")
+        let p_href = join_path(root, "href.svg")
+        let p_leak = join_path(root, "leak.svg")
+        let p_trunc = join_path(root, "trunc.svg")
+
+        write_text_t(p_script, "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"#050607\"/><script>alert(1)</script><polyline stroke=\"#ff713d\"/><polyline stroke=\"#38bdf8\"/></svg>")
+        write_text_t(p_href, "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"#050607\"/><image href=\"https://example.invalid/x.png\"/><polyline stroke=\"#ff713d\"/><polyline stroke=\"#38bdf8\"/></svg>")
+        write_text_t(p_leak, "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"#050607\"/><text>/tmp/secret_path.wav</text><line stroke-dasharray=\"4 4\"/><polyline stroke=\"#ff713d\"/><polyline stroke=\"#38bdf8\"/></svg>")
+        write_text_t(p_trunc, "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect fill=\"#050607\"/>")
+
+        assert match verify_edc_svg_on_disk(p_script) { .Err(.UnsafeSvgContent) => true, _ => false }
+        assert match verify_edc_svg_on_disk(p_href) { .Err(.UnsafeSvgContent) => true, _ => false }
+        assert match verify_edc_svg_on_disk(p_leak) { .Err(.UnsafeSvgContent) => true, _ => false }
+        assert match verify_edc_svg_on_disk(p_trunc) { .Err(.MalformedSvg) => true, _ => false }
+    }
+}
+
+test "sanitized JSON receipts and SVG labels contain zero /tmp/ leakage and escape XML" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("sanitize_receipts")
+        defer remove_dir_quiet(root)
+
+        let dry_p = join_path(root, "secret_dry.wav")
+        let wet_p = join_path(root, "secret_wet.wav")
+        let ir_p = join_path(root, "secret_ir.wav")
+        let svg_p = join_path(root, "secret_edc.svg")
+        let json_p = join_path(root, "receipt.json")
+
+        let dry = make_burst(550.0f64, 48000u32, 1200u64, 2400u64, 0.5f64)
+        assert match write_mono_wav_atomic(dry_p, dry, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) { .Ok(_) => true, _ => false }
+
+        let r_wet = match render_reverb_wav_atomic(dry_p, wet_p, ReverbRenderConfig.from_preset(.StudioBooth, .Float32)) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let j_wet = r_wet.snapshot_json()
+        assert !str_contains_t(j_wet, "/tmp/")
+        assert !str_contains_t(j_wet, "secret_dry")
+        assert !str_contains_t(j_wet, "secret_wet")
+        assert match write_receipt_json_atomic(json_p, j_wet) { .Ok(n) => n == j_wet.len(), _ => false }
+        let disk_json = read_text_t(json_p)
+        assert disk_json == j_wet
+
+        let r_ir = match render_ir_wav_atomic(ir_p, IrRenderConfig.from_preset(.StudioBooth, 48000u32, 24000u64, .Float32)) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert !str_contains_t(r_ir.snapshot_json(), "/tmp/")
+
+        // Label with XML characters and /tmp/ gets safely sanitized and escaped.
+        let r_svg1 = match export_edc_svg_atomic(ir_p, svg_p, "/tmp/evil_label", ReverbLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert r_svg1.label == "reverb_ir"
+        assert !str_contains_t(r_svg1.snapshot_json(), "/tmp/")
+        assert match verify_edc_svg_on_disk(svg_p) { .Ok(v) => v.is_safe, _ => false }
+
+        let r_svg2 = match export_edc_svg_atomic(ir_p, svg_p, "HALL<A>&B", ReverbLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert !str_contains_t(r_svg2.snapshot_json(), "/tmp/")
+        let svg_disk = read_text_t(svg_p)
+        assert str_contains_t(svg_disk, "HALL&lt;A&gt;&amp;B")
+        assert match verify_edc_svg_on_disk(svg_p) { .Ok(v) => v.is_safe, _ => false }
+    }
+}
+
+test "non-finite samples and signal blowups are rejected before disk write" {
+    provide { std.sys.Host } {
+        let root = make_temp_dir("nan_blowup")
+        defer remove_dir_quiet(root)
+
+        let p_nan = join_path(root, "nan.wav")
+        let p_blow = join_path(root, "blow.wav")
+        let nan_val = 0.0f64 / 0.0f64
+        let inf_val = 1.0f64 / 0.0f64
+        let bad_l: Vec<f64> = [0.1f64, nan_val, 0.2f64]
+        let bad_r: Vec<f64> = [0.1f64, 0.2f64, 0.3f64]
+        assert match write_stereo_wav_atomic(p_nan, bad_l, bad_r, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Err(.NonFiniteSample) => true,
+            _ => false,
+        }
+        let inf_l: Vec<f64> = [0.1f64, inf_val, 0.2f64]
+        assert match write_stereo_wav_atomic(p_nan, inf_l, bad_r, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Err(.NonFiniteSample) => true,
+            _ => false,
+        }
+        let hot_l: Vec<f64> = [0.1f64, 50.0f64, 0.2f64]
+        assert match write_stereo_wav_atomic(p_blow, hot_l, bad_r, 48000u32, .Float32, DEFAULT_MAX_SAMPLE_PEAK) {
+            .Err(.SignalBlowup) => true,
+            _ => false,
+        }
+        // Neither rejected file should exist on disk.
+        assert match read_wav_file(p_nan, ReverbLimits.default()) { .Err(.NotFound) => true, _ => false }
+        assert match read_wav_file(p_blow, ReverbLimits.default()) { .Err(.NotFound) => true, _ => false }
+    }
+}

@@ -1,0 +1,934 @@
+namespace bs_denoise_wav_live
+
+priv const TAU_T: f64 = 6.28318530717958647692f64
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_denoise_wav_live_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let path = out.into_str_lossy()
+    let _pre = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+    try { std.sys.Fs.create_dir(path)? } catch { _ => { assert false } }
+    path
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _rm = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            std.sys.IoKind.NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn test_join(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn make_sine(n: u64, sr: f64, freq_hz: f64, amp: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    let w = TAU_T * freq_hz / sr
+    for i in 0u64..n {
+        out.push(amp * std.f64.sin(i.to_f64() * w))
+    }
+    out
+}
+
+priv fn make_white_noise(n: u64, seed: u64, amp: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    let st = seed
+    for _i in 0u64..n {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let u = ((st >> 11u64).to_f64() / 9007199254740992.0f64) * 2.0f64 - 1.0f64
+        out.push(u * amp)
+    }
+    out
+}
+
+priv fn add_vecs(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let n = a.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        out.push(a[i] + b[i])
+    }
+    out
+}
+
+priv fn write_mono_wav(
+    path: str,
+    sr: u32,
+    fmt: bm_audio_codec_pcm.AudioFormat,
+    samples: Vec<f64>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let chans: Vec<Vec<f64>> = []
+    chans.push(samples.clone())
+    let res = write_wav_channels_atomic(path, sr, fmt, chans, DEFAULT_MAX_FILE_BYTES)
+    assert match res { .Ok(_) => true, _ => false }
+}
+
+priv fn write_stereo_wav(
+    path: str,
+    sr: u32,
+    fmt: bm_audio_codec_pcm.AudioFormat,
+    left: Vec<f64>,
+    right: Vec<f64>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let chans: Vec<Vec<f64>> = []
+    chans.push(left.clone())
+    chans.push(right.clone())
+    let res = write_wav_channels_atomic(path, sr, fmt, chans, DEFAULT_MAX_FILE_BYTES)
+    assert match res { .Ok(_) => true, _ => false }
+}
+
+priv fn dft_tone_mag(samples: Vec<f64>, start: u64, end: u64, sr: f64, freq_hz: f64) -> f64 {
+    let w = TAU_T * freq_hz / sr
+    let re = 0.0f64
+    let im = 0.0f64
+    for i in start..end {
+        let phi = i.to_f64() * w
+        re += samples[i] * std.f64.cos(phi)
+        im += samples[i] * std.f64.sin(phi)
+    }
+    std.f64.sqrt(re * re + im * im)
+}
+
+priv fn make_chain_or_fail(sr: f64) -> bm_audio_denoise.VoiceCleanChain {
+    match bm_audio_denoise.VoiceCleanChain.default(sr) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            let stft = bm_audio_denoise.StftConfig.default()
+            bm_audio_denoise.VoiceCleanChain {
+                sample_rate: sr,
+                enable_declick: true,
+                enable_denoise: true,
+                enable_deesser: true,
+                declick: bm_audio_denoise.DeClickConfig.default(),
+                denoise: bm_audio_denoise.DenoiseConfig {
+                    sample_rate: sr,
+                    stft: stft,
+                    dd_alpha: 0.96f64,
+                    oversubtraction: 1.5f64,
+                    gain_floor_db: -24.0f64,
+                    gain_smooth_alpha: 0.4f64,
+                    min_stat_window_frames: 24u64,
+                    bias_compensation: 1.5f64,
+                },
+                deesser: bm_audio_denoise.DeEsserConfig {
+                    sample_rate: sr,
+                    low_hz: 5000.0f64,
+                    high_hz: 9000.0f64,
+                    threshold_db: -24.0f64,
+                    ratio: 6.0f64,
+                    max_reduction_db: 12.0f64,
+                    attack_ms: 1.0f64,
+                    release_ms: 25.0f64,
+                },
+            }
+        }
+    }
+}
+
+test "1: noisy tone+hiss WAV cleanup achieves >= 6 dB SNR gain on reloaded disk WAV" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("snr_auto")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 16384u64
+        let clean = make_sine(n, sr, 900.0f64, 0.28f64)
+        let hiss = make_white_noise(n, 424242u64, 0.10f64)
+        let noisy = add_vecs(clean, hiss)
+
+        let in_wav = test_join(dir, "noisy_voice.wav")
+        let out_wav = test_join(dir, "cleaned_voice.wav")
+        write_mono_wav(in_wav, sr_u32, .Pcm16, noisy)
+
+        let rep = match clean_voice_wav_atomic(in_wav, out_wav, VoiceCleanFileConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.cold_start.verified
+        assert rep.cold_start.nan_samples == 0u64
+        assert rep.cold_start.clipped_samples == 0u64
+        assert rep.snr_gain_db >= 6.0f64
+
+        let reloaded_in = match read_wav_channels(in_wav, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        let reloaded_out = match read_wav_channels(out_wav, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        let snr_before = match bm_audio_denoise.measure_reference_snr_db(clean, reloaded_in.channel_samples[0u64]) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        let snr_after = match bm_audio_denoise.measure_reference_snr_db(clean, reloaded_out.channel_samples[0u64]) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert (snr_after - snr_before) >= 6.0f64
+    }
+}
+
+test "2: separate room-tone WAV profile calibration improves disk WAV SNR >= 6 dB" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("room_tone_cal")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 12288u64
+        let clean = make_sine(n, sr, 1000.0f64, 0.25f64)
+        let room_tone = make_white_noise(8192u64, 7777u64, 0.10f64)
+        let hiss = make_white_noise(n, 8888u64, 0.10f64)
+        let noisy = add_vecs(clean, hiss)
+
+        let rt_wav = test_join(dir, "room_tone.wav")
+        let in_wav = test_join(dir, "speech_in.wav")
+        let out_wav = test_join(dir, "speech_out.wav")
+        write_mono_wav(rt_wav, sr_u32, .Pcm16, room_tone)
+        write_mono_wav(in_wav, sr_u32, .Pcm16, noisy)
+
+        let dcfg = match bm_audio_denoise.DenoiseConfig.default(sr) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let cal = match calibrate_noise_profile_file(rt_wav, dcfg, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        assert cal.source_name == "room_tone.wav"
+        assert cal.sample_rate == sr_u32
+        assert cal.channels == 1u16
+        assert cal.profile.frame_count > 10u64
+
+        let cfg = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .None,
+            room_tone_path: .Some(rt_wav),
+            chain_override: .None,
+            verify_cold_start: true,
+        }
+        let rep = match clean_voice_wav_atomic(in_wav, out_wav, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.used_noise_profile
+        assert rep.profile_name == "room_tone.wav"
+        assert rep.snr_gain_db >= 6.0f64
+        assert rep.cold_start.verified
+
+        let reloaded = match read_wav_channels(out_wav, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        let ref_before = match bm_audio_denoise.measure_reference_snr_db(clean, noisy) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        let ref_after = match bm_audio_denoise.measure_reference_snr_db(clean, reloaded.channel_samples[0u64]) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert (ref_after - ref_before) >= 6.0f64
+    }
+}
+
+test "3: split-band de-esser attenuates 7 kHz sibilant burst while preserving 400 Hz fundamental on disk WAV" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("deesser_disk")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 8192u64
+        let vowel = make_sine(n, sr, 400.0f64, 0.40f64)
+        let sibilant = make_sine(n, sr, 7000.0f64, 0.40f64)
+        let mix = add_vecs(vowel, sibilant)
+
+        let in_wav = test_join(dir, "sibilant_in.wav")
+        let out_wav = test_join(dir, "sibilant_out.wav")
+        write_mono_wav(in_wav, sr_u32, .IeeeF32, mix)
+
+        let base = make_chain_or_fail(sr)
+        let chain = bm_audio_denoise.VoiceCleanChain {
+            sample_rate: base.sample_rate,
+            enable_declick: false,
+            enable_denoise: false,
+            enable_deesser: true,
+            declick: base.declick,
+            denoise: base.denoise,
+            deesser: bm_audio_denoise.DeEsserConfig {
+                sample_rate: sr,
+                low_hz: 5000.0f64,
+                high_hz: 9000.0f64,
+                threshold_db: -24.0f64,
+                ratio: 8.0f64,
+                max_reduction_db: 12.0f64,
+                attack_ms: 1.0f64,
+                release_ms: 25.0f64,
+            },
+        }
+        let cfg = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .Some(.IeeeF32),
+            room_tone_path: .None,
+            chain_override: .Some(chain),
+            verify_cold_start: true,
+        }
+        let rep = match clean_voice_wav_atomic(in_wav, out_wav, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.deesser_max_reduction_db >= 6.0f64
+        assert rep.sibilant_frames > 4000u64
+        assert rep.cold_start.verified
+        assert rep.cold_start.sibilant_band_reduction_db >= 5.0f64
+
+        let reloaded = match read_wav_channels(out_wav, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        let out_s = reloaded.channel_samples[0u64]
+        let m400_in = dft_tone_mag(mix, 2048u64, n, sr, 400.0f64)
+        let m400_out = dft_tone_mag(out_s, 2048u64, n, sr, 400.0f64)
+        let m7k_in = dft_tone_mag(mix, 2048u64, n, sr, 7000.0f64)
+        let m7k_out = dft_tone_mag(out_s, 2048u64, n, sr, 7000.0f64)
+        let diff400_db = std.f64.abs(20.0f64 * std.f64.log10(m400_out / m400_in))
+        let atten7k_db = 20.0f64 * std.f64.log10(m7k_in / m7k_out)
+        assert diff400_db < 0.5f64
+        assert atten7k_db >= 6.0f64
+    }
+}
+
+test "4: injected impulse clicks detected and repaired cleanly on disk WAV" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("declick_disk")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 4096u64
+        let clean = make_sine(n, sr, 440.0f64, 0.20f64)
+        let clicked: Vec<f64> = Vec.with_capacity<f64>(n)
+        for i in 0u64..n {
+            clicked.push(clean[i])
+        }
+        clicked[500u64] = 0.90f64
+        clicked[1800u64] = -0.90f64
+        clicked[3100u64] = 0.92f64
+
+        let in_wav = test_join(dir, "clicked.wav")
+        let out_wav = test_join(dir, "repaired.wav")
+        write_mono_wav(in_wav, sr_u32, .Pcm24, clicked)
+
+        let base = make_chain_or_fail(sr)
+        let chain = bm_audio_denoise.VoiceCleanChain {
+            sample_rate: base.sample_rate,
+            enable_declick: true,
+            enable_denoise: false,
+            enable_deesser: false,
+            declick: base.declick,
+            denoise: base.denoise,
+            deesser: base.deesser,
+        }
+        let cfg = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .None,
+            room_tone_path: .None,
+            chain_override: .Some(chain),
+            verify_cold_start: true,
+        }
+        let rep = match clean_voice_wav_atomic(in_wav, out_wav, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.clicks_repaired == 3u64
+        assert rep.max_click_reduction > 0.6f64
+        assert rep.cold_start.verified
+        assert rep.cold_start.peak_impulse_reduction > 0.6f64
+
+        let reloaded = match read_wav_channels(out_wav, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert reloaded.format == .Pcm24
+        let max_err = 0.0f64
+        for i in 0u64..n {
+            let e = std.f64.abs(reloaded.channel_samples[0u64][i] - clean[i])
+            if e > max_err { max_err = e }
+        }
+        assert max_err < 0.01f64
+    }
+}
+
+test "5: full 3-stage pipeline cleans clicks + noise + sibilance simultaneously on disk WAV" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("full_chain")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 12288u64
+        let vowel = make_sine(n, sr, 500.0f64, 0.30f64)
+        let room_tone = make_white_noise(8192u64, 555u64, 0.06f64)
+        let hiss = make_white_noise(n, 666u64, 0.06f64)
+        let mix: Vec<f64> = Vec.with_capacity<f64>(n)
+        for i in 0u64..n {
+            let sib = if i >= 6000u64 && i < 9000u64 {
+                0.42f64 * std.f64.sin(TAU_T * 7000.0f64 * i.to_f64() / sr)
+            } else {
+                0.0f64
+            }
+            mix.push(vowel[i] + hiss[i] + sib)
+        }
+        mix[1500u64] = 0.94f64
+        mix[3500u64] = -0.94f64
+
+        let rt_wav = test_join(dir, "room.wav")
+        let in_wav = test_join(dir, "raw_take.wav")
+        let out_wav = test_join(dir, "restored_take.wav")
+        write_mono_wav(rt_wav, sr_u32, .Pcm16, room_tone)
+        write_mono_wav(in_wav, sr_u32, .Pcm16, mix)
+
+        let cfg = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .None,
+            room_tone_path: .Some(rt_wav),
+            chain_override: .None,
+            verify_cold_start: true,
+        }
+        let rep = match clean_voice_wav_atomic(in_wav, out_wav, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.clicks_repaired >= 2u64
+        assert rep.snr_gain_db >= 6.0f64
+        assert rep.deesser_max_reduction_db >= 4.0f64
+        assert rep.sibilant_frames > 1000u64
+        assert rep.cold_start.verified
+        assert rep.cold_start.nan_samples == 0u64
+        assert rep.cold_start.clipped_samples == 0u64
+    }
+}
+
+test "6: stereo WAV cleanup restores both L and R channels independently and preserves stereo layout" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("stereo_clean")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 12288u64
+        let clean_l = make_sine(n, sr, 500.0f64, 0.28f64)
+        let clean_r = make_sine(n, sr, 850.0f64, 0.26f64)
+        let noise_l = make_white_noise(n, 10101u64, 0.09f64)
+        let noise_r = make_white_noise(n, 20202u64, 0.09f64)
+        let rt_l = make_white_noise(8192u64, 30303u64, 0.09f64)
+        let rt_r = make_white_noise(8192u64, 40404u64, 0.09f64)
+        let noisy_l = add_vecs(clean_l, noise_l)
+        let noisy_r = add_vecs(clean_r, noise_r)
+        noisy_l[2000u64] = 0.91f64
+        noisy_r[4000u64] = -0.91f64
+
+        let rt_wav = test_join(dir, "stereo_room.wav")
+        let in_wav = test_join(dir, "stereo_in.wav")
+        let out_wav = test_join(dir, "stereo_out.wav")
+        write_stereo_wav(rt_wav, sr_u32, .Pcm16, rt_l, rt_r)
+        write_stereo_wav(in_wav, sr_u32, .Pcm16, noisy_l, noisy_r)
+
+        let cfg = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .None,
+            room_tone_path: .Some(rt_wav),
+            chain_override: .None,
+            verify_cold_start: true,
+        }
+        let rep = match clean_voice_wav_atomic(in_wav, out_wav, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rep.channels == 2u16
+        assert rep.channel_metrics.len() == 2u64
+        assert rep.channel_metrics[0u64].clicks_repaired >= 1u64
+        assert rep.channel_metrics[1u64].clicks_repaired >= 1u64
+        assert rep.channel_metrics[0u64].snr_gain_db >= 6.0f64
+        assert rep.channel_metrics[1u64].snr_gain_db >= 6.0f64
+        assert rep.cold_start.verified
+        assert rep.cold_start.reloaded_channels == 2u16
+
+        let reloaded = match read_wav_channels(out_wav, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert reloaded.channels == 2u16
+        assert reloaded.frames == n
+        let snr_l_before = match bm_audio_denoise.measure_reference_snr_db(clean_l, noisy_l) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let snr_l_after = match bm_audio_denoise.measure_reference_snr_db(clean_l, reloaded.channel_samples[0u64]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let snr_r_before = match bm_audio_denoise.measure_reference_snr_db(clean_r, noisy_r) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let snr_r_after = match bm_audio_denoise.measure_reference_snr_db(clean_r, reloaded.channel_samples[1u64]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert (snr_l_after - snr_l_before) >= 6.0f64
+        assert (snr_r_after - snr_r_before) >= 6.0f64
+    }
+}
+
+test "7: batch voice directory cleanup processes multiple WAVs deterministically and ignores non-WAVs" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("batch_dir")
+        defer remove_dir_quiet(dir)
+        let in_dir = test_join(dir, "in_takes")
+        let out_dir = test_join(dir, "out_takes")
+        try { std.sys.Fs.create_dir(in_dir)? } catch { _ => { assert false; return } }
+
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 12288u64
+        let take_a = add_vecs(make_sine(n, sr, 600.0f64, 0.25f64), make_white_noise(n, 111u64, 0.08f64))
+        let take_b = add_vecs(make_sine(n, sr, 950.0f64, 0.25f64), make_white_noise(n, 222u64, 0.08f64))
+        take_b[1000u64] = 0.90f64
+        write_mono_wav(test_join(in_dir, "take_b.wav"), sr_u32, .Pcm16, take_b)
+        write_mono_wav(test_join(in_dir, "take_a.wav"), sr_u32, .Pcm16, take_a)
+        try {
+            std.sys.Fs.write(test_join(in_dir, "notes.txt"), std.bytes.of_str("ignore me"))?
+        } catch {
+            _ => { assert false; return }
+        }
+
+        let brep = match clean_voice_dir_atomic(in_dir, out_dir, BatchCleanConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert brep.total_files == 2u64
+        assert brep.cleaned_files == 2u64
+        assert brep.failed_files == 0u64
+        assert brep.all_cold_start_verified
+        assert brep.entries[0u64].file_name == "take_a.wav"
+        assert brep.entries[1u64].file_name == "take_b.wav"
+        assert brep.total_clicks_repaired >= 1u64
+        assert brep.mean_snr_gain_db >= 6.0f64
+        assert brep.input_dir_name == "in_takes"
+        assert brep.output_dir_name == "out_takes"
+    }
+}
+
+test "8: sanitized single and batch JSON receipts contain zero /tmp/ path leakage" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("receipt_sanitize")
+        defer remove_dir_quiet(dir)
+        let in_dir = test_join(dir, "raw_batch")
+        let out_dir = test_join(dir, "clean_batch")
+        try { std.sys.Fs.create_dir(in_dir)? } catch { _ => { assert false; return } }
+
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 8192u64
+        let sig = add_vecs(make_sine(n, sr, 700.0f64, 0.28f64), make_white_noise(n, 333u64, 0.08f64))
+        let in_wav = test_join(in_dir, "clip_01.wav")
+        let out_wav = test_join(dir, "clip_01_clean.wav")
+        write_mono_wav(in_wav, sr_u32, .Pcm16, sig)
+
+        let rep = match clean_voice_wav_atomic(in_wav, out_wav, VoiceCleanFileConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let rec_path = test_join(dir, "single_receipt.json")
+        let winfo = match export_denoise_receipt_atomic(rep, rec_path) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert winfo.receipt_name == "single_receipt.json"
+        assert winfo.bytes_written > 100u64
+
+        let single_json = read_text_file(rec_path)
+        assert !str_contains(single_json, "/tmp/")
+        assert !str_contains(single_json, dir)
+        assert str_contains(single_json, "\"input_name\":\"clip_01.wav\"")
+        assert str_contains(single_json, "\"output_name\":\"clip_01_clean.wav\"")
+        assert str_contains(single_json, "\"verified\":true")
+
+        let brep = match clean_voice_dir_atomic(in_dir, out_dir, BatchCleanConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let brec_path = test_join(dir, "batch_receipt.json")
+        let bw = match export_batch_denoise_receipt_atomic(brep, brec_path) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return }
+        }
+        assert bw.receipt_name == "batch_receipt.json"
+        let batch_json = read_text_file(brec_path)
+        assert !str_contains(batch_json, "/tmp/")
+        assert !str_contains(batch_json, dir)
+        assert str_contains(batch_json, "\"input_dir_name\":\"raw_batch\"")
+        assert str_contains(batch_json, "\"output_dir_name\":\"clean_batch\"")
+        assert str_contains(batch_json, "\"file_name\":\"clip_01.wav\"")
+    }
+}
+
+test "9: path traversal, NUL/newline bytes, empty paths, and Windows drives are rejected" {
+    assert match validate_safe_path("") { .Err(.EmptyPath) => true, _ => false }
+    assert match validate_safe_path("/tmp/../etc/passwd") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_safe_path("foo/../../bar.wav") { .Err(.PathTraversal) => true, _ => false }
+    assert match validate_safe_path("C:\\audio\\voice.wav") { .Err(.WindowsDrivePath) => true, _ => false }
+    assert match validate_safe_path("/tmp/bad\nname.wav") { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_safe_path("/tmp/bad\rname.wav") { .Err(.InvalidPathByte) => true, _ => false }
+    assert match validate_contained_path("/tmp/root", "/tmp/root/sub/a.wav") { .Ok(_) => true, _ => false }
+    assert match validate_contained_path("/tmp/root", "/tmp/root_other/a.wav") { .Err(.PathOutsideRoot) => true, _ => false }
+    assert match validate_contained_path("/tmp/root", "/tmp/root/../escape.wav") { .Err(.PathTraversal) => true, _ => false }
+}
+
+test "10: symlinks rejected by lstat and O_NOFOLLOW on read, write, calibration, and batch dir" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("symlink_guard")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let real_wav = test_join(dir, "real.wav")
+        write_mono_wav(real_wav, sr_u32, .Pcm16, make_sine(4096u64, 48000.0f64, 440.0f64, 0.25f64))
+
+        let sym_in = test_join(dir, "sym_in.wav")
+        let sym_out = test_join(dir, "sym_out.wav")
+        let sym_dir = test_join(dir, "sym_dir")
+        let out_wav = test_join(dir, "out.wav")
+        let real_dir = test_join(dir, "real_in_dir")
+        let out_dir = test_join(dir, "real_out_dir")
+        try {
+            std.sys.Fs.create_dir(real_dir)?
+            std.sys.Fs.symlink(real_wav, sym_in)?
+            std.sys.Fs.symlink(out_wav, sym_out)?
+            std.sys.Fs.symlink(real_dir, sym_dir)?
+        } catch {
+            _ => { assert false; return }
+        }
+
+        assert match read_wav_channels(sym_in, DEFAULT_MAX_FILE_BYTES) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match clean_voice_wav_atomic(sym_in, out_wav, VoiceCleanFileConfig.default()) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match clean_voice_wav_atomic(real_wav, sym_out, VoiceCleanFileConfig.default()) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        let dcfg = match bm_audio_denoise.DenoiseConfig.default(48000.0f64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert match calibrate_noise_profile_file(sym_in, dcfg, DEFAULT_MAX_FILE_BYTES) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match clean_voice_dir_atomic(sym_dir, out_dir, BatchCleanConfig.default()) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+        assert match clean_voice_dir_atomic(real_dir, sym_dir, BatchCleanConfig.default()) {
+            .Err(.SymlinkRejected) => true,
+            _ => false,
+        }
+    }
+}
+
+test "11: symlinked WAV inside batch input directory is recorded as failed without following" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("batch_sym_entry")
+        defer remove_dir_quiet(dir)
+        let in_dir = test_join(dir, "in_dir")
+        let out_dir = test_join(dir, "out_dir")
+        try { std.sys.Fs.create_dir(in_dir)? } catch { _ => { assert false; return } }
+
+        let outside_wav = test_join(dir, "outside.wav")
+        let good_wav = test_join(in_dir, "a_good.wav")
+        let evil_link = test_join(in_dir, "b_link.wav")
+        let sig = add_vecs(make_sine(8192u64, 48000.0f64, 600.0f64, 0.25f64), make_white_noise(8192u64, 99u64, 0.08f64))
+        write_mono_wav(outside_wav, 48000u32, .Pcm16, sig)
+        write_mono_wav(good_wav, 48000u32, .Pcm16, sig)
+        try { std.sys.Fs.symlink(outside_wav, evil_link)? } catch { _ => { assert false; return } }
+
+        let brep = match clean_voice_dir_atomic(in_dir, out_dir, BatchCleanConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert brep.total_files == 2u64
+        assert brep.cleaned_files == 1u64
+        assert brep.failed_files == 1u64
+        assert brep.entries[0u64].succeeded
+        assert !brep.entries[1u64].succeeded
+        assert brep.entries[1u64].error_label == "symlink_rejected"
+    }
+}
+
+test "12: bounded read rejects oversized WAV files" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("oversized")
+        defer remove_dir_quiet(dir)
+        let wav_path = test_join(dir, "big.wav")
+        write_mono_wav(wav_path, 48000u32, .Pcm16, make_sine(4096u64, 48000.0f64, 440.0f64, 0.25f64))
+        assert match read_wav_channels(wav_path, 1024u64) {
+            .Err(.FileTooLarge) => true,
+            _ => false,
+        }
+    }
+}
+
+test "13: non-regular targets (directories) rejected on read and write" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("isdir_guard")
+        defer remove_dir_quiet(dir)
+        let sub = test_join(dir, "subdir")
+        try { std.sys.Fs.create_dir(sub)? } catch { _ => { assert false; return } }
+        let wav_path = test_join(dir, "ok.wav")
+        write_mono_wav(wav_path, 48000u32, .Pcm16, make_sine(2048u64, 48000.0f64, 440.0f64, 0.25f64))
+
+        assert match read_wav_channels(sub, DEFAULT_MAX_FILE_BYTES) {
+            .Err(.IsDir) => true,
+            _ => false,
+        }
+        assert match clean_voice_wav_atomic(wav_path, sub, VoiceCleanFileConfig.default()) {
+            .Err(.IsDir) => true,
+            _ => false,
+        }
+    }
+}
+
+test "14: format conversion PCM16 -> IEEE_F32 and PCM24 roundtrips cleanly via atomic write" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("format_conv")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let sig = make_sine(4096u64, sr, 520.0f64, 0.35f64)
+        let in_wav = test_join(dir, "src16.wav")
+        let out_f32 = test_join(dir, "dst32f.wav")
+        let out_24 = test_join(dir, "dst24.wav")
+        write_mono_wav(in_wav, sr_u32, .Pcm16, sig)
+
+        let cfg32 = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .Some(.IeeeF32),
+            room_tone_path: .None,
+            chain_override: .None,
+            verify_cold_start: true,
+        }
+        let r32 = match clean_voice_wav_atomic(in_wav, out_f32, cfg32) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r32.input_format == "PCM16"
+        assert r32.output_format == "IEEE_F32"
+        assert r32.cold_start.verified
+
+        let cfg24 = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .Some(.Pcm24),
+            room_tone_path: .None,
+            chain_override: .None,
+            verify_cold_start: true,
+        }
+        let r24 = match clean_voice_wav_atomic(in_wav, out_24, cfg24) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r24.output_format == "PCM24"
+        assert r24.cold_start.verified
+    }
+}
+
+test "15: sample rate mismatch between room-tone WAV and input WAV is rejected" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("sr_mismatch")
+        defer remove_dir_quiet(dir)
+        let rt_wav = test_join(dir, "rt_16k.wav")
+        let in_wav = test_join(dir, "in_48k.wav")
+        let out_wav = test_join(dir, "out.wav")
+        write_mono_wav(rt_wav, 16000u32, .Pcm16, make_white_noise(4096u64, 123u64, 0.05f64))
+        write_mono_wav(in_wav, 48000u32, .Pcm16, make_sine(4096u64, 48000.0f64, 440.0f64, 0.25f64))
+
+        let cfg = VoiceCleanFileConfig {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            output_format: .None,
+            room_tone_path: .Some(rt_wav),
+            chain_override: .None,
+            verify_cold_start: true,
+        }
+        assert match clean_voice_wav_atomic(in_wav, out_wav, cfg) {
+            .Err(.SampleRateMismatch { input_rate: 48000u32, profile_rate: 16000u32 }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "16: corrupt WAV bytes and unsupported channel counts are rejected cleanly" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("corrupt_and_ch")
+        defer remove_dir_quiet(dir)
+        let bad_wav = test_join(dir, "corrupt.wav")
+        let out_wav = test_join(dir, "out.wav")
+        try {
+            std.sys.Fs.write(bad_wav, std.bytes.of_str("NOT_A_RIFF_WAV_FILE_AT_ALL"))?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert match clean_voice_wav_atomic(bad_wav, out_wav, VoiceCleanFileConfig.default()) {
+            .Err(.Codec { err: _ }) => true,
+            _ => false,
+        }
+
+        let quad_samples: Vec<i16> = Vec.filled<i16>(400u64, 100i16)
+        let quad_wav = bm_audio_codec_pcm.BroadcastWav.from_pcm16(48000u32, 4u16, quad_samples)
+        let quad_bytes = match bm_audio_codec_pcm.encode_wav(quad_wav) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        let quad_path = test_join(dir, "quad.wav")
+        let _w = write_file_atomic(quad_path, quad_bytes, DEFAULT_MAX_FILE_BYTES)
+        assert match read_wav_channels(quad_path, DEFAULT_MAX_FILE_BYTES) {
+            .Err(.UnsupportedChannels { channels: 4u16 }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "17: NaN sample inside IEEE_F32 WAV is rejected on disk read" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("nan_f32")
+        defer remove_dir_quiet(dir)
+        let nan = 0.0f32 / 0.0f32
+        let samples: Vec<f32> = Vec.filled<f32>(512u64, 0.1f32)
+        samples[100u64] = nan
+        let wav = bm_audio_codec_pcm.BroadcastWav.from_f32(48000u32, 1u16, samples)
+        let bytes = match bm_audio_codec_pcm.encode_wav(wav) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        let nan_path = test_join(dir, "nan_in.wav")
+        let _w = write_file_atomic(nan_path, bytes, DEFAULT_MAX_FILE_BYTES)
+        assert match read_wav_channels(nan_path, DEFAULT_MAX_FILE_BYTES) {
+            .Err(.NonFiniteSample) => true,
+            _ => false,
+        }
+    }
+}
+
+test "18: batch processor rejects identical input/output dirs and max_batch_files overflow" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("batch_limits")
+        defer remove_dir_quiet(dir)
+        let in_dir = test_join(dir, "takes")
+        let out_dir = test_join(dir, "out")
+        try { std.sys.Fs.create_dir(in_dir)? } catch { _ => { assert false; return } }
+
+        let s = make_sine(2048u64, 48000.0f64, 440.0f64, 0.25f64)
+        write_mono_wav(test_join(in_dir, "a.wav"), 48000u32, .Pcm16, s)
+        write_mono_wav(test_join(in_dir, "b.wav"), 48000u32, .Pcm16, s)
+
+        assert match clean_voice_dir_atomic(in_dir, in_dir, BatchCleanConfig.default()) {
+            .Err(.InvalidConfig { detail: _ }) => true,
+            _ => false,
+        }
+        let tight = BatchCleanConfig {
+            file_cfg: VoiceCleanFileConfig.default(),
+            max_batch_files: 1u64,
+            create_output_dir: true,
+        }
+        assert match clean_voice_dir_atomic(in_dir, out_dir, tight) {
+            .Err(.MaxBatchFilesExceeded) => true,
+            _ => false,
+        }
+    }
+}
+
+test "19: pre-calibrated profile reuse across multiple files leaves zero temp files on disk" {
+    provide { std.sys.Host } {
+        let dir = make_temp_dir("reuse_prof")
+        defer remove_dir_quiet(dir)
+        let sr_u32 = 48000u32
+        let sr = 48000.0f64
+        let n = 12288u64
+        let rt_wav = test_join(dir, "room.wav")
+        let in1 = test_join(dir, "f1.wav")
+        let in2 = test_join(dir, "f2.wav")
+        let out1 = test_join(dir, "f1_clean.wav")
+        let out2 = test_join(dir, "f2_clean.wav")
+        write_mono_wav(rt_wav, sr_u32, .Pcm16, make_white_noise(8192u64, 501u64, 0.10f64))
+        write_mono_wav(in1, sr_u32, .Pcm16, add_vecs(make_sine(n, sr, 750.0f64, 0.25f64), make_white_noise(n, 502u64, 0.10f64)))
+        write_mono_wav(in2, sr_u32, .Pcm16, add_vecs(make_sine(n, sr, 1100.0f64, 0.25f64), make_white_noise(n, 503u64, 0.10f64)))
+
+        let dcfg = match bm_audio_denoise.DenoiseConfig.default(sr) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let cal = match calibrate_noise_profile_file(rt_wav, dcfg, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return }
+        }
+        let r1 = match clean_voice_wav_with_profile_atomic(in1, out1, .Some(cal.clone()), VoiceCleanFileConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let r2 = match clean_voice_wav_with_profile_atomic(in2, out2, .Some(cal), VoiceCleanFileConfig.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r1.snr_gain_db >= 6.0f64 && r1.cold_start.verified
+        assert r2.snr_gain_db >= 6.0f64 && r2.cold_start.verified
+
+        let listing = try { std.sys.Fs.list(dir)? } catch { _ => { assert false; return } }
+        for i in 0u64..listing.len() {
+            assert !str_contains(listing[i].name, ".dnwav_tmp.")
+        }
+    }
+}
+
+test "20: sanitize_filename_only strips nested directories, Windows paths, and traversal tokens" {
+    assert sanitize_filename_only("/tmp/bs_denoise_wav_live_abc/voice.wav") == "voice.wav"
+    assert sanitize_filename_only("/tmp/nested/dir/") == "dir"
+    assert sanitize_filename_only("C:\\secret\\dir\\take.wav") == "take.wav"
+    assert sanitize_filename_only("../../..") == "unnamed"
+    assert sanitize_filename_only("") == "unnamed"
+}
