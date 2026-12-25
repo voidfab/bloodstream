@@ -83,6 +83,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_reach_doors_live` | `[.Net, .Clock]` | `bm_reach_doors` | Real OS TCP/UDP `DoorSeatPool`, WebTransport & signaling-free WebRTC door handshakes (`"framing_only":true`, redacted ICE/endpoints) & `RelayDoorWindow` 1200B backpressure relay |
 | `libs/bs_reach_wake_live` | `[.Net, .Clock]` | `bm_reach_wake` | Real OS UDP 102B WoL magic-packet transmitter/sink (`6x 0xFF + 16x MAC`), `RWKP` replay-guarded wake daemon (64-slot) & live `PresenceTable` heartbeat/tick FSM (`"framing_only":true`, redacted) |
 | `libs/bs_reach_blobs_live` | `[.Net, .Fs, .Clock]` | `bm_reach_blobs` | Real on-disk SHA-256 content-addressed `DiskBlobStore` (`O_NOFOLLOW`, atomic rename, tamper check) & TCP/UDP resumable `ChunkTransfer` with Merkle inclusion proofs & LRU cache |
+| `libs/bs_film_ffmpeg_live` | `[.Fs, .Process, .Clock]` | `bm_film_timeline` | Real on-disk CMX 3600 `.edl`, OTIO-lite JSON & JSONL schedule I/O (`O_NOFOLLOW`, atomic rename) + live `ffmpeg` -> `.mp4` -> `ffprobe` multi-track/transition render verification |
+| `libs/bs_motion_export_live` | `[.Fs, .Clock]` | `bm_motion_spring` | Real on-disk `.motion` spec loader/evaluator (`O_NOFOLLOW`, atomic rename) exporting spring CSV, stagger JSON, PostIndustrial Catmull-Rom SVG & trauma-shake JSONL with cold-start reload |
+| `libs/bs_frame_pipe_live` | `[.Fs, .Process, .Clock]` | `bm_frame_render` | Real on-disk PPM `P6` frame-sequence emitter/loader (`O_NOFOLLOW`, atomic rename), `FNV-1a` regression-lock manifest (1-px tamper detection) & live `ffmpeg` H.264 `.mp4` -> `ffprobe` pipeline |
+| `libs/bs_caption_burn_live` | `[.Fs, .Clock]` | `bm_subtitle_caption` | Real on-disk `.srt`/`.vtt`/`.ass` converter (`O_NOFOLLOW`, atomic rename), `23.976<->25fps` conformer, CPS/collision broadcast QC auditor & karaoke cue-sheet exporter |
 
 ## Runnable CLI Examples
 
@@ -188,6 +192,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - Automated tests in `bs_reach_udp_cli`, `bs_reach_dnssd_cli`, `bs_reach_relay_cli`, and `bs_reach_media_cli` exercise end-to-end Reach `AcceptGate` + kit conformance, redacted `_reach._udp.local` browse + `ConnectRace`/`RouteMemory`, stand-alone `DoorRelay`/`HopForwarder` opaque forwarding, and AES67 L24 wrap + out-of-order video + SDP receipts (`"framing_only":true`).
 - Automated tests in `bs_reach_pairing_live`, `bs_reach_doors_live`, `bs_reach_wake_live`, and `bs_reach_blobs_live` bind real `127.0.0.1:0` UDP/TCP sockets and `/tmp/` files (`defer` cleaned) verifying redacted `0600` pairing/custody (`"framing_only":true`), door seat quotas/WebTransport/WebRTC framing & backpressure, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 disk/network blob transfers.
 - Automated tests in `bs_reach_pairing_cli`, `bs_reach_doors_cli`, `bs_reach_wake_cli`, and `bs_reach_blobs_cli` exercise end-to-end redacted pairing/custody (`0600` reload), WebTransport/WebRTC door seats & `RelayDoorWindow` recovery, 102B WoL + 64-slot replay-guarded wake/presence, and Merkle-verified resumable SHA-256 blob transfer receipts (`"framing_only":true`).
+- Automated tests in `bs_film_ffmpeg_live`, `bs_motion_export_live`, `bs_frame_pipe_live`, and `bs_caption_burn_live` use `/tmp/` files cleaned via `defer` verifying `O_NOFOLLOW`/traversal guards, atomic EDL/OTIO/JSONL/`.motion`/SVG/PPM/SRT/VTT/ASS roundtrips, `FNV-1a` 1-px tamper detection, and live `ffmpeg` H.264 `.mp4` -> `ffprobe` verification.
 
 ## License
 
