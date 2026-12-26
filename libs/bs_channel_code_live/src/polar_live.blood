@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: MIT
+namespace bs_channel_code_live
+
+priv const BFPL_HEADER_BYTES: u64 = 48u64
+
+priv fn crc_kind_id(kind: bm_polar_code.CrcKind) -> u8 {
+    match kind {
+        .None => 0u8,
+        .Crc8Polar => 1u8,
+        .Crc11Nr => 2u8,
+    }
+}
+
+priv fn crc_kind_from_id(id: u8) -> Result<bm_polar_code.CrcKind, ChannelCodeError> {
+    match id {
+        0u8 => .Ok(.None),
+        1u8 => .Ok(.Crc8Polar),
+        2u8 => .Ok(.Crc11Nr),
+        _ => .Err(.InvalidParameter),
+    }
+}
+
+priv fn crc_kind_label(kind: bm_polar_code.CrcKind) -> str {
+    match kind {
+        .None => "none",
+        .Crc8Polar => "crc8_polar",
+        .Crc11Nr => "crc11_5gnr",
+    }
+}
+
+@derive(Copy)
+pub struct PolarJobConfig {
+    pub n_block: u64,
+    pub k_info: u64,
+    pub list_size: u64,
+    pub crc_kind: bm_polar_code.CrcKind,
+    pub bit_reversed: bool,
+    pub z0: f64,
+    pub ebn0_db: f64,
+    pub frames: u64,
+    pub seed: u64,
+}
+
+pub fn PolarJobConfig.defaults_5gnr() -> PolarJobConfig {
+    PolarJobConfig {
+        n_block: 128u64,
+        k_info: 64u64,
+        list_size: 8u64,
+        crc_kind: .Crc11Nr,
+        bit_reversed: false,
+        z0: 0.45f64,
+        ebn0_db: 1.5f64,
+        frames: 48u64,
+        seed: 3434u64,
+    }
+}
+
+pub struct PolarFrameData {
+    pub cfg: PolarJobConfig,
+    pub rank_order: Vec<u16>,
+    pub frozen_mask: Vec<u8>,
+    pub sample_codeword: Vec<u8>,
+    pub crc32c: u32,
+}
+
+pub struct PolarLiveReport {
+    pub source_name: str,
+    pub n_block: u64,
+    pub k_info: u64,
+    pub msg_bits: u64,
+    pub list_size: u64,
+    pub crc_kind: bm_polar_code.CrcKind,
+    pub z0: f64,
+    pub ebn0_db: f64,
+    pub frames_tested: u64,
+    pub sc_pass_count: u64,
+    pub scl_pass_count: u64,
+    pub sc_bler: f64,
+    pub scl_bler: f64,
+    pub rescued_count: u64,
+    pub non_rank0_rescues: u64,
+    pub sc_bit_errors: u64,
+    pub scl_bit_errors: u64,
+    pub table_parity_ok: bool,
+    pub histogram: bm_polar_code.PolarHistogram,
+    pub z_values: Vec<f64>,
+    pub rank_order: Vec<u16>,
+    pub frozen_mask: Vec<u8>,
+    pub state_hash: u64,
+    pub footprint_bytes: u64,
+    pub frame_crc32c: u32,
+    pub steady_state_allocs: u64,
+    pub elapsed_us: u64,
+}
+
+priv fn validate_polar_cfg(cfg: PolarJobConfig) -> Result<(), ChannelCodeError> {
+    let _ = match bm_polar_code.block_len_log2(cfg.n_block) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let crc_bits = bm_polar_code.CrcKind.bit_len(cfg.crc_kind)
+    if cfg.k_info == 0u64 || cfg.k_info > cfg.n_block || cfg.k_info <= crc_bits {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.list_size == 0u64 || cfg.list_size > bm_polar_code.MAX_LIST_SIZE {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.frames == 0u64 || cfg.frames > 256u64 {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(cfg.z0) || cfg.z0 <= 0.0f64 || cfg.z0 >= 1.0f64 || !std.f64.is_finite(cfg.ebn0_db) {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bits_match_count(a: Vec<u8>, b: Vec<u8>, len: u64) -> u64 {
+    let errs = 0u64
+    for i in 0u64..len {
+        if a[i] != b[i] {
+            errs += 1u64
+        }
+    }
+    errs
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fill_polar_bits(mut rng: bm_polar_code.PolarRng, mut dst: Vec<u8>, len: u64) {
+    for i in 0u64..len {
+        dst[i] = (bm_polar_code.PolarRng.next_u64(mut rng) & 1u64).to_u8()
+    }
+}
+
+pub fn encode_bfpl_frame(cfg: PolarJobConfig) -> Result<Vec<u8>, ChannelCodeError> {
+    validate_polar_cfg(cfg)?
+    let code = match bm_polar_code.PolarCode.with_max_n(cfg.n_block) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let _ = match bm_polar_code.construct_bhattacharyya_into(
+        mut code,
+        cfg.n_block,
+        cfg.k_info,
+        cfg.z0,
+        cfg.bit_reversed,
+    ) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let ws = match bm_polar_code.PolarWorkspace.create(cfg.n_block, cfg.list_size) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let msg_len = cfg.k_info - bm_polar_code.CrcKind.bit_len(cfg.crc_kind)
+    let rng = bm_polar_code.PolarRng.from_seed(cfg.seed)
+    let msg = Vec.filled(msg_len, 0u8)
+    fill_polar_bits(mut rng, mut msg, msg_len)
+    let payload = Vec.filled(cfg.k_info, 0u8)
+    let _ = match bm_polar_code.append_crc_into(msg, msg_len, cfg.crc_kind, mut payload) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let cw = Vec.filled(cfg.n_block, 0u8)
+    let _ = match bm_polar_code.polar_encode_into(code, payload, mut ws, mut cw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+
+    let cw_bytes = packed_byte_len(cfg.n_block)
+    let total_cap = BFPL_HEADER_BYTES + cfg.n_block * 2u64 + cfg.n_block + cw_bytes + 4u64
+    let out: Vec<u8> = Vec.with_capacity(total_cap)
+    out.push(MAGIC_B0)
+    out.push(MAGIC_B1)
+    out.push(MAGIC_PL2)
+    out.push(MAGIC_PL3)
+    push_u16_le(mut out, FRAME_VERSION)
+    out.push(crc_kind_id(cfg.crc_kind))
+    out.push(if cfg.bit_reversed { 1u8 } else { 0u8 })
+    push_u32_le(mut out, cfg.n_block.to_u32())
+    push_u32_le(mut out, cfg.k_info.to_u32())
+    push_u32_le(mut out, cfg.list_size.to_u32())
+    push_u32_le(mut out, cfg.frames.to_u32())
+    push_f64_le(mut out, cfg.z0)
+    push_f64_le(mut out, cfg.ebn0_db)
+    push_u64_le(mut out, cfg.seed)
+    for i in 0u64..cfg.n_block {
+        push_u16_le(mut out, code.rank_order[i])
+    }
+    for i in 0u64..cfg.n_block {
+        out.push(code.frozen_mask[i])
+    }
+    push_packed_bits(mut out, cw.view_of(), cfg.n_block)?
+    let _crc = append_crc32c_trailer(mut out)
+    .Ok(out)
+}
+
+pub fn decode_bfpl_frame(raw: [u8]) -> Result<PolarFrameData, ChannelCodeError> {
+    let crc = verify_magic_and_crc(raw, MAGIC_PL2, MAGIC_PL3, BFPL_HEADER_BYTES + 4u64)?
+    let crc_kind = crc_kind_from_id(raw[6u64])?
+    let bit_rev = raw[7u64] != 0u8
+    let n_block = read_u32_le(raw, 8u64).to_u64()
+    let k_info = read_u32_le(raw, 12u64).to_u64()
+    let list_size = read_u32_le(raw, 16u64).to_u64()
+    let frames = read_u32_le(raw, 20u64).to_u64()
+    let z0 = read_f64_le(raw, 24u64)
+    let ebn0_db = read_f64_le(raw, 32u64)
+    let seed = read_u64_le(raw, 40u64)
+    let cfg = PolarJobConfig {
+        n_block: n_block,
+        k_info: k_info,
+        list_size: list_size,
+        crc_kind: crc_kind,
+        bit_reversed: bit_rev,
+        z0: z0,
+        ebn0_db: ebn0_db,
+        frames: frames,
+        seed: seed,
+    }
+    validate_polar_cfg(cfg)?
+    let cw_bytes = packed_byte_len(n_block)
+    let expected_len = BFPL_HEADER_BYTES + n_block * 2u64 + n_block + cw_bytes + 4u64
+    if raw.len() != expected_len {
+        return .Err(.TruncatedFrame)
+    }
+    let rank_order = Vec.filled(n_block, 0u16)
+    let off = BFPL_HEADER_BYTES
+    for i in 0u64..n_block {
+        rank_order[i] = read_u16_le(raw, off + i * 2u64)
+    }
+    off += n_block * 2u64
+    let frozen_mask = Vec.filled(n_block, 0u8)
+    for i in 0u64..n_block {
+        let fm = raw[off + i]
+        if fm > 1u8 {
+            return .Err(.InvalidValue)
+        }
+        frozen_mask[i] = fm
+    }
+    off += n_block
+    let sample_cw = unpack_bits(raw, off, n_block)?
+    .Ok(PolarFrameData {
+        cfg: cfg,
+        rank_order: rank_order,
+        frozen_mask: frozen_mask,
+        sample_codeword: sample_cw,
+        crc32c: crc,
+    })
+}
+
+pub fn save_bfpl_file_atomic(
+    path: str,
+    cfg: PolarJobConfig,
+) -> Result<bs_io_core.WriteReceipt, ChannelCodeError> needs { std.sys.Fs, std.sys.Clock } {
+    let raw = encode_bfpl_frame(cfg)?
+    match bs_io_core.write_file_atomic(path, vec_to_buf(raw.view_of())) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn load_bfpl_file(
+    path: str,
+    max_bytes: u64,
+) -> Result<PolarFrameData, ChannelCodeError> needs { std.sys.Fs } {
+    let raw = match bs_io_core.read_regular_file_safe(path, max_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_err(e)),
+    }
+    decode_bfpl_frame(std.buf.view_of(raw))
+}
+
+pub fn run_polar_frame(
+    frame: PolarFrameData,
+    source_name: str,
+) -> Result<PolarLiveReport, ChannelCodeError> needs { std.sys.Clock } {
+    let t0 = bs_io_core.now_ns()
+    let cfg = frame.cfg
+    validate_polar_cfg(cfg)?
+    let code = match bm_polar_code.PolarCode.with_max_n(cfg.n_block) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let ws = match bm_polar_code.PolarWorkspace.create(cfg.n_block, cfg.list_size) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let msg_len = cfg.k_info - bm_polar_code.CrcKind.bit_len(cfg.crc_kind)
+    let eff_rate = msg_len.to_f64() / cfg.n_block.to_f64()
+    let rng = bm_polar_code.PolarRng.from_seed(cfg.seed)
+    let msg = Vec.filled(msg_len, 0u8)
+    let payload = Vec.filled(cfg.k_info, 0u8)
+    let cw = Vec.filled(cfg.n_block, 0u8)
+    let llr = Vec.filled(cfg.n_block, 0.0f64)
+    let dec_sc = Vec.filled(cfg.k_info, 0u8)
+    let dec_scl = Vec.filled(cfg.k_info, 0u8)
+
+    // Zero-alloc steady-state Bhattacharyya table construction + SC vs CA-SCL L=8 CRC-11 rescue loop.
+    let a0 = std.perf.heap_allocs()
+    let hist = match bm_polar_code.construct_bhattacharyya_into(
+        mut code,
+        cfg.n_block,
+        cfg.k_info,
+        cfg.z0,
+        cfg.bit_reversed,
+    ) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(polar_err(e)),
+    }
+    let table_ok = true
+    for i in 0u64..cfg.n_block {
+        if code.rank_order[i] != frame.rank_order[i] || code.frozen_mask[i] != frame.frozen_mask[i] {
+            table_ok = false
+        }
+    }
+    let sc_pass = 0u64
+    let scl_pass = 0u64
+    let rescued = 0u64
+    let non_rank0 = 0u64
+    let sc_berr = 0u64
+    let scl_berr = 0u64
+    for _f in 0u64..cfg.frames {
+        fill_polar_bits(mut rng, mut msg, msg_len)
+        let _ = match bm_polar_code.append_crc_into(msg, msg_len, cfg.crc_kind, mut payload) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(polar_err(e)),
+        }
+        let _ = match bm_polar_code.polar_encode_into(code, payload, mut ws, mut cw) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(polar_err(e)),
+        }
+        let _ = match bm_polar_code.bpsk_awgn_llr_into(cw, cfg.n_block, cfg.ebn0_db, eff_rate, mut rng, mut llr) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(polar_err(e)),
+        }
+        let _ = match bm_polar_code.polar_decode_sc_into(code, llr, mut ws, mut dec_sc) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(polar_err(e)),
+        }
+        let rep_scl = match bm_polar_code.polar_decode_scl_into(
+            code,
+            llr,
+            cfg.list_size,
+            cfg.crc_kind,
+            mut ws,
+            mut dec_scl,
+        ) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(polar_err(e)),
+        }
+        let e_sc = bits_match_count(payload, dec_sc, cfg.k_info)
+        let e_scl = bits_match_count(payload, dec_scl, cfg.k_info)
+        sc_berr += e_sc
+        scl_berr += e_scl
+        if e_sc == 0u64 {
+            sc_pass += 1u64
+        }
+        if e_scl == 0u64 {
+            scl_pass += 1u64
+        }
+        if e_sc > 0u64 && e_scl == 0u64 {
+            rescued += 1u64
+            if rep_scl.selected_rank > 0u64 {
+                non_rank0 += 1u64
+            }
+        }
+    }
+    let shash = bm_polar_code.polar_state_hash(code, ws)
+    let fbytes = bm_polar_code.polar_footprint_bytes(code, ws)
+    let a1 = std.perf.heap_allocs()
+    let steady_allocs = alloc_delta(a0, a1)
+
+    let z_copy: Vec<f64> = Vec.with_capacity(cfg.n_block)
+    let rank_copy: Vec<u16> = Vec.with_capacity(cfg.n_block)
+    let mask_copy: Vec<u8> = Vec.with_capacity(cfg.n_block)
+    for i in 0u64..cfg.n_block {
+        z_copy.push(code.z_values[i])
+        rank_copy.push(code.rank_order[i])
+        mask_copy.push(code.frozen_mask[i])
+    }
+    let nf = cfg.frames.to_f64()
+    let t1 = bs_io_core.now_ns()
+    .Ok(PolarLiveReport {
+        source_name: bs_io_core.sanitize_source_name(source_name),
+        n_block: cfg.n_block,
+        k_info: cfg.k_info,
+        msg_bits: msg_len,
+        list_size: cfg.list_size,
+        crc_kind: cfg.crc_kind,
+        z0: cfg.z0,
+        ebn0_db: cfg.ebn0_db,
+        frames_tested: cfg.frames,
+        sc_pass_count: sc_pass,
+        scl_pass_count: scl_pass,
+        sc_bler: (cfg.frames - sc_pass).to_f64() / nf,
+        scl_bler: (cfg.frames - scl_pass).to_f64() / nf,
+        rescued_count: rescued,
+        non_rank0_rescues: non_rank0,
+        sc_bit_errors: sc_berr,
+        scl_bit_errors: scl_berr,
+        table_parity_ok: table_ok,
+        histogram: hist,
+        z_values: z_copy,
+        rank_order: rank_copy,
+        frozen_mask: mask_copy,
+        state_hash: shash,
+        footprint_bytes: fbytes,
+        frame_crc32c: frame.crc32c,
+        steady_state_allocs: steady_allocs,
+        elapsed_us: bs_io_core.elapsed_us(t0, t1),
+    })
+}
+
+pub fn run_polar_bfpl_file(
+    path: str,
+    max_bytes: u64,
+) -> Result<PolarLiveReport, ChannelCodeError> needs { std.sys.Fs, std.sys.Clock } {
+    let frame = load_bfpl_file(path, max_bytes)?
+    run_polar_frame(frame, path)
+}
+
+pub fn polar_reliability_to_csv(rep: PolarLiveReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("channel_idx,bhattacharyya_z,frozen,rank_order\n")
+    for i in 0u64..rep.n_block {
+        out.push_u64(i)
+        out.push_str(",")
+        push_f64_fixed(mut out, rep.z_values[i], 8u64)
+        out.push_str(",")
+        out.push_u64(rep.frozen_mask[i].to_u64())
+        out.push_str(",")
+        out.push_u64(rep.rank_order[i].to_u64())
+        out.push_str("\n")
+    }
+    out.into_str_lossy()
+}
+
+pub fn export_polar_table_csv_atomic(
+    path: str,
+    rep: PolarLiveReport,
+) -> Result<bs_io_core.WriteReceipt, ChannelCodeError> needs { std.sys.Fs, std.sys.Clock } {
+    let csv = polar_reliability_to_csv(rep)
+    match bs_io_core.validate_output_budget(rep.n_block, csv.len(), DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_EXPANSION_RATIO) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(io_err(e)),
+    }
+    match bs_io_core.write_file_atomic(path, str_to_buf(csv)) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn polar_polarization_to_svg(rep: PolarLiveReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    let w = 720.0f64
+    let h = 360.0f64
+    let m_left = 60.0f64
+    let m_top = 40.0f64
+    let pw = 620.0f64
+    let ph = 260.0f64
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"360\" viewBox=\"0 0 720 360\">\n")
+    out.push_str("  <rect width=\"720\" height=\"360\" fill=\"#0f172a\"/>\n")
+    out.push_str("  <text x=\"60\" y=\"24\" fill=\"#f8fafc\" font-family=\"monospace\" font-size=\"14\">Polar Channel Polarization Z(W_N^(i)) vs Subchannel Index</text>\n")
+    out.push_str("  <line x1=\"60\" y1=\"300\" x2=\"680\" y2=\"300\" stroke=\"#64748b\" stroke-width=\"1.5\"/>\n")
+    out.push_str("  <line x1=\"60\" y1=\"40\" x2=\"60\" y2=\"300\" stroke=\"#64748b\" stroke-width=\"1.5\"/>\n")
+    out.push_str("  <text x=\"18\" y=\"46\" fill=\"#94a3b8\" font-family=\"monospace\" font-size=\"11\">1.0</text>\n")
+    out.push_str("  <text x=\"18\" y=\"174\" fill=\"#94a3b8\" font-family=\"monospace\" font-size=\"11\">0.5</text>\n")
+    out.push_str("  <text x=\"18\" y=\"304\" fill=\"#94a3b8\" font-family=\"monospace\" font-size=\"11\">0.0</text>\n")
+    let n_denom = if rep.n_block > 1u64 { (rep.n_block - 1u64).to_f64() } else { 1.0f64 }
+    for i in 0u64..rep.n_block {
+        let z = rep.z_values[i]
+        let zc = if z < 0.0f64 { 0.0f64 } else if z > 1.0f64 { 1.0f64 } else { z }
+        let cx = m_left + (i.to_f64() / n_denom) * pw
+        let cy = m_top + (1.0f64 - zc) * ph
+        let color = if rep.frozen_mask[i] == 0u8 { "#38bdf8" } else { "#f97316" }
+        out.push_str("  <circle cx=\"")
+        push_f64_fixed(mut out, cx, 2u64)
+        out.push_str("\" cy=\"")
+        push_f64_fixed(mut out, cy, 2u64)
+        out.push_str("\" r=\"2.6\" fill=\"")
+        out.push_str(color)
+        out.push_str("\"/>\n")
+    }
+    let _ = w
+    let _ = h
+    out.push_str("  <text x=\"60\" y=\"334\" fill=\"#38bdf8\" font-family=\"monospace\" font-size=\"11\">Info channels: ")
+    out.push_u64(rep.k_info)
+    out.push_str(" | Frozen: ")
+    out.push_u64(rep.n_block - rep.k_info)
+    out.push_str(" | CA-SCL Rescues: ")
+    out.push_u64(rep.rescued_count)
+    out.push_str(" | Polarized Frac: ")
+    push_f64_fixed(mut out, rep.histogram.polarized_fraction, 4u64)
+    out.push_str("</text>\n")
+    out.push_str("</svg>\n")
+    out.into_str_lossy()
+}
+
+pub fn export_polar_svg_atomic(
+    path: str,
+    rep: PolarLiveReport,
+) -> Result<bs_io_core.WriteReceipt, ChannelCodeError> needs { std.sys.Fs, std.sys.Clock } {
+    let svg = polar_polarization_to_svg(rep)
+    match bs_io_core.validate_output_budget(rep.n_block, svg.len(), DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_EXPANSION_RATIO) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(io_err(e)),
+    }
+    match bs_io_core.write_file_atomic(path, str_to_buf(svg)) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn polar_report_to_json(rep: PolarLiveReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{")
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", LIVE_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "stage", "polar")
+    bs_io_core.json_append_kv_str(mut out, .Next, "container", "BFPL")
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_name", rep.source_name)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "n_block", rep.n_block)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "k_info", rep.k_info)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "msg_bits", rep.msg_bits)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "list_size", rep.list_size)
+    bs_io_core.json_append_kv_str(mut out, .Next, "crc_kind", crc_kind_label(rep.crc_kind))
+    bs_io_core.json_append_kv_f64(mut out, .Next, "z0", rep.z0, 4u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "ebn0_db", rep.ebn0_db, 4u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "frames_tested", rep.frames_tested)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "sc_pass_count", rep.sc_pass_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "scl_pass_count", rep.scl_pass_count)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "sc_bler", rep.sc_bler, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "scl_bler", rep.scl_bler, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "rescued_count", rep.rescued_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "non_rank0_rescues", rep.non_rank0_rescues)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "sc_bit_errors", rep.sc_bit_errors)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "scl_bit_errors", rep.scl_bit_errors)
+    json_append_kv_bool(mut out, .Next, "table_parity_ok", rep.table_parity_ok)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "polarized_fraction", rep.histogram.polarized_fraction, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "info_z_max", rep.histogram.info_z_max, 8u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "frozen_z_min", rep.histogram.frozen_z_min, 8u64)
+    bs_io_core.json_append_kv_str(mut out, .Next, "frame_crc32c", bs_io_core.format_hex_u32(rep.frame_crc32c))
+    bs_io_core.json_append_kv_str(mut out, .Next, "state_hash", bs_io_core.format_hex_u64(rep.state_hash))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "footprint_bytes", rep.footprint_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "steady_state_allocs", rep.steady_state_allocs)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", rep.elapsed_us)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+pub fn export_polar_report_json_atomic(
+    path: str,
+    rep: PolarLiveReport,
+) -> Result<bs_io_core.WriteReceipt, ChannelCodeError> needs { std.sys.Fs, std.sys.Clock } {
+    let js = polar_report_to_json(rep)
+    match bs_io_core.write_file_atomic(path, str_to_buf(js)) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(io_err(e)),
+    }
+}

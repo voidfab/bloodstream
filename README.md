@@ -148,6 +148,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_doc_media_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{qr_code,pdf_export,color_lut}_live` | `blood run bs_doc_media_cli.main -- self-test` (`qr`/`pdf`/`color`) |
 | `examples/bs_ai_runtime_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{tensor_file,bpe_vocab,vector_store,sandbox_exec}_live` | `blood run bs_ai_runtime_cli.main -- self-test` (`bench`/`vector`/`sandbox`) |
 | `examples/bs_net_ops_cli` | `[.Net, .Fs, .Process, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{raft_udp,tls_probe,rtp_rtcp_live,syslog_live,pcap_live,dns_server,ws_server,process_live}` | `blood run bs_net_ops_cli.main -- self-test` (`raft`/`tls`/`rtp`/`syslog`/`pcap`/`ws-bridge`) |
+| `examples/bs_channel_code_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_channel_code_live` | `blood run bs_channel_code_cli.main -- self-test` (`ldpc`/`polar`/`turbo`/`fountain`) |
 
 ## Requirements
 

@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: MIT
+namespace bs_channel_code_live
+
+priv const BFFT_HEADER_BYTES: u64 = 64u64
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_TIMEOUT_MS: u64 = 30000u64
+priv const FOUNTAIN_POLL_TOKEN: u64 = 0x42464654u64
+
+pub struct FountainJobConfig {
+    pub k: u64,
+    pub precode_s: u64,
+    pub sym_bytes: u64,
+    pub soliton_c: f64,
+    pub soliton_delta: f64,
+    pub use_ideal_soliton: bool,
+    pub stream_seed: u64,
+    pub drop_rate: f64,
+    pub drop_seed: u64,
+    pub max_tx: u64,
+    pub timeout_ms: u64,
+    pub session_id: u32,
+}
+
+pub fn FountainJobConfig.defaults_raptor_lite() -> FountainJobConfig {
+    FountainJobConfig {
+        k: 52u64,
+        precode_s: 12u64,
+        sym_bytes: 64u64,
+        soliton_c: 0.05f64,
+        soliton_delta: 0.05f64,
+        use_ideal_soliton: false,
+        stream_seed: 4040u64,
+        drop_rate: 0.40f64,
+        drop_seed: 4001u64,
+        max_tx: 220u64,
+        timeout_ms: 500u64,
+        session_id: 0x52415054u32,
+    }
+}
+
+pub fn default_fountain_payload(byte_len: u64, seed: u64) -> Vec<u8> {
+    let rng = bm_rateless_lt.FountainRng.from_seed(seed)
+    let out = Vec.filled(byte_len, 0u8)
+    for i in 0u64..byte_len {
+        out[i] = (bm_rateless_lt.FountainRng.next_u64(mut rng) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+pub struct BfftDropletPacket {
+    pub session_id: u32,
+    pub k: u64,
+    pub precode_s: u64,
+    pub sym_bytes: u64,
+    pub use_ideal_soliton: bool,
+    pub esi: u64,
+    pub stream_seed: u64,
+    pub soliton_c: f64,
+    pub soliton_delta: f64,
+    pub total_file_bytes: u64,
+    pub source_crc32c: u32,
+    pub payload: Vec<u8>,
+    pub packet_crc32c: u32,
+}
+
+pub struct FountainLiveReport {
+    pub source_name: str,
+    pub output_name: str,
+    pub tx_port: u16,
+    pub rx_port: u16,
+    pub k: u64,
+    pub precode_s: u64,
+    pub sym_bytes: u64,
+    pub source_bytes: u64,
+    pub droplets_attempted: u64,
+    pub droplets_dropped: u64,
+    pub droplets_sent_udp: u64,
+    pub droplets_received_udp: u64,
+    pub realized_drop_rate: f64,
+    pub overhead_ratio: f64,
+    pub overhead_pct: f64,
+    pub peeled_source_count: u64,
+    pub inactivated_source_count: u64,
+    pub used_inactivation: bool,
+    pub peak_ripple: u64,
+    pub source_crc32c: u32,
+    pub reconstructed_crc32c: u32,
+    pub source_sha256: str,
+    pub reconstructed_sha256: str,
+    pub bit_exact_match: bool,
+    pub state_hash: u64,
+    pub footprint_bytes: u64,
+    pub steady_state_allocs: u64,
+    pub elapsed_us: u64,
+}
+
+pub struct FountainUdpSocket {
+    bind_host: str,
+    fd: i32,
+    port: u16,
+    closed: bool,
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn elapsed_remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn bind_udp_loopback_raw() -> Result<(i32, u16), ChannelCodeError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, ChannelCodeError> = try {
+        .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?)
+    } catch {
+        std.sys.IoError { .. } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let cfg_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let port_res: Result<u16, ChannelCodeError> = if cfg_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { .. } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(port) => .Ok((raw, port)),
+        .Err(e) => {
+            close_raw_fd(raw)
+            .Err(e)
+        }
+    }
+}
+
+priv fn wait_fd_readable(
+    raw: i32,
+    timeout_ms: u64,
+) -> Result<std.sys.PollEvent, ChannelCodeError> needs { std.sys.Poll, std.sys.Clock } {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidParameter)
+    }
+    let timeout_ns = timeout_ms.wrapping_mul(NS_PER_MS)
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: FOUNTAIN_POLL_TOKEN }
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let res: Result<std.sys.PollEvent, ChannelCodeError> = loop {
+        events.clear()
+        let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_would_block(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let found: Option<std.sys.PollEvent> = .None
+        for i in 0u64..events.len() {
+            if events[i].token.raw == FOUNTAIN_POLL_TOKEN {
+                found = .Some(events[i])
+                break
+            }
+        }
+        match found {
+            .Some(ev) => break .Ok(ev),
+            .None => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break .Err(.TimedOut)
+                }
+                continue
+            }
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    res
+}
+
+pub fn FountainUdpSocket.bind_loopback() -> Result<FountainUdpSocket, ChannelCodeError> needs { std.sys.Net } {
+    let (fd, port) = bind_udp_loopback_raw()?
+    .Ok(FountainUdpSocket {
+        bind_host: "127.0.0.1",
+        fd: fd,
+        port: port,
+        closed: false,
+    })
+}
+
+pub fn FountainUdpSocket.local_port(sock: FountainUdpSocket) -> u16 {
+    sock.port
+}
+
+pub fn FountainUdpSocket.close(mut sock: FountainUdpSocket) needs { std.sys.Net } {
+    if !sock.closed {
+        close_raw_fd(sock.fd)
+        sock.fd = -1i32
+        sock.closed = true
+    }
+}
+
+pub fn FountainUdpSocket.send_to_port(
+    sock: FountainUdpSocket,
+    target_port: u16,
+    payload: [u8],
+) -> Result<u64, ChannelCodeError> needs { std.sys.Net } {
+    if sock.closed {
+        return .Err(.NetworkError)
+    }
+    if payload.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.PacketTooLarge)
+    }
+    let f = std.os.from_raw(sock.fd)
+    let target = std.sys.SocketAddr.localhost(target_port)
+    let res: Result<u64, ChannelCodeError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+pub fn FountainUdpSocket.recv_datagram(
+    sock: FountainUdpSocket,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, ChannelCodeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if sock.closed {
+        return .Err(.NetworkError)
+    }
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidParameter)
+    }
+    let timeout_ns = timeout_ms.wrapping_mul(NS_PER_MS)
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ns)
+    let probe_cap = if max_bytes < MAX_UDP_DATAGRAM_BYTES {
+        max_bytes + 1u64
+    } else {
+        max_bytes
+    }
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(sock.fd)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > max_bytes {
+                    return .Err(.PacketTooLarge)
+                }
+                let out: Vec<u8> = Vec.with_capacity(info.len)
+                for i in 0u64..info.len {
+                    out.push(buf.byte(i))
+                }
+                return .Ok(out)
+            }
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                let rem_ns = elapsed_remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 {
+                    return .Err(.TimedOut)
+                }
+                let wait_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                let bounded_ms = if wait_ms > timeout_ms { timeout_ms } else { wait_ms }
+                let ev = wait_fd_readable(sock.fd, bounded_ms)?
+                if ev.error && !ev.readable {
+                    return .Err(.NetworkError)
+                }
+                continue
+            }
+        }
+    }
+}
+
+priv fn to_core_fountain_cfg(cfg: FountainJobConfig) -> bm_rateless_lt.FountainConfig {
+    bm_rateless_lt.FountainConfig {
+        k: cfg.k,
+        precode_s: cfg.precode_s,
+        sym_bytes: cfg.sym_bytes,
+        soliton_c: cfg.soliton_c,
+        soliton_delta: cfg.soliton_delta,
+        use_ideal_soliton: cfg.use_ideal_soliton,
+        stream_seed: cfg.stream_seed,
+    }
+}
+
+priv fn validate_fountain_job_cfg(cfg: FountainJobConfig) -> Result<(), ChannelCodeError> {
+    let core = to_core_fountain_cfg(cfg)
+    let _ = match bm_rateless_lt.validate_config(core) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(fountain_err(e)),
+    }
+    if !std.f64.is_finite(cfg.drop_rate) || cfg.drop_rate < 0.0f64 || cfg.drop_rate >= 0.90f64 {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.max_tx < cfg.k || cfg.max_tx > 10000u64 || cfg.timeout_ms == 0u64 || cfg.timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+pub fn encode_bfft_packet(
+    cfg: FountainJobConfig,
+    esi: u64,
+    total_file_bytes: u64,
+    source_crc32c: u32,
+    payload: [u8],
+) -> Result<Vec<u8>, ChannelCodeError> {
+    if payload.len() != cfg.sym_bytes {
+        return .Err(.DimensionMismatch)
+    }
+    let total_cap = BFFT_HEADER_BYTES + cfg.sym_bytes + 4u64
+    let out: Vec<u8> = Vec.with_capacity(total_cap)
+    out.push(MAGIC_B0)
+    out.push(MAGIC_B1)
+    out.push(MAGIC_FT2)
+    out.push(MAGIC_FT3)
+    push_u16_le(mut out, FRAME_VERSION)
+    push_u16_le(mut out, if cfg.use_ideal_soliton { 1u16 } else { 0u16 })
+    push_u32_le(mut out, cfg.session_id)
+    push_u32_le(mut out, cfg.k.to_u32())
+    push_u32_le(mut out, cfg.precode_s.to_u32())
+    push_u32_le(mut out, cfg.sym_bytes.to_u32())
+    push_u64_le(mut out, esi)
+    push_u64_le(mut out, cfg.stream_seed)
+    push_f64_le(mut out, cfg.soliton_c)
+    push_f64_le(mut out, cfg.soliton_delta)
+    push_u32_le(mut out, total_file_bytes.to_u32())
+    push_u32_le(mut out, source_crc32c)
+    for i in 0u64..cfg.sym_bytes {
+        out.push(payload[i])
+    }
+    let _crc = append_crc32c_trailer(mut out)
+    .Ok(out)
+}
+
+pub fn decode_bfft_packet(raw: [u8]) -> Result<BfftDropletPacket, ChannelCodeError> {
+    let pkt_crc = verify_magic_and_crc(raw, MAGIC_FT2, MAGIC_FT3, BFFT_HEADER_BYTES + 4u64)?
+    let flags = read_u16_le(raw, 6u64)
+    let session_id = read_u32_le(raw, 8u64)
+    let k = read_u32_le(raw, 12u64).to_u64()
+    let precode_s = read_u32_le(raw, 16u64).to_u64()
+    let sym_bytes = read_u32_le(raw, 20u64).to_u64()
+    let esi = read_u64_le(raw, 24u64)
+    let stream_seed = read_u64_le(raw, 32u64)
+    let soliton_c = read_f64_le(raw, 40u64)
+    let soliton_delta = read_f64_le(raw, 48u64)
+    let total_file_bytes = read_u32_le(raw, 56u64).to_u64()
+    let source_crc32c = read_u32_le(raw, 60u64)
+    if sym_bytes == 0u64 || sym_bytes > bm_rateless_lt.MAX_SYM_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    if raw.len() != BFFT_HEADER_BYTES + sym_bytes + 4u64 {
+        return .Err(.TruncatedFrame)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(sym_bytes)
+    for i in 0u64..sym_bytes {
+        payload.push(raw[BFFT_HEADER_BYTES + i])
+    }
+    .Ok(BfftDropletPacket {
+        session_id: session_id,
+        k: k,
+        precode_s: precode_s,
+        sym_bytes: sym_bytes,
+        use_ideal_soliton: (flags & 1u16) != 0u16,
+        esi: esi,
+        stream_seed: stream_seed,
+        soliton_c: soliton_c,
+        soliton_delta: soliton_delta,
+        total_file_bytes: total_file_bytes,
+        source_crc32c: source_crc32c,
+        payload: payload,
+        packet_crc32c: pkt_crc,
+    })
+}
+
+pub fn run_fountain_udp_file_transfer(
+    src_path: str,
+    dst_path: str,
+    cfg: FountainJobConfig,
+    max_bytes: u64,
+) -> Result<FountainLiveReport, ChannelCodeError> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let t0 = bs_io_core.now_ns()
+    validate_fountain_job_cfg(cfg)?
+    let block_bytes = cfg.k * cfg.sym_bytes
+    let src_buf = match bs_io_core.read_regular_file_safe(src_path, max_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_err(e)),
+    }
+    let src_sl = std.buf.view_of(src_buf)
+    let src_len = src_sl.len()
+    if src_len == 0u64 || src_len > block_bytes {
+        return .Err(.DimensionMismatch)
+    }
+    let src_crc = bs_io_core.crc32c(src_sl)
+    let src_sha = sha256_hex(src_sl)
+
+    let padded = Vec.filled(block_bytes, 0u8)
+    for i in 0u64..src_len {
+        padded[i] = src_sl[i]
+    }
+    let core_cfg = to_core_fountain_cfg(cfg)
+    let enc = bm_rateless_lt.EncoderWorkspace.create()
+    let ws = bm_rateless_lt.FountainWorkspace.create()
+    let emit_buf = Vec.filled(cfg.sym_bytes, 0u8)
+    let rx_payload_buf = Vec.filled(cfg.sym_bytes, 0u8)
+    let decoded_full = Vec.filled(block_bytes, 0u8)
+
+    // Pre-configure encoder & decoder (zero steady-state allocs).
+    let a_cfg0 = std.perf.heap_allocs()
+    let _ = match bm_rateless_lt.EncoderWorkspace.configure_from_bytes(mut enc, core_cfg, padded) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(fountain_err(e)),
+    }
+    let _ = match bm_rateless_lt.FountainWorkspace.configure(mut ws, core_cfg) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(fountain_err(e)),
+    }
+    let a_cfg1 = std.perf.heap_allocs()
+    let steady_allocs = alloc_delta(a_cfg0, a_cfg1)
+
+    let tx_sock = FountainUdpSocket.bind_loopback()?
+    defer FountainUdpSocket.close(mut tx_sock)
+    let rx_sock = FountainUdpSocket.bind_loopback()?
+    defer FountainUdpSocket.close(mut rx_sock)
+    let tx_port = FountainUdpSocket.local_port(tx_sock)
+    let rx_port = FountainUdpSocket.local_port(rx_sock)
+
+    let drop_rng = bm_rateless_lt.FountainRng.from_seed(cfg.drop_seed)
+    let attempted = 0u64
+    let dropped = 0u64
+    let sent_udp = 0u64
+    let recv_udp = 0u64
+    let final_rep = bm_rateless_lt.FountainWorkspace.last_report(ws)
+    let done = false
+
+    for esi in 0u64..cfg.max_tx {
+        attempted += 1u64
+        let a_em0 = std.perf.heap_allocs()
+        let _ = match bm_rateless_lt.EncoderWorkspace.emit_droplet_into(enc, esi, mut emit_buf, 0u64) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(fountain_err(e)),
+        }
+        let a_em1 = std.perf.heap_allocs()
+        steady_allocs += alloc_delta(a_em0, a_em1)
+
+        // Deliberate burst/random packet drop at configured drop_rate (default 40%).
+        let u_drop = bm_rateless_lt.FountainRng.next_unit_f64(mut drop_rng)
+        if u_drop < cfg.drop_rate {
+            dropped += 1u64
+            continue
+        }
+
+        // Frame droplet as CRC32C-verified BFFT datagram and transmit over live OS loopback UDP.
+        let pkt = encode_bfft_packet(cfg, esi, src_len, src_crc, emit_buf.view_of())?
+        let _ = FountainUdpSocket.send_to_port(tx_sock, rx_port, pkt.view_of())?
+        sent_udp += 1u64
+
+        let wire = FountainUdpSocket.recv_datagram(rx_sock, MAX_UDP_DATAGRAM_BYTES, cfg.timeout_ms)?
+        let parsed = decode_bfft_packet(wire.view_of())?
+        if parsed.session_id != cfg.session_id || parsed.source_crc32c != src_crc || parsed.esi != esi {
+            return .Err(.ParityMismatch)
+        }
+        recv_udp += 1u64
+        for j in 0u64..cfg.sym_bytes {
+            rx_payload_buf[j] = parsed.payload[j]
+        }
+
+        let a_rx0 = std.perf.heap_allocs()
+        let _ = match bm_rateless_lt.FountainWorkspace.ingest_droplet(mut ws, parsed.esi, rx_payload_buf, 0u64) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(fountain_err(e)),
+        }
+        if recv_udp >= cfg.k {
+            match bm_rateless_lt.decode_into(mut ws) {
+                .Ok(rep) => {
+                    final_rep = rep
+                    if rep.complete {
+                        done = true
+                    }
+                }
+                .Err(.RankDeficit) => {},
+                .Err(e) => return .Err(fountain_err(e)),
+            }
+        }
+        let a_rx1 = std.perf.heap_allocs()
+        steady_allocs += alloc_delta(a_rx0, a_rx1)
+        if done {
+            break
+        }
+    }
+
+    if !done {
+        return .Err(.DecodeFailed)
+    }
+
+    let a_fin0 = std.perf.heap_allocs()
+    let _ = match bm_rateless_lt.FountainWorkspace.copy_decoded_source_into(ws, mut decoded_full) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(fountain_err(e)),
+    }
+    let shash = bm_rateless_lt.fountain_state_hash(ws)
+    let fbytes = bm_rateless_lt.fountain_footprint_bytes(ws) + bm_rateless_lt.encoder_footprint_bytes(enc)
+    let a_fin1 = std.perf.heap_allocs()
+    steady_allocs += alloc_delta(a_fin0, a_fin1)
+
+    let reconstructed: Vec<u8> = Vec.with_capacity(src_len)
+    let exact = true
+    for i in 0u64..src_len {
+        let b = decoded_full[i]
+        if b != src_sl[i] {
+            exact = false
+        }
+        reconstructed.push(b)
+    }
+    let rec_crc = bs_io_core.crc32c(reconstructed.view_of())
+    let rec_sha = sha256_hex(reconstructed.view_of())
+    if !exact || rec_crc != src_crc || rec_sha != src_sha {
+        return .Err(.ParityMismatch)
+    }
+    let wr = match bs_io_core.write_file_atomic(dst_path, vec_to_buf(reconstructed.view_of())) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(io_err(e)),
+    }
+    let realized_loss = if attempted > 0u64 { dropped.to_f64() / attempted.to_f64() } else { 0.0f64 }
+    let ov_pct = (final_rep.overhead_ratio - 1.0f64) * 100.0f64
+    let t1 = bs_io_core.now_ns()
+    .Ok(FountainLiveReport {
+        source_name: bs_io_core.sanitize_source_name(src_path),
+        output_name: wr.output_name,
+        tx_port: tx_port,
+        rx_port: rx_port,
+        k: cfg.k,
+        precode_s: cfg.precode_s,
+        sym_bytes: cfg.sym_bytes,
+        source_bytes: src_len,
+        droplets_attempted: attempted,
+        droplets_dropped: dropped,
+        droplets_sent_udp: sent_udp,
+        droplets_received_udp: recv_udp,
+        realized_drop_rate: realized_loss,
+        overhead_ratio: final_rep.overhead_ratio,
+        overhead_pct: ov_pct,
+        peeled_source_count: final_rep.peeled_source_count,
+        inactivated_source_count: final_rep.inactivated_source_count,
+        used_inactivation: final_rep.used_inactivation,
+        peak_ripple: final_rep.peak_ripple,
+        source_crc32c: src_crc,
+        reconstructed_crc32c: rec_crc,
+        source_sha256: src_sha,
+        reconstructed_sha256: rec_sha,
+        bit_exact_match: exact,
+        state_hash: shash,
+        footprint_bytes: fbytes,
+        steady_state_allocs: steady_allocs,
+        elapsed_us: bs_io_core.elapsed_us(t0, t1),
+    })
+}
+
+pub fn fountain_report_to_json(rep: FountainLiveReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{")
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", LIVE_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "stage", "fountain")
+    bs_io_core.json_append_kv_str(mut out, .Next, "container", "BFFT")
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_name", rep.source_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "output_name", rep.output_name)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "tx_port", rep.tx_port.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "rx_port", rep.rx_port.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "k", rep.k)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "precode_s", rep.precode_s)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "sym_bytes", rep.sym_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "source_bytes", rep.source_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "droplets_attempted", rep.droplets_attempted)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "droplets_dropped", rep.droplets_dropped)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "droplets_sent_udp", rep.droplets_sent_udp)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "droplets_received_udp", rep.droplets_received_udp)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "realized_drop_rate", rep.realized_drop_rate, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "overhead_ratio", rep.overhead_ratio, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "overhead_pct", rep.overhead_pct, 4u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "peeled_source_count", rep.peeled_source_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "inactivated_source_count", rep.inactivated_source_count)
+    json_append_kv_bool(mut out, .Next, "used_inactivation", rep.used_inactivation)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "peak_ripple", rep.peak_ripple)
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_crc32c", bs_io_core.format_hex_u32(rep.source_crc32c))
+    bs_io_core.json_append_kv_str(mut out, .Next, "reconstructed_crc32c", bs_io_core.format_hex_u32(rep.reconstructed_crc32c))
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_sha256", rep.source_sha256)
+    bs_io_core.json_append_kv_str(mut out, .Next, "reconstructed_sha256", rep.reconstructed_sha256)
+    json_append_kv_bool(mut out, .Next, "bit_exact_match", rep.bit_exact_match)
+    bs_io_core.json_append_kv_str(mut out, .Next, "state_hash", bs_io_core.format_hex_u64(rep.state_hash))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "footprint_bytes", rep.footprint_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "steady_state_allocs", rep.steady_state_allocs)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", rep.elapsed_us)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+pub fn export_fountain_report_json_atomic(
+    path: str,
+    rep: FountainLiveReport,
+) -> Result<bs_io_core.WriteReceipt, ChannelCodeError> needs { std.sys.Fs, std.sys.Clock } {
+    let js = fountain_report_to_json(rep)
+    match bs_io_core.write_file_atomic(path, str_to_buf(js)) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(io_err(e)),
+    }
+}

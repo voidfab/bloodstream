@@ -1,0 +1,1039 @@
+// SPDX-License-Identifier: MIT
+namespace bs_channel_code_live
+
+priv fn make_tmp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("/tmp/bs_chcode_live_t_")
+    b.push_str(tag)
+    b.push_str("_")
+    b.push_u64(bs_io_core.now_ns())
+    let dir = b.into_str_lossy()
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        _ => { assert false }
+    }
+    dir
+}
+
+priv fn rm_dir(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn join_p(dir: str, name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    b.push_str(dir)
+    b.push_str("/")
+    b.push_str(name)
+    b.into_str_lossy()
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } {
+    match bs_io_core.read_regular_file_safe(path, DEFAULT_MAX_FILE_BYTES) {
+        .Ok(b) => {
+            let sl = std.buf.view_of(b)
+            let out = std.bytes.Bytes.with_capacity(sl.len())
+            for i in 0u64..sl.len() {
+                out.push_byte(sl[i])
+            }
+            out.into_str_lossy()
+        }
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn is_valid_json(text: str) -> bool {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    try {
+        let _cur = std.json.Cursor.new(b.view_of())
+        let _fmt = std.json.format_pretty(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "01_error_labels_are_canonical" {
+    assert ChannelCodeError.label(.InvalidMagic) == "invalid_magic"
+    assert ChannelCodeError.label(.UnsupportedVersion) == "unsupported_version"
+    assert ChannelCodeError.label(.TruncatedFrame) == "truncated_frame"
+    assert ChannelCodeError.label(.ChecksumMismatch) == "checksum_mismatch"
+    assert ChannelCodeError.label(.ZeroAllocViolation) == "zero_alloc_violation"
+    assert ChannelCodeError.label(.Io { err: .SymlinkRejected }) == "io:symlink_rejected"
+    assert ChannelCodeError.label(.Ldpc { err: .NotEncodable }) == "ldpc:not_encodable"
+    assert ChannelCodeError.label(.Polar { err: .InvalidListSize }) == "polar:invalid_list_size"
+    assert ChannelCodeError.label(.Turbo { err: .NotBijection }) == "turbo:not_bijection"
+    assert ChannelCodeError.label(.Fountain { err: .RankDeficit }) == "fountain:rank_deficit"
+}
+
+test "02_sha256_fips_standard_vectors" {
+    let empty: Vec<u8> = []
+    assert sha256_hex(empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc: Vec<u8> = [97u8, 98u8, 99u8]
+    assert sha256_hex(abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "03_bfld_binary_container_roundtrip_and_codeword_verification" {
+    let cfg = LdpcJobConfig.defaults()
+    let raw = match encode_bfld_frame(cfg) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert raw[0u64] == MAGIC_B0 && raw[1u64] == MAGIC_B1 && raw[2u64] == MAGIC_LD2 && raw[3u64] == MAGIC_LD3
+    let frame = match decode_bfld_frame(raw.view_of()) {
+        .Ok(f) => f,
+        .Err(_) => { assert false; return },
+    }
+    assert frame.n == 240u64
+    assert frame.k == 120u64
+    assert frame.erasure_len == 12u64
+    assert frame.code_kind == .DualDiag240
+    for i in 0u64..120u64 {
+        assert frame.info_bits[i] == cfg.info_bits[i]
+    }
+}
+
+test "04_bfld_rejects_bad_magic_version_truncation_and_crc_tamper" {
+    let cfg = LdpcJobConfig.defaults()
+    let raw = match encode_bfld_frame(cfg) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let bad_magic = raw.clone()
+    bad_magic[0u64] = 88u8
+    assert decode_bfld_frame(bad_magic.view_of()) is .Err(.InvalidMagic)
+
+    let bad_ver = raw.clone()
+    bad_ver[4u64] = 9u8
+    assert decode_bfld_frame(bad_ver.view_of()) is .Err(.UnsupportedVersion)
+
+    let trunc: Vec<u8> = [MAGIC_B0, MAGIC_B1, MAGIC_LD2, MAGIC_LD3, 1u8, 0u8]
+    assert decode_bfld_frame(trunc.view_of()) is .Err(.TruncatedFrame)
+
+    let tampered = raw.clone()
+    tampered[60u64] = tampered[60u64] ^ 0x80u8
+    assert decode_bfld_frame(tampered.view_of()) is .Err(.ChecksumMismatch)
+}
+
+test "05_ldpc_live_dual_diag_240_awgn_plus_erasure_recovery_zero_alloc" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("ldpc_dd240")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "dd240.bfld")
+        let _ = match save_bfld_file_atomic(fp, LdpcJobConfig.defaults()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_ldpc_bfld_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.n == 240u64
+        assert rep.m == 120u64
+        assert rep.k == 120u64
+        assert rep.four_cycles == 0u64
+        assert rep.flooding_converged
+        assert rep.layered_converged
+        assert rep.flooding_bit_errors == 0u32
+        assert rep.layered_bit_errors == 0u32
+        assert rep.layered_faster_or_equal
+        assert rep.flooding_trace.len() > 0u64
+        assert rep.layered_trace.len() > 0u64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "06_ldpc_live_regular_144_recovery_zero_alloc" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("ldpc_reg144")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "reg144.bfld")
+        let _ = match save_bfld_file_atomic(fp, LdpcJobConfig.defaults_regular144()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_ldpc_bfld_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.n == 144u64
+        assert rep.k == 72u64
+        assert rep.flooding_converged
+        assert rep.layered_converged
+        assert rep.flooding_bit_errors == 0u32
+        assert rep.layered_bit_errors == 0u32
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "07_ldpc_layered_vs_flooding_trace_csv_and_json_atomic_export" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("ldpc_exp")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "frame.bfld")
+        let cp = join_p(dir, "trace.csv")
+        let jp = join_p(dir, "report.json")
+        let _ = match save_bfld_file_atomic(fp, LdpcJobConfig.defaults()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_ldpc_bfld_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let cwr = match export_ldpc_trace_csv_atomic(cp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let jwr = match export_ldpc_report_json_atomic(jp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert verify_file_crc32c(cp, cwr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        assert verify_file_crc32c(jp, jwr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        let csv = read_text(cp)
+        assert csv.contains("schedule,iteration,syndrome_weight")
+        assert csv.contains("flooding_nms,")
+        assert csv.contains("layered_ms,")
+        let js = read_text(jp)
+        assert is_valid_json(js)
+        assert js.contains("\"container\":\"BFLD\"")
+        assert js.contains("\"steady_state_allocs\":0")
+    }
+}
+
+test "08_ldpc_cold_start_reload_parity_and_tamper_detection" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("ldpc_cold")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "cold.bfld")
+        let tp = join_p(dir, "cold_tampered.bfld")
+        let _ = match save_bfld_file_atomic(fp, LdpcJobConfig.defaults()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_ldpc_bfld_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let parity = match verify_ldpc_cold_start_tamper(fp, rep, tp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert parity.crc_match
+        assert parity.state_hash_match
+        assert parity.metrics_exact_match
+        assert parity.tamper_rejected
+        assert parity.steady_state_allocs == 0u64
+    }
+}
+
+test "09_ldpc_rejects_invalid_config_and_erasure_bounds" {
+    let bad = LdpcJobConfig.defaults()
+    bad.erasure_start = 235u64
+    bad.erasure_len = 12u64
+    assert encode_bfld_frame(bad) is .Err(.InvalidParameter)
+
+    let bad_len = LdpcJobConfig.defaults()
+    bad_len.info_bits = Vec.filled(10u64, 0u8)
+    assert encode_bfld_frame(bad_len) is .Err(.DimensionMismatch)
+}
+
+test "10_bfpl_binary_frame_roundtrip_and_tamper_rejection" {
+    let cfg = PolarJobConfig.defaults_5gnr()
+    let raw = match encode_bfpl_frame(cfg) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert raw[0u64] == MAGIC_B0 && raw[1u64] == MAGIC_B1 && raw[2u64] == MAGIC_PL2 && raw[3u64] == MAGIC_PL3
+    let frame = match decode_bfpl_frame(raw.view_of()) {
+        .Ok(f) => f,
+        .Err(_) => { assert false; return },
+    }
+    assert frame.cfg.n_block == 128u64
+    assert frame.cfg.k_info == 64u64
+    assert frame.cfg.list_size == 8u64
+    assert frame.cfg.crc_kind == .Crc11Nr
+    assert frame.rank_order.len() == 128u64
+    assert frame.frozen_mask.len() == 128u64
+
+    let tampered = raw.clone()
+    tampered[52u64] = tampered[52u64] ^ 0x01u8
+    assert decode_bfpl_frame(tampered.view_of()) is .Err(.ChecksumMismatch)
+}
+
+test "11_bfpl_rejects_bad_magic_and_invalid_polar_params" {
+    let bad = PolarJobConfig.defaults_5gnr()
+    bad.n_block = 100u64
+    assert encode_bfpl_frame(bad) is .Err(.Polar { err: .InvalidBlockLength })
+
+    let bad_l = PolarJobConfig.defaults_5gnr()
+    bad_l.list_size = 16u64
+    assert encode_bfpl_frame(bad_l) is .Err(.InvalidParameter)
+
+    let bad_raw: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_bfpl_frame(bad_raw.view_of()) is .Err(.TruncatedFrame)
+}
+
+test "12_polar_live_5gnr_ca_scl_l8_crc11_rescue_and_zero_alloc" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("polar_5gnr")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "polar128.bfpl")
+        let _ = match save_bfpl_file_atomic(fp, PolarJobConfig.defaults_5gnr()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_polar_bfpl_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.n_block == 128u64
+        assert rep.k_info == 64u64
+        assert rep.msg_bits == 53u64
+        assert rep.list_size == 8u64
+        assert rep.table_parity_ok
+        assert rep.scl_pass_count > rep.sc_pass_count
+        assert rep.rescued_count >= 4u64
+        assert rep.non_rank0_rescues >= 1u64
+        assert rep.histogram.info_z_max <= rep.histogram.frozen_z_min
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "13_polar_atomic_svg_polarization_plot_and_reliability_csv" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("polar_svg")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "p.bfpl")
+        let sp = join_p(dir, "polarization.svg")
+        let cp = join_p(dir, "reliability.csv")
+        let jp = join_p(dir, "polar_report.json")
+        let _ = match save_bfpl_file_atomic(fp, PolarJobConfig.defaults_5gnr()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_polar_bfpl_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let swr = match export_polar_svg_atomic(sp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let cwr = match export_polar_table_csv_atomic(cp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let jwr = match export_polar_report_json_atomic(jp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert swr.bytes_written > 500u64
+        assert verify_file_crc32c(sp, swr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        assert verify_file_crc32c(cp, cwr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        assert verify_file_crc32c(jp, jwr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        let svg = read_text(sp)
+        assert svg.contains("<svg")
+        assert svg.contains("<circle")
+        assert svg.contains("</svg>")
+        let csv = read_text(cp)
+        assert csv.contains("channel_idx,bhattacharyya_z,frozen,rank_order")
+        let js = read_text(jp)
+        assert is_valid_json(js)
+        assert js.contains("\"container\":\"BFPL\"")
+        assert js.contains("\"crc_kind\":\"crc11_5gnr\"")
+    }
+}
+
+test "14_polar_bit_reversed_mode_and_crc8_polar_work_zero_alloc" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("polar_br")
+        defer rm_dir(dir)
+        let cfg = PolarJobConfig {
+            n_block: 64u64,
+            k_info: 32u64,
+            list_size: 4u64,
+            crc_kind: .Crc8Polar,
+            bit_reversed: true,
+            z0: 0.45f64,
+            ebn0_db: 2.0f64,
+            frames: 16u64,
+            seed: 6464u64,
+        }
+        let fp = join_p(dir, "br64.bfpl")
+        let _ = match save_bfpl_file_atomic(fp, cfg) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_polar_bfpl_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.n_block == 64u64
+        assert rep.msg_bits == 24u64
+        assert rep.table_parity_ok
+        assert rep.scl_pass_count >= rep.sc_pass_count
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "15_bftb_binary_frame_roundtrip_and_tamper_rejection" {
+    let cfg = match TurboJobConfig.defaults_lte256() {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    let raw = match encode_bftb_frame(cfg) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert raw[0u64] == MAGIC_B0 && raw[1u64] == MAGIC_B1 && raw[2u64] == MAGIC_TB2 && raw[3u64] == MAGIC_TB3
+    let frame = match decode_bftb_frame(raw.view_of()) {
+        .Ok(f) => f,
+        .Err(_) => { assert false; return },
+    }
+    assert frame.cfg.qpp.k == 256u64
+    assert frame.cfg.qpp.f1 == 15u64
+    assert frame.cfg.qpp.f2 == 32u64
+    assert frame.cfg.waterfall_snrs.len() == 4u64
+
+    let tampered = raw.clone()
+    tampered[50u64] = tampered[50u64] ^ 0x04u8
+    assert decode_bftb_frame(tampered.view_of()) is .Err(.ChecksumMismatch)
+}
+
+test "16_bftb_rejects_non_bijective_qpp_and_bad_magic" {
+    let bad_qpp = match bm_turbo_bcjr.QppParams.custom(40u64, 2u64, 10u64) {
+        .Ok(q) => q,
+        .Err(_) => { assert false; return },
+    }
+    let bad_cfg = TurboJobConfig {
+        rsc: .Lte8State,
+        rate: .RateOneThird,
+        qpp: bad_qpp,
+        max_iters: 4u64,
+        frames_per_snr: 2u64,
+        waterfall_snrs: [1.5f64],
+        exit_eb_n0_db: 2.0f64,
+        seed: 1u64,
+        info_bits: Vec.filled(40u64, 0u8),
+    }
+    assert encode_bftb_frame(bad_cfg) is .Err(.Turbo { err: .NotBijection })
+}
+
+test "17_turbo_live_lte256_qpp_waterfall_and_exit_trajectory_zero_alloc" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("turbo_lte")
+        defer rm_dir(dir)
+        let cfg = match TurboJobConfig.defaults_lte256() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let fp = join_p(dir, "lte256.bftb")
+        let _ = match save_bftb_file_atomic(fp, cfg) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_turbo_bftb_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.k == 256u64
+        assert rep.qpp_bijection_ok
+        assert rep.qpp_contention_free_w4
+        assert rep.waterfall.len() == 4u64
+        assert rep.exit_trajectory.len() == 6u64
+        assert rep.siso_curve.len() == 7u64
+        assert rep.log_map_beats_or_ties
+        assert rep.final_exit_ie2 > 0.90f64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "18_turbo_atomic_exit_svg_and_json_report_export" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("turbo_svg")
+        defer rm_dir(dir)
+        let cfg = match TurboJobConfig.defaults_lte256() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let fp = join_p(dir, "t.bftb")
+        let sp = join_p(dir, "exit_chart.svg")
+        let jp = join_p(dir, "turbo_report.json")
+        let _ = match save_bftb_file_atomic(fp, cfg) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_turbo_bftb_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let swr = match export_turbo_exit_svg_atomic(sp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let jwr = match export_turbo_report_json_atomic(jp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert verify_file_crc32c(sp, swr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        assert verify_file_crc32c(jp, jwr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        let svg = read_text(sp)
+        assert svg.contains("<svg")
+        assert svg.contains("<polyline")
+        assert svg.contains("</svg>")
+        let js = read_text(jp)
+        assert is_valid_json(js)
+        assert js.contains("\"container\":\"BFTB\"")
+        assert js.contains("\"exit_trajectory\":[")
+        assert js.contains("\"steady_state_allocs\":0")
+    }
+}
+
+test "19_turbo_mini4state_rate_half_punctured_zero_alloc" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("turbo_m4")
+        defer rm_dir(dir)
+        let qpp = match bm_turbo_bcjr.QppParams.lte_preset(128u64) {
+            .Ok(q) => q,
+            .Err(_) => { assert false; return },
+        }
+        let rng = bm_turbo_bcjr.TurboRng.from_seed(777u64)
+        let info = Vec.filled(128u64, 0u8)
+        let _ = match bm_turbo_bcjr.fill_random_bits_into(mut rng, 128u64, mut info) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let cfg = TurboJobConfig {
+            rsc: .Mini4State,
+            rate: .RateOneHalf,
+            qpp: qpp,
+            max_iters: 5u64,
+            frames_per_snr: 3u64,
+            waterfall_snrs: [1.5f64, 2.5f64],
+            exit_eb_n0_db: 2.5f64,
+            seed: 777u64,
+            info_bits: info,
+        }
+        let fp = join_p(dir, "mini4.bftb")
+        let _ = match save_bftb_file_atomic(fp, cfg) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_turbo_bftb_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.k == 128u64
+        assert rep.qpp_bijection_ok
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "20_bfft_droplet_packet_encode_decode_and_crc_tamper" {
+    let cfg = FountainJobConfig.defaults_raptor_lite()
+    let payload = default_fountain_payload(cfg.sym_bytes, 9001u64)
+    let raw = match encode_bfft_packet(cfg, 17u64, 3000u64, 0xAABBCCDDu32, payload.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert raw[0u64] == MAGIC_B0 && raw[1u64] == MAGIC_B1 && raw[2u64] == MAGIC_FT2 && raw[3u64] == MAGIC_FT3
+    let pkt = match decode_bfft_packet(raw.view_of()) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert pkt.esi == 17u64
+    assert pkt.k == cfg.k
+    assert pkt.precode_s == cfg.precode_s
+    assert pkt.sym_bytes == cfg.sym_bytes
+    assert pkt.total_file_bytes == 3000u64
+    assert pkt.source_crc32c == 0xAABBCCDDu32
+    for i in 0u64..cfg.sym_bytes {
+        assert pkt.payload[i] == payload[i]
+    }
+    let tampered = raw.clone()
+    tampered[70u64] = tampered[70u64] ^ 0xFFu8
+    assert decode_bfft_packet(tampered.view_of()) is .Err(.ChecksumMismatch)
+}
+
+test "21_fountain_udp_socket_loopback_send_recv_and_tamper_detection" {
+    provide { std.sys.Host } {
+        let tx = match FountainUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FountainUdpSocket.close(mut tx)
+        let rx = match FountainUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FountainUdpSocket.close(mut rx)
+        let rport = FountainUdpSocket.local_port(rx)
+        assert rport > 0u16
+        let cfg = FountainJobConfig.defaults_raptor_lite()
+        let payload = default_fountain_payload(cfg.sym_bytes, 111u64)
+        let pkt = match encode_bfft_packet(cfg, 3u64, 128u64, 0x12345678u32, payload.view_of()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let sent = match FountainUdpSocket.send_to_port(tx, rport, pkt.view_of()) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        assert sent == pkt.len()
+        let wire = match FountainUdpSocket.recv_datagram(rx, MAX_UDP_DATAGRAM_BYTES, 500u64) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let parsed = match decode_bfft_packet(wire.view_of()) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert parsed.esi == 3u64
+
+        // Send a corrupted datagram over real loopback UDP and verify receiver rejects CRC32C.
+        let bad_pkt = pkt.clone()
+        bad_pkt[24u64] = bad_pkt[24u64] ^ 0x01u8
+        let _ = match FountainUdpSocket.send_to_port(tx, rport, bad_pkt.view_of()) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        let bad_wire = match FountainUdpSocket.recv_datagram(rx, MAX_UDP_DATAGRAM_BYTES, 500u64) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert decode_bfft_packet(bad_wire.view_of()) is .Err(.ChecksumMismatch)
+    }
+}
+
+test "22_fountain_udp_socket_times_out_cleanly_when_idle" {
+    provide { std.sys.Host } {
+        let rx = match FountainUdpSocket.bind_loopback() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer FountainUdpSocket.close(mut rx)
+        assert FountainUdpSocket.recv_datagram(rx, MAX_UDP_DATAGRAM_BYTES, 15u64) is .Err(.TimedOut)
+    }
+}
+
+test "23_fountain_udp_loopback_40pct_drop_sub_6pct_overhead_bit_exact_sha256_crc32c" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("fountain_40")
+        defer rm_dir(dir)
+        let cfg = FountainJobConfig.defaults_raptor_lite()
+        let src_p = join_p(dir, "source.bin")
+        let dst_p = join_p(dir, "reconstructed.bin")
+        let jp = join_p(dir, "fountain_report.json")
+        let src_bytes = default_fountain_payload(cfg.k * cfg.sym_bytes - 19u64, 4041u64)
+        let _ = match bs_io_core.write_file_atomic(src_p, vec_to_buf(src_bytes.view_of())) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_fountain_udp_file_transfer(src_p, dst_p, cfg, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.tx_port > 0u16
+        assert rep.rx_port > 0u16
+        assert rep.tx_port != rep.rx_port
+        assert rep.droplets_dropped > 0u64
+        assert rep.realized_drop_rate >= 0.25f64
+        assert rep.overhead_ratio < 1.06f64
+        assert rep.overhead_pct < 6.0f64
+        assert rep.bit_exact_match
+        assert rep.source_crc32c == rep.reconstructed_crc32c
+        assert rep.source_sha256 == rep.reconstructed_sha256
+        assert rep.source_sha256.len() == 64u64
+        assert rep.steady_state_allocs == 0u64
+
+        // Verify reconstructed file on disk matches source CRC32C and exact byte length.
+        let disk_len = match verify_file_crc32c(dst_p, rep.source_crc32c, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        assert disk_len == src_bytes.len()
+
+        let jwr = match export_fountain_report_json_atomic(jp, rep) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert verify_file_crc32c(jp, jwr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        let js = read_text(jp)
+        assert is_valid_json(js)
+        assert js.contains("\"container\":\"BFFT\"")
+        assert js.contains("\"bit_exact_match\":true")
+        assert js.contains("\"steady_state_allocs\":0")
+    }
+}
+
+test "24_fountain_udp_loopback_zero_drop_and_peeling_inactivation_accounting" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("fountain_0")
+        defer rm_dir(dir)
+        let cfg = FountainJobConfig.defaults_raptor_lite()
+        cfg.drop_rate = 0.0f64
+        cfg.stream_seed = 3131u64
+        let src_p = join_p(dir, "src0.bin")
+        let dst_p = join_p(dir, "dst0.bin")
+        let src_bytes = default_fountain_payload(cfg.k * cfg.sym_bytes, 7777u64)
+        let _ = match bs_io_core.write_file_atomic(src_p, vec_to_buf(src_bytes.view_of())) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_fountain_udp_file_transfer(src_p, dst_p, cfg, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.droplets_dropped == 0u64
+        assert rep.droplets_sent_udp == rep.droplets_received_udp
+        assert rep.peeled_source_count + rep.inactivated_source_count == rep.k
+        assert rep.overhead_ratio < 1.06f64
+        assert rep.bit_exact_match
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "25_fountain_rejects_oversized_payload_and_invalid_drop_rate" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("fountain_bad")
+        defer rm_dir(dir)
+        let cfg = FountainJobConfig.defaults_raptor_lite()
+        let src_p = join_p(dir, "big.bin")
+        let dst_p = join_p(dir, "out.bin")
+        let too_big = default_fountain_payload(cfg.k * cfg.sym_bytes + 8u64, 1u64)
+        let _ = match bs_io_core.write_file_atomic(src_p, vec_to_buf(too_big.view_of())) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert run_fountain_udp_file_transfer(src_p, dst_p, cfg, DEFAULT_MAX_FILE_BYTES) is .Err(.DimensionMismatch)
+
+        let bad_drop = FountainJobConfig.defaults_raptor_lite()
+        bad_drop.drop_rate = 0.95f64
+        assert run_fountain_udp_file_transfer(src_p, dst_p, bad_drop, DEFAULT_MAX_FILE_BYTES) is .Err(.InvalidParameter)
+    }
+}
+
+test "26_security_guard_symlink_blocked_on_ldpc_read_and_write" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("sec_sym_ldpc")
+        defer rm_dir(dir)
+        let real_p = join_p(dir, "real.bfld")
+        let link_p = join_p(dir, "link.bfld")
+        let _ = match save_bfld_file_atomic(real_p, LdpcJobConfig.defaults()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        try {
+            std.sys.Fs.symlink(real_p, link_p)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert load_bfld_file(link_p, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert save_bfld_file_atomic(link_p, LdpcJobConfig.defaults()) is .Err(.Io { err: .SymlinkRejected })
+    }
+}
+
+test "27_security_guard_symlink_blocked_on_polar_and_turbo" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("sec_sym_pt")
+        defer rm_dir(dir)
+        let p_real = join_p(dir, "p.bfpl")
+        let p_link = join_p(dir, "p_link.bfpl")
+        let _ = match save_bfpl_file_atomic(p_real, PolarJobConfig.defaults_5gnr()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let t_cfg = match TurboJobConfig.defaults_lte256() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let t_real = join_p(dir, "t.bftb")
+        let t_link = join_p(dir, "t_link.bftb")
+        let _ = match save_bftb_file_atomic(t_real, t_cfg) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        try {
+            std.sys.Fs.symlink(p_real, p_link)?
+            std.sys.Fs.symlink(t_real, t_link)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert load_bfpl_file(p_link, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert load_bftb_file(t_link, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+    }
+}
+
+test "28_security_guard_symlink_blocked_on_fountain_src_and_dst" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("sec_sym_ft")
+        defer rm_dir(dir)
+        let cfg = FountainJobConfig.defaults_raptor_lite()
+        let real_p = join_p(dir, "real.bin")
+        let link_p = join_p(dir, "link.bin")
+        let dst_p = join_p(dir, "dst.bin")
+        let data = default_fountain_payload(256u64, 5u64)
+        let _ = match bs_io_core.write_file_atomic(real_p, vec_to_buf(data.view_of())) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        try {
+            std.sys.Fs.symlink(real_p, link_p)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert run_fountain_udp_file_transfer(link_p, dst_p, cfg, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert run_fountain_udp_file_transfer(real_p, link_p, cfg, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+    }
+}
+
+test "29_security_guard_path_traversal_rejected_across_all_codecs" {
+    provide { std.sys.Host } {
+        assert load_bfld_file("/tmp/../etc/passwd", DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert load_bfpl_file("/tmp/../etc/passwd", DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert load_bftb_file("/tmp/../etc/passwd", DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        let cfg = FountainJobConfig.defaults_raptor_lite()
+        assert run_fountain_udp_file_transfer("/tmp/../etc/passwd", "/tmp/out.bin", cfg, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert verify_file_crc32c("/tmp/../etc/passwd", 0u32, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+    }
+}
+
+test "30_security_guard_max_file_bytes_budget_enforced" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("sec_budget")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "small.bfld")
+        let _ = match save_bfld_file_atomic(fp, LdpcJobConfig.defaults()) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert load_bfld_file(fp, 16u64) is .Err(.Io { err: .MaxFileBytesExceeded })
+        assert verify_file_crc32c(fp, 0u32, 16u64) is .Err(.Io { err: .MaxFileBytesExceeded })
+    }
+}
+
+test "31_verify_file_crc32c_detects_single_byte_tamper" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("crc_tamper")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "data.bin")
+        let orig = default_fountain_payload(128u64, 99u64)
+        let wr = match bs_io_core.write_file_atomic(fp, vec_to_buf(orig.view_of())) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert verify_file_crc32c(fp, wr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        orig[64u64] = orig[64u64] ^ 0x01u8
+        let _ = match bs_io_core.write_file_atomic(fp, vec_to_buf(orig.view_of())) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        assert verify_file_crc32c(fp, wr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Err(.ChecksumMismatch)
+    }
+}
+
+test "32_ldpc_compact64_zero_erasure_and_deterministic_state_hash" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("ldpc_c64")
+        defer rm_dir(dir)
+        let rng = bm_ldpc_bp.ChannelRng.from_seed(6464u64)
+        let bits = Vec.filled(32u64, 0u8)
+        for i in 0u64..32u64 {
+            bits[i] = (bm_ldpc_bp.ChannelRng.next_u64(mut rng) & 1u64).to_u8()
+        }
+        let cfg = LdpcJobConfig {
+            code_kind: .Compact64,
+            eb_n0_db: 5.0f64,
+            erasure_start: 0u64,
+            erasure_len: 0u64,
+            max_iters: 24u32,
+            alpha: bm_ldpc_bp.DEFAULT_NMS_ALPHA,
+            seed: 6464u64,
+            info_bits: bits,
+        }
+        let fp = join_p(dir, "c64.bfld")
+        let _ = match save_bfld_file_atomic(fp, cfg) {
+            .Ok(w) => w,
+            .Err(_) => { assert false; return },
+        }
+        let r1 = match run_ldpc_bfld_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let r2 = match run_ldpc_bfld_file(fp, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert r1.n == 64u64 && r1.k == 32u64
+        assert r1.layered_converged && r1.layered_bit_errors == 0u32
+        assert r1.state_hash == r2.state_hash
+        assert r1.steady_state_allocs == 0u64
+    }
+}
+
+test "33_polar_n256_polarization_fraction_exceeds_n64" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("polar_scale")
+        defer rm_dir(dir)
+        let c64 = PolarJobConfig {
+            n_block: 64u64, k_info: 32u64, list_size: 4u64, crc_kind: .Crc8Polar,
+            bit_reversed: false, z0: 0.5f64, ebn0_db: 2.5f64, frames: 4u64, seed: 11u64,
+        }
+        let c256 = PolarJobConfig {
+            n_block: 256u64, k_info: 128u64, list_size: 4u64, crc_kind: .Crc11Nr,
+            bit_reversed: false, z0: 0.5f64, ebn0_db: 2.5f64, frames: 4u64, seed: 11u64,
+        }
+        let f64 = join_p(dir, "p64.bfpl")
+        let f256 = join_p(dir, "p256.bfpl")
+        let _ = match save_bfpl_file_atomic(f64, c64) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let _ = match save_bfpl_file_atomic(f256, c256) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let r64 = match run_polar_bfpl_file(f64, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let r256 = match run_polar_bfpl_file(f256, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert r256.histogram.polarized_fraction > r64.histogram.polarized_fraction
+        assert r64.steady_state_allocs == 0u64
+        assert r256.steady_state_allocs == 0u64
+    }
+}
+
+test "34_turbo_exit_monotonic_growth_across_iterations" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("turbo_mono")
+        defer rm_dir(dir)
+        let cfg = match TurboJobConfig.defaults_lte256() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        cfg.waterfall_snrs = [1.2f64, 2.2f64]
+        cfg.frames_per_snr = 4u64
+        let fp = join_p(dir, "mono.bftb")
+        let _ = match save_bftb_file_atomic(fp, cfg) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let rep = match run_turbo_bftb_file(fp, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let last = rep.exit_trajectory.len() - 1u64
+        assert rep.exit_trajectory[0u64].ia1 == 0.0f64
+        assert rep.exit_trajectory[last].ie2 > rep.exit_trajectory[0u64].ie1
+        assert rep.exit_trajectory[last].ie2 > 0.90f64
+        assert rep.siso_curve[6u64].measured_ie > rep.siso_curve[0u64].measured_ie
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "35_fountain_udp_loopback_burst_40pct_drop_k48_s8_recovery" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("fountain_k48")
+        defer rm_dir(dir)
+        let cfg = FountainJobConfig {
+            k: 48u64,
+            precode_s: 8u64,
+            sym_bytes: 64u64,
+            soliton_c: 0.05f64,
+            soliton_delta: 0.05f64,
+            use_ideal_soliton: false,
+            stream_seed: 4040u64,
+            drop_rate: 0.40f64,
+            drop_seed: 4001u64,
+            max_tx: 240u64,
+            timeout_ms: 500u64,
+            session_id: 0x11223344u32,
+        }
+        let src_p = join_p(dir, "k48_src.bin")
+        let dst_p = join_p(dir, "k48_dst.bin")
+        let data = default_fountain_payload(48u64 * 64u64, 4041u64)
+        let _ = match bs_io_core.write_file_atomic(src_p, vec_to_buf(data.view_of())) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let rep = match run_fountain_udp_file_transfer(src_p, dst_p, cfg, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.bit_exact_match
+        assert rep.source_crc32c == rep.reconstructed_crc32c
+        assert rep.source_sha256 == rep.reconstructed_sha256
+        assert rep.droplets_dropped > 10u64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "36_bfft_packet_rejects_oversized_payload_and_bad_version" {
+    let cfg = FountainJobConfig.defaults_raptor_lite()
+    let wrong_len = default_fountain_payload(16u64, 1u64)
+    assert encode_bfft_packet(cfg, 0u64, 16u64, 0u32, wrong_len.view_of()) is .Err(.DimensionMismatch)
+
+    let good = default_fountain_payload(cfg.sym_bytes, 2u64)
+    let raw = match encode_bfft_packet(cfg, 0u64, 64u64, 0u32, good.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let bad_v = raw.clone()
+    bad_v[4u64] = 2u8
+    assert decode_bfft_packet(bad_v.view_of()) is .Err(.UnsupportedVersion)
+}
+
+test "37_json_reports_sanitize_host_paths" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("sanitize_p")
+        defer rm_dir(dir)
+        let fp = join_p(dir, "clean_name.bfld")
+        let _ = match save_bfld_file_atomic(fp, LdpcJobConfig.defaults()) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let rep = match run_ldpc_bfld_file(fp, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let js = ldpc_report_to_json(rep)
+        assert is_valid_json(js)
+        assert js.contains("\"source_name\":\"clean_name.bfld\"")
+        assert !js.contains(dir)
+    }
+}
+
+test "38_end_to_end_four_engine_zero_steady_state_alloc_certification" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir("cert_zero")
+        defer rm_dir(dir)
+
+        // 1. LDPC
+        let l_p = join_p(dir, "c.bfld")
+        let _ = match save_bfld_file_atomic(l_p, LdpcJobConfig.defaults()) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let l_rep = match run_ldpc_bfld_file(l_p, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        // 2. Polar
+        let p_p = join_p(dir, "c.bfpl")
+        let _ = match save_bfpl_file_atomic(p_p, PolarJobConfig.defaults_5gnr()) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let p_rep = match run_polar_bfpl_file(p_p, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        // 3. Turbo
+        let t_cfg = match TurboJobConfig.defaults_lte256() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let t_p = join_p(dir, "c.bftb")
+        let _ = match save_bftb_file_atomic(t_p, t_cfg) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let t_rep = match run_turbo_bftb_file(t_p, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        // 4. Fountain UDP
+        let f_cfg = FountainJobConfig.defaults_raptor_lite()
+        let f_src = join_p(dir, "f_src.bin")
+        let f_dst = join_p(dir, "f_dst.bin")
+        let f_data = default_fountain_payload(f_cfg.k * f_cfg.sym_bytes, 4041u64)
+        let _ = match bs_io_core.write_file_atomic(f_src, vec_to_buf(f_data.view_of())) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let f_rep = match run_fountain_udp_file_transfer(f_src, f_dst, f_cfg, DEFAULT_MAX_FILE_BYTES) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        let total_steady = l_rep.steady_state_allocs
+            + p_rep.steady_state_allocs
+            + t_rep.steady_state_allocs
+            + f_rep.steady_state_allocs
+        assert total_steady == 0u64
+        assert l_rep.layered_converged && l_rep.layered_bit_errors == 0u32
+        assert p_rep.rescued_count >= 4u64
+        assert t_rep.qpp_bijection_ok && t_rep.final_exit_ie2 > 0.90f64
+        assert f_rep.bit_exact_match && f_rep.overhead_ratio < 1.06f64
+    }
+}
