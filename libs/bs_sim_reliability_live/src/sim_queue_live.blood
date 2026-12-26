@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: MIT
+namespace bs_sim_reliability_live
+
+pub struct QueueJobConfig {
+    pub jackson_nodes: u64,
+    pub jackson_gamma: Vec<f64>,
+    pub jackson_mu: Vec<f64>,
+    pub jackson_servers: Vec<u64>,
+    pub jackson_routing: Vec<f64>,
+    pub closed_nodes: u64,
+    pub closed_kinds: Vec<bm_queue_net.StationKind>,
+    pub closed_mu: Vec<f64>,
+    pub closed_visits: Vec<f64>,
+    pub max_population: u64,
+    pub sla_target_wait: f64,
+    pub sla_target_prob: f64,
+}
+
+pub fn QueueJobConfig.defaults() -> QueueJobConfig {
+    // 3-node open Jackson pipeline (gateway -> app -> db with feedback) + 3-node closed interactive MVA.
+    QueueJobConfig {
+        jackson_nodes: 3u64,
+        jackson_gamma: [6.0f64, 0.0f64, 0.0f64],
+        jackson_mu: [10.0f64, 6.0f64, 12.0f64],
+        jackson_servers: [1u64, 2u64, 1u64],
+        jackson_routing: [
+            0.0f64, 0.85f64, 0.15f64,
+            0.0f64, 0.0f64, 0.60f64,
+            0.0f64, 0.25f64, 0.0f64,
+        ],
+        closed_nodes: 3u64,
+        closed_kinds: [.Delay, .LoadIndependent, .LoadIndependent],
+        closed_mu: [0.5f64, 4.0f64, 2.5f64],
+        closed_visits: [1.0f64, 2.0f64, 1.0f64],
+        max_population: 20u64,
+        sla_target_wait: 0.25f64,
+        sla_target_prob: 0.95f64,
+    }
+}
+
+pub struct QueueJobDocument {
+    pub cfg: QueueJobConfig,
+    pub source_name: str,
+    pub raw_bytes: u64,
+    pub crc32c: u32,
+    pub elapsed_us: u64,
+}
+
+@derive(Copy)
+pub struct MvaCurvePoint {
+    pub population: u64,
+    pub throughput: f64,
+    pub response_time: f64,
+    pub cycle_time: f64,
+    pub aba_x_upper: f64,
+    pub bjb_x_lower: f64,
+    pub max_utilization: f64,
+}
+
+pub struct QueueLiveReport {
+    pub source_name: str,
+    pub jackson_nodes: u64,
+    pub jackson_throughput: f64,
+    pub jackson_total_l: f64,
+    pub jackson_total_w: f64,
+    pub jackson_bottleneck_node: u64,
+    pub jackson_max_rho: f64,
+    pub jackson_traffic_residual: f64,
+    pub jackson_node_rho: Vec<f64>,
+    pub jackson_node_lambda: Vec<f64>,
+    pub closed_nodes: u64,
+    pub max_population: u64,
+    pub mva_bottleneck_node: u64,
+    pub mva_max_throughput: f64,
+    pub mva_max_response_time: f64,
+    pub mva_max_utilization: f64,
+    pub mva_saturation_pop: f64,
+    pub mva_aba_x_upper: f64,
+    pub mva_bjb_x_lower: f64,
+    pub sla_min_servers: u64,
+    pub erlang_b_ref: f64,
+    pub erlang_c_ref: f64,
+    pub curve: Vec<MvaCurvePoint>,
+    pub footprint_bytes: u64,
+    pub steady_state_allocs: u64,
+    pub state_hash: u64,
+    pub elapsed_us: u64,
+}
+
+priv fn validate_queue_cfg(cfg: QueueJobConfig) -> Result<(), SimReliabilityError> {
+    if cfg.jackson_nodes == 0u64 || cfg.jackson_nodes > bm_queue_net.MAX_NODES {
+        return .Err(.DimensionMismatch)
+    }
+    if cfg.jackson_gamma.len() != cfg.jackson_nodes
+        || cfg.jackson_mu.len() != cfg.jackson_nodes
+        || cfg.jackson_servers.len() != cfg.jackson_nodes
+        || cfg.jackson_routing.len() != cfg.jackson_nodes * cfg.jackson_nodes
+    {
+        return .Err(.DimensionMismatch)
+    }
+    if cfg.closed_nodes == 0u64 || cfg.closed_nodes > bm_queue_net.MAX_NODES {
+        return .Err(.DimensionMismatch)
+    }
+    if cfg.closed_kinds.len() != cfg.closed_nodes
+        || cfg.closed_mu.len() != cfg.closed_nodes
+        || cfg.closed_visits.len() != cfg.closed_nodes
+    {
+        return .Err(.DimensionMismatch)
+    }
+    if cfg.max_population == 0u64 || cfg.max_population > bm_queue_net.MAX_POPULATION {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(cfg.sla_target_wait) || cfg.sla_target_wait <= 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(cfg.sla_target_prob) || cfg.sla_target_prob <= 0.0f64 || cfg.sla_target_prob >= 1.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+priv fn parse_station_kind(tok: str) -> Result<bm_queue_net.StationKind, SimReliabilityError> {
+    if str_eq_ci(tok, "delay") || str_eq_ci(tok, "think") {
+        .Ok(.Delay)
+    } else if str_eq_ci(tok, "load_independent") || str_eq_ci(tok, "li") || str_eq_ci(tok, "queue") {
+        .Ok(.LoadIndependent)
+    } else {
+        .Err(.ParseError)
+    }
+}
+
+pub fn parse_queue_simjob_bytes(data: [u8]) -> Result<QueueJobConfig, SimReliabilityError> {
+    let n = data.len()
+    if n == 0u64 {
+        return .Err(.EmptyDataset)
+    }
+    let j_nodes = 0u64
+    let j_gamma = Vec.filled(bm_queue_net.MAX_NODES, 0.0f64)
+    let j_mu = Vec.filled(bm_queue_net.MAX_NODES, 0.0f64)
+    let j_srv = Vec.filled(bm_queue_net.MAX_NODES, 1u64)
+    let j_route = Vec.filled(bm_queue_net.MAX_NODES * bm_queue_net.MAX_NODES, 0.0f64)
+    let c_nodes = 0u64
+    let c_kinds = Vec.filled(bm_queue_net.MAX_NODES, bm_queue_net.StationKind.LoadIndependent)
+    let c_mu = Vec.filled(bm_queue_net.MAX_NODES, 0.0f64)
+    let c_vis = Vec.filled(bm_queue_net.MAX_NODES, 0.0f64)
+    let max_pop = 16u64
+    let sla_wait = 0.25f64
+    let sla_prob = 0.95f64
+
+    let pos = 0u64
+    let lines = 0u64
+    let seen = 0u64
+    while pos < n {
+        if lines >= MAX_SIMJOB_LINES {
+            return .Err(.DimensionMismatch)
+        }
+        lines += 1u64
+        let (l0, l1, np) = next_line_span(data, pos)
+        pos = np
+        let (s, e) = trim_line_bounds(data, l0, l1)
+        if s == e || is_comment_byte(data[s]) {
+            continue
+        }
+        match split_kv_line(data, s, e) {
+            .Some((k, v)) => {
+                seen += 1u64
+                if str_eq_ci(k, "kind") {
+                    if !str_eq_ci(v, "queue") {
+                        return .Err(.InvalidHeader)
+                    }
+                } else if str_eq_ci(k, "jackson_nodes") {
+                    j_nodes = parse_u64_tok(v)?
+                    if j_nodes == 0u64 || j_nodes > bm_queue_net.MAX_NODES {
+                        return .Err(.DimensionMismatch)
+                    }
+                } else if str_eq_ci(k, "closed_nodes") {
+                    c_nodes = parse_u64_tok(v)?
+                    if c_nodes == 0u64 || c_nodes > bm_queue_net.MAX_NODES {
+                        return .Err(.DimensionMismatch)
+                    }
+                } else if str_eq_ci(k, "max_population") {
+                    max_pop = parse_u64_tok(v)?
+                } else if str_eq_ci(k, "sla_target_wait") {
+                    sla_wait = parse_f64_tok(v)?
+                } else if str_eq_ci(k, "sla_target_prob") {
+                    sla_prob = parse_f64_tok(v)?
+                } else {
+                    return .Err(.ParseError)
+                }
+            }
+            .None => {
+                let toks = split_tokens(data, s, e)
+                if toks.len() == 0u64 {
+                    continue
+                }
+                seen += 1u64
+                if str_eq_ci(toks[0u64], "node") {
+                    if toks.len() != 5u64 {
+                        return .Err(.ParseError)
+                    }
+                    let idx = parse_u64_tok(toks[1u64])?
+                    if idx >= bm_queue_net.MAX_NODES {
+                        return .Err(.DimensionMismatch)
+                    }
+                    if idx + 1u64 > j_nodes {
+                        j_nodes = idx + 1u64
+                    }
+                    j_gamma[idx] = parse_f64_tok(toks[2u64])?
+                    j_mu[idx] = parse_f64_tok(toks[3u64])?
+                    j_srv[idx] = parse_u64_tok(toks[4u64])?
+                } else if str_eq_ci(toks[0u64], "route") {
+                    if toks.len() != 4u64 {
+                        return .Err(.ParseError)
+                    }
+                    let u = parse_u64_tok(toks[1u64])?
+                    let v = parse_u64_tok(toks[2u64])?
+                    if u >= bm_queue_net.MAX_NODES || v >= bm_queue_net.MAX_NODES {
+                        return .Err(.DimensionMismatch)
+                    }
+                    j_route[u * bm_queue_net.MAX_NODES + v] = parse_f64_tok(toks[3u64])?
+                } else if str_eq_ci(toks[0u64], "station") {
+                    if toks.len() != 5u64 {
+                        return .Err(.ParseError)
+                    }
+                    let idx = parse_u64_tok(toks[1u64])?
+                    if idx >= bm_queue_net.MAX_NODES {
+                        return .Err(.DimensionMismatch)
+                    }
+                    if idx + 1u64 > c_nodes {
+                        c_nodes = idx + 1u64
+                    }
+                    c_kinds[idx] = parse_station_kind(toks[2u64])?
+                    c_mu[idx] = parse_f64_tok(toks[3u64])?
+                    c_vis[idx] = parse_f64_tok(toks[4u64])?
+                } else {
+                    return .Err(.ParseError)
+                }
+            }
+        }
+    }
+    if seen == 0u64 || j_nodes == 0u64 || c_nodes == 0u64 {
+        return .Err(.EmptyDataset)
+    }
+    let out_jg: Vec<f64> = []
+    let out_jm: Vec<f64> = []
+    let out_js: Vec<u64> = []
+    let out_jr: Vec<f64> = []
+    for i in 0u64..j_nodes {
+        out_jg.push(j_gamma[i])
+        out_jm.push(j_mu[i])
+        out_js.push(j_srv[i])
+        for j in 0u64..j_nodes {
+            out_jr.push(j_route[i * bm_queue_net.MAX_NODES + j])
+        }
+    }
+    let out_ck: Vec<bm_queue_net.StationKind> = []
+    let out_cm: Vec<f64> = []
+    let out_cv: Vec<f64> = []
+    for i in 0u64..c_nodes {
+        out_ck.push(c_kinds[i])
+        out_cm.push(c_mu[i])
+        out_cv.push(c_vis[i])
+    }
+    let cfg = QueueJobConfig {
+        jackson_nodes: j_nodes,
+        jackson_gamma: move out_jg,
+        jackson_mu: move out_jm,
+        jackson_servers: move out_js,
+        jackson_routing: move out_jr,
+        closed_nodes: c_nodes,
+        closed_kinds: move out_ck,
+        closed_mu: move out_cm,
+        closed_visits: move out_cv,
+        max_population: max_pop,
+        sla_target_wait: sla_wait,
+        sla_target_prob: sla_prob,
+    }
+    validate_queue_cfg(cfg)?
+    .Ok(cfg)
+}
+
+pub fn format_queue_simjob_bytes(cfg: QueueJobConfig) -> buf<u8> {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("# bs_sim_reliability_live queue simjob\nkind = queue\njackson_nodes = ")
+    out.push_u64(cfg.jackson_nodes)
+    out.push_str("\nclosed_nodes = ")
+    out.push_u64(cfg.closed_nodes)
+    out.push_str("\nmax_population = ")
+    out.push_u64(cfg.max_population)
+    out.push_str("\nsla_target_wait = ")
+    push_f64_fixed(mut out, cfg.sla_target_wait, 6u64)
+    out.push_str("\nsla_target_prob = ")
+    push_f64_fixed(mut out, cfg.sla_target_prob, 6u64)
+    out.push_byte(B_LF)
+    for i in 0u64..cfg.jackson_nodes {
+        out.push_str("node ")
+        out.push_u64(i)
+        out.push_str(" ")
+        push_f64_fixed(mut out, cfg.jackson_gamma[i], 6u64)
+        out.push_str(" ")
+        push_f64_fixed(mut out, cfg.jackson_mu[i], 6u64)
+        out.push_str(" ")
+        out.push_u64(cfg.jackson_servers[i])
+        out.push_byte(B_LF)
+    }
+    for i in 0u64..cfg.jackson_nodes {
+        for j in 0u64..cfg.jackson_nodes {
+            let p = cfg.jackson_routing[i * cfg.jackson_nodes + j]
+            if p > 0.0f64 {
+                out.push_str("route ")
+                out.push_u64(i)
+                out.push_str(" ")
+                out.push_u64(j)
+                out.push_str(" ")
+                push_f64_fixed(mut out, p, 6u64)
+                out.push_byte(B_LF)
+            }
+        }
+    }
+    for i in 0u64..cfg.closed_nodes {
+        out.push_str("station ")
+        out.push_u64(i)
+        out.push_str(" ")
+        out.push_str(bm_queue_net.StationKind.label(cfg.closed_kinds[i]))
+        out.push_str(" ")
+        push_f64_fixed(mut out, cfg.closed_mu[i], 6u64)
+        out.push_str(" ")
+        push_f64_fixed(mut out, cfg.closed_visits[i], 6u64)
+        out.push_byte(B_LF)
+    }
+    out.into_buf()
+}
+
+pub fn load_queue_simjob_file(
+    path: str,
+    max_bytes: u64,
+) -> Result<QueueJobDocument, SimReliabilityError> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = bs_io_core.now_ns()
+    let raw = match bs_io_core.read_regular_file_safe(path, max_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_err(e)),
+    }
+    let sl = std.buf.view_of(raw)
+    let crc = bs_io_core.crc32c(sl)
+    let cfg = parse_queue_simjob_bytes(sl)?
+    let t1 = bs_io_core.now_ns()
+    .Ok(QueueJobDocument {
+        cfg: cfg,
+        source_name: bs_io_core.sanitize_source_name(path),
+        raw_bytes: sl.len(),
+        crc32c: crc,
+        elapsed_us: bs_io_core.elapsed_us(t0, t1),
+    })
+}
+
+pub fn save_queue_simjob_file_atomic(
+    path: str,
+    cfg: QueueJobConfig,
+) -> Result<bs_io_core.WriteReceipt, SimReliabilityError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_queue_cfg(cfg)?
+    match bs_io_core.write_file_atomic(path, format_queue_simjob_bytes(cfg)) {
+        .Ok(wr) => .Ok(wr),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn run_queue_analysis(
+    cfg: QueueJobConfig,
+    source_name: str,
+) -> Result<QueueLiveReport, SimReliabilityError> needs { std.sys.Clock } {
+    validate_queue_cfg(cfg)?
+    let t0 = bs_io_core.now_ns()
+    let jnet = match bm_queue_net.JacksonNet.from_slices(
+        cfg.jackson_gamma.view_of(),
+        cfg.jackson_mu.view_of(),
+        cfg.jackson_servers.view_of(),
+        cfg.jackson_routing.view_of(),
+    ) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(queue_err(e)),
+    }
+    let cnet = match bm_queue_net.ClosedNet.from_visits(
+        cfg.closed_kinds.view_of(),
+        cfg.closed_mu.view_of(),
+        cfg.closed_visits.view_of(),
+    ) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(queue_err(e)),
+    }
+    let ws = bm_queue_net.QueueWorkspace.create()
+    let jsol = bm_queue_net.JacksonSolution.create()
+    let msol = bm_queue_net.MvaSolution.create()
+    let curve = Vec.filled(
+        cfg.max_population,
+        MvaCurvePoint {
+            population: 0u64,
+            throughput: 0.0f64,
+            response_time: 0.0f64,
+            cycle_time: 0.0f64,
+            aba_x_upper: 0.0f64,
+            bjb_x_lower: 0.0f64,
+            max_utilization: 0.0f64,
+        },
+    )
+
+    // Steady-state zero-alloc Jackson Open + Closed Gordon-Newell MVA sweep + Erlang/SLA.
+    let a0 = std.perf.heap_allocs()
+    let jsum = match bm_queue_net.solve_jackson_into(jnet, mut jsol, mut ws) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(queue_err(e)),
+    }
+    let last_msum = bm_queue_net.MvaSummary.empty()
+    for pop in 1u64..(cfg.max_population + 1u64) {
+        let msum = match bm_queue_net.solve_mva_into(cnet, pop, mut msol, mut ws) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(queue_err(e)),
+        }
+        curve[pop - 1u64] = MvaCurvePoint {
+            population: pop,
+            throughput: msum.throughput,
+            response_time: msum.interactive_response_time,
+            cycle_time: msum.cycle_time,
+            aba_x_upper: msum.bounds.aba_x_upper,
+            bjb_x_lower: msum.bounds.bjb_x_lower,
+            max_utilization: msum.max_utilization,
+        }
+        last_msum = msum
+    }
+    let bn = jsum.bottleneck_node
+    let bn_lam = jsol.lambda[bn]
+    let bn_mu = cfg.jackson_mu[bn]
+    let bn_srv = cfg.jackson_servers[bn]
+    let sla_srv = match bm_queue_net.min_servers_for_sla(
+        bn_lam,
+        bn_mu,
+        cfg.sla_target_wait,
+        cfg.sla_target_prob,
+        bm_queue_net.DEFAULT_MAX_SLA_SERVERS,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(queue_err(e)),
+    }
+    let offered = bn_lam / bn_mu
+    let eb = match bm_queue_net.erlang_b(offered, bn_srv) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(queue_err(e)),
+    }
+    let ec = match bm_queue_net.erlang_c(offered, bn_srv) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(queue_err(e)),
+    }
+    let shash = bm_queue_net.queue_state_hash(jsol, msol)
+    let fbytes = bm_queue_net.queue_footprint_bytes(jnet, jsol, cnet, msol, ws)
+    let a1 = std.perf.heap_allocs()
+    let steady_allocs = alloc_delta(a0, a1)
+
+    let node_rho: Vec<f64> = []
+    let node_lam: Vec<f64> = []
+    for i in 0u64..cfg.jackson_nodes {
+        node_rho.push(jsol.rho[i])
+        node_lam.push(jsol.lambda[i])
+    }
+    let t1 = bs_io_core.now_ns()
+    .Ok(QueueLiveReport {
+        source_name: bs_io_core.sanitize_source_name(source_name),
+        jackson_nodes: cfg.jackson_nodes,
+        jackson_throughput: jsum.throughput,
+        jackson_total_l: jsum.total_l,
+        jackson_total_w: jsum.total_w,
+        jackson_bottleneck_node: jsum.bottleneck_node,
+        jackson_max_rho: jsum.max_rho,
+        jackson_traffic_residual: jsum.traffic_residual,
+        jackson_node_rho: move node_rho,
+        jackson_node_lambda: move node_lam,
+        closed_nodes: cfg.closed_nodes,
+        max_population: cfg.max_population,
+        mva_bottleneck_node: last_msum.bottleneck_node,
+        mva_max_throughput: last_msum.throughput,
+        mva_max_response_time: last_msum.interactive_response_time,
+        mva_max_utilization: last_msum.max_utilization,
+        mva_saturation_pop: last_msum.bounds.saturation_pop,
+        mva_aba_x_upper: last_msum.bounds.aba_x_upper,
+        mva_bjb_x_lower: last_msum.bounds.bjb_x_lower,
+        sla_min_servers: sla_srv,
+        erlang_b_ref: eb,
+        erlang_c_ref: ec,
+        curve: move curve,
+        footprint_bytes: fbytes,
+        steady_state_allocs: steady_allocs,
+        state_hash: shash,
+        elapsed_us: bs_io_core.elapsed_us(t0, t1),
+    })
+}
+
+pub fn run_queue_simjob_file(
+    path: str,
+    max_bytes: u64,
+) -> Result<QueueLiveReport, SimReliabilityError> needs { std.sys.Fs, std.sys.Clock } {
+    let doc = load_queue_simjob_file(path, max_bytes)?
+    run_queue_analysis(doc.cfg, doc.source_name)
+}
+
+pub fn queue_report_to_json(rep: QueueLiveReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1408u64)
+    out.push_str("{")
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", LIVE_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "stage", "queue")
+    bs_io_core.json_append_kv_str(mut out, .Next, "source", rep.source_name)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "jackson_nodes", rep.jackson_nodes)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "jackson_throughput", rep.jackson_throughput, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "jackson_total_l", rep.jackson_total_l, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "jackson_total_w", rep.jackson_total_w, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "jackson_bottleneck_node", rep.jackson_bottleneck_node)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "jackson_max_rho", rep.jackson_max_rho, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "jackson_traffic_residual", rep.jackson_traffic_residual, 9u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "closed_nodes", rep.closed_nodes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "max_population", rep.max_population)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "mva_bottleneck_node", rep.mva_bottleneck_node)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "mva_max_throughput", rep.mva_max_throughput, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "mva_max_response_time", rep.mva_max_response_time, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "mva_max_utilization", rep.mva_max_utilization, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "mva_saturation_pop", rep.mva_saturation_pop, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "mva_aba_x_upper", rep.mva_aba_x_upper, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "mva_bjb_x_lower", rep.mva_bjb_x_lower, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "sla_min_servers", rep.sla_min_servers)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "erlang_b_ref", rep.erlang_b_ref, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "erlang_c_ref", rep.erlang_c_ref, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "curve_points", rep.curve.len())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "footprint_bytes", rep.footprint_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "steady_state_allocs", rep.steady_state_allocs)
+    bs_io_core.json_append_kv_str(mut out, .Next, "state_hash", bs_io_core.format_hex_u64(rep.state_hash))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", rep.elapsed_us)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+pub fn export_queue_bottleneck_json_atomic(
+    path: str,
+    rep: QueueLiveReport,
+) -> Result<bs_io_core.WriteReceipt, SimReliabilityError> needs { std.sys.Fs, std.sys.Clock } {
+    match bs_io_core.write_file_atomic(path, str_to_buf(queue_report_to_json(rep))) {
+        .Ok(wr) => .Ok(wr),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn render_queue_curve_svg(rep: QueueLiveReport) -> buf<u8> {
+    let n = rep.curve.len()
+    let max_x = 1.0e-9f64
+    let max_r = 1.0e-9f64
+    for i in 0u64..n {
+        if rep.curve[i].aba_x_upper > max_x {
+            max_x = rep.curve[i].aba_x_upper
+        }
+        if rep.curve[i].throughput > max_x {
+            max_x = rep.curve[i].throughput
+        }
+        if rep.curve[i].response_time > max_r {
+            max_r = rep.curve[i].response_time
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64 + n * 48u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"320\" viewBox=\"0 0 640 320\">\n")
+    out.push_str("<rect width=\"640\" height=\"320\" fill=\"#0f172a\"/>\n")
+    out.push_str("<text x=\"24\" y=\"26\" fill=\"#e2e8f0\" font-family=\"monospace\" font-size=\"13\">MVA Throughput X(N) &amp; Response R(N) (bottleneck node ")
+    out.push_u64(rep.mva_bottleneck_node)
+    out.push_str(")</text>\n")
+    out.push_str("<line x1=\"56\" y1=\"272\" x2=\"596\" y2=\"272\" stroke=\"#64748b\" stroke-width=\"1\"/>\n")
+    out.push_str("<line x1=\"56\" y1=\"48\" x2=\"56\" y2=\"272\" stroke=\"#64748b\" stroke-width=\"1\"/>\n")
+
+    // Throughput polyline X(N)
+    out.push_str("<polyline fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"2.5\" points=\"")
+    for i in 0u64..n {
+        let frac_x = if n <= 1u64 { 0.0f64 } else { i.to_f64() / (n - 1u64).to_f64() }
+        let px = 56.0f64 + frac_x * 540.0f64
+        let py = 272.0f64 - (rep.curve[i].throughput / max_x) * 212.0f64
+        if i > 0u64 {
+            out.push_str(" ")
+        }
+        push_f64_fixed(mut out, px, 2u64)
+        out.push_byte(B_COMMA)
+        push_f64_fixed(mut out, py, 2u64)
+    }
+    out.push_str("\"/>\n")
+
+    // ABA upper bound polyline
+    out.push_str("<polyline fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"1.2\" stroke-dasharray=\"4,4\" points=\"")
+    for i in 0u64..n {
+        let frac_x = if n <= 1u64 { 0.0f64 } else { i.to_f64() / (n - 1u64).to_f64() }
+        let px = 56.0f64 + frac_x * 540.0f64
+        let py = 272.0f64 - (rep.curve[i].aba_x_upper / max_x) * 212.0f64
+        if i > 0u64 {
+            out.push_str(" ")
+        }
+        push_f64_fixed(mut out, px, 2u64)
+        out.push_byte(B_COMMA)
+        push_f64_fixed(mut out, py, 2u64)
+    }
+    out.push_str("\"/>\n")
+
+    // Response time polyline R(N)
+    out.push_str("<polyline fill=\"none\" stroke=\"#f97316\" stroke-width=\"2.5\" points=\"")
+    for i in 0u64..n {
+        let frac_x = if n <= 1u64 { 0.0f64 } else { i.to_f64() / (n - 1u64).to_f64() }
+        let px = 56.0f64 + frac_x * 540.0f64
+        let py = 272.0f64 - (rep.curve[i].response_time / max_r) * 212.0f64
+        if i > 0u64 {
+            out.push_str(" ")
+        }
+        push_f64_fixed(mut out, px, 2u64)
+        out.push_byte(B_COMMA)
+        push_f64_fixed(mut out, py, 2u64)
+    }
+    out.push_str("\"/>\n")
+    out.push_str("<text x=\"64\" y=\"300\" fill=\"#38bdf8\" font-family=\"monospace\" font-size=\"11\">blue: X(N) max=")
+    push_f64_fixed(mut out, rep.mva_max_throughput, 4u64)
+    out.push_str("</text>\n<text x=\"320\" y=\"300\" fill=\"#f97316\" font-family=\"monospace\" font-size=\"11\">orange: R(N) max=")
+    push_f64_fixed(mut out, rep.mva_max_response_time, 4u64)
+    out.push_str("</text>\n</svg>\n")
+    out.into_buf()
+}
+
+pub fn export_queue_curve_svg_atomic(
+    path: str,
+    rep: QueueLiveReport,
+) -> Result<bs_io_core.WriteReceipt, SimReliabilityError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = render_queue_curve_svg(rep)
+    let raw_basis = if rep.curve.len() > 0u64 { rep.curve.len() * 16u64 } else { 16u64 }
+    match bs_io_core.validate_output_budget(
+        raw_basis,
+        std.buf.view_of(payload).len(),
+        DEFAULT_MAX_OUTPUT_BYTES,
+        DEFAULT_MAX_EXPANSION_RATIO,
+    ) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(io_err(e)),
+    }
+    match bs_io_core.write_file_atomic(path, payload) {
+        .Ok(wr) => .Ok(wr),
+        .Err(e) => .Err(io_err(e)),
+    }
+}

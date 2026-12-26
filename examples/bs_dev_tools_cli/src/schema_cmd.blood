@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MIT
+namespace bs_dev_tools_cli
+
+priv const SCHEMA_MAX_BODY_BYTES: u64 = 512u64
+
+pub struct SchemaReceipt {
+    pub ok: bool,
+    pub schema_v1_bytes: u64,
+    pub schema_v1_hash: u64,
+    pub schema_v2_bytes: u64,
+    pub schema_v2_hash: u64,
+    pub loopback_bound: bool,
+    pub healthz_status: u16,
+    pub valid_status: u16,
+    pub invalid_status: u16,
+    pub invalid_pointer_ok: bool,
+    pub malformed_status: u16,
+    pub oversized_status: u16,
+    pub bad_reload_status: u16,
+    pub good_reload_status: u16,
+    pub v2_valid_status: u16,
+    pub v1_after_reload_status: u16,
+    pub active_schema_preserved: bool,
+    pub ref_cycle_rejected: bool,
+    pub audit_log_entries: u64,
+    pub audit_no_payload_leak: bool,
+    pub traversal_guard_rejected: bool,
+}
+
+priv fn schema_v1_json() -> str {
+    "{\"type\":\"object\",\"required\":[\"a/b\",\"port\"],\"properties\":{\"a/b\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535},\"port\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535}},\"additionalProperties\":false}"
+}
+
+priv fn schema_v2_json() -> str {
+    "{\"type\":\"object\",\"required\":[\"a/b\",\"port\",\"tls\"],\"properties\":{\"a/b\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535},\"port\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65535},\"tls\":{\"type\":\"boolean\"}},\"additionalProperties\":false}"
+}
+
+priv fn make_schema_oversized_body() -> str {
+    let out = std.bytes.Bytes.with_capacity(SCHEMA_MAX_BODY_BYTES + 128u64)
+    out.push_str("{\"a/b\":7,\"port\":8080,\"pad\":\"")
+    let pad_chunk = "abcdefghijklmnopqrstuvwxyz012345"
+    for _i in 0u64..18u64 {
+        out.push_str(pad_chunk)
+    }
+    out.push_str("\"}")
+    out.into_str_lossy()
+}
+
+priv fn make_schema_limits() -> bs_schema_http_live.GatewayLimits {
+    let lim = bs_schema_http_live.GatewayLimits.defaults()
+    lim.poll_timeout_ms = 1000u64
+    lim.max_body_bytes = SCHEMA_MAX_BODY_BYTES
+    lim
+}
+
+priv fn format_schema_hash_kv(h: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"hash_fnv64\":")
+    out.push_u64(h)
+    out.into_str_lossy()
+}
+
+priv fn schema_send_checked(
+    mut srv: bs_schema_http_live.SchemaHttpServer,
+    method: str,
+    path: str,
+    body: str,
+) -> Result<bs_schema_http_live.HttpResponseData, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let req = bs_schema_http_live.build_http_request(method, path, body)
+    match bs_schema_http_live.send_raw_http_loopback(mut srv, req) {
+        .Ok(resp) => .Ok(resp),
+        .Err(e) => .Err(bs_schema_http_live.GatewayError.label(e)),
+    }
+}
+
+priv fn check_schema_ref_cycle_guard(
+    dir: str,
+    lim: bs_schema_http_live.GatewayLimits,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    let direct_path = join_path(dir, "cycle_direct.json")
+    match write_text_atomic_core(direct_path, "{\"$$ref\":\"#\"}") {
+        .Ok(_) => {},
+        .Err(e) => return .Err("write_cycle_direct_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let direct_ok = bs_schema_http_live.load_schema_bundle(direct_path, lim) is .Err(.RefCycle)
+
+    let mutual_path = join_path(dir, "cycle_mutual.json")
+    match write_text_atomic_core(
+        mutual_path,
+        "{\"$$defs\":{\"A\":{\"$$ref\":\"#/$$defs/B\"},\"B\":{\"$$ref\":\"#/$$defs/A\"}},\"$$ref\":\"#/$$defs/A\"}",
+    ) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("write_cycle_mutual_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let mutual_ok = bs_schema_http_live.load_schema_bundle(mutual_path, lim) is .Err(.RefCycle)
+
+    let missing_path = join_path(dir, "ref_missing.json")
+    match write_text_atomic_core(missing_path, "{\"$$ref\":\"#/$$defs/Nope\"}") {
+        .Ok(_) => {},
+        .Err(e) => return .Err("write_ref_missing_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let missing_ok = bs_schema_http_live.load_schema_bundle(missing_path, lim) is .Err(.UnresolvedRef)
+
+    .Ok(direct_ok && mutual_ok && missing_ok)
+}
+
+priv fn check_schema_traversal_guard(lim: bs_schema_http_live.GatewayLimits) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v = bs_schema_http_live.validate_path("/tmp/../etc/schema.json") is .Err(.PathTraversal)
+    let l = bs_schema_http_live.load_schema_bundle("/tmp/../evil.json", lim) is .Err(.PathTraversal)
+    let r = bs_schema_http_live.read_audit_log("/tmp/../evil.jsonl", lim) is .Err(.PathTraversal)
+    let dummy = bs_schema_http_live.SchemaAuditRecord {
+        ts_ms: 0u64,
+        valid: true,
+        error_count: 0u64,
+        schema_version: 1u64,
+        body_bytes: 0u64,
+        truncated: false,
+        ref_expansions: 0u64,
+    }
+    let a = bs_schema_http_live.append_audit_record("/tmp/../evil.jsonl", dummy, lim) is .Err(.PathTraversal)
+    v && l && r && a
+}
+
+pub fn run_schema_suite_in_dir(
+    work_dir: str,
+) -> Result<SchemaReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let schema_dir = join_path(work_dir, "schema")
+    match bs_io_core.ensure_dir_safe(schema_dir) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("schema_dir_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+
+    let sch_path = join_path(schema_dir, "schema.json")
+    let aud_path = join_path(schema_dir, "audit.jsonl")
+    let lim = make_schema_limits()
+    match write_text_atomic_core(sch_path, schema_v1_json()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("write_schema_v1_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+
+    let (_v1_doc, v1_meta) = match bs_schema_http_live.load_schema_bundle(sch_path, lim) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(bs_schema_http_live.GatewayError.label(e)),
+    }
+    let gw = match bs_schema_http_live.SchemaGateway.load(sch_path, aud_path, lim) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(bs_schema_http_live.GatewayError.label(e)),
+    }
+    let srv = match bs_schema_http_live.SchemaHttpServer.bind_loopback(0u16, move gw) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_schema_http_live.GatewayError.label(e)),
+    }
+    defer bs_schema_http_live.SchemaHttpServer.close(move srv)
+
+    let loopback_bound = bs_schema_http_live.SchemaHttpServer.local_port(srv) > 0u16
+    let v1_hash_kv = format_schema_hash_kv(v1_meta.hash_fnv64)
+
+    let hz = schema_send_checked(mut srv, "GET", "/healthz", "")?
+    let p_v1 = "{\"a/b\":7,\"port\":8080}"
+    let r_valid = schema_send_checked(mut srv, "POST", "/v1/validate", p_v1)?
+    let r_invalid = schema_send_checked(mut srv, "POST", "/v1/validate", "{\"a/b\":99999,\"port\":8080}")?
+    let r_malformed = schema_send_checked(mut srv, "POST", "/v1/validate", "{\"a/b\":")?
+    let big_body = make_schema_oversized_body()
+    let r_oversized = schema_send_checked(mut srv, "POST", "/v1/validate", big_body)?
+
+    match write_text_atomic_core(sch_path, "{broken-json") {
+        .Ok(_) => {},
+        .Err(e) => return .Err("write_schema_broken_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let bad_reload = schema_send_checked(mut srv, "POST", "/v1/reload", "")?
+    let hz_after_bad = schema_send_checked(mut srv, "GET", "/healthz", "")?
+    let still_valid = schema_send_checked(mut srv, "POST", "/v1/validate", p_v1)?
+
+    match write_text_atomic_core(sch_path, schema_v2_json()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("write_schema_v2_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let (_v2_doc, v2_meta) = match bs_schema_http_live.load_schema_bundle(sch_path, lim) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(bs_schema_http_live.GatewayError.label(e)),
+    }
+    let good_reload = schema_send_checked(mut srv, "POST", "/v1/reload", "")?
+    let v1_after_reload = schema_send_checked(mut srv, "POST", "/v1/validate", p_v1)?
+    let v2_valid = schema_send_checked(mut srv, "POST", "/v1/validate", "{\"a/b\":7,\"port\":443,\"tls\":true}")?
+
+    let ref_cycle_ok = check_schema_ref_cycle_guard(schema_dir, lim)?
+    let traversal_ok = check_schema_traversal_guard(lim)
+
+    let audit_lines = match bs_schema_http_live.read_audit_log(aud_path, lim) {
+        .Ok(ls) => ls,
+        .Err(e) => return .Err(bs_schema_http_live.GatewayError.label(e)),
+    }
+    let no_leak = true
+    for i in 0u64..audit_lines.len() {
+        if audit_lines[i].contains("99999") || audit_lines[i].contains("abcdefghijklmnopqrstuvwxyz") {
+            no_leak = false
+        }
+    }
+    let audit_ok = audit_lines.len() == 5u64
+        && audit_lines[0u64].contains("\"valid\":true")
+        && audit_lines[0u64].contains("\"schema_version\":1")
+        && audit_lines[1u64].contains("\"valid\":false")
+        && audit_lines[1u64].contains("\"schema_version\":1")
+        && audit_lines[2u64].contains("\"valid\":true")
+        && audit_lines[2u64].contains("\"schema_version\":1")
+        && audit_lines[3u64].contains("\"valid\":false")
+        && audit_lines[3u64].contains("\"schema_version\":2")
+        && audit_lines[4u64].contains("\"valid\":true")
+        && audit_lines[4u64].contains("\"schema_version\":2")
+        && no_leak
+
+    let pointer_ok = r_invalid.body.contains("\"pointer\":\"/a~1b\"")
+        && r_invalid.body.contains("\"keyword\":\"maximum\"")
+
+    let preserved = bad_reload.status_code == 400u16
+        && bad_reload.body.contains("json_")
+        && hz_after_bad.status_code == 200u16
+        && hz_after_bad.body.contains("\"schema_version\":1")
+        && hz_after_bad.body.contains(v1_hash_kv)
+        && still_valid.status_code == 200u16
+
+    let ok = loopback_bound
+        && hz.status_code == 200u16
+        && hz.body.contains("\"status\":\"ok\"")
+        && r_valid.status_code == 200u16
+        && r_valid.body.contains("\"valid\":true")
+        && r_invalid.status_code == 422u16
+        && pointer_ok
+        && r_malformed.status_code == 400u16
+        && r_malformed.body.contains("json_")
+        && r_oversized.status_code == 413u16
+        && r_oversized.body.contains("body_too_large")
+        && preserved
+        && good_reload.status_code == 200u16
+        && good_reload.body.contains("\"version\":2")
+        && v1_after_reload.status_code == 422u16
+        && v2_valid.status_code == 200u16
+        && ref_cycle_ok
+        && audit_ok
+        && traversal_ok
+
+    .Ok(SchemaReceipt {
+        ok: ok,
+        schema_v1_bytes: v1_meta.schema_bytes,
+        schema_v1_hash: v1_meta.hash_fnv64,
+        schema_v2_bytes: v2_meta.schema_bytes,
+        schema_v2_hash: v2_meta.hash_fnv64,
+        loopback_bound: loopback_bound,
+        healthz_status: hz.status_code,
+        valid_status: r_valid.status_code,
+        invalid_status: r_invalid.status_code,
+        invalid_pointer_ok: pointer_ok,
+        malformed_status: r_malformed.status_code,
+        oversized_status: r_oversized.status_code,
+        bad_reload_status: bad_reload.status_code,
+        good_reload_status: good_reload.status_code,
+        v2_valid_status: v2_valid.status_code,
+        v1_after_reload_status: v1_after_reload.status_code,
+        active_schema_preserved: preserved,
+        ref_cycle_rejected: ref_cycle_ok,
+        audit_log_entries: audit_lines.len(),
+        audit_no_payload_leak: no_leak,
+        traversal_guard_rejected: traversal_ok,
+    })
+}
+
+pub fn run_schema_suite() -> Result<SchemaReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let dir = make_work_dir("schema")?
+    defer remove_dir_quiet(dir)
+    run_schema_suite_in_dir(dir)
+}
+
+pub fn push_schema_json_fields(mut out: std.bytes.Bytes, r: SchemaReceipt) {
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", "bs_dev_tools_cli.schema.v1")
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "schema_v1_bytes", r.schema_v1_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "schema_v1_hash", r.schema_v1_hash)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "schema_v2_bytes", r.schema_v2_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "schema_v2_hash", r.schema_v2_hash)
+    json_kv_bool(mut out, .Next, "loopback_bound", r.loopback_bound)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "healthz_status", r.healthz_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "valid_status", r.valid_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "invalid_status", r.invalid_status.to_u64())
+    json_kv_bool(mut out, .Next, "invalid_pointer_ok", r.invalid_pointer_ok)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "malformed_status", r.malformed_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "oversized_status", r.oversized_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bad_reload_status", r.bad_reload_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "good_reload_status", r.good_reload_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "v2_valid_status", r.v2_valid_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "v1_after_reload_status", r.v1_after_reload_status.to_u64())
+    json_kv_bool(mut out, .Next, "active_schema_preserved", r.active_schema_preserved)
+    json_kv_bool(mut out, .Next, "ref_cycle_rejected", r.ref_cycle_rejected)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "audit_log_entries", r.audit_log_entries)
+    json_kv_bool(mut out, .Next, "audit_no_payload_leak", r.audit_no_payload_leak)
+    json_kv_bool(mut out, .Next, "traversal_guard_rejected", r.traversal_guard_rejected)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_schema_json(r: SchemaReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    push_schema_json_fields(mut out, r)
+    out.into_str_lossy()
+}
+
+pub fn render_schema_human(r: SchemaReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_dev_tools_cli schema ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" v1_bytes=")
+    out.push_u64(r.schema_v1_bytes)
+    out.push_str(" v2_bytes=")
+    out.push_u64(r.schema_v2_bytes)
+    out.push_str("\nschemas: v1_hash=")
+    out.push_u64(r.schema_v1_hash)
+    out.push_str(" v2_hash=")
+    out.push_u64(r.schema_v2_hash)
+    out.push_str(" active_preserved=")
+    push_bool(mut out, r.active_schema_preserved)
+    out.push_str("\nhttp: healthz=")
+    out.push_u64(r.healthz_status.to_u64())
+    out.push_str(" valid=")
+    out.push_u64(r.valid_status.to_u64())
+    out.push_str(" invalid=")
+    out.push_u64(r.invalid_status.to_u64())
+    out.push_str(" malformed=")
+    out.push_u64(r.malformed_status.to_u64())
+    out.push_str(" oversized=")
+    out.push_u64(r.oversized_status.to_u64())
+    out.push_str(" bad_reload=")
+    out.push_u64(r.bad_reload_status.to_u64())
+    out.push_str(" good_reload=")
+    out.push_u64(r.good_reload_status.to_u64())
+    out.push_str(" v1_after_reload=")
+    out.push_u64(r.v1_after_reload_status.to_u64())
+    out.push_str(" v2_valid=")
+    out.push_u64(r.v2_valid_status.to_u64())
+    out.push_str("\nguards: pointer_ok=")
+    push_bool(mut out, r.invalid_pointer_ok)
+    out.push_str(" ref_cycle_rejected=")
+    push_bool(mut out, r.ref_cycle_rejected)
+    out.push_str(" audit_entries=")
+    out.push_u64(r.audit_log_entries)
+    out.push_str(" no_leak=")
+    push_bool(mut out, r.audit_no_payload_leak)
+    out.push_str(" traversal_rejected=")
+    push_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}

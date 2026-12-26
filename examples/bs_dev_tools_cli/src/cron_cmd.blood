@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT
+namespace bs_dev_tools_cli
+
+priv const CRON_BASE_EPOCH_S: i64 = 1735689600i64
+priv const CRON_TICK_IN_WINDOW_S: i64 = 1735696860i64
+priv const CRON_TICK_OUT_WINDOW_S: i64 = 1735732800i64
+
+pub struct CronReceipt {
+    pub ok: bool,
+    pub v1_job_count: u64,
+    pub v2_job_count: u64,
+    pub v1_source_bytes: u64,
+    pub v1_source_hash: u64,
+    pub v2_source_hash: u64,
+    pub tick_count: u64,
+    pub dispatched_count: u64,
+    pub held_count: u64,
+    pub audit_log_entries: u64,
+    pub loopback_bound: bool,
+    pub healthz_status: u16,
+    pub jobs_status: u16,
+    pub next_status: u16,
+    pub bad_reload_status: u16,
+    pub ok_reload_status: u16,
+    pub snapshot_status: u16,
+    pub bad_reload_preserved: bool,
+    pub v2_reload_swapped: bool,
+    pub traversal_guard_rejected: bool,
+}
+
+priv fn make_cron_limits() -> bs_cron_daemon_live.DaemonLimits {
+    let lim = bs_cron_daemon_live.DaemonLimits.defaults()
+    lim.poll_timeout_ms = 1000u64
+    lim
+}
+
+priv fn cron_v1_crontab() -> str {
+    "# bs_dev_tools_cli v1 schedule\nbackup | 0 2 * * * | jitter=30 | seed=99 | window=01:00-04:00@* | cmd=run-backup\nheartbeat | */15 * * * * * | cmd=ping\nmaintenance | 0 12 * * * | window=01:00-03:00@* | cmd=compact\n"
+}
+
+priv fn cron_v2_crontab() -> str {
+    "# bs_dev_tools_cli v2 schedule\nsync | @hourly | jitter=15:42 | cmd=sync-state\nweekly | @weekly | window=00:00-06:00@sun | cmd=gc\n"
+}
+
+priv fn cron_bad_crontab() -> str {
+    "broken | 99 99 * * * | cmd=invalid\n"
+}
+
+priv fn format_cron_u64_kv(key: str, val: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(B_QUOTE)
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(val)
+    out.into_str_lossy()
+}
+
+priv fn check_cron_traversal_guard(lim: bs_cron_daemon_live.DaemonLimits) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v = bs_cron_daemon_live.validate_path("/tmp/../etc/jobs.cron") is .Err(.PathTraversal)
+    let s = bs_cron_daemon_live.save_crontab_atomic("/tmp/../evil.cron", cron_v1_crontab(), lim) is .Err(.PathTraversal)
+    let l = bs_cron_daemon_live.load_crontab_file("/tmp/../evil.cron", CRON_BASE_EPOCH_S, lim) is .Err(.PathTraversal)
+    let a = bs_cron_daemon_live.read_audit_log("/tmp/../evil.jsonl", lim) is .Err(.PathTraversal)
+    v && s && l && a
+}
+
+priv fn cron_send_checked(
+    mut srv: bs_cron_daemon_live.CronDaemonServer,
+    method: str,
+    path: str,
+    body: str,
+) -> Result<bs_cron_daemon_live.HttpResponseData, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let req = bs_cron_daemon_live.build_http_request(method, path, body)
+    match bs_cron_daemon_live.send_raw_http_loopback(mut srv, req) {
+        .Ok(resp) => .Ok(resp),
+        .Err(e) => .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+}
+
+priv fn validate_cron_base_epoch() -> bool {
+    match bm_cron_sched.epoch_to_utc(CRON_BASE_EPOCH_S) {
+        .Ok(dt) => bm_cron_sched.format_iso_utc(dt) == "2025-01-01T00:00:00Z",
+        .Err(_) => false,
+    }
+}
+
+pub fn run_cron_suite_in_dir(
+    work_dir: str,
+) -> Result<CronReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let cron_dir = join_path(work_dir, "cron")
+    match bs_io_core.ensure_dir_safe(cron_dir) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("cron_dir_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+
+    let cron_path = join_path(cron_dir, "jobs.cron")
+    let aud_path = join_path(cron_dir, "audit.jsonl")
+    let lim = make_cron_limits()
+    let v1_text = cron_v1_crontab()
+    let v2_text = cron_v2_crontab()
+
+    match bs_cron_daemon_live.save_crontab_atomic(cron_path, v1_text, lim) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let daemon = match bs_cron_daemon_live.CronDaemon.load_at(cron_path, aud_path, CRON_BASE_EPOCH_S, lim) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let v1_hash = daemon.source_hash
+    let v1_bytes = daemon.source_bytes
+    let v1_jobs = daemon.jobs.len()
+
+    let _t0 = match bs_cron_daemon_live.CronDaemon.tick_at(mut daemon, CRON_BASE_EPOCH_S) {
+        .Ok(ev) => ev,
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let _t1 = match bs_cron_daemon_live.CronDaemon.tick_at(mut daemon, CRON_TICK_IN_WINDOW_S) {
+        .Ok(ev) => ev,
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let _t2 = match bs_cron_daemon_live.CronDaemon.tick_at(mut daemon, CRON_TICK_OUT_WINDOW_S) {
+        .Ok(ev) => ev,
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let tick_count = daemon.stats.total_ticks
+    let dispatched_count = daemon.stats.total_dispatched
+    let held_count = daemon.stats.total_held
+
+    let srv = match bs_cron_daemon_live.CronDaemonServer.bind_loopback(0u16, move daemon) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    defer bs_cron_daemon_live.CronDaemonServer.close(move srv)
+
+    let loopback_bound = bs_cron_daemon_live.CronDaemonServer.local_port(srv) > 0u16
+    let v1_hash_kv = format_cron_u64_kv("source_hash", v1_hash)
+
+    let hz = cron_send_checked(mut srv, "GET", "/healthz", "")?
+    let jobs_resp = cron_send_checked(mut srv, "GET", "/v1/jobs", "")?
+    let next_resp = cron_send_checked(mut srv, "GET", "/v1/next", "")?
+
+    match bs_cron_daemon_live.save_crontab_atomic(cron_path, cron_bad_crontab(), lim) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let bad_reload = cron_send_checked(mut srv, "POST", "/v1/reload", "")?
+    let hz_after_bad = cron_send_checked(mut srv, "GET", "/healthz", "")?
+    let jobs_after_bad = cron_send_checked(mut srv, "GET", "/v1/jobs", "")?
+
+    match bs_cron_daemon_live.save_crontab_atomic(cron_path, v2_text, lim) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let ok_reload = cron_send_checked(mut srv, "POST", "/v1/reload", "")?
+    let jobs_after_v2 = cron_send_checked(mut srv, "GET", "/v1/jobs", "")?
+    let snap = cron_send_checked(mut srv, "GET", "/v1/snapshot", "")?
+    let v2_hash = bm_cron_sched.fnv1a_64(v2_text)
+    let v2_hash_kv = format_cron_u64_kv("source_hash", v2_hash)
+
+    let audit_lines = match bs_cron_daemon_live.read_audit_log(aud_path, lim) {
+        .Ok(ls) => ls,
+        .Err(e) => return .Err(bs_cron_daemon_live.DaemonError.label(e)),
+    }
+    let audit_ok = audit_lines.len() == 5u64
+        && audit_lines[0u64].contains("\"job_name\":\"heartbeat\"")
+        && audit_lines[0u64].contains("\"dispatched\":true")
+        && audit_lines[1u64].contains("\"job_name\":\"backup\"")
+        && audit_lines[1u64].contains("\"dispatched\":true")
+        && audit_lines[4u64].contains("\"job_name\":\"maintenance\"")
+        && audit_lines[4u64].contains("\"dispatched\":false")
+        && audit_lines[4u64].contains("outside_maintenance_window")
+
+    let bad_reload_preserved = bad_reload.status_code == 400u16
+        && hz_after_bad.status_code == 200u16
+        && hz_after_bad.body.contains("\"job_count\":3")
+        && hz_after_bad.body.contains(v1_hash_kv)
+        && jobs_after_bad.body.contains("\"name\":\"backup\"")
+        && jobs_after_bad.body.contains("\"name\":\"maintenance\"")
+
+    let v2_reload_swapped = ok_reload.status_code == 200u16
+        && ok_reload.body.contains("\"job_count\":2")
+        && ok_reload.body.contains(v2_hash_kv)
+        && jobs_after_v2.status_code == 200u16
+        && jobs_after_v2.body.contains("\"name\":\"sync\"")
+        && jobs_after_v2.body.contains("\"name\":\"weekly\"")
+
+    let snap_ok = snap.status_code == 200u16
+        && snap.body.contains("\"job_count\":2")
+        && snap.body.contains("\"total_ticks\":3")
+        && snap.body.contains("\"total_dispatched\":4")
+        && snap.body.contains("\"total_held\":1")
+        && snap.body.contains("\"reload_count\":1")
+        && snap.body.contains("\"reload_failures\":1")
+        && snap.body.contains("\"audit_written\":5")
+
+    let traversal_ok = check_cron_traversal_guard(lim)
+    let ok = validate_cron_base_epoch()
+        && loopback_bound
+        && v1_jobs == 3u64
+        && tick_count == 3u64
+        && dispatched_count == 4u64
+        && held_count == 1u64
+        && hz.status_code == 200u16
+        && hz.body.contains("\"status\":\"ok\"")
+        && hz.body.contains(v1_hash_kv)
+        && jobs_resp.status_code == 200u16
+        && jobs_resp.body.contains("\"name\":\"heartbeat\"")
+        && next_resp.status_code == 200u16
+        && next_resp.body.contains("\"count\":3")
+        && bad_reload_preserved
+        && v2_reload_swapped
+        && snap_ok
+        && audit_ok
+        && traversal_ok
+
+    .Ok(CronReceipt {
+        ok: ok,
+        v1_job_count: v1_jobs,
+        v2_job_count: 2u64,
+        v1_source_bytes: v1_bytes,
+        v1_source_hash: v1_hash,
+        v2_source_hash: v2_hash,
+        tick_count: tick_count,
+        dispatched_count: dispatched_count,
+        held_count: held_count,
+        audit_log_entries: audit_lines.len(),
+        loopback_bound: loopback_bound,
+        healthz_status: hz.status_code,
+        jobs_status: jobs_resp.status_code,
+        next_status: next_resp.status_code,
+        bad_reload_status: bad_reload.status_code,
+        ok_reload_status: ok_reload.status_code,
+        snapshot_status: snap.status_code,
+        bad_reload_preserved: bad_reload_preserved,
+        v2_reload_swapped: v2_reload_swapped,
+        traversal_guard_rejected: traversal_ok,
+    })
+}
+
+pub fn run_cron_suite() -> Result<CronReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let dir = make_work_dir("cron")?
+    defer remove_dir_quiet(dir)
+    run_cron_suite_in_dir(dir)
+}
+
+pub fn push_cron_json_fields(mut out: std.bytes.Bytes, r: CronReceipt) {
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", "bs_dev_tools_cli.cron.v1")
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "v1_job_count", r.v1_job_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "v2_job_count", r.v2_job_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "v1_source_bytes", r.v1_source_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "v1_source_hash", r.v1_source_hash)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "v2_source_hash", r.v2_source_hash)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "tick_count", r.tick_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "dispatched_count", r.dispatched_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "held_count", r.held_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "audit_log_entries", r.audit_log_entries)
+    json_kv_bool(mut out, .Next, "loopback_bound", r.loopback_bound)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "healthz_status", r.healthz_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "jobs_status", r.jobs_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "next_status", r.next_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bad_reload_status", r.bad_reload_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "ok_reload_status", r.ok_reload_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "snapshot_status", r.snapshot_status.to_u64())
+    json_kv_bool(mut out, .Next, "bad_reload_preserved", r.bad_reload_preserved)
+    json_kv_bool(mut out, .Next, "v2_reload_swapped", r.v2_reload_swapped)
+    json_kv_bool(mut out, .Next, "traversal_guard_rejected", r.traversal_guard_rejected)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_cron_json(r: CronReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    push_cron_json_fields(mut out, r)
+    out.into_str_lossy()
+}
+
+pub fn render_cron_human(r: CronReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(448u64)
+    out.push_str("bs_dev_tools_cli cron ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" v1_jobs=")
+    out.push_u64(r.v1_job_count)
+    out.push_str(" v2_jobs=")
+    out.push_u64(r.v2_job_count)
+    out.push_str(" v1_bytes=")
+    out.push_u64(r.v1_source_bytes)
+    out.push_str("\nticks: count=")
+    out.push_u64(r.tick_count)
+    out.push_str(" dispatched=")
+    out.push_u64(r.dispatched_count)
+    out.push_str(" held=")
+    out.push_u64(r.held_count)
+    out.push_str(" audit_entries=")
+    out.push_u64(r.audit_log_entries)
+    out.push_str("\nhttp: healthz=")
+    out.push_u64(r.healthz_status.to_u64())
+    out.push_str(" jobs=")
+    out.push_u64(r.jobs_status.to_u64())
+    out.push_str(" next=")
+    out.push_u64(r.next_status.to_u64())
+    out.push_str(" bad_reload=")
+    out.push_u64(r.bad_reload_status.to_u64())
+    out.push_str(" ok_reload=")
+    out.push_u64(r.ok_reload_status.to_u64())
+    out.push_str(" snapshot=")
+    out.push_u64(r.snapshot_status.to_u64())
+    out.push_str("\nguards: bad_reload_preserved=")
+    push_bool(mut out, r.bad_reload_preserved)
+    out.push_str(" v2_reload_swapped=")
+    push_bool(mut out, r.v2_reload_swapped)
+    out.push_str(" traversal_rejected=")
+    push_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}

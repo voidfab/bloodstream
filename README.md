@@ -121,19 +121,6 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_vector_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_vector_store_live`, `bm_vector_ann` | `blood run bs_vector_cli.main -- --self-test` (`--human`) |
 | `examples/bs_sandbox_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_sandbox_exec_live`, `bm_expr_vm` | `blood run bs_sandbox_cli.main -- --self-test` (`--human`) |
 | `examples/bs_syslog_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_syslog_live` | `blood run bs_syslog_cli.main -- --self-test` (`--human`) |
-| `examples/bs_spatial_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_spatial_audio_live` | `blood run bs_spatial_cli.main -- --self-test` (`--human`) |
-| `examples/bs_master_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_master_chain_live`, `bm_dynamics_master` | `blood run bs_master_cli.main -- --self-test` (`--human`) |
-| `examples/bs_pitch_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pitch_shift_live` | `blood run bs_pitch_cli.main -- --self-test` (`--human`) |
-| `examples/bs_granular_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_granular_render_live`, `bm_granular_synth`, `bm_audio_io` | `blood run bs_granular_cli.main -- --self-test` (`--human`) |
-| `examples/bs_policy_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_policy_gate_live`, `bm_policy_eval` | `blood run bs_policy_cli.main -- --self-test` (`--human`) |
-| `examples/bs_token_audit_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_token_audit_live`, `bm_token_claims` | `blood run bs_token_audit_cli.main -- --self-test` (`--human`; framing-only/redacted, not crypto) |
-| `examples/bs_rate_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_rate_proxy_live`, `bm_rate_governor` | `blood run bs_rate_cli.main -- --self-test` (`--human`) |
-| `examples/bs_mesh_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_mesh_router_live`, `bm_circuit_mesh` | `blood run bs_mesh_cli.main -- --self-test` (`--human`) |
-| `examples/bs_peg_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_peg_file_live`, `bm_peg_parser` | `blood run bs_peg_cli.main -- --self-test` (`--human`) |
-| `examples/bs_graph_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_graph_dot_live`, `bm_graph_algos` | `blood run bs_graph_cli.main -- --self-test` (`--human`) |
-| `examples/bs_cron_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_cron_daemon_live`, `bm_cron_sched` | `blood run bs_cron_cli.main -- --self-test` (`--human`) |
-| `examples/bs_schema_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_schema_http_live`, `bm_schema_valid` | `blood run bs_schema_cli.main -- --self-test` (`--human`) |
-| `examples/bs_rf_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_rf_iq_live`, `bm_rf_dsp` | `blood run bs_rf_cli.main -- --self-test` (`--human`) |
 | `examples/bs_fec_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_fec_stream_live`, `bm_fec_codec` | `blood run bs_fec_cli.main -- --self-test` (`--human`) |
 | `examples/bs_ble_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_ble_scan_live`, `bm_ble_gatt` | `blood run bs_ble_cli.main -- --self-test` (`--human`; framing-only, no radio/crypto) |
 | `examples/bs_can_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_can_log_live`, `bm_can_bus` | `blood run bs_can_cli.main -- --self-test` (`--human`) |
@@ -169,6 +156,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_terminal_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{term_tty,term_chart,glyphfit_*}_live` | `blood run bs_terminal_cli.main -- self-test` (`tty`/`chart`/`image`/`mesh-3d`/`color`/`sticky`) |
 | `examples/bs_robotics_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{control_loop,nav_planner,arm_servo,lidar_udp}_live` | `blood run bs_robotics_cli.main -- self-test` (`ctrl`/`nav`/`arm`/`slam`) |
 | `examples/bs_math_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{stats_csv,matrix_io,opt_job,ode_trace}_live` | `blood run bs_math_cli.main -- self-test` (`stats`/`matrix`/`opt`/`ode`) |
+| `examples/bs_sim_reliability_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_sim_reliability_live` | `blood run bs_sim_reliability_cli.main -- self-test` (`des`/`queue`/`petri`/`fta`) |
+| `examples/bs_audio_fx_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{spatial_audio,master_chain,pitch_shift,granular_render}_live` | `blood run bs_audio_fx_cli.main -- self-test` (`spatial`/`master`/`pitch`/`granular`) |
+| `examples/bs_gateway_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{policy_gate,token_audit,rate_proxy,mesh_router}_live` | `blood run bs_gateway_cli.main -- self-test` (`policy`/`token-audit`/`rate`/`mesh`) |
+| `examples/bs_dev_tools_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{peg_file,graph_dot,cron_daemon,schema_http}_live` | `blood run bs_dev_tools_cli.main -- self-test` (`peg`/`graph`/`cron`/`schema`) |
 
 ## Requirements
 

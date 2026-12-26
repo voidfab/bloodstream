@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: MIT
+namespace bs_gateway_cli
+
+pub const POLICY_SCHEMA: str = "bs_gateway_cli.policy.v1"
+
+pub struct PolicyReceipt {
+    pub ok: bool,
+    pub framing_only: bool,
+    pub endpoints_redacted: bool,
+    pub paths_redacted: bool,
+    pub policy_id: str,
+    pub policy_version: u32,
+    pub rule_count: u64,
+    pub bundle_bytes: u64,
+    pub bundle_crc32c: u32,
+    pub bundle_crc_hex: str,
+    pub loopback_bound: bool,
+    pub healthz_status: u16,
+    pub allow_status: u16,
+    pub explicit_deny_status: u16,
+    pub default_deny_status: u16,
+    pub bad_request_status: u16,
+    pub snapshot_status: u16,
+    pub bad_reload_status: u16,
+    pub allow_count: u64,
+    pub deny_count: u64,
+    pub bad_request_count: u64,
+    pub audit_log_entries: u64,
+    pub active_policy_preserved: bool,
+    pub traversal_guard_rejected: bool,
+    pub elapsed_us: u64,
+}
+
+priv fn policy_vec1(a: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(a.clone())
+    move v
+}
+
+priv fn make_sample_policy(version: u32) -> bm_policy_eval.PolicySet {
+    let ps = bm_policy_eval.PolicySet.new("edge-gate", version)
+    let r_allow = bm_policy_eval.Rule.new("allow-read", .Allow, policy_vec1("doc:read"), policy_vec1("docs/*"))
+    r_allow.roles = policy_vec1("reader")
+    let c_dept = ps.add_cond(bm_policy_eval.cond_eq("subject.dept", "eng"))
+    r_allow.cond_root = c_dept
+    let _a1 = ps.add_rule(r_allow)
+
+    let r_cidr = bm_policy_eval.Rule.new("allow-admin-lan", .Allow, policy_vec1("admin:*"), policy_vec1("sys/*"))
+    r_cidr.roles = policy_vec1("admin")
+    let c_lan = ps.add_cond(bm_policy_eval.cond_cidr("source_ip", "10.20.0.0/16"))
+    r_cidr.cond_root = c_lan
+    let _a2 = ps.add_rule(r_cidr)
+
+    let r_deny = bm_policy_eval.Rule.new("deny-secret", .Deny, policy_vec1("*"), policy_vec1("docs/secret"))
+    let _a3 = ps.add_rule(r_deny)
+    move ps
+}
+
+priv fn make_policy_limits() -> bs_policy_gate_live.GateLimits {
+    let lim = bs_policy_gate_live.GateLimits.defaults()
+    lim.poll_timeout_ms = 1000u64
+    lim
+}
+
+priv fn flip_bundle_byte_atomic(path: str, idx: u64, mask: u8) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let raw = match bs_io_core.read_regular_file_safe(path, bs_io_core.DEFAULT_MAX_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("tamper_read_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let slice = std.buf.view_of(raw)
+    if idx >= slice.len() {
+        return .Err("tamper_index_oob")
+    }
+    let out = std.bytes.Bytes.with_capacity(slice.len())
+    for i in 0u64..slice.len() {
+        let b = slice[i]
+        out.push_byte(if i == idx { b ^ mask } else { b })
+    }
+    match bs_io_core.write_file_atomic(path, out.into_buf()) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("tamper_write_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+}
+
+priv fn check_policy_traversal_guard(lim: bs_policy_gate_live.GateLimits) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let v = bs_policy_gate_live.validate_path("/tmp/../etc/policy.bmpe") is .Err(.PathTraversal)
+    let s = bs_policy_gate_live.save_policy_bundle("/tmp/../evil.bmpe", make_sample_policy(1u32), lim) is .Err(.PathTraversal)
+    let l = bs_policy_gate_live.load_policy_bundle("/tmp/../evil.bmpe", lim) is .Err(.PathTraversal)
+    let a = bs_policy_gate_live.read_audit_log("/tmp/../evil.jsonl", lim) is .Err(.PathTraversal)
+    v && s && l && a
+}
+
+priv fn format_policy_crc_kv(crc: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"crc32c\":")
+    out.push_u64(crc.to_u64())
+    out.into_str_lossy()
+}
+
+priv fn send_policy_checked(
+    mut srv: bs_policy_gate_live.PolicyGateServer,
+    method: str,
+    path: str,
+    body: str,
+) -> Result<bs_policy_gate_live.HttpResponseData, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let req = bs_policy_gate_live.build_http_request(method, path, body)
+    match bs_policy_gate_live.send_raw_http_loopback(mut srv, req) {
+        .Ok(resp) => .Ok(resp),
+        .Err(e) => .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+}
+
+pub fn run_policy_suite_in_dir(
+    work_dir: str,
+) -> Result<PolicyReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let pol_dir = join_path(work_dir, "policy")
+    match bs_io_core.ensure_dir_safe(pol_dir) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("policy_dir_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let pol_path = join_path(pol_dir, "policy.bmpe")
+    let aud_path = join_path(pol_dir, "audit.jsonl")
+    let lim = make_policy_limits()
+
+    let saved = match bs_policy_gate_live.save_policy_bundle(pol_path, make_sample_policy(1u32), lim) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    let gate = match bs_policy_gate_live.PolicyGate.load(pol_path, aud_path, lim) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    let srv = match bs_policy_gate_live.PolicyGateServer.bind_loopback(0u16, move gate) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    defer bs_policy_gate_live.PolicyGateServer.close(move srv)
+
+    let loopback_bound = bs_policy_gate_live.PolicyGateServer.local_port(srv) > 0u16
+    let crc_field = format_policy_crc_kv(saved.crc32c)
+
+    let hz = send_policy_checked(mut srv, "GET", "/healthz", "")?
+    let allow_body = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/plan.txt\"}"
+    let r_allow = send_policy_checked(mut srv, "POST", "/v1/decide", allow_body)?
+    let cidr_body = "{\"subject_id\":\"root\",\"roles\":[\"admin\"],\"action\":\"admin:sync\",\"resource\":\"sys/cfg\",\"source_ip\":\"10.20.5.42\"}"
+    let r_cidr = send_policy_checked(mut srv, "POST", "/v1/decide", cidr_body)?
+    let exp_deny_body = "{\"subject_id\":\"alice\",\"roles\":[\"reader\"],\"subject_attrs\":{\"dept\":\"eng\"},\"action\":\"doc:read\",\"resource\":\"docs/secret\"}"
+    let r_exp_deny = send_policy_checked(mut srv, "POST", "/v1/decide", exp_deny_body)?
+    let def_deny_body = "{\"subject_id\":\"bob\",\"roles\":[\"guest\"],\"action\":\"doc:delete\",\"resource\":\"docs/plan.txt\"}"
+    let r_def_deny = send_policy_checked(mut srv, "POST", "/v1/decide", def_deny_body)?
+    let r_bad = send_policy_checked(mut srv, "POST", "/v1/decide", "{not-json")?
+    let snap = send_policy_checked(mut srv, "GET", "/v1/snapshot", "")?
+
+    flip_bundle_byte_atomic(pol_path, 16u64, 0x01u8)?
+    let bad_reload = send_policy_checked(mut srv, "POST", "/v1/reload", "")?
+    let hz_after = send_policy_checked(mut srv, "GET", "/healthz", "")?
+    let snap_after = send_policy_checked(mut srv, "GET", "/v1/snapshot", "")?
+
+    let audit_lines = match bs_policy_gate_live.read_audit_log(aud_path, lim) {
+        .Ok(ls) => ls,
+        .Err(e) => return .Err(bs_policy_gate_live.GateError.label(e)),
+    }
+    let audit_ok = audit_lines.len() == 4u64
+        && audit_lines[0u64].contains("\"allowed\":true")
+        && audit_lines[1u64].contains("\"allowed\":true")
+        && audit_lines[2u64].contains("\"allowed\":false")
+        && audit_lines[3u64].contains("\"allowed\":false")
+
+    let preserved = bad_reload.status_code == 400u16
+        && bad_reload.body.contains("checksum_mismatch")
+        && hz_after.status_code == 200u16
+        && hz_after.body.contains("\"version\":1")
+        && hz_after.body.contains(crc_field)
+        && snap_after.status_code == 200u16
+        && snap_after.body.contains("\"reload_count\":0")
+        && snap_after.body.contains(crc_field)
+
+    let snap_ok = snap.status_code == 200u16
+        && snap.body.contains("\"total_decisions\":4")
+        && snap.body.contains("\"allowed_count\":2")
+        && snap.body.contains("\"denied_count\":2")
+        && snap.body.contains("\"bad_request_count\":1")
+        && snap.body.contains("\"audit_written\":4")
+
+    let traversal_ok = check_policy_traversal_guard(lim)
+    let allow_status = if r_allow.status_code == 200u16 && r_cidr.status_code == 200u16 {
+        200u16
+    } else if r_allow.status_code != 200u16 {
+        r_allow.status_code
+    } else {
+        r_cidr.status_code
+    }
+    let ok = loopback_bound
+        && hz.status_code == 200u16
+        && hz.body.contains("\"status\":\"ok\"")
+        && allow_status == 200u16
+        && r_allow.body.contains("\"allowed\":true")
+        && r_cidr.body.contains("\"winning_rule_id\":\"allow-admin-lan\"")
+        && r_exp_deny.status_code == 403u16
+        && r_exp_deny.body.contains("\"winning_rule_id\":\"deny-secret\"")
+        && r_def_deny.status_code == 403u16
+        && r_def_deny.body.contains("default deny")
+        && r_bad.status_code == 400u16
+        && r_bad.body.contains("malformed_json")
+        && snap_ok
+        && preserved
+        && audit_ok
+        && traversal_ok
+
+    let elapsed = bs_io_core.elapsed_us(start_ns, bs_io_core.now_ns())
+    .Ok(PolicyReceipt {
+        ok: ok,
+        framing_only: true,
+        endpoints_redacted: true,
+        paths_redacted: true,
+        policy_id: saved.policy_id,
+        policy_version: saved.version,
+        rule_count: saved.rule_count,
+        bundle_bytes: saved.frame_bytes,
+        bundle_crc32c: saved.crc32c,
+        bundle_crc_hex: bs_io_core.format_hex_u32(saved.crc32c),
+        loopback_bound: loopback_bound,
+        healthz_status: hz.status_code,
+        allow_status: allow_status,
+        explicit_deny_status: r_exp_deny.status_code,
+        default_deny_status: r_def_deny.status_code,
+        bad_request_status: r_bad.status_code,
+        snapshot_status: snap.status_code,
+        bad_reload_status: bad_reload.status_code,
+        allow_count: 2u64,
+        deny_count: 2u64,
+        bad_request_count: 1u64,
+        audit_log_entries: audit_lines.len(),
+        active_policy_preserved: preserved,
+        traversal_guard_rejected: traversal_ok,
+        elapsed_us: elapsed,
+    })
+}
+
+pub fn run_policy_suite() -> Result<PolicyReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let dir = make_work_dir("policy")?
+    defer remove_dir_quiet(dir)
+    run_policy_suite_in_dir(dir)
+}
+
+pub fn push_policy_json_fields(mut out: std.bytes.Bytes, r: PolicyReceipt) {
+    out.push_byte(B_LBRACE)
+    json_kv_bool(mut out, .First, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "framing_only", r.framing_only)
+    json_kv_bool(mut out, .Next, "endpoints_redacted", r.endpoints_redacted)
+    json_kv_bool(mut out, .Next, "paths_redacted", r.paths_redacted)
+    bs_io_core.json_append_kv_str(mut out, .Next, "policy_id", r.policy_id)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "policy_version", r.policy_version.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "rule_count", r.rule_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bundle_bytes", r.bundle_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bundle_crc32c", r.bundle_crc32c.to_u64())
+    bs_io_core.json_append_kv_str(mut out, .Next, "bundle_crc_hex", r.bundle_crc_hex)
+    json_kv_bool(mut out, .Next, "loopback_bound", r.loopback_bound)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "healthz_status", r.healthz_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "allow_status", r.allow_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "explicit_deny_status", r.explicit_deny_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "default_deny_status", r.default_deny_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bad_request_status", r.bad_request_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "snapshot_status", r.snapshot_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bad_reload_status", r.bad_reload_status.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "allow_count", r.allow_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "deny_count", r.deny_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bad_request_count", r.bad_request_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "audit_log_entries", r.audit_log_entries)
+    json_kv_bool(mut out, .Next, "active_policy_preserved", r.active_policy_preserved)
+    json_kv_bool(mut out, .Next, "traversal_guard_rejected", r.traversal_guard_rejected)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", r.elapsed_us)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_policy_json(r: PolicyReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", POLICY_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "version", CLI_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "command", "policy")
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "framing_only", r.framing_only)
+    out.push_str(",\"policy\":")
+    push_policy_json_fields(mut out, r)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_policy_human(r: PolicyReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_gateway_cli policy ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" policy_id=")
+    out.push_str(r.policy_id)
+    out.push_str(" version=")
+    out.push_u64(r.policy_version.to_u64())
+    out.push_str(" rules=")
+    out.push_u64(r.rule_count)
+    out.push_str(" crc32c=")
+    out.push_str(r.bundle_crc_hex)
+    out.push_str("\n  http: healthz=")
+    out.push_u64(r.healthz_status.to_u64())
+    out.push_str(" allow=")
+    out.push_u64(r.allow_status.to_u64())
+    out.push_str(" explicit_deny=")
+    out.push_u64(r.explicit_deny_status.to_u64())
+    out.push_str(" default_deny=")
+    out.push_u64(r.default_deny_status.to_u64())
+    out.push_str(" bad_req=")
+    out.push_u64(r.bad_request_status.to_u64())
+    out.push_str(" bad_reload=")
+    out.push_u64(r.bad_reload_status.to_u64())
+    out.push_str("\n  guards: active_preserved=")
+    push_bool(mut out, r.active_policy_preserved)
+    out.push_str(" audit_entries=")
+    out.push_u64(r.audit_log_entries)
+    out.push_str(" traversal_rejected=")
+    push_bool(mut out, r.traversal_guard_rejected)
+    out.push_str(" elapsed_us=")
+    out.push_u64(r.elapsed_us)
+    out.into_str_lossy()
+}

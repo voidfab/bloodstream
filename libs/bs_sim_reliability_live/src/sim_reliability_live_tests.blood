@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: MIT
+namespace bs_sim_reliability_live
+
+priv fn make_tmp_dir_t(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("/tmp/bs_sim_rel_live_t_")
+    b.push_str(tag)
+    b.push_str("_")
+    b.push_u64(bs_io_core.now_ns())
+    let dir = b.into_str_lossy()
+    remove_dir_quiet_t(dir)
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        _ => { assert false }
+    }
+    dir
+}
+
+priv fn remove_dir_quiet_t(path: str) needs { std.sys.Fs } {
+    let _ok = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn join_t(dir: str, name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 2u64)
+    b.push_str(dir)
+    b.push_str("/")
+    b.push_str(name)
+    b.into_str_lossy()
+}
+
+priv fn validate_json_t(text: str) -> bool {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    try {
+        let _cur = std.json.Cursor.new(b.view_of())
+        let _fmt = std.json.format_pretty(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn write_raw_t(path: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    match bs_io_core.write_file_atomic(path, str_to_buf(text)) {
+        .Ok(_) => {},
+        .Err(_) => { assert false },
+    }
+}
+
+priv fn read_text_t(path: str) -> str needs { std.sys.Fs } {
+    match bs_io_core.read_regular_file_safe(path, DEFAULT_MAX_FILE_BYTES) {
+        .Ok(b) => {
+            let sl = std.buf.view_of(b)
+            slice_to_str(sl, 0u64, sl.len())
+        }
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "01_des_simjob_roundtrip_and_crc32c" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("des_rt")
+        defer remove_dir_quiet_t(dir)
+        let p = join_t(dir, "mmc.simjob")
+        let cfg = DesJobConfig.defaults_mmc()
+        let wr = match save_des_simjob_file_atomic(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert wr.output_name == "mmc.simjob"
+        assert wr.bytes_written > 0u64
+        let doc = match load_des_simjob_file(p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert doc.crc32c == wr.crc32c
+        assert doc.cfg.servers == 2u32
+        assert doc.cfg.erlang_k == 1u64
+        assert std.f64.abs(doc.cfg.arrival_rate - 6.0f64) < 1.0e-9f64
+        assert verify_file_crc32c(p, wr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+    }
+}
+
+test "02_des_simjob_parse_errors_and_unstable_rejection" {
+    assert parse_des_simjob_bytes(std.buf.view_of(str_to_buf(""))) is .Err(.EmptyDataset)
+    assert parse_des_simjob_bytes(std.buf.view_of(str_to_buf("kind = queue\n"))) is .Err(.InvalidHeader)
+    assert parse_des_simjob_bytes(std.buf.view_of(str_to_buf("kind = des\nbad_line\n"))) is .Err(.ParseError)
+    assert parse_des_simjob_bytes(std.buf.view_of(str_to_buf("kind = des\narrival_rate = 10.0\nservice_rate = 4.0\nservers = 2\n"))) is .Err(.InvalidParameter)
+    assert parse_des_simjob_bytes(std.buf.view_of(str_to_buf("kind = des\ndiscipline = lifo\n"))) is .Err(.InvalidParameter)
+}
+
+test "03_des_mmc_littles_law_ci95_and_zero_alloc" {
+    provide { std.sys.Host } {
+        let cfg = DesJobConfig.defaults_mmc()
+        let rep = match run_des_simulation(cfg, "mmc.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.completed == cfg.max_customers
+        assert rep.little_law_passed
+        assert rep.little_law_system_residual < 1.0e-6f64
+        assert rep.little_law_queue_residual < 1.0e-6f64
+        assert rep.sojourn_ci95_half_width > 0.0f64
+        assert rep.rep_sojourn_ci95 > 0.0f64
+        assert std.f64.abs(rep.utilization - rep.theoretical_rho) < 0.08f64
+        assert rep.steady_state_allocs == 0u64
+        assert rep.trace_records.len() == cfg.trace_capacity
+    }
+}
+
+test "04_des_mekc_erlang_service_reduces_variance" {
+    provide { std.sys.Host } {
+        let cfg = DesJobConfig.defaults_mekc()
+        let rep = match run_des_simulation(cfg, "mekc.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.erlang_k == 3u64
+        assert rep.servers == 2u32
+        assert rep.little_law_passed
+        assert rep.theoretical_w_system > 0.0f64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "05_des_priority_discipline_and_trace_csv_export" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("des_csv")
+        defer remove_dir_quiet_t(dir)
+        let cfg = DesJobConfig.defaults_mmc()
+        cfg.discipline = .Priority
+        cfg.max_customers = 1000u64
+        cfg.warmup_customers = 200u64
+        cfg.batch_size = 80u64
+        cfg.replications = 2u64
+        let rep = match run_des_simulation(cfg, "prio.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.discipline_label == "priority"
+        assert rep.steady_state_allocs == 0u64
+        let csv_p = join_t(dir, "trace.csv")
+        let wr = match export_des_trace_csv_atomic(csv_p, rep) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert wr.bytes_written > 100u64
+        let txt = read_text_t(csv_p)
+        assert txt.contains("time_ns,kind,priority,entity_id,resource_id,in_use,queue_len,metric")
+        assert verify_file_crc32c(csv_p, wr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+    }
+}
+
+test "06_des_json_receipt_and_cold_start_reload_parity" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("des_par")
+        defer remove_dir_quiet_t(dir)
+        let job_p = join_t(dir, "job.simjob")
+        let json_p = join_t(dir, "receipt.json")
+        let cfg = DesJobConfig.defaults_mmc()
+        cfg.max_customers = 1200u64
+        cfg.warmup_customers = 200u64
+        cfg.batch_size = 100u64
+        let _ = match save_des_simjob_file_atomic(job_p, cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let rep = match run_des_simjob_file(job_p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let wr = match export_des_receipt_json_atomic(json_p, rep) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let js = read_text_t(json_p)
+        assert validate_json_t(js)
+        assert js.contains("\"stage\":\"des\"")
+        assert js.contains("\"little_law_passed\":true")
+        assert js.contains("\"steady_state_allocs\":0")
+        assert verify_file_crc32c(json_p, wr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+
+        let parity = match verify_des_cold_start_reload(job_p, rep, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        assert parity.state_hash_match
+        assert parity.metrics_exact_match
+        assert parity.state_hash == rep.state_hash
+        assert parity.steady_state_allocs == 0u64
+    }
+}
+
+test "07_des_cold_start_parity_detects_modified_simjob" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("des_par_fail")
+        defer remove_dir_quiet_t(dir)
+        let job_p = join_t(dir, "job.simjob")
+        let cfg = DesJobConfig.defaults_mmc()
+        cfg.max_customers = 800u64
+        cfg.warmup_customers = 100u64
+        cfg.batch_size = 70u64
+        cfg.replications = 1u64
+        let _ = match save_des_simjob_file_atomic(job_p, cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let rep = match run_des_simjob_file(job_p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        cfg.seed = cfg.seed + 1u64
+        let _ = match save_des_simjob_file_atomic(job_p, cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert verify_des_cold_start_reload(job_p, rep, DEFAULT_MAX_FILE_BYTES) is .Err(.ParityMismatch)
+    }
+}
+
+test "08_queue_simjob_roundtrip_and_crc32c" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("q_rt")
+        defer remove_dir_quiet_t(dir)
+        let p = join_t(dir, "net.simjob")
+        let cfg = QueueJobConfig.defaults()
+        let wr = match save_queue_simjob_file_atomic(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let doc = match load_queue_simjob_file(p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert doc.crc32c == wr.crc32c
+        assert doc.cfg.jackson_nodes == 3u64
+        assert doc.cfg.closed_nodes == 3u64
+        assert doc.cfg.max_population == 20u64
+    }
+}
+
+test "09_queue_simjob_parse_errors" {
+    assert parse_queue_simjob_bytes(std.buf.view_of(str_to_buf(""))) is .Err(.EmptyDataset)
+    assert parse_queue_simjob_bytes(std.buf.view_of(str_to_buf("kind = des\n"))) is .Err(.InvalidHeader)
+    assert parse_queue_simjob_bytes(std.buf.view_of(str_to_buf("kind = queue\nnode 0 1.0 2.0\n"))) is .Err(.ParseError)
+    assert parse_queue_simjob_bytes(std.buf.view_of(str_to_buf("kind = queue\nstation 0 bogus 1.0 1.0\n"))) is .Err(.ParseError)
+}
+
+test "10_queue_jackson_and_mva_bottleneck_and_bounds" {
+    provide { std.sys.Host } {
+        let cfg = QueueJobConfig.defaults()
+        let rep = match run_queue_analysis(cfg, "net.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.jackson_traffic_residual < 1.0e-12f64
+        assert rep.jackson_max_rho > 0.0f64 && rep.jackson_max_rho < 1.0f64
+        assert rep.curve.len() == cfg.max_population
+        assert rep.mva_max_throughput <= rep.mva_aba_x_upper + 1.0e-12f64
+        assert rep.mva_max_throughput + 1.0e-12f64 >= rep.mva_bjb_x_lower
+        assert rep.sla_min_servers >= 1u64
+        assert rep.erlang_b_ref >= 0.0f64 && rep.erlang_b_ref <= 1.0f64
+        assert rep.erlang_c_ref >= 0.0f64 && rep.erlang_c_ref <= 1.0f64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "11_queue_mva_monotonic_throughput_and_response" {
+    provide { std.sys.Host } {
+        let cfg = QueueJobConfig.defaults()
+        let rep = match run_queue_analysis(cfg, "mono.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        for i in 1u64..rep.curve.len() {
+            assert rep.curve[i].throughput >= rep.curve[i - 1u64].throughput - 1.0e-12f64
+            assert rep.curve[i].response_time >= rep.curve[i - 1u64].response_time - 1.0e-12f64
+        }
+    }
+}
+
+test "12_queue_bottleneck_json_and_svg_curve_exports" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("q_exp")
+        defer remove_dir_quiet_t(dir)
+        let job_p = join_t(dir, "q.simjob")
+        let json_p = join_t(dir, "bottleneck.json")
+        let svg_p = join_t(dir, "mva_curve.svg")
+        let cfg = QueueJobConfig.defaults()
+        let _ = match save_queue_simjob_file_atomic(job_p, cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let rep = match run_queue_simjob_file(job_p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let wj = match export_queue_bottleneck_json_atomic(json_p, rep) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let ws = match export_queue_curve_svg_atomic(svg_p, rep) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let js = read_text_t(json_p)
+        assert validate_json_t(js)
+        assert js.contains("\"stage\":\"queue\"")
+        assert js.contains("\"steady_state_allocs\":0")
+        let svg = read_text_t(svg_p)
+        assert svg.contains("<svg")
+        assert svg.contains("<polyline")
+        assert svg.contains("</svg>")
+        assert verify_file_crc32c(json_p, wj.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        assert verify_file_crc32c(svg_p, ws.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+    }
+}
+
+test "13_queue_unstable_jackson_rejected" {
+    provide { std.sys.Host } {
+        let cfg = QueueJobConfig.defaults()
+        cfg.jackson_gamma = [20.0f64, 0.0f64, 0.0f64]
+        assert run_queue_analysis(cfg, "unstable.simjob") is .Err(.Queue { err: .UnstableSystem })
+    }
+}
+
+test "14_queue_deterministic_state_hash" {
+    provide { std.sys.Host } {
+        let cfg = QueueJobConfig.defaults()
+        let r1 = match run_queue_analysis(cfg, "a.simjob") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let r2 = match run_queue_analysis(cfg, "a.simjob") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert r1.state_hash == r2.state_hash
+        assert r1.jackson_total_l == r2.jackson_total_l
+    }
+}
+
+test "15_petri_simjob_roundtrip_and_crc32c" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("pn_rt")
+        defer remove_dir_quiet_t(dir)
+        let p = join_t(dir, "mm1k.simjob")
+        let cfg = match PetriJobConfig.defaults_mm1k(2.0f64, 4.0f64, 4u32) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let wr = match save_petri_simjob_file_atomic(p, cfg) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let doc = match load_petri_simjob_file(p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        assert doc.crc32c == wr.crc32c
+        assert doc.cfg.net.num_places == 2u64
+        assert doc.cfg.net.num_transitions == 2u64
+        assert doc.cfg.has_p_invariant
+        assert doc.cfg.has_t_invariant
+    }
+}
+
+test "16_petri_mm1k_ctmc_exact_steady_state_and_pinvariant" {
+    provide { std.sys.Host } {
+        let cfg = match PetriJobConfig.defaults_mm1k(2.0f64, 4.0f64, 4u32) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_petri_analysis(cfg, "mm1k.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.num_markings == 5u64
+        assert rep.num_tangible == 5u64
+        assert rep.num_vanishing == 0u64
+        assert rep.deadlock_count == 0u64
+        assert rep.is_reversible
+        assert rep.all_transitions_live_l1
+        assert rep.p_invariant_valid
+        assert rep.p_invariant_conserved
+        assert rep.p_invariant_dot == 4i64
+        assert rep.t_invariant_valid
+        assert rep.ctmc_converged
+        assert std.f64.abs(rep.pi_sum - 1.0f64) < 1.0e-10f64
+        assert rep.ctmc_max_balance_error < 1.0e-9f64
+        assert rep.steady_state_allocs == 0u64
+        // Exact pi_0 = (1 - 0.5) / (1 - 0.5^5) = 16/31
+        let pi0_exact = 16.0f64 / 31.0f64
+        assert std.f64.abs(rep.tangible_probs[0u64].prob - pi0_exact) < 1.0e-7f64
+    }
+}
+
+test "17_petri_gspn_immediate_vanishing_elimination" {
+    provide { std.sys.Host } {
+        let raw = "kind = petri\nplaces = 3\ntransitions = 3\nmarking 1 0 0\ntransition 0 timed 2.0\ntransition 1 immediate 1 3.0\ntransition 2 timed 4.0\npre 0 0 1\npost 1 0 1\npre 1 1 1\npost 2 1 1\npre 2 2 1\npost 0 2 1\npinvariant 1 1 1\ntinvariant 1 1 1\n"
+        let cfg = match parse_petri_simjob_bytes(std.buf.view_of(str_to_buf(raw))) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_petri_analysis(cfg, "gspn_imm.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.num_markings == 3u64
+        assert rep.num_tangible == 2u64
+        assert rep.num_vanishing == 1u64
+        assert rep.p_invariant_valid
+        assert rep.p_invariant_conserved
+        assert rep.ctmc_converged
+        // 2-state CTMC with rates 2 -> 4 => pi = [2/3, 1/3]
+        assert std.f64.abs(rep.tangible_probs[0u64].prob - (2.0f64 / 3.0f64)) < 1.0e-6f64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "18_petri_dining_philosophers_deadlock_vs_asymmetric_audit" {
+    provide { std.sys.Host } {
+        let sym_net = match bm_petri_net.build_dining_philosophers_net(2u64, false) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        let asym_net = match bm_petri_net.build_dining_philosophers_net(2u64, true) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        let sym_cfg = PetriJobConfig {
+            net: sym_net,
+            p_invariant: [],
+            has_p_invariant: false,
+            t_invariant: [],
+            has_t_invariant: false,
+            ctmc_max_iters: bm_petri_net.DEFAULT_CTMC_MAX_ITERS,
+            ctmc_tol: bm_petri_net.DEFAULT_CTMC_TOL,
+        }
+        let asym_cfg = PetriJobConfig {
+            net: asym_net,
+            p_invariant: [],
+            has_p_invariant: false,
+            t_invariant: [],
+            has_t_invariant: false,
+            ctmc_max_iters: bm_petri_net.DEFAULT_CTMC_MAX_ITERS,
+            ctmc_tol: bm_petri_net.DEFAULT_CTMC_TOL,
+        }
+        let sym_rep = match run_petri_analysis(sym_cfg, "phil_sym.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let asym_rep = match run_petri_analysis(asym_cfg, "phil_asym.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert sym_rep.deadlock_count >= 1u64
+        assert asym_rep.deadlock_count == 0u64
+        assert asym_rep.is_reversible
+        assert sym_rep.steady_state_allocs == 0u64
+        assert asym_rep.steady_state_allocs == 0u64
+    }
+}
+
+test "19_petri_dot_pi_csv_and_json_exports" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("pn_exp")
+        defer remove_dir_quiet_t(dir)
+        let job_p = join_t(dir, "mm1k.simjob")
+        let dot_p = join_t(dir, "reach.dot")
+        let csv_p = join_t(dir, "pi.csv")
+        let json_p = join_t(dir, "petri.json")
+        let cfg = match PetriJobConfig.defaults_mm1k(2.0f64, 4.0f64, 3u32) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let _ = match save_petri_simjob_file_atomic(job_p, cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let rep = match run_petri_simjob_file(job_p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let wd = match export_petri_dot_atomic(dot_p, rep) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let wc = match export_petri_pi_csv_atomic(csv_p, rep) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let wj = match export_petri_json_atomic(json_p, rep) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let dot_txt = read_text_t(dot_p)
+        assert dot_txt.contains("digraph gspn_reachability")
+        assert dot_txt.contains("->")
+        let csv_txt = read_text_t(csv_p)
+        assert csv_txt.contains("tangible_idx,marking_idx,marking,pi")
+        let js = read_text_t(json_p)
+        assert validate_json_t(js)
+        assert js.contains("\"stage\":\"petri\"")
+        assert js.contains("\"p_invariant_conserved\":true")
+        assert verify_file_crc32c(dot_p, wd.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        assert verify_file_crc32c(csv_p, wc.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+        assert verify_file_crc32c(json_p, wj.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+    }
+}
+
+test "20_petri_parse_errors" {
+    assert parse_petri_simjob_bytes(std.buf.view_of(str_to_buf(""))) is .Err(.EmptyDataset)
+    assert parse_petri_simjob_bytes(std.buf.view_of(str_to_buf("kind = fta\n"))) is .Err(.InvalidHeader)
+    assert parse_petri_simjob_bytes(std.buf.view_of(str_to_buf("kind = petri\nmarking 1 0\n"))) is .Err(.InvalidHeader)
+    assert parse_petri_simjob_bytes(std.buf.view_of(str_to_buf("kind = petri\nplaces = 2\ntransitions = 2\nmarking 1\n"))) is .Err(.DimensionMismatch)
+}
+
+test "21_petri_mutex_safe_and_reversible" {
+    provide { std.sys.Host } {
+        let cfg = match PetriJobConfig.defaults_mutex() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_petri_analysis(cfg, "mutex.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.is_safe
+        assert rep.deadlock_count == 0u64
+        assert rep.is_reversible
+        assert rep.ctmc_converged
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "22_fta_simjob_and_failure_csv_roundtrip" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("fta_rt")
+        defer remove_dir_quiet_t(dir)
+        let ft_p = join_t(dir, "tree.simjob")
+        let fail_p = join_t(dir, "failures.csv")
+        let cfg = match FtaJobConfig.defaults_shared_tmr() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let times = match default_weibull_failure_samples(2.2f64, 500.0f64, 20u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let wf = match save_fta_simjob_file_atomic(ft_p, cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let wl = match save_failure_log_file_atomic(fail_p, times.view_of()) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let fdoc = match load_fta_simjob_file(ft_p, DEFAULT_MAX_FILE_BYTES) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        let ldoc = match load_failure_log_file(fail_p, DEFAULT_MAX_FILE_BYTES) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        assert fdoc.crc32c == wf.crc32c
+        assert ldoc.crc32c == wl.crc32c
+        assert fdoc.cfg.ft.basic_count == 6u64
+        assert fdoc.cfg.ft.gate_count == 5u64
+        assert ldoc.times.len() == 20u64
+    }
+}
+
+test "23_fta_shared_cause_exact_vs_naive_and_mcs_bounds" {
+    provide { std.sys.Host } {
+        let cfg = match FtaJobConfig.defaults_shared_tmr() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let times = match default_weibull_failure_samples(2.2f64, 500.0f64, 20u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_fta_analysis(cfg, times.view_of(), "tree.simjob", "fail.csv") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.mcs_count == 5u64
+        assert rep.top_prob_exact > rep.top_prob_naive
+        assert rep.shared_cause_delta > 0.01f64
+        assert rep.top_prob_exact <= rep.rare_event_upper + 1.0e-12f64
+        assert rep.top_prob_exact <= rep.esary_proschan_upper + 1.0e-12f64
+        assert rep.top_prob_exact + 1.0e-12f64 >= rep.esary_proschan_lower
+        assert rep.top_birnbaum_name == "power_bus"
+        assert rep.top_birnbaum_val > 0.9f64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "24_fta_importance_birnbaum_fv_raw_rrw_values" {
+    provide { std.sys.Host } {
+        let cfg = match FtaJobConfig.defaults_shared_tmr() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let times = match default_weibull_failure_samples(2.0f64, 400.0f64, 12u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_fta_analysis(cfg, times.view_of(), "t.simjob", "f.csv") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.importances.len() == 6u64
+        // power_bus is a single-point failure cut set -> RAW = 1 / Q_top, highest Birnbaum & FV.
+        let pb = rep.importances[0u64]
+        assert pb.name == "power_bus"
+        assert pb.birnbaum > 0.9f64
+        assert pb.fussell_vesely > 0.5f64
+        assert pb.raw > 20.0f64
+        assert pb.rrw_finite && pb.rrw > 2.0f64
+    }
+}
+
+test "25_fta_weibull_median_rank_fit_recovers_shape_and_scale" {
+    provide { std.sys.Host } {
+        let cfg = match FtaJobConfig.defaults_shared_tmr() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let times = match default_weibull_failure_samples(2.5f64, 800.0f64, 24u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let rep = match run_fta_analysis(cfg, times.view_of(), "t.simjob", "w.csv") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.weibull_samples == 24u64
+        assert std.f64.abs(rep.weibull_beta - 2.5f64) < 1.0e-6f64
+        assert std.f64.abs(rep.weibull_eta - 800.0f64) < 1.0e-4f64
+        assert rep.weibull_r_squared > 0.999999f64
+        assert rep.weibull_mttf > 650.0f64 && rep.weibull_mttf < 750.0f64
+        assert rep.weibull_b10 > 0.0f64 && rep.weibull_b10 < rep.weibull_mttf
+    }
+}
+
+test "26_fta_markov_tmr_availability_improves_with_more_crews" {
+    provide { std.sys.Host } {
+        let cfg1 = match FtaJobConfig.defaults_shared_tmr() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let cfg3 = match FtaJobConfig.defaults_shared_tmr() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        cfg1.markov_crews = 1u64
+        cfg3.markov_crews = 3u64
+        let times = match default_weibull_failure_samples(2.0f64, 500.0f64, 10u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        let r1 = match run_fta_analysis(cfg1, times.view_of(), "t1.simjob", "f.csv") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let r3 = match run_fta_analysis(cfg3, times.view_of(), "t3.simjob", "f.csv") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert r1.markov_a_ss > 0.999f64
+        assert r3.markov_a_ss > r1.markov_a_ss
+        assert r3.markov_mttr < r1.markov_mttr
+        assert std.f64.abs(r1.markov_a_ss + r1.markov_u_ss - 1.0f64) < 1.0e-12f64
+    }
+}
+
+test "27_fta_atomic_json_report_and_crc32c_tamper_detection" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("fta_tamper")
+        defer remove_dir_quiet_t(dir)
+        let ft_p = join_t(dir, "tree.simjob")
+        let fail_p = join_t(dir, "fail.csv")
+        let rep_p = join_t(dir, "fta_report.json")
+        let cfg = match FtaJobConfig.defaults_shared_tmr() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let times = match default_weibull_failure_samples(2.2f64, 500.0f64, 16u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let _ = match save_fta_simjob_file_atomic(ft_p, cfg) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let _ = match save_failure_log_file_atomic(fail_p, times.view_of()) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let rep = match run_fta_files(ft_p, fail_p, DEFAULT_MAX_FILE_BYTES) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let wr = match export_fta_report_json_atomic(rep_p, rep) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let js = read_text_t(rep_p)
+        assert validate_json_t(js)
+        assert js.contains("\"stage\":\"fta\"")
+        assert js.contains("\"top_birnbaum_name\":\"power_bus\"")
+        assert verify_file_crc32c(rep_p, wr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Ok(_)
+
+        // Tamper one byte on disk -> CRC32C check MUST fail with ChecksumMismatch.
+        let tampered = "${js} "
+        write_raw_t(rep_p, tampered)
+        assert verify_file_crc32c(rep_p, wr.crc32c, DEFAULT_MAX_FILE_BYTES) is .Err(.ChecksumMismatch)
+    }
+}
+
+test "28_fta_parse_errors_and_unknown_node" {
+    assert parse_fta_simjob_bytes(std.buf.view_of(str_to_buf(""))) is .Err(.EmptyDataset)
+    assert parse_fta_simjob_bytes(std.buf.view_of(str_to_buf("kind = des\n"))) is .Err(.InvalidHeader)
+    assert parse_fta_simjob_bytes(std.buf.view_of(str_to_buf("kind = fta\nbasic a 0.1\nchild missing a\n"))) is .Err(.NodeNotFound)
+    assert parse_failure_log_csv_bytes(std.buf.view_of(str_to_buf("id,time\n1,-5.0\n2,10.0\n"))) is .Err(.InvalidValue)
+    assert parse_failure_log_csv_bytes(std.buf.view_of(str_to_buf("100.0\n"))) is .Err(.EmptyDataset)
+}
+
+test "29_failure_log_single_column_csv_supported" {
+    let raw = str_to_buf("# hours to failure\nfailure_hours\n120.5\n240.0\n385.2\n510.7\n")
+    let times = match parse_failure_log_csv_bytes(std.buf.view_of(raw)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert times.len() == 4u64
+    assert std.f64.abs(times[0u64] - 120.5f64) < 1.0e-9f64
+}
+
+test "30_suite_certify_all_four_engines_zero_alloc" {
+    provide { std.sys.Host } {
+        let cert = match certify_all_engines_zero_alloc() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert cert.des_allocs == 0u64
+        assert cert.queue_allocs == 0u64
+        assert cert.petri_allocs == 0u64
+        assert cert.fta_allocs == 0u64
+        assert cert.total_allocs == 0u64
+        assert cert.certified_zero
+        let js = suite_zero_alloc_to_json(cert)
+        assert validate_json_t(js)
+        assert js.contains("\"certified_zero\":true")
+    }
+}
+
+test "31_symlink_rejected_across_all_loaders_and_writers" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("sym_sec")
+        defer remove_dir_quiet_t(dir)
+        let real_p = join_t(dir, "real.simjob")
+        let link_p = join_t(dir, "link.simjob")
+        write_raw_t(real_p, "kind = des\narrival_rate = 2.0\n")
+        try {
+            std.sys.Fs.symlink(real_p, link_p)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert load_des_simjob_file(link_p, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert load_queue_simjob_file(link_p, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert load_petri_simjob_file(link_p, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert load_fta_simjob_file(link_p, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert load_failure_log_file(link_p, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert verify_file_crc32c(link_p, 0u32, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .SymlinkRejected })
+        assert save_des_simjob_file_atomic(link_p, DesJobConfig.defaults_mmc()) is .Err(.Io { err: .SymlinkRejected })
+        assert save_queue_simjob_file_atomic(link_p, QueueJobConfig.defaults()) is .Err(.Io { err: .SymlinkRejected })
+    }
+}
+
+test "32_path_traversal_rejected_across_all_loaders_and_writers" {
+    provide { std.sys.Host } {
+        let bad = "/tmp/../etc/passwd"
+        assert load_des_simjob_file(bad, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert load_queue_simjob_file(bad, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert load_petri_simjob_file(bad, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert load_fta_simjob_file(bad, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert load_failure_log_file(bad, DEFAULT_MAX_FILE_BYTES) is .Err(.Io { err: .PathTraversal })
+        assert save_des_simjob_file_atomic(bad, DesJobConfig.defaults_mmc()) is .Err(.Io { err: .PathTraversal })
+        assert save_queue_simjob_file_atomic(bad, QueueJobConfig.defaults()) is .Err(.Io { err: .PathTraversal })
+    }
+}
+
+test "33_max_file_bytes_budget_guard_enforced" {
+    provide { std.sys.Host } {
+        let dir = make_tmp_dir_t("maxb")
+        defer remove_dir_quiet_t(dir)
+        let p = join_t(dir, "job.simjob")
+        let _ = match save_des_simjob_file_atomic(p, DesJobConfig.defaults_mmc()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert load_des_simjob_file(p, 12u64) is .Err(.Io { err: .MaxFileBytesExceeded })
+    }
+}
+
+test "34_error_labels_complete_and_sanitized" {
+    assert SimReliabilityError.label(.ParseError) == "parse_error"
+    assert SimReliabilityError.label(.InvalidHeader) == "invalid_header"
+    assert SimReliabilityError.label(.ChecksumMismatch) == "checksum_mismatch"
+    assert SimReliabilityError.label(.ParityMismatch) == "parity_mismatch"
+    assert SimReliabilityError.label(.ZeroAllocViolation) == "zero_alloc_violation"
+    assert SimReliabilityError.label(.Io { err: .SymlinkRejected }) == "io:symlink_rejected"
+    assert SimReliabilityError.label(.Io { err: .PathTraversal }) == "io:path_traversal"
+}
+
+test "35_des_mm1_matches_exact_analytical_theory" {
+    provide { std.sys.Host } {
+        let cfg = DesJobConfig.defaults_mmc()
+        cfg.arrival_rate = 3.0f64
+        cfg.service_rate = 6.0f64
+        cfg.servers = 1u32
+        cfg.erlang_k = 1u64
+        cfg.max_customers = 4000u64
+        cfg.warmup_customers = 500u64
+        cfg.batch_size = 175u64
+        cfg.replications = 2u64
+        let rep = match run_des_simulation(cfg, "mm1.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert std.f64.abs(rep.theoretical_rho - 0.5f64) < 1.0e-9f64
+        assert std.f64.abs(rep.theoretical_w_system - (1.0f64 / 3.0f64)) < 1.0e-9f64
+        assert std.f64.abs(rep.utilization - 0.5f64) < 0.06f64
+        assert rep.little_law_passed
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "36_petri_producer_consumer_pinvariant_audit" {
+    provide { std.sys.Host } {
+        let net = match bm_petri_net.build_producer_consumer_net(3u32, 2.0f64, 3.0f64) {
+            .Ok(n) => n,
+            .Err(_) => { assert false; return },
+        }
+        let cfg = PetriJobConfig {
+            net: net,
+            p_invariant: [],
+            has_p_invariant: false,
+            t_invariant: [],
+            has_t_invariant: false,
+            ctmc_max_iters: bm_petri_net.DEFAULT_CTMC_MAX_ITERS,
+            ctmc_tol: bm_petri_net.DEFAULT_CTMC_TOL,
+        }
+        let rep = match run_petri_analysis(cfg, "pc.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.deadlock_count == 0u64
+        assert rep.is_reversible
+        assert rep.ctmc_converged
+        assert std.f64.abs(rep.pi_sum - 1.0f64) < 1.0e-9f64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "37_queue_closed_net_all_load_independent_exact_buzen_check" {
+    provide { std.sys.Host } {
+        let cfg = QueueJobConfig.defaults()
+        cfg.closed_nodes = 2u64
+        cfg.closed_kinds = [.LoadIndependent, .LoadIndependent]
+        cfg.closed_mu = [2.0f64, 5.0f64]
+        cfg.closed_visits = [1.0f64, 1.0f64]
+        cfg.max_population = 6u64
+        let rep = match run_queue_analysis(cfg, "gn2.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        // D0 = 0.5, D1 = 0.2, N = 1 => X(1) = 1 / (0.5 + 0.2) = 10/7
+        assert std.f64.abs(rep.curve[0u64].throughput - (10.0f64 / 7.0f64)) < 1.0e-11f64
+        assert rep.mva_bottleneck_node == 0u64
+        assert rep.steady_state_allocs == 0u64
+    }
+}
+
+test "38_fta_cycle_detection_rejected" {
+    provide { std.sys.Host } {
+        let raw = "kind = fta\nbasic b0 0.1\ngate g1 or\ngate g2 or\nchild g1 g2\nchild g2 g1\nchild g1 b0\ntop g1\n"
+        let cfg = match parse_fta_simjob_bytes(std.buf.view_of(str_to_buf(raw))) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let times = match default_weibull_failure_samples(2.0f64, 300.0f64, 8u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert run_fta_analysis(cfg, times.view_of(), "cyc.simjob", "f.csv") is .Err(.Ft { err: .CycleDetected })
+    }
+}
+
+test "39_fta_deterministic_state_hash_across_runs" {
+    provide { std.sys.Host } {
+        let cfg = match FtaJobConfig.defaults_shared_tmr() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let times = match default_weibull_failure_samples(2.2f64, 500.0f64, 16u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let r1 = match run_fta_analysis(cfg, times.view_of(), "t.simjob", "f.csv") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let r2 = match run_fta_analysis(cfg, times.view_of(), "t.simjob", "f.csv") { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert r1.state_hash == r2.state_hash
+        assert r1.top_prob_exact == r2.top_prob_exact
+    }
+}
+
+test "40_source_name_sanitizes_host_directory_prefixes" {
+    provide { std.sys.Host } {
+        let rep = match run_des_simulation(DesJobConfig.defaults_mmc(), "/tmp/nested/dir/workload.simjob") {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.source_name == "workload.simjob"
+        let js = des_report_to_json(rep)
+        assert !js.contains("/tmp/nested")
+    }
+}

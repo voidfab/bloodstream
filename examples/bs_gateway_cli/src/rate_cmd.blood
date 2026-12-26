@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: MIT
+namespace bs_gateway_cli
+
+pub const RATE_SCHEMA: str = "bs_gateway_cli.rate.v1"
+
+priv const RATE_IO_TIMEOUT_MS: u64 = 1000u64
+priv const RATE_MAX_RESP_BYTES: u64 = 65536u64
+priv const RATE_PER_SEC: f64 = 1.0f64
+priv const RATE_BURST_CAP: f64 = 2.0f64
+priv const RATE_MAX_TENANTS: u64 = 2u64
+priv const RATE_ADAPTIVE_MIN: u64 = 1u64
+priv const RATE_ADAPTIVE_MAX: u64 = 16u64
+priv const RATE_ADAPTIVE_INITIAL: u64 = 8u64
+
+pub struct RateReceipt {
+    pub ok: bool,
+    pub framing_only: bool,
+    pub endpoints_redacted: bool,
+    pub mode: str,
+    pub gateway_bound: bool,
+    pub upstream_bound: bool,
+    pub upstream_roundtrip_ok: bool,
+    pub allowed_ok: bool,
+    pub rate_limited_429_ok: bool,
+    pub retry_after_present: bool,
+    pub tenant_isolation_ok: bool,
+    pub tenant_eviction_ok: bool,
+    pub tenant_count: u64,
+    pub evicted_count: u64,
+    pub aimd_limit_before: u64,
+    pub aimd_limit_after: u64,
+    pub aimd_backoff_ok: bool,
+    pub shed_503_ok: bool,
+    pub upstream_error_502_ok: bool,
+    pub upstream_error_total: u64,
+    pub requests_total: u64,
+    pub allowed_total: u64,
+    pub rate_limited_total: u64,
+    pub shed_total: u64,
+    pub snapshot_json_valid: bool,
+    pub elapsed_us: u64,
+}
+
+priv fn rate_mk_get(path: str, tenant: str) -> str {
+    "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: ${tenant}\r\nConnection: close\r\n\r\n"
+}
+
+priv fn rate_err_label(err: bs_rate_proxy_live.RateProxyError) -> str {
+    bs_rate_proxy_live.RateProxyError.as_str(err)
+}
+
+priv fn rate_send_and_serve(
+    mut gw: bs_rate_proxy_live.RateGateway,
+    raw_req: str,
+) -> Result<str, bs_rate_proxy_live.RateProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = bs_rate_proxy_live.tcp_connect_loopback(
+        bs_rate_proxy_live.RateGateway.local_port(gw),
+        RATE_IO_TIMEOUT_MS,
+    )?
+    let wres = bs_rate_proxy_live.tcp_write_all(conn, str_to_vec_u8(raw_req), RATE_IO_TIMEOUT_MS)
+    match wres {
+        .Ok(()) => (),
+        .Err(e) => {
+            bs_rate_proxy_live.TcpConn.close(move conn)
+            return .Err(e)
+        },
+    }
+    match bs_rate_proxy_live.RateGateway.serve_once(mut gw, RATE_IO_TIMEOUT_MS) {
+        .Ok(_) => (),
+        .Err(e) => {
+            bs_rate_proxy_live.TcpConn.close(move conn)
+            return .Err(e)
+        },
+    }
+    let resp_res = bs_rate_proxy_live.tcp_read_until_eof(conn, RATE_MAX_RESP_BYTES, RATE_IO_TIMEOUT_MS)
+    bs_rate_proxy_live.TcpConn.close(move conn)
+    match resp_res {
+        .Ok(bytes) => .Ok(vec_u8_to_str(bytes)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn probe_rate_mock_upstream(
+    upstream: bs_rate_proxy_live.TcpListener,
+) -> Result<bool, bs_rate_proxy_live.RateProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let up_port = bs_rate_proxy_live.TcpListener.local_port(upstream)
+    let client = bs_rate_proxy_live.tcp_connect_loopback(up_port, RATE_IO_TIMEOUT_MS)?
+    let req = rate_mk_get("/health", "upstream-probe")
+    match bs_rate_proxy_live.tcp_write_all(client, str_to_vec_u8(req), RATE_IO_TIMEOUT_MS) {
+        .Ok(()) => (),
+        .Err(e) => {
+            bs_rate_proxy_live.TcpConn.close(move client)
+            return .Err(e)
+        },
+    }
+    let tries = 0u64
+    let srv_conn = loop {
+        match bs_rate_proxy_live.tcp_accept_now(upstream) {
+            .Ok(.Some(c)) => break c,
+            .Ok(.None) => {
+                tries += 1u64
+                if tries > 1000u64 {
+                    bs_rate_proxy_live.TcpConn.close(move client)
+                    return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => {
+                bs_rate_proxy_live.TcpConn.close(move client)
+                return .Err(e)
+            },
+        }
+    }
+    let req_bytes = match bs_rate_proxy_live.tcp_read_some(srv_conn, 4096u64, RATE_IO_TIMEOUT_MS) {
+        .Ok(b) => b,
+        .Err(e) => {
+            bs_rate_proxy_live.TcpConn.close(move srv_conn)
+            bs_rate_proxy_live.TcpConn.close(move client)
+            return .Err(e)
+        },
+    }
+    let req_ok = vec_u8_to_str(req_bytes).contains("GET /health HTTP/1.1\r\n")
+    let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+    let w_ok = match bs_rate_proxy_live.tcp_write_all(srv_conn, str_to_vec_u8(reply), RATE_IO_TIMEOUT_MS) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+    bs_rate_proxy_live.TcpConn.close(move srv_conn)
+    let resp_bytes = match bs_rate_proxy_live.tcp_read_until_eof(client, RATE_MAX_RESP_BYTES, RATE_IO_TIMEOUT_MS) {
+        .Ok(b) => b,
+        .Err(e) => {
+            bs_rate_proxy_live.TcpConn.close(move client)
+            return .Err(e)
+        },
+    }
+    bs_rate_proxy_live.TcpConn.close(move client)
+    let resp_str = vec_u8_to_str(resp_bytes)
+    .Ok(req_ok && w_ok && resp_str.contains("HTTP/1.1 200 OK\r\n") && resp_str.contains("{\"ok\":true}"))
+}
+
+priv fn make_rate_gateway_config() -> bs_rate_proxy_live.GatewayConfig {
+    let base = bs_rate_proxy_live.GatewayConfig.loopback_token_bucket(
+        RATE_PER_SEC,
+        RATE_BURST_CAP,
+        RATE_MAX_TENANTS,
+    )
+    bs_rate_proxy_live.GatewayConfig.with_adaptive(
+        base,
+        RATE_ADAPTIVE_MIN,
+        RATE_ADAPTIVE_MAX,
+        RATE_ADAPTIVE_INITIAL,
+    )
+}
+
+priv fn probe_rate_unreachable_upstream() -> Result<(bool, u64), bs_rate_proxy_live.RateProxyError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ephemeral = bs_rate_proxy_live.tcp_listen_loopback(0u16)?
+    let dead_port = bs_rate_proxy_live.TcpListener.local_port(ephemeral)
+    bs_rate_proxy_live.TcpListener.close(move ephemeral)
+
+    let cfg = bs_rate_proxy_live.GatewayConfig.with_upstream_port(make_rate_gateway_config(), dead_port)
+    let gw = bs_rate_proxy_live.RateGateway.bind_loopback(0u16, cfg)?
+    defer bs_rate_proxy_live.RateGateway.close(move gw)
+
+    let resp = rate_send_and_serve(mut gw, rate_mk_get("/proxy", "up-err"))?
+    let st = bs_rate_proxy_live.RateGateway.stats(gw)
+    let is_502 = resp.contains("HTTP/1.1 502 Bad Gateway\r\n")
+        && resp.contains("upstream_unreachable")
+        && st.upstream_error_total == 1u64
+    .Ok((is_502, st.upstream_error_total))
+}
+
+pub fn run_rate_suite() -> Result<RateReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let upstream = match bs_rate_proxy_live.tcp_listen_loopback(0u16) {
+        .Ok(l) => l,
+        .Err(e) => return .Err("upstream_bind: ${rate_err_label(e)}"),
+    }
+    defer bs_rate_proxy_live.TcpListener.close(move upstream)
+    let upstream_port = bs_rate_proxy_live.TcpListener.local_port(upstream)
+    let upstream_ok = match probe_rate_mock_upstream(upstream) {
+        .Ok(ok) => ok,
+        .Err(e) => return .Err("upstream_probe: ${rate_err_label(e)}"),
+    }
+
+    let gw = match bs_rate_proxy_live.RateGateway.bind_loopback(0u16, make_rate_gateway_config()) {
+        .Ok(g) => g,
+        .Err(e) => return .Err("gateway_bind: ${rate_err_label(e)}"),
+    }
+    defer bs_rate_proxy_live.RateGateway.close(move gw)
+    let gw_port = bs_rate_proxy_live.RateGateway.local_port(gw)
+
+    let r1 = match rate_send_and_serve(mut gw, rate_mk_get("/api/items", "tenant-a")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("req1: ${rate_err_label(e)}"),
+    }
+    let r2 = match rate_send_and_serve(mut gw, rate_mk_get("/api/items", "tenant-a")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("req2: ${rate_err_label(e)}"),
+    }
+    let r3 = match rate_send_and_serve(mut gw, rate_mk_get("/api/items", "tenant-a")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("req3: ${rate_err_label(e)}"),
+    }
+
+    let allowed_ok = r1.contains("HTTP/1.1 200 OK\r\n")
+        && r1.contains("X-RateLimit-Mode: token_bucket\r\n")
+        && r1.contains("X-RateLimit-Limit: 2\r\n")
+        && r1.contains("X-RateLimit-Remaining: 1\r\n")
+        && r2.contains("HTTP/1.1 200 OK\r\n")
+        && r2.contains("X-RateLimit-Remaining: 0\r\n")
+    let rate_limited_429_ok = r3.contains("HTTP/1.1 429 Too Many Requests\r\n")
+        && r3.contains("\"error\":\"rate_limited\"")
+    let retry_after_present = r3.contains("Retry-After: ")
+        && r3.contains("X-RateLimit-Retry-After-Ms: ")
+
+    let r4 = match rate_send_and_serve(mut gw, rate_mk_get("/api/items", "tenant-b")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("req4: ${rate_err_label(e)}"),
+    }
+    let tenant_isolation_ok = r4.contains("HTTP/1.1 200 OK\r\n")
+        && r4.contains("X-RateLimit-Tenant: tenant-b\r\n")
+
+    let r5 = match rate_send_and_serve(mut gw, rate_mk_get("/api/items", "tenant-c")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("req5: ${rate_err_label(e)}"),
+    }
+    let t_count = bs_rate_proxy_live.RateGateway.tenant_count(gw)
+    let e_count = bs_rate_proxy_live.RateGateway.evicted_count(gw)
+    let tenant_eviction_ok = r5.contains("HTTP/1.1 200 OK\r\n")
+        && t_count == RATE_MAX_TENANTS
+        && e_count == 1u64
+        && !bs_rate_proxy_live.RateGateway.contains_tenant(gw, "tenant-a")
+        && bs_rate_proxy_live.RateGateway.contains_tenant(gw, "tenant-b")
+        && bs_rate_proxy_live.RateGateway.contains_tenant(gw, "tenant-c")
+
+    let aimd_before = bs_rate_proxy_live.RateGateway.concurrency_limit(gw)
+    let _ = match bs_rate_proxy_live.RateGateway.observe_backend(mut gw, 5.0f64, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("aimd_base: ${rate_err_label(e)}"),
+    }
+    let _ = match bs_rate_proxy_live.RateGateway.observe_backend(mut gw, 500.0f64, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("aimd_rtt: ${rate_err_label(e)}"),
+    }
+    let aimd_after = match bs_rate_proxy_live.RateGateway.observe_backend(mut gw, 500.0f64, true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("aimd_err: ${rate_err_label(e)}"),
+    }
+    let aimd_backoff_ok = aimd_after < aimd_before
+
+    for _i in 0u64..aimd_after {
+        if !bs_rate_proxy_live.RateGateway.hold_inflight(mut gw) {
+            return .Err("hold_inflight_failed")
+        }
+    }
+    let r6 = match rate_send_and_serve(mut gw, rate_mk_get("/api/heavy", "tenant-c")) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("req6: ${rate_err_label(e)}"),
+    }
+    let shed_503_ok = r6.contains("HTTP/1.1 503 Service Unavailable\r\n")
+        && r6.contains("X-RateLimit-Shed-Reason: concurrency_limit\r\n")
+        && r6.contains("Retry-After: 1\r\n")
+
+    let snap = bs_rate_proxy_live.RateGateway.snapshot_json(gw)
+    let st = bs_rate_proxy_live.RateGateway.stats(gw)
+    let snap_ok = validate_json_syntax(snap)
+        && snap.contains("\"mode\":\"token_bucket\"")
+        && snap.contains("\"requests_total\":6")
+        && snap.contains("\"allowed_total\":4")
+        && snap.contains("\"rate_limited_total\":1")
+        && snap.contains("\"shed_total\":1")
+        && snap.contains("\"governor\":{")
+        && snap.contains("\"adaptive\":{")
+
+    let (up_err_502_ok, up_err_total) = match probe_rate_unreachable_upstream() {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err("unreachable_upstream: ${rate_err_label(e)}"),
+    }
+
+    let gateway_bound = gw_port > 0u16
+    let upstream_bound = upstream_port > 0u16
+    let ok = gateway_bound
+        && upstream_bound
+        && upstream_ok
+        && allowed_ok
+        && rate_limited_429_ok
+        && retry_after_present
+        && tenant_isolation_ok
+        && tenant_eviction_ok
+        && aimd_backoff_ok
+        && shed_503_ok
+        && up_err_502_ok
+        && snap_ok
+
+    let elapsed = bs_io_core.elapsed_us(start_ns, bs_io_core.now_ns())
+    .Ok(RateReceipt {
+        ok: ok,
+        framing_only: true,
+        endpoints_redacted: true,
+        mode: "token_bucket",
+        gateway_bound: gateway_bound,
+        upstream_bound: upstream_bound,
+        upstream_roundtrip_ok: upstream_ok,
+        allowed_ok: allowed_ok,
+        rate_limited_429_ok: rate_limited_429_ok,
+        retry_after_present: retry_after_present,
+        tenant_isolation_ok: tenant_isolation_ok,
+        tenant_eviction_ok: tenant_eviction_ok,
+        tenant_count: t_count,
+        evicted_count: e_count,
+        aimd_limit_before: aimd_before,
+        aimd_limit_after: aimd_after,
+        aimd_backoff_ok: aimd_backoff_ok,
+        shed_503_ok: shed_503_ok,
+        upstream_error_502_ok: up_err_502_ok,
+        upstream_error_total: up_err_total,
+        requests_total: st.requests_total,
+        allowed_total: st.allowed_total,
+        rate_limited_total: st.rate_limited_total,
+        shed_total: st.shed_total,
+        snapshot_json_valid: snap_ok,
+        elapsed_us: elapsed,
+    })
+}
+
+pub fn push_rate_json_fields(mut out: std.bytes.Bytes, r: RateReceipt) {
+    out.push_byte(B_LBRACE)
+    json_kv_bool(mut out, .First, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "framing_only", r.framing_only)
+    json_kv_bool(mut out, .Next, "endpoints_redacted", r.endpoints_redacted)
+    bs_io_core.json_append_kv_str(mut out, .Next, "mode", r.mode)
+    json_kv_bool(mut out, .Next, "gateway_bound", r.gateway_bound)
+    json_kv_bool(mut out, .Next, "upstream_bound", r.upstream_bound)
+    json_kv_bool(mut out, .Next, "upstream_roundtrip_ok", r.upstream_roundtrip_ok)
+    json_kv_bool(mut out, .Next, "allowed_ok", r.allowed_ok)
+    json_kv_bool(mut out, .Next, "rate_limited_429_ok", r.rate_limited_429_ok)
+    json_kv_bool(mut out, .Next, "retry_after_present", r.retry_after_present)
+    json_kv_bool(mut out, .Next, "tenant_isolation_ok", r.tenant_isolation_ok)
+    json_kv_bool(mut out, .Next, "tenant_eviction_ok", r.tenant_eviction_ok)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "tenant_count", r.tenant_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "evicted_count", r.evicted_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "aimd_limit_before", r.aimd_limit_before)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "aimd_limit_after", r.aimd_limit_after)
+    json_kv_bool(mut out, .Next, "aimd_backoff_ok", r.aimd_backoff_ok)
+    json_kv_bool(mut out, .Next, "shed_503_ok", r.shed_503_ok)
+    json_kv_bool(mut out, .Next, "upstream_error_502_ok", r.upstream_error_502_ok)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "upstream_error_total", r.upstream_error_total)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "requests_total", r.requests_total)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "allowed_total", r.allowed_total)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "rate_limited_total", r.rate_limited_total)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "shed_total", r.shed_total)
+    json_kv_bool(mut out, .Next, "snapshot_json_valid", r.snapshot_json_valid)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", r.elapsed_us)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_rate_json(r: RateReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", RATE_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "version", CLI_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "command", "rate")
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "framing_only", r.framing_only)
+    out.push_str(",\"rate\":")
+    push_rate_json_fields(mut out, r)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_rate_human(r: RateReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_gateway_cli rate ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" mode=")
+    out.push_str(r.mode)
+    out.push_str(" allowed_200=")
+    push_bool(mut out, r.allowed_ok)
+    out.push_str(" limited_429=")
+    push_bool(mut out, r.rate_limited_429_ok)
+    out.push_str(" retry_after=")
+    push_bool(mut out, r.retry_after_present)
+    out.push_str("\n  tenants: isolation=")
+    push_bool(mut out, r.tenant_isolation_ok)
+    out.push_str(" eviction=")
+    push_bool(mut out, r.tenant_eviction_ok)
+    out.push_str(" count=")
+    out.push_u64(r.tenant_count)
+    out.push_str(" evicted=")
+    out.push_u64(r.evicted_count)
+    out.push_str("\n  adaptive: limit=")
+    out.push_u64(r.aimd_limit_before)
+    out.push_str("->")
+    out.push_u64(r.aimd_limit_after)
+    out.push_str(" shed_503=")
+    push_bool(mut out, r.shed_503_ok)
+    out.push_str(" upstream_502=")
+    push_bool(mut out, r.upstream_error_502_ok)
+    out.push_str(" reqs=")
+    out.push_u64(r.requests_total)
+    out.push_str(" elapsed_us=")
+    out.push_u64(r.elapsed_us)
+    out.into_str_lossy()
+}
