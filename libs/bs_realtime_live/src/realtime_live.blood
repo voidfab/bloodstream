@@ -1,0 +1,887 @@
+// SPDX-License-Identifier: MIT
+/// Pure-Blood resumable ordered event stream engine, SSE wire framing (`Last-Event-ID`),
+/// and live loopback SSE over pure-Blood TLS 1.3 (`pkg/tls` + `pkg/tls.io`, zero FFI).
+namespace bs_realtime_live
+
+@derive(Copy, Eq)
+pub enum RealtimeError {
+    InvalidConfig,
+    EmptyTopic,
+    PayloadTooLarge { size: u64, max_bytes: u64 },
+    CrlfInjection,
+    InvalidEventId,
+    InvalidFrame,
+    IoFailed { code: i32 },
+    TimedOut,
+}
+
+@derive(Copy, Eq)
+pub enum SnapshotReason {
+    EpochMismatch,
+    EvictedGap,
+}
+
+@derive(Copy, Eq)
+pub struct EventCursor {
+    pub epoch_id: u64,
+    pub seq: u64,
+}
+
+pub struct RealtimeEvent {
+    pub epoch_id: u64,
+    pub seq: u64,
+    pub topic: str,
+    pub payload: str,
+}
+
+pub enum ResumePlan {
+    Replay { events: Vec<RealtimeEvent> },
+    SnapshotRequired {
+        reason: SnapshotReason,
+        current_epoch: u64,
+        oldest_seq: u64,
+        latest_seq: u64,
+    },
+    InvalidCursor,
+}
+
+pub struct SseFrame {
+    pub id: Option<EventCursor>,
+    pub event_name: str,
+    pub data: str,
+    pub retry_ms: Option<u64>,
+}
+
+pub struct RealtimeLog {
+    pub epoch_id: u64,
+    pub max_events: u64,
+    pub max_payload_bytes: u64,
+    pub next_seq: u64,
+    pub oldest_seq: u64,
+    pub latest_seq: u64,
+    pub evicted_count: u64,
+    priv ring_seq: Vec<u64>,
+    priv ring_topic: Vec<str>,
+    priv ring_payload: Vec<str>,
+    priv head: u64,
+    priv count: u64,
+}
+
+@derive(Copy, Eq)
+pub struct RealtimeTls13Report {
+    pub ok: bool,
+    pub tls13_connections: u64,
+    pub conn1_initial_ok: bool,
+    pub conn2_resume_ok: bool,
+    pub conn3_snapshot_ok: bool,
+    pub conn1_events: u64,
+    pub conn2_events: u64,
+    pub conn3_snapshot_events: u64,
+}
+
+priv fn u64_to_str(val: u64) -> str {
+    if val == 0u64 { return "0" }
+    let digits: Vec<u8> = Vec.with_capacity(20u64)
+    let cur = val
+    for _ in 0u64..20u64 {
+        if cur == 0u64 { break }
+        digits.push((48u64 + (cur % 10u64)).to_u8())
+        cur = cur / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let n = digits.len()
+    for i in 0u64..n {
+        out.push_byte(digits[n - 1u64 - i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_u64_strict(s: str) -> Result<u64, RealtimeError> {
+    if s.len() == 0u64 || s.len() > 20u64 { return .Err(.InvalidEventId) }
+    let acc = 0u64
+    let max_div10 = 1844674407370955161u64
+    let max_mod10 = 5u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .Err(.InvalidEventId) }
+        let d = (b - 48u8).to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > max_mod10) {
+            return .Err(.InvalidEventId)
+        }
+        acc = acc * 10u64 + d
+    }
+    .Ok(acc)
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let stop = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(stop - start)
+    for i in start..stop {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 { break true }
+    } else {
+        false
+    }
+}
+
+priv fn has_cr_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 13u8 || b == 0u8 { break true }
+    } else {
+        false
+    }
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if matched { break true }
+    } else {
+        false
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) { break false }
+    } else {
+        true
+    }
+}
+
+priv fn trim_ows(s: str) -> str {
+    let start = for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 { break i }
+    } else {
+        s.len()
+    }
+    let end = for i in 0u64..s.len() {
+        let idx = s.len() - 1u64 - i
+        let b = s.byte(idx)
+        if b != 32u8 && b != 9u8 { break idx + 1u64 }
+    } else {
+        0u64
+    }
+    if start >= end { "" } else { str_slice(s, start, end) }
+}
+
+priv fn find_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if matched { break .Some(i) }
+    } else {
+        .None
+    }
+}
+
+pub fn RealtimeLog.new(epoch_id: u64, max_events: u64, max_payload_bytes: u64) -> Result<RealtimeLog, RealtimeError> {
+    if max_events == 0u64 || max_payload_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(RealtimeLog {
+        epoch_id: epoch_id,
+        max_events: max_events,
+        max_payload_bytes: max_payload_bytes,
+        next_seq: 1u64,
+        oldest_seq: 0u64,
+        latest_seq: 0u64,
+        evicted_count: 0u64,
+        ring_seq: Vec.with_capacity(max_events),
+        ring_topic: Vec.with_capacity(max_events),
+        ring_payload: Vec.with_capacity(max_events),
+        head: 0u64,
+        count: 0u64,
+    })
+}
+
+pub fn RealtimeLog.len(log: RealtimeLog) -> u64 {
+    log.count
+}
+
+pub fn RealtimeLog.publish(mut log: RealtimeLog, topic: str, payload: str) -> Result<RealtimeEvent, RealtimeError> {
+    if topic.len() == 0u64 { return .Err(.EmptyTopic) }
+    if has_crlf_or_nul(topic) { return .Err(.CrlfInjection) }
+    if has_cr_or_nul(payload) { return .Err(.CrlfInjection) }
+    if payload.len() > log.max_payload_bytes {
+        return .Err(.PayloadTooLarge { size: payload.len(), max_bytes: log.max_payload_bytes })
+    }
+    let seq = log.next_seq
+    log.next_seq = log.next_seq.wrapping_add(1u64)
+    if log.count < log.max_events {
+        log.ring_seq.push(seq)
+        log.ring_topic.push(topic.clone())
+        log.ring_payload.push(payload.clone())
+        log.count += 1u64
+        if log.count == 1u64 {
+            log.oldest_seq = seq
+        }
+    } else {
+        log.ring_seq[log.head] = seq
+        log.ring_topic[log.head] = topic.clone()
+        log.ring_payload[log.head] = payload.clone()
+        log.head = (log.head + 1u64) % log.max_events
+        log.evicted_count += 1u64
+        log.oldest_seq = log.ring_seq[log.head]
+    }
+    log.latest_seq = seq
+    .Ok(RealtimeEvent {
+        epoch_id: log.epoch_id,
+        seq: seq,
+        topic: topic.clone(),
+        payload: payload.clone(),
+    })
+}
+
+pub fn RealtimeLog.resume(log: RealtimeLog, req_epoch: u64, last_seen_seq: u64) -> ResumePlan {
+    if req_epoch != log.epoch_id {
+        return .SnapshotRequired {
+            reason: .EpochMismatch,
+            current_epoch: log.epoch_id,
+            oldest_seq: log.oldest_seq,
+            latest_seq: log.latest_seq,
+        }
+    }
+    if last_seen_seq > log.latest_seq {
+        return .InvalidCursor
+    }
+    if log.count == 0u64 || last_seen_seq == log.latest_seq {
+        return .Replay { events: Vec.new() }
+    }
+    if last_seen_seq < log.oldest_seq - 1u64 {
+        return .SnapshotRequired {
+            reason: .EvictedGap,
+            current_epoch: log.epoch_id,
+            oldest_seq: log.oldest_seq,
+            latest_seq: log.latest_seq,
+        }
+    }
+    let cap = log.count
+    let out: Vec<RealtimeEvent> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        let idx = (log.head + i) % log.max_events
+        let seq = log.ring_seq[idx]
+        if seq > last_seen_seq {
+            out.push(RealtimeEvent {
+                epoch_id: log.epoch_id,
+                seq: seq,
+                topic: log.ring_topic[idx].clone(),
+                payload: log.ring_payload[idx].clone(),
+            })
+        }
+    }
+    .Replay { events: move out }
+}
+
+pub fn format_event_id(epoch_id: u64, seq: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(42u64)
+    b.push_str(u64_to_str(epoch_id))
+    b.push_byte(58u8)
+    b.push_str(u64_to_str(seq))
+    b.into_str_lossy()
+}
+
+pub fn parse_last_event_id(raw: str) -> Result<EventCursor, RealtimeError> {
+    if has_crlf_or_nul(raw) { return .Err(.CrlfInjection) }
+    if raw.len() == 0u64 { return .Err(.InvalidEventId) }
+    let colon_pos: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 58u8 {
+            if colon_pos is .Some(_) { return .Err(.InvalidEventId) }
+            colon_pos = .Some(i)
+        }
+    }
+    let sep = match colon_pos {
+        .Some(pos) => pos,
+        .None => return .Err(.InvalidEventId),
+    }
+    let epoch_str = str_slice(raw, 0u64, sep)
+    let seq_str = str_slice(raw, sep + 1u64, raw.len())
+    let epoch_id = match parse_u64_strict(epoch_str) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let seq = match parse_u64_strict(seq_str) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(EventCursor { epoch_id: epoch_id, seq: seq })
+}
+
+pub fn format_sse_event(ev: RealtimeEvent, retry_ms: Option<u64>) -> Result<str, RealtimeError> {
+    if ev.topic.len() == 0u64 { return .Err(.EmptyTopic) }
+    if has_crlf_or_nul(ev.topic) { return .Err(.CrlfInjection) }
+    if has_cr_or_nul(ev.payload) { return .Err(.CrlfInjection) }
+    let out = std.bytes.Bytes.with_capacity(64u64 + ev.topic.len() + ev.payload.len())
+    out.push_str("id: ")
+    out.push_str(format_event_id(ev.epoch_id, ev.seq))
+    out.push_str("\nevent: ")
+    out.push_str(ev.topic)
+    out.push_byte(10u8)
+    if retry_ms is .Some(ms) {
+        out.push_str("retry: ")
+        out.push_str(u64_to_str(ms))
+        out.push_byte(10u8)
+    }
+    let line_start = 0u64
+    for i in 0u64..ev.payload.len() {
+        if ev.payload.byte(i) == 10u8 {
+            out.push_str("data: ")
+            out.push_str(str_slice(ev.payload, line_start, i))
+            out.push_byte(10u8)
+            line_start = i + 1u64
+        }
+    }
+    out.push_str("data: ")
+    out.push_str(str_slice(ev.payload, line_start, ev.payload.len()))
+    out.push_str("\n\n")
+    .Ok(out.into_str_lossy())
+}
+
+pub fn format_sse_snapshot_required(
+    reason: SnapshotReason,
+    current_epoch: u64,
+    oldest_seq: u64,
+    latest_seq: u64,
+    retry_ms: Option<u64>,
+) -> str {
+    let reason_str = match reason {
+        .EpochMismatch => "epoch_mismatch",
+        .EvictedGap => "evicted_gap",
+    }
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("event: snapshot_required\n")
+    if retry_ms is .Some(ms) {
+        out.push_str("retry: ")
+        out.push_str(u64_to_str(ms))
+        out.push_byte(10u8)
+    }
+    out.push_str("data: {\"reason\":\"")
+    out.push_str(reason_str)
+    out.push_str("\",\"current_epoch\":")
+    out.push_str(u64_to_str(current_epoch))
+    out.push_str(",\"oldest_seq\":")
+    out.push_str(u64_to_str(oldest_seq))
+    out.push_str(",\"latest_seq\":")
+    out.push_str(u64_to_str(latest_seq))
+    out.push_str("}\n\n")
+    out.into_str_lossy()
+}
+
+pub fn parse_sse_stream(raw: str) -> Result<Vec<SseFrame>, RealtimeError> {
+    if has_cr_or_nul(raw) { return .Err(.CrlfInjection) }
+    let frames: Vec<SseFrame> = Vec.new()
+    let has_fields = false
+    let cur_id: Option<EventCursor> = .None
+    let cur_event = "message"
+    let cur_retry: Option<u64> = .None
+    let cur_data = std.bytes.Bytes.new()
+    let data_lines = 0u64
+    let pos = 0u64
+    for _ in 0u64..(raw.len() + 1u64) {
+        if pos >= raw.len() { break }
+        let line_end = for i in pos..raw.len() {
+            if raw.byte(i) == 10u8 { break i }
+        } else {
+            raw.len()
+        }
+        let line = str_slice(raw, pos, line_end)
+        pos = if line_end < raw.len() { line_end + 1u64 } else { raw.len() }
+        if line.len() == 0u64 {
+            if has_fields {
+                frames.push(SseFrame {
+                    id: cur_id,
+                    event_name: cur_event,
+                    data: cur_data.into_str_lossy(),
+                    retry_ms: cur_retry,
+                })
+                has_fields = false
+                cur_id = .None
+                cur_event = "message"
+                cur_retry = .None
+                cur_data = std.bytes.Bytes.new()
+                data_lines = 0u64
+            }
+            continue
+        }
+        if line.byte(0u64) == 58u8 {
+            continue
+        }
+        let colon: Option<u64> = for i in 0u64..line.len() {
+            if line.byte(i) == 58u8 { break .Some(i) }
+        } else {
+            .None
+        }
+        let sep = match colon {
+            .Some(idx) => idx,
+            .None => return .Err(.InvalidFrame),
+        }
+        let field = str_slice(line, 0u64, sep)
+        let val_start = if sep + 1u64 < line.len() && line.byte(sep + 1u64) == 32u8 {
+            sep + 2u64
+        } else {
+            sep + 1u64
+        }
+        let val = str_slice(line, val_start, line.len())
+        if field == "id" {
+            let parsed = match parse_last_event_id(val) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            cur_id = .Some(parsed)
+            has_fields = true
+        } else if field == "event" {
+            if val.len() == 0u64 { return .Err(.EmptyTopic) }
+            cur_event = val
+            has_fields = true
+        } else if field == "data" {
+            if data_lines > 0u64 { cur_data.push_byte(10u8) }
+            cur_data.push_str(val)
+            data_lines += 1u64
+            has_fields = true
+        } else if field == "retry" {
+            let ms = match parse_u64_strict(val) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.InvalidFrame),
+            }
+            cur_retry = .Some(ms)
+            has_fields = true
+        } else {
+            return .Err(.InvalidFrame)
+        }
+    }
+    if has_fields {
+        return .Err(.InvalidFrame)
+    }
+    .Ok(frames)
+}
+
+pub fn format_sse_http_request(path: str, host: str, last_event_id: Option<EventCursor>) -> Result<str, RealtimeError> {
+    if path.len() == 0u64 || host.len() == 0u64 { return .Err(.InvalidFrame) }
+    if has_crlf_or_nul(path) || has_crlf_or_nul(host) { return .Err(.CrlfInjection) }
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("GET ")
+    out.push_str(path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host)
+    out.push_str("\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n")
+    if last_event_id is .Some(cur) {
+        out.push_str("Last-Event-ID: ")
+        out.push_str(format_event_id(cur.epoch_id, cur.seq))
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    .Ok(out.into_str_lossy())
+}
+
+pub fn parse_http_last_event_id(req_raw: str) -> Result<Option<EventCursor>, RealtimeError> {
+    let hdr_end = match find_sub(req_raw, "\r\n\r\n") {
+        .Some(idx) => idx,
+        .None => return .Err(.InvalidFrame),
+    }
+    let head = str_slice(req_raw, 0u64, hdr_end)
+    let first_line_end = match find_sub(head, "\r\n") {
+        .Some(idx) => idx,
+        .None => return .Err(.InvalidFrame),
+    }
+    let pos = first_line_end + 2u64
+    let found: Option<EventCursor> = .None
+    for _ in 0u64..128u64 {
+        if pos >= head.len() { break }
+        let rem = str_slice(head, pos, head.len())
+        let rel_end = match find_sub(rem, "\r\n") {
+            .Some(idx) => idx,
+            .None => rem.len(),
+        }
+        let line = str_slice(head, pos, pos + rel_end)
+        pos = pos + rel_end + 2u64
+        if has_crlf_or_nul(line) { return .Err(.CrlfInjection) }
+        if line.len() == 0u64 { continue }
+        if line.byte(0u64) == 32u8 || line.byte(0u64) == 9u8 { return .Err(.CrlfInjection) }
+        let colon: Option<u64> = for i in 0u64..line.len() {
+            if line.byte(i) == 58u8 { break .Some(i) }
+        } else {
+            .None
+        }
+        let sep = match colon {
+            .Some(idx) => idx,
+            .None => return .Err(.InvalidFrame),
+        }
+        let name = str_slice(line, 0u64, sep)
+        let val = trim_ows(str_slice(line, sep + 1u64, line.len()))
+        if eq_ignore_ascii_case(name, "last-event-id") {
+            if found is .Some(_) { return .Err(.InvalidEventId) }
+            let parsed = match parse_last_event_id(val) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            found = .Some(parsed)
+        }
+    }
+    .Ok(found)
+}
+
+pub fn format_sse_http_response(body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(140u64 + body.len())
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: ")
+    out.push_str(u64_to_str(body.len()))
+    out.push_str("\r\n\r\n")
+    out.push_str(body)
+    out.into_str_lossy()
+}
+
+pub fn format_resume_plan_sse(plan: ResumePlan, retry_ms: Option<u64>) -> Result<str, RealtimeError> {
+    match plan {
+        .Replay { events } => {
+            let out = std.bytes.Bytes.new()
+            for i in 0u64..events.len() {
+                let frame = match format_sse_event(events[i], retry_ms) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                out.push_str(frame)
+            }
+            .Ok(out.into_str_lossy())
+        },
+        .SnapshotRequired { reason, current_epoch, oldest_seq, latest_seq } => {
+            .Ok(format_sse_snapshot_required(reason, current_epoch, oldest_seq, latest_seq, retry_ms))
+        },
+        .InvalidCursor => .Err(.InvalidEventId),
+    }
+}
+
+priv fn close_drive_rt(move d: tls.io.Drive) needs { std.sys.Net } {
+    match move d {
+        .Waiting { hs } => hs.close(),
+        .Open { stream } => stream.close(),
+    }
+}
+
+priv fn rt_open_tls_pair(seed_cli: u8, seed_srv: u8) -> Result<(tls.io.Stream, tls.io.Stream), RealtimeError> needs { std.sys.Net, std.sys.Clock } {
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1700000000i64 * 1000000000i64 },
+        not_after: std.time.Timestamp { ns: 1900000000i64 * 1000000000i64 },
+    }
+    let ca_key: [u8; 32] = [0x31u8; 32]
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let ca_der = match try tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Bloodstream Realtime Test CA",
+        key: ca_key,
+        serial: [0x05u8; 16],
+        validity: validity,
+    }) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(.IoFailed { code: 1i32 }),
+    }
+    let leaf_der = match try tls.cert_leaf_p256("localhost", validity, ca_der.view_of(), ca_key, leaf_key, [0x06u8; 16]) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(.IoFailed { code: 2i32 }),
+    }
+    let srv_key = match try tls.ServerKey.p256(leaf_key) {
+        .Ok(k) => move k,
+        .Err(_) => return .Err(.IoFailed { code: 3i32 }),
+    }
+    let srv_tls = match try tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [move leaf_der], key: move srv_key, names: ["localhost"] }],
+        fallback: .Some(0u64),
+        alpn: ["http/1.1"],
+    }) {
+        .Ok(s) => move s,
+        .Err(_) => return .Err(.IoFailed { code: 4i32 }),
+    }
+    let roots = tls.TrustStore.new()
+    if (try roots.insert_der(ca_der.view_of())) is .Err(_) {
+        srv_tls.close()
+        return .Err(.IoFailed { code: 5i32 })
+    }
+
+    let listener = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 }) {
+        .Ok(fd) => fd,
+        .Err(_) => { srv_tls.close(); return .Err(.IoFailed { code: 6i32 }) }
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => {
+            srv_tls.close()
+            let _ = (try std.sys.Net.close(move listener)) is .Ok(())
+            return .Err(.IoFailed { code: 7i32 })
+        }
+    }
+    let cli_fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            srv_tls.close()
+            let _ = (try std.sys.Net.close(move listener)) is .Ok(())
+            return .Err(.IoFailed { code: 8i32 })
+        }
+    }
+    let srv_fd = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            srv_tls.close()
+            let _ = (try std.sys.Net.close(move listener)) is .Ok(())
+            let _ = (try std.sys.Net.close(move cli_fd)) is .Ok(())
+            return .Err(.IoFailed { code: 9i32 })
+        }
+    }
+    let _ = (try std.sys.Net.close(move listener)) is .Ok(())
+    if (try std.sys.Net.set_nonblocking(cli_fd, true)) is .Err(_) || (try std.sys.Net.set_nonblocking(srv_fd, true)) is .Err(_) {
+        srv_tls.close()
+        let _ = (try std.sys.Net.close(move cli_fd)) is .Ok(())
+        let _ = (try std.sys.Net.close(move srv_fd)) is .Ok(())
+        return .Err(.IoFailed { code: 10i32 })
+    }
+
+    let cli_cfg = tls.ClientConfig {
+        server_name: .Dns { name: "localhost" },
+        roots: move roots,
+        alpn: ["http/1.1"],
+    }
+    let now = std.time.Timestamp { ns: 1800000000i64 * 1000000000i64 }
+    let client = tls.Client.from_config(move cli_cfg)
+    let c_hs = tls.io.Handshake.from_client_manual(client, move cli_fd, [seed_cli; 32], now)
+    client.close()
+    let s_hs = tls.io.Handshake.server_manual(srv_tls, move srv_fd, [seed_srv; 32])
+    srv_tls.close()
+
+    loop (
+        c_drv: tls.io.Drive = .Waiting { hs: move c_hs },
+        s_drv: tls.io.Drive = .Waiting { hs: move s_hs },
+        left: u64 = 512u64,
+    ) {
+        let c_next: tls.io.Drive = match move c_drv {
+            .Open { stream } => .Open { stream: move stream },
+            .Waiting { hs } => match try hs.advance() {
+                .Ok(d) => move d,
+                .Err(_) => { close_drive_rt(move s_drv); break .Err(.IoFailed { code: 11i32 }) }
+            },
+        }
+        let s_next: tls.io.Drive = match move s_drv {
+            .Open { stream } => .Open { stream: move stream },
+            .Waiting { hs } => match try hs.advance() {
+                .Ok(d) => move d,
+                .Err(_) => { close_drive_rt(move c_next); break .Err(.IoFailed { code: 12i32 }) }
+            },
+        }
+        match (move c_next, move s_next) {
+            (.Open { stream: cs }, .Open { stream: ss }) => break .Ok((move cs, move ss)),
+            (cn, sn) => {
+                if left == 0u64 {
+                    close_drive_rt(move cn)
+                    close_drive_rt(move sn)
+                    break .Err(.TimedOut)
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                continue(move cn, move sn, left - 1u64)
+            },
+        }
+    }
+}
+
+priv fn rt_write_all(move s: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Clock } {
+    let cur = move s
+    let off = 0u64
+    let ok = true
+    for _ in 0u64..256u64 {
+        if off >= data.len() { break }
+        let (next, flow) = cur.write(data[off..data.len()])
+        cur = move next
+        match flow {
+            .Moved { n } => { off += n },
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1i64)),
+            .Ended | .Failed { .. } => { ok = false; break },
+        }
+    }
+    if ok {
+        for _ in 0u64..256u64 {
+            match cur.flush() {
+                .Done => break,
+                .Pending => std.sys.Clock.sleep(std.time.millis(1i64)),
+                .Failed { .. } => { ok = false; break },
+            }
+        }
+    }
+    (move cur, ok && off == data.len())
+}
+
+priv fn rt_read_at_least(move s: tls.io.Stream, min_bytes: u64) -> (tls.io.Stream, std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    let cur = move s
+    let buf = std.bytes.Bytes.with_capacity(min_bytes)
+    for _ in 0u64..256u64 {
+        if buf.len() >= min_bytes { break }
+        let (next, flow) = cur.read(mut buf)
+        cur = move next
+        match flow {
+            .Moved { .. } => {},
+            .Blocked => std.sys.Clock.sleep(std.time.millis(1i64)),
+            .Ended | .Failed { .. } => break,
+        }
+    }
+    (move cur, move buf)
+}
+
+priv fn run_single_sse_exchange(
+    log: RealtimeLog,
+    cursor: Option<EventCursor>,
+    seed_cli: u8,
+    seed_srv: u8,
+) -> Result<Vec<SseFrame>, RealtimeError> needs { std.sys.Net, std.sys.Clock } {
+    let (cs, ss) = match move rt_open_tls_pair(seed_cli, seed_srv) {
+        .Ok((a, b)) => (move a, move b),
+        .Err(e) => return .Err(e),
+    }
+    let req_str = match format_sse_http_request("/events", "localhost", cursor) {
+        .Ok(s) => s,
+        .Err(e) => { cs.close(); ss.close(); return .Err(e) }
+    }
+    let req_bytes = str_bytes(req_str)
+    let (cs2, w1) = rt_write_all(move cs, req_bytes.view_of())
+    let (ss2, rx_req_bytes) = rt_read_at_least(move ss, req_bytes.len())
+    if !w1 {
+        cs2.close()
+        ss2.close()
+        return .Err(.IoFailed { code: 20i32 })
+    }
+    let rx_req = rx_req_bytes.into_str_lossy()
+    let parsed_cursor = match parse_http_last_event_id(rx_req) {
+        .Ok(opt) => opt,
+        .Err(e) => { cs2.close(); ss2.close(); return .Err(e) }
+    }
+    let req_epoch = match parsed_cursor {
+        .Some(c) => c.epoch_id,
+        .None => log.epoch_id,
+    }
+    let last_seq = match parsed_cursor {
+        .Some(c) => c.seq,
+        .None => 0u64,
+    }
+    let plan = log.resume(req_epoch, last_seq)
+    let sse_body = match format_resume_plan_sse(plan, .Some(1500u64)) {
+        .Ok(s) => s,
+        .Err(e) => { cs2.close(); ss2.close(); return .Err(e) }
+    }
+    let resp_str = format_sse_http_response(sse_body)
+    let resp_bytes = str_bytes(resp_str)
+    let (ss3, w2) = rt_write_all(move ss2, resp_bytes.view_of())
+    let (cs3, rx_resp_bytes) = rt_read_at_least(move cs2, resp_bytes.len())
+    cs3.close()
+    ss3.close()
+    if !w2 { return .Err(.IoFailed { code: 21i32 }) }
+    let rx_resp = rx_resp_bytes.into_str_lossy()
+    if !str_contains(rx_resp, "HTTP/1.1 200 OK") || !str_contains(rx_resp, "Content-Type: text/event-stream") {
+        return .Err(.InvalidFrame)
+    }
+    let body_sep = match find_sub(rx_resp, "\r\n\r\n") {
+        .Some(idx) => idx,
+        .None => return .Err(.InvalidFrame),
+    }
+    let rx_body = str_slice(rx_resp, body_sep + 4u64, rx_resp.len())
+    parse_sse_stream(rx_body)
+}
+
+/// Runs a live 3-connection loopback SSE-over-TLS-1.3 suite:
+/// 1) Initial subscribe from `seq=0` receives events 1..3 then disconnects.
+/// 2) Publishes events 4..5 offline; reconnect with `Last-Event-ID: <epoch>:3` resumes strictly events 4..5.
+/// 3) Evicts old events past ring capacity; reconnect with stale `Last-Event-ID: <epoch>:1` receives `event: snapshot_required`.
+pub fn run_realtime_tls13_suite() -> RealtimeTls13Report needs { std.sys.Net, std.sys.Clock } {
+    let empty_report = RealtimeTls13Report {
+        ok: false,
+        tls13_connections: 0u64,
+        conn1_initial_ok: false,
+        conn2_resume_ok: false,
+        conn3_snapshot_ok: false,
+        conn1_events: 0u64,
+        conn2_events: 0u64,
+        conn3_snapshot_events: 0u64,
+    }
+    let epoch = 7u64
+    let log = match RealtimeLog.new(epoch, 4u64, 4096u64) {
+        .Ok(l) => l,
+        .Err(_) => return empty_report,
+    }
+    if RealtimeLog.publish(mut log, "tick", "ev-1") is .Err(_) { return empty_report }
+    if RealtimeLog.publish(mut log, "tick", "ev-2") is .Err(_) { return empty_report }
+    if RealtimeLog.publish(mut log, "tick", "ev-3") is .Err(_) { return empty_report }
+
+    let frames1 = match run_single_sse_exchange(log, .Some(EventCursor { epoch_id: epoch, seq: 0u64 }), 0x51u8, 0x52u8) {
+        .Ok(f) => f,
+        .Err(_) => return empty_report,
+    }
+    let conn1_ok = frames1.len() == 3u64
+        && (frames1[0u64].id is .Some(EventCursor { epoch_id: 7u64, seq: 1u64 }))
+        && frames1[0u64].data == "ev-1"
+        && (frames1[1u64].id is .Some(EventCursor { epoch_id: 7u64, seq: 2u64 }))
+        && frames1[1u64].data == "ev-2"
+        && (frames1[2u64].id is .Some(EventCursor { epoch_id: 7u64, seq: 3u64 }))
+        && frames1[2u64].data == "ev-3"
+
+    if RealtimeLog.publish(mut log, "tick", "ev-4") is .Err(_) { return empty_report }
+    if RealtimeLog.publish(mut log, "tick", "ev-5") is .Err(_) { return empty_report }
+
+    let frames2 = match run_single_sse_exchange(log, .Some(EventCursor { epoch_id: epoch, seq: 3u64 }), 0x53u8, 0x54u8) {
+        .Ok(f) => f,
+        .Err(_) => return empty_report,
+    }
+    let conn2_ok = frames2.len() == 2u64
+        && (frames2[0u64].id is .Some(EventCursor { epoch_id: 7u64, seq: 4u64 }))
+        && frames2[0u64].data == "ev-4"
+        && (frames2[1u64].id is .Some(EventCursor { epoch_id: 7u64, seq: 5u64 }))
+        && frames2[1u64].data == "ev-5"
+
+    if RealtimeLog.publish(mut log, "tick", "ev-6") is .Err(_) { return empty_report }
+    if RealtimeLog.publish(mut log, "tick", "ev-7") is .Err(_) { return empty_report }
+
+    let frames3 = match run_single_sse_exchange(log, .Some(EventCursor { epoch_id: epoch, seq: 1u64 }), 0x55u8, 0x56u8) {
+        .Ok(f) => f,
+        .Err(_) => return empty_report,
+    }
+    let conn3_ok = frames3.len() == 1u64
+        && frames3[0u64].event_name == "snapshot_required"
+        && str_contains(frames3[0u64].data, "\"reason\":\"evicted_gap\"")
+        && str_contains(frames3[0u64].data, "\"current_epoch\":7")
+        && str_contains(frames3[0u64].data, "\"oldest_seq\":4")
+        && str_contains(frames3[0u64].data, "\"latest_seq\":7")
+
+    RealtimeTls13Report {
+        ok: conn1_ok && conn2_ok && conn3_ok,
+        tls13_connections: 3u64,
+        conn1_initial_ok: conn1_ok,
+        conn2_resume_ok: conn2_ok,
+        conn3_snapshot_ok: conn3_ok,
+        conn1_events: frames1.len(),
+        conn2_events: frames2.len(),
+        conn3_snapshot_events: frames3.len(),
+    }
+}

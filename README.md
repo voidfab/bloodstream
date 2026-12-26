@@ -110,6 +110,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_denoise_wav_live` | `[.Fs, .Clock]` | `bm_audio_denoise`, `bm_audio_codec_pcm` | Real on-disk voice restoration WAV pipeline (`O_NOFOLLOW`, atomic rename): impulsive de-clicker, room-tone/auto STFT Wiener/MMSE denoiser (`>= 6 dB` SNR gain) & split-band `5–9 kHz` de-esser |
 | `libs/bs_reverb_render_live` | `[.Fs, .Clock]` | `bm_audio_reverb`, `bm_audio_codec_pcm` | Real on-disk 8x8 Hadamard FDN stereo mastering reverb & 6-preset IR WAV renderer (`O_NOFOLLOW`, atomic rename), cold-start Schroeder `T30`/`RT60` auditor & PostIndustrial EDC SVG plotter |
 | `libs/bs_audio_bwf_live` | `[.Fs, .Clock]` | `bm_audio_codec_pcm` | Real on-disk Broadcast Wave (`BWF`/`RF64`/`AIFF` preserving `bext`+`cue`) transcoder, `.blac` Fixed-LPC+Rice bit-exact lossless archiver (`CRC-16/IBM`) & G.711/IMA-ADPCM telecom codec |
+| `libs/bs_realtime_live` | `[.Net, .Clock, .Fs]` | `tls`, `tls.io` | Pure-Blood resumable ordered event stream ring (`epoch_id`/`seq`, gap->snapshot handoff), SSE `Last-Event-ID` framing with CRLF guards & live loopback TLS 1.3 SSE reconnect/resume |
 
 ## Runnable CLI Examples
 
