@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: MIT
+namespace bs_wavelet_codec_cli
+
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const IO_CHUNK_BYTES: u64 = 65536u64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_DEL: u8 = 127u8
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= B_UPPER_A && b <= B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if to_lower_ascii(a.byte(i)) != to_lower_ascii(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + 1u64 + name.len())
+    out.push_str(dir)
+    out.push_byte(B_SLASH)
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn map_io_err(err: std.sys.IoError) -> bs_wavelet_codec_live.WaveletLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _ok = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn reject_target_if_symlink_or_dir(path: str) -> Result<(), bs_wavelet_codec_live.WaveletLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_io_err(e)),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 2i32 {
+        return .Err(.IsDir)
+    }
+    if status == 3i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn validate_output_path(path: str) -> Result<str, bs_wavelet_codec_live.WaveletLiveError> needs { std.sys.Fs } {
+    let vp = bs_wavelet_codec_live.validate_safe_path(path)?
+    reject_target_if_symlink_or_dir(vp)?
+    .Ok(vp)
+}
+
+priv fn validate_opt_output(opt: Option<str>) -> Result<Option<str>, bs_wavelet_codec_live.WaveletLiveError> needs { std.sys.Fs } {
+    match opt {
+        .Some(p) => {
+            let vp = validate_output_path(p)?
+            .Ok(.Some(vp))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+priv fn read_regular_bytes_safe(path: str, max_bytes: u64) -> Result<Vec<u8>, bs_wavelet_codec_live.WaveletLiveError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    let valid_path = bs_wavelet_codec_live.validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out: Vec<u8> = Vec.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok(move out)
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(move out)
+}
+
+priv fn bytes_prefix_match(full: Vec<u8>, prefix: Vec<u8>) -> bool {
+    if prefix.len() > full.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_codec_config(
+    kind: bm_wavelet_codec.WaveletKind,
+    levels: u64,
+    max_bytes: u64,
+) -> bm_wavelet_codec.CodecConfig {
+    match kind {
+        .Cdf53 => bm_wavelet_codec.CodecConfig.lossless_cdf53(levels, max_bytes),
+        .Cdf97 => bm_wavelet_codec.CodecConfig.lossy_cdf97(levels, 1.0f32, max_bytes),
+        .Haar => bm_wavelet_codec.CodecConfig.lossy_haar(levels, 1.0f32, max_bytes),
+    }
+}
+
+priv fn resolve_levels(opt: Option<u64>, width: u64, height: u64) -> Result<u64, bs_wavelet_codec_live.WaveletLiveError> {
+    let max_l = bm_wavelet_codec.max_pyramid_levels(width, height)
+    if max_l == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    match opt {
+        .Some(lv) => {
+            if lv == 0u64 || lv > max_l {
+                .Err(.InvalidConfig)
+            } else {
+                .Ok(lv)
+            }
+        }
+        .None => .Ok(if max_l < 3u64 { max_l } else { 3u64 }),
+    }
+}
+
+priv fn compute_budget_from_bpp(
+    width: u64,
+    height: u64,
+    opt_bpp: Option<f64>,
+) -> Result<u64, bs_wavelet_codec_live.WaveletLiveError> {
+    match opt_bpp {
+        .None => .Ok(0u64),
+        .Some(bpp) => {
+            if !std.f64.is_finite(bpp) || bpp <= 0.0f64 {
+                return .Err(.InvalidBitrate)
+            }
+            let total = width * height
+            let calc = std.f64.floor((total.to_f64() * bpp) / 8.0f64).to_u64()
+            if calc < bm_wavelet_codec.BMWT1_HEADER_SIZE {
+                .Ok(bm_wavelet_codec.BMWT1_HEADER_SIZE)
+            } else {
+                .Ok(calc)
+            }
+        }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b >= B_SPACE && b < B_DEL {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn push_u64_hex(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("0x")
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 15u64).to_u8()
+        let ch = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        out.push_byte(ch)
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = places
+    let probe = frac
+    while last_nonzero > 0u64 && (probe % 10u64) == 0u64 {
+        probe /= 10u64
+        last_nonzero -= 1u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_json(mut out: std.bytes.Bytes, val: f64, places: u64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("null")
+        return
+    }
+    let mult = 1.0f64
+    let scale = 1u64
+    for _i in 0u64..places {
+        mult *= 10.0f64
+        scale *= 10u64
+    }
+    let scaled = std.f64.round(std.f64.abs(val) * mult).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    out.push_u64(scaled / scale)
+    push_fixed_digits(mut out, scaled % scale, places)
+}
+
+priv fn push_f64_human(mut out: std.bytes.Bytes, val: f64, places: u64) {
+    if !std.f64.is_finite(val) {
+        out.push_str("inf")
+        return
+    }
+    push_f64_json(mut out, val, places)
+}
+
+priv fn push_rd_points_json(mut out: std.bytes.Bytes, points: Vec<bm_wavelet_codec.RateDistortionPoint>) {
+    out.push_str("[")
+    for i in 0u64..points.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let pt = points[i]
+        out.push_str("{\"target_bpp\":")
+        push_f64_json(mut out, pt.target_bpp, 4u64)
+        out.push_str(",\"actual_bytes\":")
+        out.push_u64(pt.actual_bytes)
+        out.push_str(",\"actual_bpp\":")
+        push_f64_json(mut out, pt.actual_bpp, 6u64)
+        out.push_str(",\"mse\":")
+        push_f64_json(mut out, pt.metrics.mse, 6u64)
+        out.push_str(",\"psnr_db\":")
+        push_f64_json(mut out, pt.metrics.psnr_db, 4u64)
+        out.push_str(",\"psnr_infinite\":")
+        out.push_str(if !std.f64.is_finite(pt.metrics.psnr_db) { "true" } else { "false" })
+        out.push_str(",\"ssim\":")
+        push_f64_json(mut out, pt.metrics.ssim, 6u64)
+        out.push_str(",\"max_abs_err\":")
+        push_f64_json(mut out, pt.metrics.max_abs_err, 6u64)
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+priv fn push_rd_sweep_json(mut out: std.bytes.Bytes, s: bs_wavelet_codec_live.RdSweepReport) {
+    out.push_str("{\"wavelet\":")
+    push_json_str(mut out, bm_wavelet_codec.WaveletKind.label(s.kind))
+    out.push_str(",\"coding_mode\":")
+    push_json_str(mut out, bm_wavelet_codec.CodingMode.label(s.mode))
+    out.push_str(",\"levels\":")
+    out.push_u64(s.levels)
+    out.push_str(",\"monotonic_psnr\":")
+    out.push_str(if s.monotonic_psnr { "true" } else { "false" })
+    out.push_str(",\"lossless_exact\":")
+    out.push_str(if s.lossless_exact { "true" } else { "false" })
+    out.push_str(",\"points\":")
+    push_rd_points_json(mut out, s.points)
+    out.push_str("}")
+}
+
+priv fn push_zero_alloc_json(mut out: std.bytes.Bytes, za: bs_wavelet_codec_live.ZeroAllocProof) {
+    out.push_str("{\"wavelet\":")
+    push_json_str(mut out, bm_wavelet_codec.WaveletKind.label(za.kind))
+    out.push_str(",\"iterations\":")
+    out.push_u64(za.iterations)
+    out.push_str(",\"steady_heap_allocs\":")
+    out.push_u64(za.steady_heap_allocs)
+    out.push_str(",\"zero_steady_alloc\":")
+    out.push_str(if za.zero_steady_alloc { "true" } else { "false" })
+    out.push_str(",\"roundtrip_max_abs_err\":")
+    push_f64_json(mut out, za.roundtrip_max_abs_err, 6u64)
+    out.push_str(",\"workspace_footprint_bytes\":")
+    out.push_u64(za.workspace_footprint_bytes)
+    out.push_str(",\"ops_executed\":")
+    out.push_u64(za.ops_executed)
+    out.push_str(",\"workspace_state_hash\":\"")
+    push_u64_hex(mut out, za.workspace_state_hash)
+    out.push_str("\"}")
+}
+
+priv fn push_opt_export_json(mut out: std.bytes.Bytes, opt: Option<bs_wavelet_codec_live.ExportReceipt>) {
+    match opt {
+        .Some(r) => {
+            out.push_str("{\"output_name\":")
+            push_json_str(mut out, bs_wavelet_codec_live.sanitize_source_name(r.output_name))
+            out.push_str(",\"bytes_written\":")
+            out.push_u64(r.bytes_written)
+            out.push_str(",\"crc32c\":")
+            out.push_u64(r.crc32c.to_u64())
+            out.push_str("}")
+        }
+        .None => out.push_str("null"),
+    }
+}
