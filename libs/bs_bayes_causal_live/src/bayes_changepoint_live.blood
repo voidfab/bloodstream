@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: MIT
+namespace bs_bayes_causal_live
+
+pub struct TimeSeriesDocument {
+    pub values: Vec<f64>,
+    pub source_name: str,
+    pub raw_bytes: u64,
+    pub crc32c: u32,
+    pub elapsed_us: u64,
+}
+
+pub struct ChangepointRunConfig {
+    pub bocpd: bm_changepoint.BocpdConfig,
+    pub pelt: bm_changepoint.PeltConfig,
+    pub hw: bm_changepoint.HwConfig,
+    pub conformal_alpha: f64,
+    pub cp_prob_threshold: f64,
+}
+
+pub fn ChangepointRunConfig.defaults() -> ChangepointRunConfig {
+    ChangepointRunConfig {
+        bocpd: bm_changepoint.BocpdConfig.create(40.0f64, 0.0f64, 0.1f64, 1.0f64, 1.0f64, 256u64, 4u64),
+        pelt: bm_changepoint.PeltConfig.create(.NormalMean, .Bic, 4u64, 1.0f64),
+        hw: bm_changepoint.HwConfig.default_config(6u64, 6u64),
+        conformal_alpha: 0.1f64,
+        cp_prob_threshold: 0.5f64,
+    }
+}
+
+pub struct ChangepointLiveReport {
+    pub source_name: str,
+    pub series_len: u64,
+    pub bocpd_final_map_rl: u64,
+    pub bocpd_final_expected_rl: f64,
+    pub bocpd_max_cp_prob: f64,
+    pub bocpd_alert_count: u64,
+    pub bocpd_posterior_sum: f64,
+    pub pelt_cp_count: u64,
+    pub pelt_segment_count: u64,
+    pub pelt_total_cost: f64,
+    pub pelt_penalty_used: f64,
+    pub pelt_pruning_ratio: f64,
+    pub pelt_exact_checked: bool,
+    pub pelt_exact_match: bool,
+    pub hw_period: u64,
+    pub hw_horizon: u64,
+    pub hw_mae: f64,
+    pub hw_rmse: f64,
+    pub hw_final_level: f64,
+    pub hw_final_trend: f64,
+    pub conformal_alpha: f64,
+    pub conformal_radius: f64,
+    pub conformal_cal_count: u64,
+    pub conformal_empirical_coverage: f64,
+    pub conformal_mean_width: f64,
+    pub steady_state_allocs: u64,
+    pub state_hash: u64,
+    pub elapsed_us: u64,
+    pub bocpd_map_run_lengths: Vec<u64>,
+    pub bocpd_cp_probs: Vec<f64>,
+    pub pelt_changepoints: Vec<u64>,
+    pub hw_forecasts: Vec<f64>,
+    pub conformal_intervals: Vec<bm_changepoint.ConformalInterval>,
+}
+
+pub fn generate_regime_series(
+    seg_len: u64,
+    period: u64,
+    seed: u64,
+) -> Result<Vec<f64>, BayesCausalError> {
+    if seg_len < 4u64 || period < 2u64 || seg_len * 3u64 > MAX_SERIES_ROWS {
+        return .Err(.InvalidParameter)
+    }
+    let total = seg_len * 3u64
+    let rng = bm_kalman_pf.SplitMix64.from_seed(seed ^ 0x9E3779B97F4A7C15u64)
+    let out: Vec<f64> = Vec.with_capacity(total)
+    let two_pi = 6.28318530717958647692f64
+    for i in 0u64..total {
+        let base = if i < seg_len {
+            0.0f64
+        } else if i < 2u64 * seg_len {
+            8.0f64
+        } else {
+            -4.0f64
+        }
+        let phase = two_pi * (i % period).to_f64() / period.to_f64()
+        let seas = 0.6f64 * std.f64.sin(phase)
+        let noise = 0.35f64 * bm_kalman_pf.SplitMix64.next_gaussian_f64(mut rng)
+        out.push(base + seas + noise)
+    }
+    .Ok(move out)
+}
+
+pub fn parse_series_csv_bytes(data: [u8]) -> Result<Vec<f64>, BayesCausalError> {
+    let n = data.len()
+    if n == 0u64 {
+        return .Err(.EmptyDataset)
+    }
+    let values: Vec<f64> = []
+    let seen_nonempty = false
+    let pos = 0u64
+    while pos < n {
+        let (l0, l1, np) = next_line_span(data, pos)
+        pos = np
+        let (s, e) = trim_line_bounds(data, l0, l1)
+        if s == e || is_comment_byte(data[s]) {
+            continue
+        }
+        let toks = split_csv_tokens(data, s, e)
+        if !seen_nonempty && toks.len() >= 1u64 && is_header_token(toks[0u64]) {
+            seen_nonempty = true
+            continue
+        }
+        seen_nonempty = true
+        if toks.len() != 1u64 && toks.len() != 2u64 {
+            return .Err(.ParseError)
+        }
+        if values.len() >= MAX_SERIES_ROWS {
+            return .Err(.DimensionMismatch)
+        }
+        let v_tok = if toks.len() == 2u64 { toks[1u64] } else { toks[0u64] }
+        if toks.len() == 2u64 {
+            let _ = parse_f64_tok(toks[0u64])?
+        }
+        values.push(parse_f64_tok(v_tok)?)
+    }
+    if values.len() == 0u64 {
+        return .Err(.EmptyDataset)
+    }
+    .Ok(move values)
+}
+
+pub fn format_series_csv_bytes(values: [f64]) -> buf<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + values.len() * 24u64)
+    out.push_str("t,value\n")
+    for i in 0u64..values.len() {
+        out.push_u64(i)
+        out.push_byte(B_COMMA)
+        push_f64_sci(mut out, values[i])
+        out.push_byte(B_LF)
+    }
+    out.into_buf()
+}
+
+pub fn load_series_file(
+    path: str,
+    max_bytes: u64,
+) -> Result<TimeSeriesDocument, BayesCausalError> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = bs_io_core.now_ns()
+    let raw = match bs_io_core.read_regular_file_safe(path, max_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_err(e)),
+    }
+    let slice = std.buf.view_of(raw)
+    let crc = bs_io_core.crc32c(slice)
+    let raw_len = slice.len()
+    let vals = parse_series_csv_bytes(slice)?
+    let t1 = bs_io_core.now_ns()
+    .Ok(TimeSeriesDocument {
+        values: move vals,
+        source_name: bs_io_core.sanitize_source_name(path),
+        raw_bytes: raw_len,
+        crc32c: crc,
+        elapsed_us: bs_io_core.elapsed_us(t0, t1),
+    })
+}
+
+pub fn save_series_file_atomic(
+    path: str,
+    values: [f64],
+) -> Result<bs_io_core.WriteReceipt, BayesCausalError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = format_series_csv_bytes(values)
+    match bs_io_core.write_file_atomic(path, payload) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn analyze_changepoint_series(
+    values: [f64],
+    cfg: ChangepointRunConfig,
+    source_name: str,
+) -> Result<ChangepointLiveReport, BayesCausalError> needs { std.sys.Clock } {
+    let n = values.len()
+    if n < 8u64 {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(cfg.conformal_alpha)
+        || cfg.conformal_alpha <= 0.0f64
+        || cfg.conformal_alpha >= 1.0f64
+        || !std.f64.is_finite(cfg.cp_prob_threshold)
+        || cfg.cp_prob_threshold <= 0.0f64
+        || cfg.cp_prob_threshold >= 1.0f64
+    {
+        return .Err(.InvalidParameter)
+    }
+    let t0 = bs_io_core.now_ns()
+
+    // Pre-allocate BOCPD, PELT, and Holt-Winters engines for zero-alloc steady-state run.
+    let det = match bm_changepoint.BocpdDetector.create(cfg.bocpd) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(cp_err(e)),
+    }
+    let pelt_ws = match bm_changepoint.PeltWorkspace.create(n) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(cp_err(e)),
+    }
+    let hw_eff = if n < cfg.hw.period {
+        bm_changepoint.HwConfig.create(cfg.hw.alpha, cfg.hw.beta, cfg.hw.gamma, 2u64, cfg.hw.horizon)
+    } else {
+        cfg.hw
+    }
+    let hw_state = match bm_changepoint.HwState.create(hw_eff) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cp_err(e)),
+    }
+    let _ = match bm_changepoint.HwState.init_from_series(mut hw_state, values) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(cp_err(e)),
+    }
+
+    let empty_post = std.buf.new<f64>()
+    let out_cps = std.buf.filled<u64>(n, 0u64)
+    let map_rls: Vec<u64> = Vec.filled(n, 0u64)
+    let cp_probs: Vec<f64> = Vec.filled(n, 0.0f64)
+    let hw_fitted: Vec<f64> = Vec.filled(n, 0.0f64)
+    let hw_forecasts: Vec<f64> = Vec.filled(hw_eff.horizon, 0.0f64)
+
+    let max_cp_prob = 0.0f64
+    let alert_count = 0u64
+    let hw_abs_err = 0.0f64
+    let hw_sq_err = 0.0f64
+
+    // Steady-state zero-alloc measurement across BOCPD, PELT, and Holt-Winters.
+    let a0 = std.perf.heap_allocs()
+    for i in 0u64..n {
+        let step_res = match bm_changepoint.BocpdDetector.step_into(mut det, values[i], mut empty_post) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(cp_err(e)),
+        }
+        map_rls[i] = step_res.map_run_length
+        cp_probs[i] = step_res.cp_prob_window
+        if i >= cfg.bocpd.cp_window_k + 2u64 {
+            if step_res.cp_prob_window > max_cp_prob {
+                max_cp_prob = step_res.cp_prob_window
+            }
+            if step_res.cp_prob_window >= cfg.cp_prob_threshold {
+                alert_count += 1u64
+            }
+        }
+    }
+
+    let pelt_sum = match bm_changepoint.pelt_detect_into(mut pelt_ws, values, cfg.pelt, mut out_cps) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(cp_err(e)),
+    }
+
+    for i in 0u64..n {
+        let h_out = match bm_changepoint.hw_step(mut hw_state, values[i]) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(cp_err(e)),
+        }
+        hw_fitted[i] = h_out.fitted
+        hw_abs_err += std.f64.abs(h_out.residual)
+        hw_sq_err += h_out.residual * h_out.residual
+    }
+    for h in 0u64..hw_eff.horizon {
+        let f = match bm_changepoint.HwState.forecast_at(hw_state, h + 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(cp_err(e)),
+        }
+        hw_forecasts[h] = f
+    }
+    let a1 = std.perf.heap_allocs()
+    let steady_allocs = alloc_delta(a0, a1)
+
+    // Copy PELT changepoints and cross-check bit-exact match with brute-force OP when n <= 256.
+    let pelt_cps: Vec<u64> = Vec.with_capacity(pelt_sum.cp_count)
+    for i in 0u64..pelt_sum.cp_count {
+        pelt_cps.push(out_cps[i])
+    }
+    let exact_checked = false
+    let exact_match = true
+    if n <= 256u64 {
+        exact_checked = true
+        let op = match bm_changepoint.optimal_partitioning_exact(values, cfg.pelt) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(cp_err(e)),
+        }
+        if op.changepoints.len() != pelt_sum.cp_count
+            || std.f64.abs(op.total_cost - pelt_sum.total_cost) > 1.0e-9f64
+        {
+            exact_match = false
+        } else {
+            for i in 0u64..pelt_sum.cp_count {
+                if op.changepoints[i] != out_cps[i] {
+                    exact_match = false
+                }
+            }
+        }
+    }
+
+    // Split conformal calibration on the first half of fitted residuals, evaluated on the second half.
+    let split_idx = n / 2u64
+    let cal_len = split_idx
+    let test_len = n - split_idx
+    let cal_y: Vec<f64> = Vec.with_capacity(cal_len)
+    let cal_p: Vec<f64> = Vec.with_capacity(cal_len)
+    for i in 0u64..cal_len {
+        cal_y.push(values[i])
+        cal_p.push(hw_fitted[i])
+    }
+    let test_y: Vec<f64> = Vec.with_capacity(test_len)
+    let test_p: Vec<f64> = Vec.with_capacity(test_len)
+    for i in split_idx..n {
+        test_y.push(values[i])
+        test_p.push(hw_fitted[i])
+    }
+    let conf_eval = match bm_changepoint.conformal_evaluate(
+        cal_y.view_of(),
+        cal_p.view_of(),
+        test_y.view_of(),
+        test_p.view_of(),
+        cfg.conformal_alpha,
+    ) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(cp_err(e)),
+    }
+
+    let conf_intervals: Vec<bm_changepoint.ConformalInterval> = Vec.with_capacity(hw_eff.horizon)
+    let a2 = std.perf.heap_allocs()
+    for h in 0u64..hw_eff.horizon {
+        let ci = match bm_changepoint.conformal_interval_from_radius(
+            hw_forecasts[h],
+            conf_eval.radius,
+            cfg.conformal_alpha,
+            conf_eval.cal_count,
+            conf_eval.quantile_rank,
+        ) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(cp_err(e)),
+        }
+        conf_intervals.push(ci)
+    }
+    let a3 = std.perf.heap_allocs()
+    let total_steady = steady_allocs + alloc_delta(a2, a3)
+
+    let shash = bm_changepoint.cp_state_hash(det, pelt_ws, hw_state)
+    let t1 = bs_io_core.now_ns()
+    let nf = n.to_f64()
+
+    .Ok(ChangepointLiveReport {
+        source_name: bs_io_core.sanitize_source_name(source_name),
+        series_len: n,
+        bocpd_final_map_rl: bm_changepoint.BocpdDetector.map_run_length(det),
+        bocpd_final_expected_rl: bm_changepoint.BocpdDetector.expected_run_length(det),
+        bocpd_max_cp_prob: max_cp_prob,
+        bocpd_alert_count: alert_count,
+        bocpd_posterior_sum: bm_changepoint.BocpdDetector.posterior_sum(det),
+        pelt_cp_count: pelt_sum.cp_count,
+        pelt_segment_count: pelt_sum.segment_count,
+        pelt_total_cost: pelt_sum.total_cost,
+        pelt_penalty_used: pelt_sum.penalty_used,
+        pelt_pruning_ratio: pelt_sum.pruning_ratio,
+        pelt_exact_checked: exact_checked,
+        pelt_exact_match: exact_match,
+        hw_period: hw_eff.period,
+        hw_horizon: hw_eff.horizon,
+        hw_mae: hw_abs_err / nf,
+        hw_rmse: std.f64.sqrt(hw_sq_err / nf),
+        hw_final_level: hw_state.level,
+        hw_final_trend: hw_state.trend,
+        conformal_alpha: cfg.conformal_alpha,
+        conformal_radius: conf_eval.radius,
+        conformal_cal_count: conf_eval.cal_count,
+        conformal_empirical_coverage: conf_eval.empirical_coverage,
+        conformal_mean_width: conf_eval.mean_interval_width,
+        steady_state_allocs: total_steady,
+        state_hash: shash,
+        elapsed_us: bs_io_core.elapsed_us(t0, t1),
+        bocpd_map_run_lengths: move map_rls,
+        bocpd_cp_probs: move cp_probs,
+        pelt_changepoints: move pelt_cps,
+        hw_forecasts: move hw_forecasts,
+        conformal_intervals: move conf_intervals,
+    })
+}
+
+pub fn analyze_changepoint_file(
+    path: str,
+    cfg: ChangepointRunConfig,
+    max_bytes: u64,
+) -> Result<ChangepointLiveReport, BayesCausalError> needs { std.sys.Fs, std.sys.Clock } {
+    let doc = load_series_file(path, max_bytes)?
+    analyze_changepoint_series(doc.values.view_of(), cfg, doc.source_name)
+}
+
+priv fn is_in_u64_vec(vals: Vec<u64>, target: u64) -> bool {
+    for i in 0u64..vals.len() {
+        if vals[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn changepoint_series_to_csv(values: [f64], r: ChangepointLiveReport) -> buf<u8> {
+    let n = r.series_len
+    let out = std.bytes.Bytes.with_capacity(96u64 + n * 64u64)
+    out.push_str("t,value,bocpd_map_rl,bocpd_cp_prob,pelt_is_cp\n")
+    for i in 0u64..n {
+        let v = if i < values.len() { values[i] } else { 0.0f64 }
+        out.push_u64(i)
+        out.push_byte(B_COMMA)
+        push_f64_sci(mut out, v)
+        out.push_byte(B_COMMA)
+        out.push_u64(r.bocpd_map_run_lengths[i])
+        out.push_byte(B_COMMA)
+        push_f64_sci(mut out, r.bocpd_cp_probs[i])
+        out.push_byte(B_COMMA)
+        out.push_u64(if is_in_u64_vec(r.pelt_changepoints, i) { 1u64 } else { 0u64 })
+        out.push_byte(B_LF)
+    }
+    out.into_buf()
+}
+
+pub fn changepoint_forecasts_to_csv(r: ChangepointLiveReport) -> buf<u8> {
+    let h_len = r.conformal_intervals.len()
+    let out = std.bytes.Bytes.with_capacity(64u64 + h_len * 64u64)
+    out.push_str("horizon,point,lower,upper,radius\n")
+    for h in 0u64..h_len {
+        let ci = r.conformal_intervals[h]
+        out.push_u64(h + 1u64)
+        out.push_byte(B_COMMA)
+        push_f64_sci(mut out, ci.point)
+        out.push_byte(B_COMMA)
+        push_f64_sci(mut out, ci.lower)
+        out.push_byte(B_COMMA)
+        push_f64_sci(mut out, ci.upper)
+        out.push_byte(B_COMMA)
+        push_f64_sci(mut out, ci.radius)
+        out.push_byte(B_LF)
+    }
+    out.into_buf()
+}
+
+pub fn changepoint_report_to_json(r: ChangepointLiveReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{")
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", LIVE_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "stage", "changepoint")
+    bs_io_core.json_append_kv_str(mut out, .Next, "source", r.source_name)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "series_len", r.series_len)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bocpd_final_map_rl", r.bocpd_final_map_rl)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "bocpd_final_expected_rl", r.bocpd_final_expected_rl, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "bocpd_max_cp_prob", r.bocpd_max_cp_prob, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bocpd_alert_count", r.bocpd_alert_count)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "bocpd_posterior_sum", r.bocpd_posterior_sum, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pelt_cp_count", r.pelt_cp_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pelt_segment_count", r.pelt_segment_count)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "pelt_total_cost", r.pelt_total_cost, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "pelt_penalty_used", r.pelt_penalty_used, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "pelt_pruning_ratio", r.pelt_pruning_ratio, 6u64)
+    out.push_str(",\"pelt_exact_checked\":")
+    out.push_str(if r.pelt_exact_checked { "true" } else { "false" })
+    out.push_str(",\"pelt_exact_match\":")
+    out.push_str(if r.pelt_exact_match { "true" } else { "false" })
+    out.push_str(",\"pelt_changepoints\":[")
+    for i in 0u64..r.pelt_changepoints.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_u64(r.pelt_changepoints[i])
+    }
+    out.push_str("]")
+    bs_io_core.json_append_kv_u64(mut out, .Next, "hw_period", r.hw_period)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "hw_horizon", r.hw_horizon)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "hw_mae", r.hw_mae, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "hw_rmse", r.hw_rmse, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "hw_final_level", r.hw_final_level, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "hw_final_trend", r.hw_final_trend, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "conformal_alpha", r.conformal_alpha, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "conformal_radius", r.conformal_radius, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "conformal_cal_count", r.conformal_cal_count)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "conformal_empirical_coverage", r.conformal_empirical_coverage, 6u64)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "conformal_mean_width", r.conformal_mean_width, 6u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "steady_state_allocs", r.steady_state_allocs)
+    bs_io_core.json_append_kv_str(mut out, .Next, "state_hash", bs_io_core.format_hex_u64(r.state_hash))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", r.elapsed_us)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+pub fn export_changepoint_csv_atomic(
+    path: str,
+    values: [f64],
+    r: ChangepointLiveReport,
+) -> Result<bs_io_core.WriteReceipt, BayesCausalError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = changepoint_series_to_csv(values, r)
+    match bs_io_core.write_file_atomic(path, payload) {
+        .Ok(wr) => .Ok(wr),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn export_changepoint_forecasts_csv_atomic(
+    path: str,
+    r: ChangepointLiveReport,
+) -> Result<bs_io_core.WriteReceipt, BayesCausalError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = changepoint_forecasts_to_csv(r)
+    match bs_io_core.write_file_atomic(path, payload) {
+        .Ok(wr) => .Ok(wr),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn export_changepoint_json_atomic(
+    path: str,
+    r: ChangepointLiveReport,
+) -> Result<bs_io_core.WriteReceipt, BayesCausalError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = str_to_buf(changepoint_report_to_json(r))
+    match bs_io_core.write_file_atomic(path, payload) {
+        .Ok(wr) => .Ok(wr),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
