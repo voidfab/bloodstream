@@ -157,26 +157,30 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_reach_doors_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_doors_live`, `bm_reach_doors` | `blood run bs_reach_doors_cli.main -- --self-test` (`--human`; framing-only, redacted) |
 | `examples/bs_reach_wake_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_wake_live`, `bm_reach_wake` | `blood run bs_reach_wake_cli.main -- --self-test` (`--human`; framing-only, redacted) |
 | `examples/bs_reach_blobs_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_blobs_live`, `bm_reach_blobs` | `blood run bs_reach_blobs_cli.main -- --self-test` (`--human`) |
-| `examples/bs_film_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_film_ffmpeg_live`, `bm_film_timeline` | `blood run bs_film_cli.main -- --self-test` (`--human`) |
-| `examples/bs_motion_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_motion_export_live`, `bm_motion_spring` | `blood run bs_motion_cli.main -- --self-test` (`--human`) |
-| `examples/bs_frame_pipe_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_frame_pipe_live`, `bm_frame_render` | `blood run bs_frame_pipe_cli.main -- --self-test` (`--human`) |
-| `examples/bs_caption_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_caption_burn_live`, `bm_subtitle_caption` | `blood run bs_caption_cli.main -- --self-test` (`--human`) |
-| `examples/bs_mp4_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_mp4_mux_live`, `bm_mp4_isobmff` | `blood run bs_mp4_cli.main -- --self-test` (`--human`) |
-| `examples/bs_mpeg_ts_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_mpeg_ts_live`, `bm_mpeg_ts` | `blood run bs_mpeg_ts_cli.main -- --self-test` (`--human`) |
-| `examples/bs_abr_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_abr_http_live`, `bm_dash_hls` | `blood run bs_abr_cli.main -- --self-test` (`--human`) |
-| `examples/bs_osc_dmx_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_osc_dmx_live`, `bm_osc_dmx` | `blood run bs_osc_dmx_cli.main -- --self-test` (`--human`; framing-only, redacted) |
-| `examples/bs_build_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_build_runner_live`, `bm_build_dag` | `blood run bs_build_cli.main -- --self-test` (`--human`) |
-| `examples/bs_workflow_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_workflow_wal_live`, `bm_workflow_fsm` | `blood run bs_workflow_cli.main -- --self-test` (`--human`) |
-| `examples/bs_config_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_config_watch_live`, `bm_config_toml` | `blood run bs_config_cli.main -- --self-test` (`--human`; redacted secrets) |
-| `examples/bs_template_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_template_gen_live`, `bm_template_ast` | `blood run bs_template_cli.main -- --self-test` (`--human`) |
-| `examples/bs_modbus_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_modbus_tcp_live`, `bm_modbus_wire` | `blood run bs_modbus_cli.main -- --self-test` (`--human`; framing-only, redacted) |
-| `examples/bs_nmea_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_nmea_serial_live`, `bm_nmea_gnss` | `blood run bs_nmea_cli.main -- --self-test` (`--human`; framing-only, redacted coords) |
-| `examples/bs_otlp_cef_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_otlp_cef_live`, `bm_syslog_cef` | `blood run bs_otlp_cef_cli.main -- --self-test` (`--human`; 5-class PII redacted) |
-| `examples/bs_gcode_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_gcode_sim_live`, `bm_gcode_cnc` | `blood run bs_gcode_cli.main -- --self-test` (`--human`) |
-| `examples/bs_lufs_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_lufs_meter_live`, `bm_audio_lufs`, `bm_audio_codec_pcm` | `blood run bs_lufs_cli.main -- --self-test` (`--human`) |
-| `examples/bs_denoise_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_denoise_wav_live`, `bm_audio_denoise`, `bm_audio_codec_pcm` | `blood run bs_denoise_cli.main -- --self-test` (`--human`) |
-| `examples/bs_reverb_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_reverb_render_live`, `bm_audio_reverb`, `bm_audio_codec_pcm` | `blood run bs_reverb_cli.main -- --self-test` (`--human`) |
-| `examples/bs_bwf_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_audio_bwf_live`, `bm_audio_codec_pcm` | `blood run bs_bwf_cli.main -- --self-test` (`--human`) |
+| `examples/bs_cad_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{nurbs,csg,mesh_io,constraint}_live` | `blood run bs_cad_cli.main -- self-test` (`nurbs`/`csg`/`mesh`/`constraint`) |
+| `examples/bs_vision_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{vision_cv,homography,ocr_doc,tracker}_live` | `blood run bs_vision_cli.main -- self-test` (`cv`/`homography`/`ocr`/`tracker`) |
+| `examples/bs_db_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{sql_parse,rel_plan,mvcc_txn,columnar_vec}_live` | `blood run bs_db_cli.main -- self-test` (`sql`/`plan`/`mvcc`/`columnar`) |
+| `examples/bs_codec_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{lz_match,ans_entropy,bwt_mtf,wavelet_codec}_live` | `blood run bs_codec_cli.main -- self-test` (`lz`/`ans`/`bwt`/`wavelet`) |
+| `examples/bs_sparse_pde_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_sparse_pde_live` | `blood run bs_sparse_pde_cli.main -- self-test` (`csr`/`krylov`/`spectral`/`multigrid`) |
+| `examples/bs_compiler_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{ssa,regalloc,opt_pass,bytecode}_live` | `blood run bs_compiler_cli.main -- self-test` |
+| `examples/bs_ml_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{autograd,nn_layers,optim_lr,eval_metrics}_live` | `blood run bs_ml_cli.main -- self-test` |
+| `examples/bs_quantum_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{qgate,qcircuit,qerror,qalgo}_live` | `blood run bs_quantum_cli.main -- self-test` |
+| `examples/bs_bayes_causal_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_bayes_causal_live` | `blood run bs_bayes_causal_cli.main -- self-test` (`kalman`/`changepoint`/`hmc`/`causal`) |
+| `examples/bs_bio_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{seq_align,phylo_tree,rna_fold,pop_gen}_live` | `blood run bs_bio_cli.main -- self-test` |
+| `examples/bs_physics_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{fluid_2d,em_fdtd,acoustic_ray,thermo_fem}_live` | `blood run bs_physics_cli.main -- self-test` |
+| `examples/bs_mech_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{rigid_3d,soft_fem,gear_cam,vib_modal}_live` | `blood run bs_mech_cli.main -- self-test` |
+| `examples/bs_formal_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{sat_cdcl,smt_lia,bdd_model,ltl_check}_live` | `blood run bs_formal_cli.main -- self-test` |
+| `examples/bs_algebra_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{bigint_mod,poly_ring,galois_gf,lattice_lll}_live` | `blood run bs_algebra_cli.main -- self-test` |
+| `examples/bs_crypto_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{aead_chacha,ed25519_sig,x25519_kex,argon2_kdf}_live` | `blood run bs_crypto_cli.main -- self-test` |
+| `examples/bs_sdr_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{sdr_demod,ofdm_phy,radar_cfar,gnss_acq}_live` | `blood run bs_sdr_cli.main -- self-test` |
+| `examples/bs_storage_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{lsm_tree,wal_raft,bloom_cuckoo,erasure_rs}_live` | `blood run bs_storage_cli.main -- self-test` |
+| `examples/bs_quant_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{orderbook,black_scholes,risk_var,fix_wire}_live` | `blood run bs_quant_cli.main -- self-test` |
+| `examples/bs_audio_master_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{lufs_meter,denoise_wav,reverb_render,audio_bwf}_live` | `blood run bs_audio_master_cli.main -- self-test` |
+| `examples/bs_flight_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{aero_6dof,orbital_kepler,attitude_ekf,propulsion_nozzle}_live` | `blood run bs_flight_cli.main -- self-test` |
+| `examples/bs_industrial_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{modbus_tcp,nmea_serial,otlp_cef,gcode_sim}_live` | `blood run bs_industrial_cli.main -- self-test` (`modbus`/`nmea`/`otlp`/`gcode`) |
+| `examples/bs_pipeline_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{build_runner,workflow_wal,config_watch,template_gen}_live` | `blood run bs_pipeline_cli.main -- self-test` (`build`/`workflow`/`config`/`template`) |
+| `examples/bs_broadcast_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{mp4_mux,mpeg_ts,abr_http,osc_dmx}_live` | `blood run bs_broadcast_cli.main -- self-test` (`mp4`/`mpeg-ts`/`abr`/`osc-dmx`) |
+| `examples/bs_video_post_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{film_ffmpeg,motion_export,frame_pipe,caption_burn}_live` | `blood run bs_video_post_cli.main -- self-test` (`film`/`motion`/`frame-pipe`/`caption`) |
 
 ## Requirements
 
