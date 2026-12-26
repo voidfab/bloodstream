@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+namespace bs_ai_runtime_cli
+
+priv const CLUSTER_COUNT: u64 = 8u64
+priv const PER_CLUSTER: u64 = 20u64
+priv const VEC_DIM: u64 = 8u64
+priv const CLUSTER_SPREAD: f64 = 0.35f64
+priv const QUERY_COUNT: u64 = 24u64
+priv const QUERY_NOISE: f64 = 0.15f64
+priv const RECALL_K: u64 = 5u64
+priv const RECALL_NPROBE: u64 = 2u64
+priv const RECALL_FLOOR: f64 = 0.90f64
+priv const KMEANS_ITERS: u64 = 20u64
+priv const DATA_SEED: u64 = 42u64
+priv const INDEX_SEED: u64 = 12345u64
+priv const QUERY_SEED: u64 = 99u64
+priv const DELETE_COUNT: u64 = 3u64
+
+pub struct VectorReceipt {
+    pub ok: bool,
+    pub dim: u64,
+    pub centroids: u64,
+    pub live_count: u64,
+    pub tombstones_vacuumed: u64,
+    pub recall_at_5: f64,
+    pub filtered_top_id: u64,
+    pub crc_tamper_rejected: bool,
+    pub file_bytes: u64,
+    pub crc32c: u32,
+    pub crc32c_hex: str,
+    pub elapsed_us: u64,
+}
+
+priv fn next_u64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z = state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn next_signed(mut state: u64) -> f64 {
+    let r = next_u64(mut state) >> 11u64
+    (r.to_f64() / 9007199254740992.0f64) * 2.0f64 - 1.0f64
+}
+
+priv fn make_clustered_dataset(
+    num_clusters: u64,
+    per_cluster: u64,
+    dim: u64,
+    spread: f64,
+    seed: u64,
+) -> (Vec<Vec<f64>>, Vec<u64>) {
+    let s = seed
+    let centers: Vec<Vec<f64>> = Vec.with_capacity(num_clusters)
+    for c in 0u64..num_clusters {
+        let v: Vec<f64> = Vec.with_capacity(dim)
+        for d in 0u64..dim {
+            let base = if d == (c % dim) { 6.0f64 } else { 0.0f64 }
+            v.push(base + next_signed(mut s) * 1.5f64)
+        }
+        centers.push(v)
+    }
+    let vecs: Vec<Vec<f64>> = Vec.with_capacity(num_clusters * per_cluster)
+    let ids: Vec<u64> = Vec.with_capacity(num_clusters * per_cluster)
+    let id = 1u64
+    for c in 0u64..num_clusters {
+        for _j in 0u64..per_cluster {
+            let v: Vec<f64> = Vec.with_capacity(dim)
+            for d in 0u64..dim {
+                v.push(centers[c][d] + next_signed(mut s) * spread)
+            }
+            vecs.push(v)
+            ids.push(id)
+            id += 1u64
+        }
+    }
+    (move vecs, move ids)
+}
+
+priv fn make_queries_near(vecs: Vec<Vec<f64>>, count: u64, noise: f64, seed: u64) -> Vec<Vec<f64>> {
+    let s = seed
+    let out: Vec<Vec<f64>> = Vec.with_capacity(count)
+    let n = vecs.len()
+    for i in 0u64..count {
+        let src = vecs[(i * 7u64) % n]
+        let q: Vec<f64> = Vec.with_capacity(src.len())
+        for d in 0u64..src.len() {
+            q.push(src[d] + next_signed(mut s) * noise)
+        }
+        out.push(q)
+    }
+    move out
+}
+
+priv fn tag_for_index(idx: u64) -> str {
+    let rem = idx % 3u64
+    if rem == 0u64 {
+        "alpha"
+    } else if rem == 1u64 {
+        "beta"
+    } else {
+        "gamma"
+    }
+}
+
+pub fn verify_vector_crc_tamper_rejected(
+    store_path: str,
+    tamper_path: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    let raw = match read_bytes_safe_core(store_path, bs_io_core.DEFAULT_MAX_FILE_BYTES) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("vector_tamper_read_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    if raw.len() <= bs_vector_store_live.BANN_HEADER_SIZE + bs_vector_store_live.BANN_TRAILER_SIZE {
+        return .Err("vector_snapshot_too_short")
+    }
+    let flip_idx = bs_vector_store_live.BANN_HEADER_SIZE + 1u64
+    raw[flip_idx] = raw[flip_idx] ^ 0x01u8
+    match write_bytes_atomic_core(tamper_path, raw) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("vector_tamper_write_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    match bs_vector_store_live.VectorStore.open(tamper_path) {
+        .Err(.CrcMismatch) => .Ok(true),
+        .Err(e) => .Err("expected_crc_mismatch_got_${e.label()}"),
+        .Ok(_) => .Err("tampered_vector_snapshot_accepted"),
+    }
+}
+
+pub fn run_vector_suite_in_dir(work_dir: str) -> Result<VectorReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let sub = join_path(work_dir, "vector")
+    match bs_io_core.ensure_dir_safe(sub) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("vector_dir_failed: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let store_path = join_path(sub, "vectors.bann")
+    let tamper_path = join_path(sub, "vectors_tampered.bann")
+
+    let data = make_clustered_dataset(CLUSTER_COUNT, PER_CLUSTER, VEC_DIM, CLUSTER_SPREAD, DATA_SEED)
+    let total_vecs = data.0.len()
+    let store = match bs_vector_store_live.VectorStore.create_with_seed(store_path, VEC_DIM, .Cosine, INDEX_SEED) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err("vector_create_failed: ${e.label()}"),
+    }
+    for i in 0u64..total_vecs {
+        match store.insert_tagged(data.1[i], data.0[i].view_of(), tag_for_index(i)) {
+            .Ok(()) => {},
+            .Err(e) => return .Err("vector_insert_failed: ${e.label()}"),
+        }
+    }
+    let initial_bytes = match store.rebuild_and_save(CLUSTER_COUNT, KMEANS_ITERS) {
+        .Ok(n) => n,
+        .Err(e) => return .Err("vector_rebuild_save_failed: ${e.label()}"),
+    }
+
+    let reloaded = match bs_vector_store_live.VectorStore.open(store_path) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err("vector_cold_reload_failed: ${e.label()}"),
+    }
+    let queries = make_queries_near(data.0, QUERY_COUNT, QUERY_NOISE, QUERY_SEED)
+    let report = match reloaded.recall_report(queries.view_of(), RECALL_K, RECALL_NPROBE) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("vector_recall_failed: ${e.label()}"),
+    }
+
+    let beta_hits = match reloaded.search_filtered(data.0[0u64].view_of(), 3u64, "beta") {
+        .Ok(h) => move h,
+        .Err(e) => return .Err("vector_filter_failed: ${e.label()}"),
+    }
+    let filtered_top_id = if !beta_hits.is_empty() { beta_hits[0u64].id } else { 0u64 }
+    let filtered_ok = !beta_hits.is_empty() && beta_hits[0u64].tag == "beta" && filtered_top_id != data.1[0u64]
+
+    let del_start = total_vecs - DELETE_COUNT
+    let deleted_count = 0u64
+    for i in del_start..total_vecs {
+        if reloaded.delete(data.1[i]) {
+            deleted_count += 1u64
+        }
+    }
+    let reclaimed = match reloaded.vacuum_and_save() {
+        .Ok(n) => n,
+        .Err(e) => return .Err("vector_vacuum_failed: ${e.label()}"),
+    }
+
+    let after_vacuum = match bs_vector_store_live.VectorStore.open(store_path) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err("vector_post_vacuum_reload_failed: ${e.label()}"),
+    }
+    let expected_live = total_vecs - DELETE_COUNT
+    let deleted_gone = !after_vacuum.contains(data.1[total_vecs - 1u64])
+    let file_bytes = after_vacuum.last_file_bytes()
+    let crc32c = after_vacuum.last_crc32c()
+    let centroids = after_vacuum.centroid_count()
+    let live_count = after_vacuum.live_count()
+    let tombstones_after = after_vacuum.tombstone_count()
+
+    let crc_tamper_rejected = verify_vector_crc_tamper_rejected(store_path, tamper_path)?
+    let elapsed_us = bs_io_core.elapsed_us(start_ns, bs_io_core.now_ns())
+
+    let ok = initial_bytes > bs_vector_store_live.BANN_HEADER_SIZE + bs_vector_store_live.BANN_TRAILER_SIZE
+        && file_bytes < initial_bytes
+        && centroids == CLUSTER_COUNT
+        && report.recall >= RECALL_FLOOR
+        && filtered_ok
+        && deleted_count == DELETE_COUNT
+        && reclaimed == DELETE_COUNT
+        && live_count == expected_live
+        && tombstones_after == 0u64
+        && deleted_gone
+        && crc_tamper_rejected
+
+    .Ok(VectorReceipt {
+        ok: ok,
+        dim: VEC_DIM,
+        centroids: centroids,
+        live_count: live_count,
+        tombstones_vacuumed: reclaimed,
+        recall_at_5: report.recall,
+        filtered_top_id: filtered_top_id,
+        crc_tamper_rejected: crc_tamper_rejected,
+        file_bytes: file_bytes,
+        crc32c: crc32c,
+        crc32c_hex: bs_io_core.format_hex_u32(crc32c),
+        elapsed_us: elapsed_us,
+    })
+}
+
+pub fn run_vector_suite() -> Result<VectorReceipt, str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = make_work_dir("vector")?
+    defer remove_dir_quiet(dir)
+    run_vector_suite_in_dir(dir)
+}
+
+pub fn push_vector_json_fields(mut out: std.bytes.Bytes, r: VectorReceipt) {
+    out.push_byte(B_LBRACE)
+    json_kv_bool(mut out, .First, "ok", r.ok)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "dim", r.dim)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "centroids", r.centroids)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "live_count", r.live_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "tombstones_vacuumed", r.tombstones_vacuumed)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "recall_at_5", r.recall_at_5, 4u64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "filtered_top_id", r.filtered_top_id)
+    json_kv_bool(mut out, .Next, "crc_tamper_rejected", r.crc_tamper_rejected)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "file_bytes", r.file_bytes)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "crc32c", r.crc32c.to_u64())
+    bs_io_core.json_append_kv_str(mut out, .Next, "crc32c_hex", r.crc32c_hex)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", r.elapsed_us)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_vector_json(r: VectorReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", CLI_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "version", CLI_VERSION)
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    bs_io_core.json_append_kv_str(mut out, .Next, "command", "vector")
+    out.push_str(",\"vector\":")
+    push_vector_json_fields(mut out, r)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_vector_human(r: VectorReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("bs_ai_runtime_cli vector ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" live_count=")
+    out.push_u64(r.live_count)
+    out.push_str(" vacuumed=")
+    out.push_u64(r.tombstones_vacuumed)
+    out.push_str(" recall_at_5=")
+    push_f64_fixed(mut out, r.recall_at_5, 4u64)
+    out.push_str(" filtered_top_id=")
+    out.push_u64(r.filtered_top_id)
+    out.push_str(" crc_rej=")
+    push_bool(mut out, r.crc_tamper_rejected)
+    out.push_str(" elapsed_us=")
+    out.push_u64(r.elapsed_us)
+    out.into_str_lossy()
+}

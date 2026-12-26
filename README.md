@@ -111,23 +111,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_probe_cli` | `[.Clock, .Env, .Stdio]` | `bs_audio_live`, `bs_camera_live`, `bs_midi_live`, `bs_serial_live`, `bs_sysinfo_live` | `blood run bs_probe_cli.main -- --human` (`--json`, `--section <name>`) |
 | `examples/bs_live_hub` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_sysinfo_live`, `bs_db_live`, `bs_metrics_live`, `bs_http_server`, `bs_archive_live` | `blood run bs_live_hub.main -- --self-test` |
 | `examples/bs_audio_bench` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_audio_live`, `bs_audio_play`, `bs_audio_vqe_live` | `blood run bs_audio_bench.main -- --self-test` (`--devices`) |
-| `examples/bs_ws_bridge_cli` | `[.Net, .Process, .Clock, .Env, .Stdio]` | `bs_ws_server`, `bs_process_live` | `blood run bs_ws_bridge_cli.main -- --self-test` |
-| `examples/bs_pcap_inspect_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_pcap_live`, `bs_dns_server` | `blood run bs_pcap_inspect_cli.main -- --self-test` (`--file <path> --filter <expr>`) |
 | `examples/bs_search_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_fts_kv_live`, `bm_fulltext_index` | `blood run bs_search_cli.main -- --self-test` (`--db <path> --put/--get/--index/--search`) |
-| `examples/bs_raft_cluster_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_raft_udp`, `bm_raft_core` | `blood run bs_raft_cluster_cli.main -- --self-test` (`--human`) |
-| `examples/bs_tls_inspect_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_tls_probe`, `bm_tls_record` | `blood run bs_tls_inspect_cli.main -- --self-test` (`--human`; framing/inspection only, not crypto) |
-| `examples/bs_rtp_stream_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_rtp_rtcp_live`, `bm_sdp_rtp` | `blood run bs_rtp_stream_cli.main -- --self-test` (`--human`) |
-| `examples/bs_ai_bench_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_tensor_file_live`, `bs_bpe_vocab_live` | `blood run bs_ai_bench_cli.main -- --self-test` (`--human`) |
-| `examples/bs_vector_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_vector_store_live`, `bm_vector_ann` | `blood run bs_vector_cli.main -- --self-test` (`--human`) |
-| `examples/bs_sandbox_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_sandbox_exec_live`, `bm_expr_vm` | `blood run bs_sandbox_cli.main -- --self-test` (`--human`) |
-| `examples/bs_syslog_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_syslog_live` | `blood run bs_syslog_cli.main -- --self-test` (`--human`) |
-| `examples/bs_fec_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_fec_stream_live`, `bm_fec_codec` | `blood run bs_fec_cli.main -- --self-test` (`--human`) |
-| `examples/bs_ble_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_ble_scan_live`, `bm_ble_gatt` | `blood run bs_ble_cli.main -- --self-test` (`--human`; framing-only, no radio/crypto) |
-| `examples/bs_can_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_can_log_live`, `bm_can_bus` | `blood run bs_can_cli.main -- --self-test` (`--human`) |
-| `examples/bs_cv_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_image_cv_live`, `bm_image_cv` | `blood run bs_cv_cli.main -- --self-test` (`--human`) |
-| `examples/bs_qr_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_qr_code_live`, `bm_qr_barcode` | `blood run bs_qr_cli.main -- --self-test` (`--human`) |
-| `examples/bs_pdf_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pdf_export_live`, `bm_pdf_mini` | `blood run bs_pdf_cli.main -- --self-test` (`--human`) |
-| `examples/bs_color_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_color_lut_live`, `bm_color_profile` | `blood run bs_color_cli.main -- --self-test` (`--human`) |
 | `examples/bs_cad_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{nurbs,csg,mesh_io,constraint}_live` | `blood run bs_cad_cli.main -- self-test` (`nurbs`/`csg`/`mesh`/`constraint`) |
 | `examples/bs_vision_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{vision_cv,homography,ocr_doc,tracker}_live` | `blood run bs_vision_cli.main -- self-test` (`cv`/`homography`/`ocr`/`tracker`) |
 | `examples/bs_db_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{sql_parse,rel_plan,mvcc_txn,columnar_vec}_live` | `blood run bs_db_cli.main -- self-test` (`sql`/`plan`/`mvcc`/`columnar`) |
@@ -160,6 +144,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_audio_fx_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{spatial_audio,master_chain,pitch_shift,granular_render}_live` | `blood run bs_audio_fx_cli.main -- self-test` (`spatial`/`master`/`pitch`/`granular`) |
 | `examples/bs_gateway_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{policy_gate,token_audit,rate_proxy,mesh_router}_live` | `blood run bs_gateway_cli.main -- self-test` (`policy`/`token-audit`/`rate`/`mesh`) |
 | `examples/bs_dev_tools_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{peg_file,graph_dot,cron_daemon,schema_http}_live` | `blood run bs_dev_tools_cli.main -- self-test` (`peg`/`graph`/`cron`/`schema`) |
+| `examples/bs_rf_bus_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{fec_stream,ble_scan,can_log}_live` | `blood run bs_rf_bus_cli.main -- self-test` (`fec`/`ble`/`can`) |
+| `examples/bs_doc_media_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{qr_code,pdf_export,color_lut}_live` | `blood run bs_doc_media_cli.main -- self-test` (`qr`/`pdf`/`color`) |
+| `examples/bs_ai_runtime_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{tensor_file,bpe_vocab,vector_store,sandbox_exec}_live` | `blood run bs_ai_runtime_cli.main -- self-test` (`bench`/`vector`/`sandbox`) |
+| `examples/bs_net_ops_cli` | `[.Net, .Fs, .Process, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{raft_udp,tls_probe,rtp_rtcp_live,syslog_live,pcap_live,dns_server,ws_server,process_live}` | `blood run bs_net_ops_cli.main -- self-test` (`raft`/`tls`/`rtp`/`syslog`/`pcap`/`ws-bridge`) |
 
 ## Requirements
 
