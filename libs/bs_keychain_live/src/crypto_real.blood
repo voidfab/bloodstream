@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT
+/// `BLKV` v2 authenticated on-disk `0600` secret vault using RFC 9106 `std.crypto.argon2id`
+/// + RFC 8439 `std.crypto.chacha20_poly1305` (with the 56-byte header authenticated as AAD).
+namespace bs_keychain_live
+
+pub const VAULT_FORMAT_VERSION_V2: u32 = 2u32
+pub const V2_SALT_BYTES: u64 = 16u64
+pub const V2_NONCE_BYTES: u64 = 12u64
+pub const V2_TAG_BYTES: u64 = 16u64
+pub const V2_HEADER_BYTES: u64 = 56u64
+
+@derive(Copy, Eq, Show)
+pub struct Argon2Params {
+    pub mem_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+/// OWASP-aligned interactive defaults (`19456 KiB`, `2` iterations, `1` lane).
+pub fn Argon2Params.defaults() -> Argon2Params {
+    Argon2Params { mem_kib: 19456u32, iterations: 2u32, parallelism: 1u32 }
+}
+
+/// Lightweight bounded parameters for fast unit tests (`256 KiB`, `1` iteration, `1` lane).
+pub fn Argon2Params.fast_test() -> Argon2Params {
+    Argon2Params { mem_kib: 256u32, iterations: 1u32, parallelism: 1u32 }
+}
+
+priv fn validate_argon2_params(p: Argon2Params) -> Result<(), VaultError> {
+    if p.mem_kib < 64u32 || p.mem_kib > 262_144u32 || p.iterations < 1u32 || p.iterations > 16u32 || p.parallelism < 1u32 || p.parallelism > 4u32 {
+        return .Err(VaultError { code: ERR_RANGE, message: "invalid argon2id parameters" })
+    }
+    .Ok(())
+}
+
+/// Serializes, derives a 32-byte key via RFC 9106 `std.crypto.argon2id`, seals with
+/// `std.crypto.chacha20_poly1305_seal` (56-byte header as AAD), and atomically writes `0600` to `path`.
+pub fn SecretVault.save_to_file_v2(
+    vault: SecretVault,
+    path: str,
+    passphrase: str,
+    params: Argon2Params,
+) -> Result<u64, VaultError> needs { KeychainLiveSys } {
+    validate_path(path)?
+    validate_passphrase(passphrase)?
+    validate_argon2_params(params)?
+    let plain = serialize_entries(vault)?
+    let salt = match csprng_vec(V2_SALT_BYTES) {
+        .Ok(s) => s,
+        .Err(e) => { secure_wipe_vec(mut plain); return .Err(e) }
+    }
+    let nonce_vec = match csprng_vec(V2_NONCE_BYTES) {
+        .Ok(n) => n,
+        .Err(e) => { secure_wipe_vec(mut plain); return .Err(e) }
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 { nonce[i] = nonce_vec[i] }
+
+    let pass_bytes = str_to_vec(passphrase)
+    let dk_res = try std.crypto.argon2id(
+        pass_bytes.view_of(),
+        salt.view_of(),
+        params.mem_kib,
+        params.iterations,
+        params.parallelism,
+        32u64,
+    )
+    secure_wipe_vec(mut pass_bytes)
+    let dk = match dk_res {
+        .Ok(k) => k,
+        .Err(_) => {
+            secure_wipe_vec(mut plain)
+            return .Err(VaultError { code: ERR_INVALID, message: "argon2id derivation failed" })
+        }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key[i] = dk[i] }
+    secure_wipe_vec(mut dk)
+
+    let ct_len = plain.len() + V2_TAG_BYTES
+    let header: Vec<u8> = Vec.with_capacity(V2_HEADER_BYTES)
+    header.push(B_MAGIC_B)
+    header.push(B_MAGIC_L)
+    header.push(B_MAGIC_K)
+    header.push(B_MAGIC_V)
+    push_u32_be(mut header, VAULT_FORMAT_VERSION_V2)
+    push_u32_be(mut header, params.mem_kib)
+    push_u32_be(mut header, params.iterations)
+    push_u32_be(mut header, params.parallelism)
+    for i in 0u64..V2_SALT_BYTES { header.push(salt[i]) }
+    for i in 0u64..V2_NONCE_BYTES { header.push(nonce[i]) }
+    push_u64_be(mut header, ct_len)
+
+    let sealed = std.bytes.Bytes.with_capacity(ct_len)
+    let seal_res = try std.crypto.chacha20_poly1305_seal(key, nonce, header.view_of(), plain.view_of(), mut sealed)
+    secure_wipe_vec(mut plain)
+    if seal_res is .Err(_) {
+        return .Err(VaultError { code: ERR_AUTH, message: "aead seal failed" })
+    }
+
+    let envelope: Vec<u8> = Vec.with_capacity(V2_HEADER_BYTES + sealed.len())
+    for i in 0u64..header.len() { envelope.push(header[i]) }
+    let sv = sealed.view_of()
+    for i in 0u64..sv.len() { envelope.push(sv[i]) }
+
+    let path_bytes = str_to_vec(path)
+    let rc = KeychainLiveSys.bs_keychain_live_write_atomic_0600(path_bytes, envelope)
+    if rc != 0i32 {
+        return .Err(take_error(rc))
+    }
+    .Ok(envelope.len())
+}
+
+/// Loads, derives the key via `std.crypto.argon2id`, authenticates header AAD + ciphertext via
+/// `std.crypto.chacha20_poly1305_open`, and deserializes a `BLKV` v2 vault file from `path`.
+pub fn SecretVault.load_from_file_v2(
+    path: str,
+    passphrase: str,
+) -> Result<SecretVault, VaultError> needs { KeychainLiveSys, std.sys.Fs } {
+    validate_path(path)?
+    validate_passphrase(passphrase)?
+    let raw = read_regular_file_bounded(path, MAX_VAULT_FILE_BYTES)?
+    if raw.len() < V2_HEADER_BYTES + V2_TAG_BYTES {
+        return .Err(VaultError { code: ERR_FORMAT, message: "vault v2 file is truncated" })
+    }
+    if raw[0u64] != B_MAGIC_B || raw[1u64] != B_MAGIC_L || raw[2u64] != B_MAGIC_K || raw[3u64] != B_MAGIC_V {
+        return .Err(VaultError { code: ERR_FORMAT, message: "invalid vault magic header" })
+    }
+    if read_u32_be(raw, 4u64) != VAULT_FORMAT_VERSION_V2 {
+        return .Err(VaultError { code: ERR_FORMAT, message: "unsupported vault v2 version" })
+    }
+    let params = Argon2Params {
+        mem_kib: read_u32_be(raw, 8u64),
+        iterations: read_u32_be(raw, 12u64),
+        parallelism: read_u32_be(raw, 16u64),
+    }
+    validate_argon2_params(params)?
+    let ct_len = read_u64_be(raw, 48u64)
+    if ct_len < V2_TAG_BYTES || ct_len > MAX_VAULT_FILE_BYTES - V2_HEADER_BYTES || raw.len() != V2_HEADER_BYTES + ct_len {
+        return .Err(VaultError { code: ERR_FORMAT, message: "vault v2 length mismatch" })
+    }
+    let salt: Vec<u8> = Vec.with_capacity(V2_SALT_BYTES)
+    for i in 0u64..V2_SALT_BYTES { salt.push(raw[20u64 + i]) }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..V2_NONCE_BYTES { nonce[i] = raw[36u64 + i] }
+
+    let pass_bytes = str_to_vec(passphrase)
+    let dk_res = try std.crypto.argon2id(
+        pass_bytes.view_of(),
+        salt.view_of(),
+        params.mem_kib,
+        params.iterations,
+        params.parallelism,
+        32u64,
+    )
+    secure_wipe_vec(mut pass_bytes)
+    let dk = match dk_res {
+        .Ok(k) => k,
+        .Err(_) => return .Err(VaultError { code: ERR_INVALID, message: "argon2id derivation failed" }),
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { key[i] = dk[i] }
+    secure_wipe_vec(mut dk)
+
+    let plain = std.bytes.Bytes.with_capacity(ct_len - V2_TAG_BYTES)
+    let open_res = try std.crypto.chacha20_poly1305_open(
+        key,
+        nonce,
+        raw.view_of()[0u64..V2_HEADER_BYTES],
+        raw.view_of()[V2_HEADER_BYTES..raw.len()],
+        mut plain,
+    )
+    if open_res is .Err(_) {
+        return .Err(VaultError { code: ERR_AUTH, message: "vault v2 authentication failed" })
+    }
+    let pv: Vec<u8> = Vec.with_capacity(plain.len())
+    let pview = plain.view_of()
+    for i in 0u64..pview.len() { pv.push(pview[i]) }
+    let loaded = deserialize_entries(pv)
+    secure_wipe_vec(mut pv)
+    loaded
+}
