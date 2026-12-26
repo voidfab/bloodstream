@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: MIT
+/// `bs_reach_webrtc_mux_live`: clean-room port of Reach WebRTC signaling-free
+/// DataChannel stream/datagram multiplexer (`door_rtc` + `mux.rs`) and WebTransport
+/// `/reach/1` path guard + SHA-256 certificate pinning (`cert.rs`), over live loopback TCP/UDP.
+namespace bs_reach_webrtc_mux_live
+
+pub const ICE_UFRAG: str = "reachdoor"
+pub const ICE_PWD: str = "reachdoorreachdoorreachdoor"
+pub const SCTP_PORT: u16 = 5000u16
+pub const STREAMS_CHANNEL: u16 = 0u16
+pub const STREAMS_LABEL: str = "reach"
+pub const DATAGRAMS_CHANNEL: u16 = 1u16
+pub const DATAGRAMS_LABEL: str = "reach-datagrams"
+pub const DATAGRAM_MAX: u64 = 1024u64
+pub const CHUNK_MAX: u64 = 16384u64
+pub const REASON_MAX: u64 = 120u64
+
+pub const CREDITS_MAX: u64 = 32u64
+pub const DATAGRAMS_QUEUED_MAX: u64 = 256u64
+pub const BUFFER_MAX: u64 = 8388608u64
+pub const EARLY_BUFFER_MAX: u64 = 16384u64
+pub const STREAMS_OPEN_MAX: u64 = 4096u64
+pub const STREAMS_AHEAD_MAX: u32 = 256u32
+
+pub const WT_PATH: str = "/reach/1"
+pub const CERT_VALIDITY_SECS: u64 = 1123200u64
+pub const CERT_MAX_BROWSER_SECS: u64 = 1209600u64
+pub const CERT_BACKDATE_SECS: u64 = 3600u64
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: caller supplies DTLS/SCTP and HTTP/3 QUIC transport encryption"
+
+priv const KIND_DATA: u8 = 0u8
+priv const KIND_FIN: u8 = 1u8
+priv const KIND_RESET: u8 = 2u8
+priv const KIND_STOP: u8 = 3u8
+priv const KIND_CLOSE: u8 = 4u8
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 32i32
+priv const MAX_TCP_FRAME: u64 = 32768u64
+
+@derive(Copy, Eq)
+pub enum MuxError {
+    InvalidFrame,
+    ChunkTooLarge,
+    ReasonTooLong,
+    DatagramTooLarge,
+    NotAdmitted,
+    BufferExceeded,
+    StreamsOpenExceeded,
+    StreamsAheadExceeded,
+    NoCredits,
+    StreamNotFound,
+    StreamClosed,
+    CertPinMismatch,
+    CertExpired,
+    CertValidityTooLong,
+    BadSanName,
+    PathNotFound,
+    InvalidTimeout,
+    TimedOut,
+    SocketClosed,
+    NetworkError,
+}
+
+pub fn MuxError.label(err: MuxError) -> str {
+    match err {
+        .InvalidFrame => "invalid_frame",
+        .ChunkTooLarge => "chunk_too_large",
+        .ReasonTooLong => "reason_too_long",
+        .DatagramTooLarge => "datagram_too_large",
+        .NotAdmitted => "not_admitted",
+        .BufferExceeded => "buffer_exceeded",
+        .StreamsOpenExceeded => "streams_open_exceeded",
+        .StreamsAheadExceeded => "streams_ahead_exceeded",
+        .NoCredits => "no_credits",
+        .StreamNotFound => "stream_not_found",
+        .StreamClosed => "stream_closed",
+        .CertPinMismatch => "cert_pin_mismatch",
+        .CertExpired => "cert_expired",
+        .CertValidityTooLong => "cert_validity_too_long",
+        .BadSanName => "bad_san_name",
+        .PathNotFound => "path_not_found",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SocketClosed => "socket_closed",
+        .NetworkError => "network_error",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StreamDir {
+    Bi,
+    Uni,
+}
+
+@derive(Copy, Eq)
+pub enum StreamOpener {
+    Client,
+    Door,
+}
+
+/// QUIC-style stream id: `(n << 2) | (one_way << 1) | by_door`.
+pub fn stream_id(ordinal: u32, dir: StreamDir, opener: StreamOpener) -> u32 {
+    let one_way = match dir { .Bi => 0u32, .Uni => 2u32 }
+    let by_door = match opener { .Client => 0u32, .Door => 1u32 }
+    (ordinal << 2u32) | one_way | by_door
+}
+
+pub fn is_by_door(sid: u32) -> bool {
+    (sid & 1u32) == 1u32
+}
+
+pub fn is_one_way(sid: u32) -> bool {
+    (sid & 2u32) == 2u32
+}
+
+pub fn stream_ordinal(sid: u32) -> u32 {
+    sid >> 2u32
+}
+
+pub enum MuxFrame {
+    Data { stream: u32, bytes: Vec<u8> },
+    Fin { stream: u32 },
+    Reset { stream: u32, code: u32 },
+    Stop { stream: u32, code: u32 },
+    Close { code: u32, reason: str },
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24u32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn read_u32_be(s: [u8], off: u64) -> u32 {
+    (s[off].to_u32() << 24u32)
+        | (s[off + 1u64].to_u32() << 16u32)
+        | (s[off + 2u64].to_u32() << 8u32)
+        | s[off + 3u64].to_u32()
+}
+
+priv fn clone_vec(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+/// Encodes one `MuxFrame` on Channel 0 (`reach`), matching `door_rtc::Frame` byte-for-byte.
+pub fn MuxFrame.encode(frame: MuxFrame) -> Result<Vec<u8>, MuxError> {
+    match frame {
+        .Data { stream, bytes } => {
+            if bytes.len() > CHUNK_MAX { return .Err(.ChunkTooLarge) }
+            let out: Vec<u8> = Vec.with_capacity(5u64 + bytes.len())
+            out.push(KIND_DATA)
+            push_u32_be(mut out, stream)
+            for i in 0u64..bytes.len() { out.push(bytes[i]) }
+            .Ok(out)
+        },
+        .Fin { stream } => {
+            let out: Vec<u8> = Vec.with_capacity(5u64)
+            out.push(KIND_FIN)
+            push_u32_be(mut out, stream)
+            .Ok(out)
+        },
+        .Reset { stream, code } => {
+            let out: Vec<u8> = Vec.with_capacity(9u64)
+            out.push(KIND_RESET)
+            push_u32_be(mut out, stream)
+            push_u32_be(mut out, code)
+            .Ok(out)
+        },
+        .Stop { stream, code } => {
+            let out: Vec<u8> = Vec.with_capacity(9u64)
+            out.push(KIND_STOP)
+            push_u32_be(mut out, stream)
+            push_u32_be(mut out, code)
+            .Ok(out)
+        },
+        .Close { code, reason } => {
+            if reason.len() > REASON_MAX { return .Err(.ReasonTooLong) }
+            let out: Vec<u8> = Vec.with_capacity(5u64 + reason.len())
+            out.push(KIND_CLOSE)
+            push_u32_be(mut out, code)
+            for i in 0u64..reason.len() { out.push(reason.byte(i)) }
+            .Ok(out)
+        },
+    }
+}
+
+/// Decodes one `MuxFrame`, failing closed on unknown kinds, oversize payloads, or invalid UTF-8 close reasons.
+pub fn MuxFrame.decode(wire: [u8]) -> Result<MuxFrame, MuxError> {
+    if wire.len() < 5u64 { return .Err(.InvalidFrame) }
+    let kind = wire[0u64]
+    let word = read_u32_be(wire, 1u64)
+    let rest_len = wire.len() - 5u64
+    if kind == KIND_DATA {
+        if rest_len > CHUNK_MAX { return .Err(.ChunkTooLarge) }
+        let body: Vec<u8> = Vec.with_capacity(rest_len)
+        for i in 5u64..wire.len() { body.push(wire[i]) }
+        return .Ok(.Data { stream: word, bytes: body })
+    } else if kind == KIND_FIN {
+        if rest_len != 0u64 { return .Err(.InvalidFrame) }
+        return .Ok(.Fin { stream: word })
+    } else if kind == KIND_RESET {
+        if rest_len != 4u64 { return .Err(.InvalidFrame) }
+        return .Ok(.Reset { stream: word, code: read_u32_be(wire, 5u64) })
+    } else if kind == KIND_STOP {
+        if rest_len != 4u64 { return .Err(.InvalidFrame) }
+        return .Ok(.Stop { stream: word, code: read_u32_be(wire, 5u64) })
+    } else if kind == KIND_CLOSE {
+        if rest_len > REASON_MAX { return .Err(.ReasonTooLong) }
+        let b = std.bytes.Bytes.with_capacity(rest_len)
+        for i in 5u64..wire.len() { b.push_byte(wire[i]) }
+        let reason_res: Result<str, MuxError> = try {
+            .Ok(b.to_str()?)
+        } catch {
+            std.Malformed { .. } => .Err(.InvalidFrame),
+        }
+        let reason = reason_res?
+        return .Ok(.Close { code: word, reason: reason })
+    }
+    .Err(.InvalidFrame)
+}
+
+/// One multiplexed stream entry held by `MuxLink`.
+pub struct MuxStreamState {
+    pub id: u32,
+    pub unread: Vec<u8>,
+    pub fin: bool,
+    pub reset_code: Option<u32>,
+    pub stopped_code: Option<u32>,
+}
+
+/// Stateful stream & datagram multiplexer mirroring `reach-webrtc/src/mux.rs`.
+pub struct MuxLink {
+    pub by_door: bool,
+    pub admitted: bool,
+    pub credits_avail: u64,
+    pub next_bi: u32,
+    pub next_uni: u32,
+    pub peer_bi_high: u32,
+    pub peer_uni_high: u32,
+    pub unread_bytes: u64,
+    pub streams: Vec<MuxStreamState>,
+    pub datagrams_in: Vec<Vec<u8>>,
+    pub datagrams_dropped: u64,
+    pub closed_code: Option<u32>,
+    pub closed_reason: str,
+}
+
+pub fn MuxLink.new(by_door: bool) -> MuxLink {
+    MuxLink {
+        by_door: by_door,
+        admitted: !by_door,
+        credits_avail: CREDITS_MAX,
+        next_bi: 0u32,
+        next_uni: 0u32,
+        peer_bi_high: 0u32,
+        peer_uni_high: 0u32,
+        unread_bytes: 0u64,
+        streams: [],
+        datagrams_in: [],
+        datagrams_dropped: 0u64,
+        closed_code: .None,
+        closed_reason: "",
+    }
+}
+
+pub fn MuxLink.admit(mut link: MuxLink) {
+    link.admitted = true
+}
+
+pub fn MuxLink.release_credit(mut link: MuxLink) {
+    if link.credits_avail < CREDITS_MAX {
+        link.credits_avail += 1u64
+    }
+}
+
+priv fn find_stream_idx(streams: [MuxStreamState], sid: u32) -> Option<u64> {
+    for i in 0u64..streams.len() {
+        if streams[i].id == sid { return .Some(i) }
+    }
+    .None
+}
+
+pub fn MuxLink.open_bi(mut link: MuxLink) -> Result<u32, MuxError> {
+    if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
+    if link.streams.len() >= STREAMS_OPEN_MAX { return .Err(.StreamsOpenExceeded) }
+    let opener = if link.by_door { StreamOpener.Door } else { StreamOpener.Client }
+    let sid = stream_id(link.next_bi, .Bi, opener)
+    link.next_bi += 1u32
+    link.streams.push(MuxStreamState {
+        id: sid,
+        unread: [],
+        fin: false,
+        reset_code: .None,
+        stopped_code: .None,
+    })
+    .Ok(sid)
+}
+
+pub fn MuxLink.open_uni(mut link: MuxLink) -> Result<u32, MuxError> {
+    if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
+    if link.streams.len() >= STREAMS_OPEN_MAX { return .Err(.StreamsOpenExceeded) }
+    let opener = if link.by_door { StreamOpener.Door } else { StreamOpener.Client }
+    let sid = stream_id(link.next_uni, .Uni, opener)
+    link.next_uni += 1u32
+    link.streams.push(MuxStreamState {
+        id: sid,
+        unread: [],
+        fin: false,
+        reset_code: .None,
+        stopped_code: .None,
+    })
+    .Ok(sid)
+}
+
+/// Consumes one outbound flow-control credit and encodes a `MuxFrame.Data`.
+pub fn MuxLink.prepare_data_frame(mut link: MuxLink, sid: u32, payload: [u8]) -> Result<Vec<u8>, MuxError> {
+    if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
+    if link.credits_avail == 0u64 { return .Err(.NoCredits) }
+    if payload.len() > CHUNK_MAX { return .Err(.ChunkTooLarge) }
+    let wire = MuxFrame.encode(.Data { stream: sid, bytes: clone_vec(payload) })?
+    link.credits_avail -= 1u64
+    .Ok(wire)
+}
+
+/// Applies an incoming `MuxFrame` from the peer, enforcing pre-admit guards, stream caps, and buffer ceilings.
+pub fn MuxLink.on_frame(mut link: MuxLink, frame: MuxFrame) -> Result<(), MuxError> {
+    if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
+    match frame {
+        .Close { code, reason } => {
+            link.closed_code = .Some(code)
+            link.closed_reason = reason.clone()
+            .Ok(())
+        },
+        .Data { stream, bytes } => {
+            let peer_opened = is_by_door(stream) != link.by_door
+            if peer_opened && !link.admitted {
+                return .Err(.NotAdmitted)
+            }
+            let cap = if link.admitted { BUFFER_MAX } else { EARLY_BUFFER_MAX }
+            if link.unread_bytes + bytes.len() > cap {
+                return .Err(.BufferExceeded)
+            }
+            let idx = match find_stream_idx(link.streams.view_of(), stream) {
+                .Some(i) => i,
+                .None => {
+                    if !peer_opened { return .Err(.StreamNotFound) }
+                    let ord = stream_ordinal(stream)
+                    let high = if is_one_way(stream) { link.peer_uni_high } else { link.peer_bi_high }
+                    if ord >= high + STREAMS_AHEAD_MAX {
+                        return .Err(.StreamsAheadExceeded)
+                    }
+                    if link.streams.len() >= STREAMS_OPEN_MAX {
+                        return .Err(.StreamsOpenExceeded)
+                    }
+                    if is_one_way(stream) {
+                        if ord + 1u32 > link.peer_uni_high { link.peer_uni_high = ord + 1u32 }
+                    } else {
+                        if ord + 1u32 > link.peer_bi_high { link.peer_bi_high = ord + 1u32 }
+                    }
+                    link.streams.push(MuxStreamState {
+                        id: stream,
+                        unread: [],
+                        fin: false,
+                        reset_code: .None,
+                        stopped_code: .None,
+                    })
+                    link.streams.len() - 1u64
+                },
+            }
+            for i in 0u64..bytes.len() {
+                link.streams[idx].unread.push(bytes[i])
+            }
+            link.unread_bytes += bytes.len()
+            .Ok(())
+        },
+        .Fin { stream } => {
+            match find_stream_idx(link.streams.view_of(), stream) {
+                .Some(i) => { link.streams[i].fin = true; .Ok(()) },
+                .None => .Err(.StreamNotFound),
+            }
+        },
+        .Reset { stream, code } => {
+            match find_stream_idx(link.streams.view_of(), stream) {
+                .Some(i) => { link.streams[i].reset_code = .Some(code); .Ok(()) },
+                .None => .Err(.StreamNotFound),
+            }
+        },
+        .Stop { stream, code } => {
+            match find_stream_idx(link.streams.view_of(), stream) {
+                .Some(i) => { link.streams[i].stopped_code = .Some(code); .Ok(()) },
+                .None => .Err(.StreamNotFound),
+            }
+        },
+    }
+}
+
+/// Drains buffered bytes from `sid` and updates `unread_bytes`.
+pub fn MuxLink.take_stream_bytes(mut link: MuxLink, sid: u32) -> Result<Vec<u8>, MuxError> {
+    let idx = match find_stream_idx(link.streams.view_of(), sid) {
+        .Some(i) => i,
+        .None => return .Err(.StreamNotFound),
+    }
+    let taken = clone_vec(link.streams[idx].unread.view_of())
+    let n = taken.len()
+    link.streams[idx].unread.clear()
+    if link.unread_bytes >= n { link.unread_bytes -= n } else { link.unread_bytes = 0u64 }
+    .Ok(taken)
+}
+
+/// Accepts an incoming unreliable datagram on Channel 1 (`reach-datagrams`).
+/// Rejects before admission and above `DATAGRAM_MAX`; drops oldest if `DATAGRAMS_QUEUED_MAX` is reached.
+pub fn MuxLink.on_datagram(mut link: MuxLink, payload: [u8]) -> Result<(), MuxError> {
+    if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
+    if !link.admitted { return .Err(.NotAdmitted) }
+    if payload.len() > DATAGRAM_MAX { return .Err(.DatagramTooLarge) }
+    if link.datagrams_in.len() >= DATAGRAMS_QUEUED_MAX {
+        let kept: Vec<Vec<u8>> = Vec.with_capacity(DATAGRAMS_QUEUED_MAX)
+        for i in 1u64..link.datagrams_in.len() {
+            kept.push(clone_vec(link.datagrams_in[i].view_of()))
+        }
+        link.datagrams_in = kept
+        link.datagrams_dropped += 1u64
+    }
+    link.datagrams_in.push(clone_vec(payload))
+    .Ok(())
+}
+
+// --- WebTransport Door Cert Pinning & `/reach/1` Path Guard ---
+
+/// Validates a DNS SAN or IP literal name for a door certificate (rejects unspecified/multicast/broadcast/bad labels).
+pub fn validate_san_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 253u64 { return false }
+    if str_eq(name, "0.0.0.0") || str_eq(name, "255.255.255.255") || str_eq(name, "::") {
+        return false
+    }
+    // Check IPv4
+    let all_v4 = true
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8) { all_v4 = false }
+    }
+    if all_v4 {
+        let dots = 0u64
+        let part_len = 0u64
+        let part_val = 0u64
+        let first_oct = 0u64
+        for i in 0u64..n {
+            let b = name.byte(i)
+            if b == 46u8 {
+                if part_len == 0u64 || part_val > 255u64 { return false }
+                if dots == 0u64 { first_oct = part_val }
+                dots += 1u64
+                part_len = 0u64
+                part_val = 0u64
+            } else {
+                part_len += 1u64
+                if part_len > 3u64 { return false }
+                part_val = part_val * 10u64 + (b - 48u8).to_u64()
+            }
+        }
+        if dots != 3u64 || part_len == 0u64 || part_val > 255u64 { return false }
+        if first_oct >= 224u64 && first_oct <= 239u64 { return false }
+        return true
+    }
+    // Check DNS labels
+    let lbl_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let is_dot = if i == n { true } else { name.byte(i) == 46u8 }
+        if is_dot {
+            let len = i - lbl_start
+            if len == 0u64 || len > 63u64 { return false }
+            if name.byte(lbl_start) == 45u8 || name.byte(i - 1u64) == 45u8 { return false }
+            for j in lbl_start..i {
+                let c = name.byte(j)
+                let ok = (c >= 48u8 && c <= 57u8)
+                    || (c >= 65u8 && c <= 90u8)
+                    || (c >= 97u8 && c <= 122u8)
+                    || c == 45u8
+                if !ok { return false }
+            }
+            lbl_start = i + 1u64
+        }
+    }
+    true
+}
+
+pub struct DoorCertPin {
+    pub fingerprint: Vec<u8>,
+    pub not_before_s: u64,
+    pub not_after_s: u64,
+}
+
+/// Computes SHA-256 certificate pin and validates the `< 14d` WebTransport browser validity window.
+pub fn DoorCertPin.from_der(
+    san_name: str,
+    cert_der: [u8],
+    not_before_s: u64,
+    not_after_s: u64,
+) -> Result<DoorCertPin, MuxError> {
+    if !validate_san_name(san_name) { return .Err(.BadSanName) }
+    if cert_der.len() == 0u64 { return .Err(.InvalidFrame) }
+    if not_after_s <= not_before_s { return .Err(.CertExpired) }
+    if not_after_s - not_before_s > CERT_MAX_BROWSER_SECS {
+        return .Err(.CertValidityTooLong)
+    }
+    let fp = bm_aead_hkdf.sha256(cert_der)
+    .Ok(DoorCertPin {
+        fingerprint: fp,
+        not_before_s: not_before_s,
+        not_after_s: not_after_s,
+    })
+}
+
+/// Verifies presented certificate DER against `pinned` via constant-time `ct_eq` and checks `[not_before, not_after)`.
+pub fn DoorCertPin.verify(pinned: DoorCertPin, presented_der: [u8], now_s: u64) -> Result<(), MuxError> {
+    if now_s < pinned.not_before_s || now_s >= pinned.not_after_s {
+        return .Err(.CertExpired)
+    }
+    let got = bm_aead_hkdf.sha256(presented_der)
+    if !bm_aead_hkdf.ct_eq(got.view_of(), pinned.fingerprint.view_of()) {
+        return .Err(.CertPinMismatch)
+    }
+    .Ok(())
+}
+
+/// Enforces the WebTransport door path (`/reach/1`); any other path answers `404` before a session exists.
+pub fn check_wt_path(path: str) -> u16 {
+    if str_eq(path, WT_PATH) { 200u16 } else { 404u16 }
+}
+
+// --- Live OS Loopback TCP (Channel 0) + UDP (Channel 1) Carrier ---
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, MuxError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let reg = try { std.sys.Poll.register(mut poll, raw, token, interest)?; true } catch { std.sys.IoError { .. } => false }
+    if !reg { std.sys.Poll.close(mut poll) ?? (); return .Err(.NetworkError) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, MuxError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let ok = try { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?; true } catch { e => is_retryable(e) }
+        if !ok { break .Err(.NetworkError) }
+        let hit = for i in 0u64..events.len() { if events[i].token.raw == POLL_TOKEN { break true } } else { false }
+        if hit { break .Ok(true) }
+        if std.sys.Clock.now() >= deadline_ns { break .Ok(false) }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn bind_udp_loopback() -> Result<(i32, u16), MuxError> needs { std.sys.Net } {
+    let fd = try { std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let ok = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
+    let pres: Result<u16, MuxError> = if ok {
+        try { .Ok(std.sys.Net.local_port(f)?) } catch { std.sys.IoError { .. } => .Err(.NetworkError) }
+    } else { .Err(.NetworkError) }
+    let _ = std.os.into_raw(move f)
+    match pres {
+        .Ok(p) => .Ok((raw, p)),
+        .Err(e) => { close_raw_fd(raw); .Err(e) },
+    }
+}
+
+priv fn listen_tcp_loopback() -> Result<(i32, u16), MuxError> needs { std.sys.Net } {
+    let l = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG })?
+    } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
+    let ok = try { std.sys.Net.set_nonblocking(l, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { std.sys.Net.close_quiet(move l); return .Err(.NetworkError) }
+    let pres: Result<u16, MuxError> = try { .Ok(std.sys.Net.local_port(l)?) } catch { std.sys.IoError { .. } => .Err(.NetworkError) }
+    match pres {
+        .Ok(p) => .Ok((std.os.into_raw(move l), p)),
+        .Err(e) => { std.sys.Net.close_quiet(move l); .Err(e) },
+    }
+}
+
+priv fn write_len_frame_tcp(fd: i32, payload: [u8], timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if payload.len() > MAX_TCP_FRAME { return .Err(.ChunkTooLarge) }
+    let tx = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    let n32 = payload.len().to_u32()
+    tx.push_byte((n32 >> 24u32).to_u8())
+    tx.push_byte(((n32 >> 16u32) & 0xffu32).to_u8())
+    tx.push_byte(((n32 >> 8u32) & 0xffu32).to_u8())
+    tx.push_byte((n32 & 0xffu32).to_u8())
+    for i in 0u64..payload.len() { tx.push_byte(payload[i]) }
+    let total = tx.len()
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(f, tx, sent)?) } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => { if n == 0u64 { return .Err(.NetworkError) }; sent += n },
+            .Err(e) => {
+                if !is_retryable(e) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd(fd, true, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let out: Vec<u8> = Vec.with_capacity(want)
+    while out.len() < want {
+        let need = want - out.len()
+        let chunk = std.bytes.Bytes.with_capacity(need)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?) } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { return .Err(.InvalidFrame) }
+                for i in 0u64..chunk.len() { out.push(chunk.byte(i)) }
+            },
+            .Err(e) => {
+                if !is_retryable(e) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+    .Ok(out)
+}
+
+priv fn read_len_frame_tcp(fd: i32, timeout_ms: u64) -> Result<Vec<u8>, MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = read_exact_tcp(fd, 4u64, timeout_ms)?
+    let n = read_u32_be(hdr.view_of(), 0u64).to_u64()
+    if n == 0u64 || n > MAX_TCP_FRAME { return .Err(.InvalidFrame) }
+    read_exact_tcp(fd, n, timeout_ms)
+}
+
+/// Live loopback WebRTC/WebTransport mux host pairing Channel 0 (TCP) & Channel 1 (UDP).
+pub struct WebRtcMuxHost {
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub cert_pin: DoorCertPin,
+    pub link: MuxLink,
+    pub frames_received: u64,
+    pub datagrams_received: u64,
+    pub path_404_count: u64,
+    priv tcp_listener_fd: i32,
+    priv tcp_conn_fd: i32,
+    priv udp_fd: i32,
+    priv closed: bool,
+}
+
+pub fn WebRtcMuxHost.bind_loopback(cert_pin: DoorCertPin) -> Result<WebRtcMuxHost, MuxError> needs { std.sys.Net } {
+    let (tfd, tport) = listen_tcp_loopback()?
+    let (ufd, uport) = match bind_udp_loopback() {
+        .Ok(p) => p,
+        .Err(e) => { close_raw_fd(tfd); return .Err(e) },
+    }
+    .Ok(WebRtcMuxHost {
+        tcp_port: tport,
+        udp_port: uport,
+        cert_pin: DoorCertPin {
+            fingerprint: clone_vec(cert_pin.fingerprint.view_of()),
+            not_before_s: cert_pin.not_before_s,
+            not_after_s: cert_pin.not_after_s,
+        },
+        link: MuxLink.new(true),
+        frames_received: 0u64,
+        datagrams_received: 0u64,
+        path_404_count: 0u64,
+        tcp_listener_fd: tfd,
+        tcp_conn_fd: -1i32,
+        udp_fd: ufd,
+        closed: false,
+    })
+}
+
+pub fn WebRtcMuxHost.close(mut host: WebRtcMuxHost) needs { std.sys.Net } {
+    if !host.closed {
+        close_raw_fd(host.tcp_conn_fd)
+        close_raw_fd(host.tcp_listener_fd)
+        close_raw_fd(host.udp_fd)
+        host.tcp_conn_fd = -1i32
+        host.tcp_listener_fd = -1i32
+        host.udp_fd = -1i32
+        host.closed = true
+    }
+}
+
+pub fn WebRtcMuxHost.accept_channel0(mut host: WebRtcMuxHost, timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(host.tcp_listener_fd)
+        let acc: Result<Option<i32>, MuxError> = try {
+            let c = std.sys.Net.accept_nonblocking(l)?
+            let nb = try { std.sys.Net.set_nonblocking(c, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !nb { std.sys.Net.close_quiet(move c); .Err(.NetworkError) } else { .Ok(.Some(std.os.into_raw(move c))) }
+        } catch { e => if is_retryable(e) { .Ok(.None) } else { .Err(.NetworkError) } }
+        let _ = std.os.into_raw(move l)
+        match acc {
+            .Ok(.Some(cfd)) => { host.tcp_conn_fd = cfd; return .Ok(()) },
+            .Ok(.None) => {
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd(host.tcp_listener_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+/// Evaluates an incoming WebTransport path request; records 404 count on mismatch.
+pub fn WebRtcMuxHost.check_request_path(mut host: WebRtcMuxHost, path: str) -> Result<(), MuxError> {
+    if check_wt_path(path) != 200u16 {
+        host.path_404_count += 1u64
+        return .Err(.PathNotFound)
+    }
+    .Ok(())
+}
+
+pub fn WebRtcMuxHost.recv_mux_frame(mut host: WebRtcMuxHost, timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed || host.tcp_conn_fd < 0i32 { return .Err(.SocketClosed) }
+    let raw = read_len_frame_tcp(host.tcp_conn_fd, timeout_ms)?
+    let frame = MuxFrame.decode(raw.view_of())?
+    host.link.on_frame(frame)?
+    host.frames_received += 1u64
+    .Ok(())
+}
+
+pub fn WebRtcMuxHost.recv_datagram(mut host: WebRtcMuxHost, timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if host.closed { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let f = std.os.from_raw(host.udp_fd)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, 2048u64)?)
+        } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                let vec: Vec<u8> = Vec.with_capacity(info.len)
+                for i in 0u64..info.len { vec.push(buf.byte(i)) }
+                host.link.on_datagram(vec.view_of())?
+                host.datagrams_received += 1u64
+                return .Ok(())
+            },
+            .Err(e) => {
+                if !is_retryable(e) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd(host.udp_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+}
+
+pub struct WebRtcMuxClient {
+    pub link: MuxLink,
+    pub host_udp_port: u16,
+    priv tcp_fd: i32,
+    priv udp_fd: i32,
+    priv closed: bool,
+}
+
+pub fn WebRtcMuxClient.connect_loopback(
+    host_tcp_port: u16,
+    host_udp_port: u16,
+    timeout_ms: u64,
+) -> Result<WebRtcMuxClient, MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(host_tcp_port))?
+    } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
+    let tfd = match started {
+        .Connected { fd } => {
+            let nb = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !nb { std.sys.Net.close_quiet(move fd); return .Err(.NetworkError) }
+            std.os.into_raw(move fd)
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd(raw, true, timeout_ms) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); return .Err(e) } }
+            if !ready { close_raw_fd(raw); return .Err(.TimedOut) }
+            let f = std.os.from_raw(raw)
+            let ok = try { std.sys.Net.connect_finish(f)?; std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
+            let raw2 = std.os.into_raw(move f)
+            if !ok { close_raw_fd(raw2); return .Err(.NetworkError) }
+            raw2
+        },
+    }
+    let (ufd, _) = match bind_udp_loopback() {
+        .Ok(p) => p,
+        .Err(e) => { close_raw_fd(tfd); return .Err(e) },
+    }
+    .Ok(WebRtcMuxClient {
+        link: MuxLink.new(false),
+        host_udp_port: host_udp_port,
+        tcp_fd: tfd,
+        udp_fd: ufd,
+        closed: false,
+    })
+}
+
+pub fn WebRtcMuxClient.send_data(
+    mut cli: WebRtcMuxClient,
+    sid: u32,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cli.closed { return .Err(.SocketClosed) }
+    let wire = cli.link.prepare_data_frame(sid, payload)?
+    write_len_frame_tcp(cli.tcp_fd, wire.view_of(), timeout_ms)
+}
+
+pub fn WebRtcMuxClient.send_frame(
+    cli: WebRtcMuxClient,
+    frame: MuxFrame,
+    timeout_ms: u64,
+) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cli.closed { return .Err(.SocketClosed) }
+    let wire = MuxFrame.encode(frame)?
+    write_len_frame_tcp(cli.tcp_fd, wire.view_of(), timeout_ms)
+}
+
+pub fn WebRtcMuxClient.send_datagram(
+    cli: WebRtcMuxClient,
+    payload: [u8],
+) -> Result<u64, MuxError> needs { std.sys.Net } {
+    if cli.closed { return .Err(.SocketClosed) }
+    let f = std.os.from_raw(cli.udp_fd)
+    let res: Result<u64, MuxError> = try {
+        .Ok(std.sys.Net.send_to(f, std.sys.SocketAddr.localhost(cli.host_udp_port), payload)?)
+    } catch { std.sys.IoError { .. } => .Err(.NetworkError) }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+pub fn WebRtcMuxClient.close(mut cli: WebRtcMuxClient) needs { std.sys.Net } {
+    if !cli.closed {
+        close_raw_fd(cli.tcp_fd)
+        close_raw_fd(cli.udp_fd)
+        cli.tcp_fd = -1i32
+        cli.udp_fd = -1i32
+        cli.closed = true
+    }
+}
+
+pub fn WebRtcMuxHost.snapshot_json(host: WebRtcMuxHost) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"framing_only\":true,\"wt_path\":\"/reach/1\",\"admitted\":")
+    out.push_str(if host.link.admitted { "true" } else { "false" })
+    out.push_str(",\"streams\":")
+    out.push_u64(host.link.streams.len())
+    out.push_str(",\"unread_bytes\":")
+    out.push_u64(host.link.unread_bytes)
+    out.push_str(",\"frames_received\":")
+    out.push_u64(host.frames_received)
+    out.push_str(",\"datagrams_received\":")
+    out.push_u64(host.datagrams_received)
+    out.push_str(",\"path_404_count\":")
+    out.push_u64(host.path_404_count)
+    out.push_str(",\"endpoint\":\"<redacted>\",\"ice\":\"<redacted>\"}")
+    out.into_str_lossy()
+}

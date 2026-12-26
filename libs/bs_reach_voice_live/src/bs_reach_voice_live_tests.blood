@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+namespace bs_reach_voice_live
+
+test "VoiceHeader 12-byte datagram codec and wrap-aware EpochFence fail closed on invalid frames" {
+    let hdr = VoiceHeader {
+        kind: .Reply,
+        flags: FLAG_FEC | FLAG_LAST,
+        epoch: 65535u16,
+        seq: 42u32,
+        media_ts: 960u32,
+    }
+    let payload: Vec<u8> = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let wire = match encode_voice_datagram(hdr, payload.view_of()) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    assert wire.len() == 16u64
+    let dec = match decode_voice_datagram(wire.view_of()) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return },
+    }
+    assert dec.header == hdr
+    assert dec.payload.len() == 4u64
+
+    // Unknown flag bit fails closed
+    let bad_hdr = VoiceHeader { kind: .Mic, flags: 0x80u8, epoch: 1u16, seq: 1u32, media_ts: 0u32 }
+    assert encode_voice_datagram(bad_hdr, payload.view_of()) is .Err(.UnknownFlags)
+    let bad_kind: Vec<u8> = [9u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    assert decode_voice_datagram(bad_kind.view_of()) is .Err(.UnknownKind)
+
+    // Wrap-aware EpochFence across 65535 -> 0
+    assert epoch_after(0u16, 65535u16)
+    assert !epoch_after(65535u16, 0u16)
+    let fence = EpochFence.new()
+    assert fence.check(65535u16) == .Newer
+    assert fence.check(0u16) == .Newer
+    assert fence.check(65535u16) == .Stale
+}
+
+test "VoiceJitterBuffer handles DIRECT/RELAYED depths, FEC recovery, late growth, quiet shrink, and live loopback TCP/UDP" {
+    provide { std.sys.Host } {
+        let pair = match VoiceLoopbackPair.open(500u64) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        defer VoiceLoopbackPair.close(mut pair)
+
+        let hello = "{\"v\":1,\"codec\":\"opus\",\"rate_hz\":24000,\"frame_ms\":20}"
+        assert write_control_frame(pair.ctrl_client_fd, hello, 500u64) is .Ok(())
+        let got_ctrl = match read_control_frame(pair.ctrl_server_fd, 500u64) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert got_ctrl == hello
+
+        let jb = VoiceJitterBuffer.new(JitterDepths.for_via("direct"))
+        assert jb.counts.depth_ms == 40u32
+        assert JitterDepths.for_via("relay").start_ms == 60u32
+
+        // Send slot 0 and slot 2 (with FLAG_FEC so missing slot 1 recovers via FEC!) over real UDP
+        let h0 = VoiceHeader { kind: .Reply, flags: 0u8, epoch: 1u16, seq: 1u32, media_ts: 0u32 }
+        let h2 = VoiceHeader { kind: .Reply, flags: FLAG_FEC, epoch: 1u16, seq: 3u32, media_ts: 960u32 }
+        let pkt: Vec<u8> = [0xaau8, 0xbbu8, 0xccu8]
+        assert VoiceLoopbackPair.send_udp_datagram(pair.udp_server_fd, pair.udp_client_port, h0, pkt.view_of()) is .Ok(15u64)
+        assert VoiceLoopbackPair.send_udp_datagram(pair.udp_server_fd, pair.udp_client_port, h2, pkt.view_of()) is .Ok(15u64)
+
+        let d0 = match VoiceLoopbackPair.recv_udp_datagram(pair.udp_client_fd, 500u64) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        let d2 = match VoiceLoopbackPair.recv_udp_datagram(pair.udp_client_fd, 500u64) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return },
+        }
+        jb.push(d0.header, d0.payload.len(), 1000u32, 100u64)
+        jb.push(d2.header, d2.payload.len(), 1000u32, 120u64)
+
+        // Poll at t=180ms (due slots: 0@140ms, 1@160ms FEC-recovered, 2@180ms decoded)
+        let rel = jb.poll(180u64)
+        assert rel.len() == 3u64
+        assert rel[0u64].kind == .Decoded
+        assert rel[1u64].kind == .FecRecovered
+        assert rel[2u64].kind == .Decoded
+        assert jb.counts.fec_recovered == 1u64
+
+        // Late arrival for slot 1 grows depth by 20ms (40 -> 60ms)
+        let h1_late = VoiceHeader { kind: .Reply, flags: 0u8, epoch: 1u16, seq: 2u32, media_ts: 480u32 }
+        jb.push(h1_late, 3u64, 1000u32, 190u64)
+        assert jb.counts.late == 1u64
+        assert jb.counts.depth_ms == 60u32
+        assert jb.counts.grew == 1u64
+
+        // Quiet slot > 1000ms later shrinks depth back by 20ms (60 -> 40ms)
+        let h3_quiet = VoiceHeader { kind: .Reply, flags: FLAG_LAST, epoch: 1u16, seq: 4u32, media_ts: 1440u32 }
+        jb.push(h3_quiet, 3u64, 50u32, 1200u64)
+        let rel2 = jb.poll(1300u64)
+        assert rel2.len() == 1u64
+        assert rel2[0u64].is_last
+        assert jb.counts.shrank == 1u64
+        assert jb.counts.depth_ms == 40u32
+
+        // Epoch advance via audio_reset drops older epoch datagrams as stale
+        assert jb.advance_epoch(2u16)
+        jb.push(h0, 3u64, 500u32, 1310u64)
+        assert jb.counts.stale == 1u64
+        assert !jb.snapshot_json().contains("127.0.0.1")
+    }
+}

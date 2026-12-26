@@ -1,0 +1,1670 @@
+// SPDX-License-Identifier: MIT
+/// `bs_reach_nearby_live`: clean-room port of Reach nearby gateway discovery TXT validation
+/// and loopback TCP commit-then-reveal 6-digit SAS pairing door with RFC 8439
+/// ChaCha20-Poly1305 (`bm_aead_hkdf`) invitation sealing.
+namespace bs_reach_nearby_live
+
+pub const SERVICE_TYPE: str = "_reach._tcp"
+pub const WS_KEY: str = "ws"
+pub const TXT_VERSION: str = "1"
+pub const VALUE_MAX: u64 = 32u64
+pub const GATEWAY_ID_LEN: u64 = 10u64
+pub const MAX_TXT_PAIRS: u64 = 32u64
+
+pub const DOOR_VERSION: u32 = 1u32
+pub const LINE_MAX: u64 = 2048u64
+pub const REQUEST_TTL_MS: u64 = 120000u64
+pub const PENDING_MAX: u64 = 4u64
+pub const NONCE_LEN: u64 = 16u64
+pub const EPHEMERAL_KEY_LEN: u64 = 32u64
+pub const REQUEST_ID_LEN: u64 = 12u64
+pub const LABEL_MAX: u64 = 32u64
+pub const CODE_DIGITS: u64 = 6u64
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+
+priv const COMMIT_DOMAIN: str = "reach-nearby-commit-v1"
+priv const TRANSCRIPT_DOMAIN: str = "reach-nearby-code-v1"
+priv const SEAL_SALT: str = "reach-nearby-seal-v1"
+priv const SEAL_AAD: str = "reach-nearby-invitation-v1"
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 32i32
+
+@derive(Copy, Eq)
+pub enum TxtError {
+    UnknownKey,
+    Duplicate,
+    Shape,
+    SecretShaped,
+    AddressShaped,
+}
+
+pub fn TxtError.label(err: TxtError) -> str {
+    match err {
+        .UnknownKey => "unknown_key",
+        .Duplicate => "duplicate",
+        .Shape => "shape",
+        .SecretShaped => "secret_shaped",
+        .AddressShaped => "address_shaped",
+    }
+}
+
+pub struct TxtPair {
+    pub key: str,
+    pub value: str,
+}
+
+pub struct TxtRecord {
+    pub pairs: Vec<TxtPair>,
+}
+
+@derive(Copy, Eq)
+pub enum DeviceKind {
+    Computer,
+    Phone,
+}
+
+pub fn DeviceKind.word(k: DeviceKind) -> str {
+    match k {
+        .Computer => "computer",
+        .Phone => "phone",
+    }
+}
+
+pub fn device_kind_from_word(w: str) -> Option<DeviceKind> {
+    if str_eq(w, "computer") {
+        .Some(.Computer)
+    } else if str_eq(w, "phone") {
+        .Some(.Phone)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Refusal {
+    Off,
+    Busy,
+    Shape,
+    Commit,
+    Declined,
+    Code,
+    Expired,
+    Reach,
+}
+
+pub fn Refusal.word(r: Refusal) -> str {
+    match r {
+        .Off => "off",
+        .Busy => "busy",
+        .Shape => "shape",
+        .Commit => "commit",
+        .Declined => "declined",
+        .Code => "code",
+        .Expired => "expired",
+        .Reach => "reach",
+    }
+}
+
+pub fn refusal_from_word(w: str) -> Option<Refusal> {
+    if str_eq(w, "off") { .Some(.Off) }
+    else if str_eq(w, "busy") { .Some(.Busy) }
+    else if str_eq(w, "shape") { .Some(.Shape) }
+    else if str_eq(w, "commit") { .Some(.Commit) }
+    else if str_eq(w, "declined") { .Some(.Declined) }
+    else if str_eq(w, "code") { .Some(.Code) }
+    else if str_eq(w, "expired") { .Some(.Expired) }
+    else if str_eq(w, "reach") { .Some(.Reach) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum NearbyDoorError {
+    Refused(Refusal),
+    Shape,
+    Crypto,
+    InvalidConfig,
+    InvalidTimeout,
+    TimedOut,
+    SocketClosed,
+    NetworkError,
+    LineTooLong,
+}
+
+pub fn NearbyDoorError.label(err: NearbyDoorError) -> str {
+    match err {
+        .Refused(r) => r.word(),
+        .Shape => "shape",
+        .Crypto => "crypto",
+        .InvalidConfig => "invalid_config",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SocketClosed => "socket_closed",
+        .NetworkError => "network_error",
+        .LineTooLong => "line_too_long",
+    }
+}
+
+pub struct NearbyGateway {
+    pub instance_name: str,
+    pub gateway_id: str,
+    pub proto_version: str,
+    pub takes_pair: bool,
+    pub ws_port: Option<u16>,
+}
+
+pub struct PendingRequest {
+    pub request_id: str,
+    pub label: str,
+    pub kind: DeviceKind,
+    pub client_key: Vec<u8>,
+    pub door_key: Vec<u8>,
+    pub client_commit: Vec<u8>,
+    pub door_nonce: Vec<u8>,
+    pub client_nonce: Vec<u8>,
+    pub revealed: bool,
+    pub sas_code: str,
+    pub expires_at_ms: u64,
+}
+
+pub enum OwnerDecision {
+    Approve {
+        code: str,
+        invitation: str,
+        shared_secret: Vec<u8>,
+    },
+    Decline,
+}
+
+pub struct SasExchangeOutcome {
+    pub request_id: str,
+    pub label: str,
+    pub kind: DeviceKind,
+    pub sas_code: str,
+    pub approved: bool,
+    pub refusal: Option<Refusal>,
+}
+
+pub struct ClientPairOutcome {
+    pub request_id: str,
+    pub sas_code: str,
+    pub invitation: str,
+}
+
+pub struct NearbyDoorServer {
+    pub gateway_id: str,
+    pub taking_requests: bool,
+    pub tcp_port: u16,
+    pub pending: Vec<PendingRequest>,
+    pub approved_count: u64,
+    pub refused_count: u64,
+    pub commit_mismatch_count: u64,
+    pub expired_count: u64,
+    priv next_req_seq: u64,
+    priv tcp_fd: i32,
+    priv closed: bool,
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn starts_with_lower(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if ascii_lower(s.byte(i)) != ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_lower(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let lim = haystack.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let hit = for j in 0u64..needle.len() {
+            if ascii_lower(haystack.byte(i + j)) != ascii_lower(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_base32_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 50u8 && b <= 55u8)
+}
+
+priv fn is_known_txt_key(k: str) -> bool {
+    str_eq(k, "txtvers")
+        || str_eq(k, "id")
+        || str_eq(k, "proto")
+        || str_eq(k, "pair")
+        || str_eq(k, WS_KEY)
+}
+
+priv fn has_truncated_github_prefix(s: str) -> bool {
+    if s.len() < 4u64 {
+        return false
+    }
+    let b0 = ascii_lower(s.byte(0u64))
+    let b1 = ascii_lower(s.byte(1u64))
+    let b2 = ascii_lower(s.byte(2u64))
+    let b3 = s.byte(3u64)
+    b0 == 103u8
+        && b1 == 104u8
+        && (b2 == 112u8 || b2 == 111u8 || b2 == 117u8 || b2 == 115u8 || b2 == 114u8)
+        && b3 == 95u8
+}
+
+/// Rejects values shaped like API keys, bearer tokens, PEM blocks, long hex/base64 secrets, or invitations.
+pub fn secret_shaped(val: str) -> bool {
+    if starts_with_lower(val, "sk-")
+        || starts_with_lower(val, "sk_")
+        || starts_with_lower(val, "pk_")
+        || starts_with_lower(val, "github_pat_")
+        || starts_with_lower(val, "xox")
+        || starts_with_lower(val, "akia")
+        || starts_with_lower(val, "aiza")
+        || starts_with_lower(val, "eyj")
+        || starts_with_lower(val, "-----begin")
+        || starts_with_lower(val, "reach-inv")
+        || has_truncated_github_prefix(val)
+    {
+        return true
+    }
+    let hex_run = 0u64
+    let tok_run = 0u64
+    let has_upper = false
+    let has_lower = false
+    let has_digit = false
+    for i in 0u64..val.len() {
+        let b = val.byte(i)
+        if is_ascii_hex(b) {
+            hex_run += 1u64
+            if hex_run >= 16u64 {
+                return true
+            }
+        } else {
+            hex_run = 0u64
+        }
+        if is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 43u8 || b == 47u8 || b == 61u8 {
+            tok_run += 1u64
+            if b >= 65u8 && b <= 90u8 { has_upper = true }
+            if b >= 97u8 && b <= 122u8 { has_lower = true }
+            if is_ascii_digit(b) { has_digit = true }
+            let classes = (if has_upper { 1u64 } else { 0u64 })
+                + (if has_lower { 1u64 } else { 0u64 })
+                + (if has_digit { 1u64 } else { 0u64 })
+            if tok_run >= 20u64 && classes >= 2u64 {
+                return true
+            }
+        } else {
+            tok_run = 0u64
+            has_upper = false
+            has_lower = false
+            has_digit = false
+        }
+    }
+    false
+}
+
+priv fn is_ipv4_literal(s: str) -> bool {
+    let dots = 0u64
+    let part_len = 0u64
+    let part_val = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 {
+            if part_len == 0u64 || part_val > 255u64 {
+                return false
+            }
+            dots += 1u64
+            part_len = 0u64
+            part_val = 0u64
+        } else if is_ascii_digit(b) {
+            part_len += 1u64
+            if part_len > 3u64 {
+                return false
+            }
+            part_val = part_val * 10u64 + (b - 48u8).to_u64()
+        } else {
+            return false
+        }
+    }
+    dots == 3u64 && part_len > 0u64 && part_val <= 255u64
+}
+
+/// Rejects values shaped like IPv4/IPv6 addresses, `.local` hostnames, or URLs.
+pub fn address_shaped(val: str) -> bool {
+    if is_ipv4_literal(val) {
+        return true
+    }
+    if contains_lower(val, ":") || contains_lower(val, ".local") || contains_lower(val, "://") {
+        return true
+    }
+    false
+}
+
+/// Validates and builds a closed-key nearby TXT record, failing closed on secrets or addresses.
+pub fn TxtRecord.build(pairs: [TxtPair]) -> Result<TxtRecord, TxtError> {
+    let kept: Vec<TxtPair> = Vec.with_capacity(pairs.len())
+    for i in 0u64..pairs.len() {
+        let k = pairs[i].key
+        let v = pairs[i].value
+        if !is_known_txt_key(k) {
+            return .Err(.UnknownKey)
+        }
+        for j in 0u64..kept.len() {
+            if str_eq(kept[j].key, k) {
+                return .Err(.Duplicate)
+            }
+        }
+        if v.len() == 0u64 || v.len() > VALUE_MAX {
+            return .Err(.Shape)
+        }
+        for c in 0u64..v.len() {
+            let b = v.byte(c)
+            if b < 33u8 || b > 126u8 {
+                return .Err(.Shape)
+            }
+        }
+        if secret_shaped(v) {
+            return .Err(.SecretShaped)
+        }
+        if address_shaped(v) {
+            return .Err(.AddressShaped)
+        }
+        kept.push(TxtPair { key: k.clone(), value: v.clone() })
+    }
+    .Ok(TxtRecord { pairs: kept })
+}
+
+pub fn TxtRecord.with_pair(rec: TxtRecord, key: str, value: str) -> Result<TxtRecord, TxtError> {
+    let all: Vec<TxtPair> = Vec.with_capacity(rec.pairs.len() + 1u64)
+    for i in 0u64..rec.pairs.len() {
+        all.push(TxtPair { key: rec.pairs[i].key.clone(), value: rec.pairs[i].value.clone() })
+    }
+    all.push(TxtPair { key: key.clone(), value: value.clone() })
+    TxtRecord.build(all.view_of())
+}
+
+/// Encodes `TxtRecord` into DNS TXT rdata (1-byte length prefix per `key=value`).
+pub fn TxtRecord.to_rdata(rec: TxtRecord) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..rec.pairs.len() {
+        let k = rec.pairs[i].key
+        let v = rec.pairs[i].value
+        let item_len = k.len() + 1u64 + v.len()
+        out.push(item_len.to_u8())
+        for j in 0u64..k.len() {
+            out.push(k.byte(j))
+        }
+        out.push(61u8)
+        for j in 0u64..v.len() {
+            out.push(v.byte(j))
+        }
+    }
+    out
+}
+
+/// Parses DNS TXT rdata leniently (up to `MAX_TXT_PAIRS` entries, keys lowercased).
+pub fn parse_rdata(rdata: [u8]) -> Vec<TxtPair> {
+    let pairs: Vec<TxtPair> = []
+    let at = 0u64
+    while at < rdata.len() && pairs.len() < MAX_TXT_PAIRS {
+        let len = rdata[at].to_u64()
+        let start = at + 1u64
+        let end = start + len
+        if end > rdata.len() {
+            break
+        }
+        let eq_pos: Option<u64> = .None
+        for i in start..end {
+            if rdata[i] == 61u8 {
+                if eq_pos is .None {
+                    eq_pos = .Some(i)
+                }
+            }
+        }
+        let key_end = match eq_pos {
+            .Some(pos) => pos,
+            .None => end,
+        }
+        if key_end > start {
+            let kb = std.bytes.Bytes.with_capacity(key_end - start)
+            for i in start..key_end {
+                kb.push_byte(ascii_lower(rdata[i]))
+            }
+            let vb = std.bytes.Bytes.with_capacity(if end > key_end { end - key_end } else { 0u64 })
+            match eq_pos {
+                .Some(pos) => {
+                    for i in (pos + 1u64)..end {
+                        vb.push_byte(rdata[i])
+                    }
+                },
+                .None => {},
+            }
+            pairs.push(TxtPair {
+                key: kb.into_str_lossy(),
+                value: vb.into_str_lossy(),
+            })
+        }
+        at = end
+    }
+    pairs
+}
+
+/// Parses strict `ws` port (1..65535, no sign, no leading zero).
+pub fn ws_port_of(pairs: [TxtPair]) -> Option<u16> {
+    for i in 0u64..pairs.len() {
+        if str_eq(pairs[i].key, WS_KEY) {
+            let v = pairs[i].value
+            if v.len() == 0u64 || v.len() > 5u64 || v.byte(0u64) == 48u8 {
+                return .None
+            }
+            let acc = 0u64
+            for j in 0u64..v.len() {
+                let b = v.byte(j)
+                if !is_ascii_digit(b) {
+                    return .None
+                }
+                acc = acc * 10u64 + (b - 48u8).to_u64()
+            }
+            if acc == 0u64 || acc > 65535u64 {
+                return .None
+            }
+            return .Some(acc.to_u16())
+        }
+    }
+    .None
+}
+
+pub fn label_ok(label: str) -> bool {
+    let n = label.len()
+    if n == 0u64 || n > LABEL_MAX {
+        return false
+    }
+    if label.byte(0u64) == 32u8 || label.byte(n - 1u64) == 32u8 || label.byte(0u64) == 45u8 {
+        return false
+    }
+    if str_eq(label, ".") || str_eq(label, "..") {
+        return false
+    }
+    for i in 0u64..n {
+        let b = label.byte(i)
+        if !(is_ascii_alnum(b) || b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn gateway_id_ok(id: str) -> bool {
+    if id.len() != GATEWAY_ID_LEN {
+        return false
+    }
+    for i in 0u64..id.len() {
+        if !is_base32_char(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn request_id_ok(id: str) -> bool {
+    if id.len() != REQUEST_ID_LEN {
+        return false
+    }
+    for i in 0u64..id.len() {
+        if !is_base32_char(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a `NearbyGateway` from resolved TXT rdata pairs (validating gateway id & txtvers=1).
+pub fn parse_nearby_gateway(instance_name: str, pairs: [TxtPair]) -> Option<NearbyGateway> {
+    let ver_ok = false
+    let gw_id = ""
+    let proto = ""
+    let takes_pair = false
+    for i in 0u64..pairs.len() {
+        let k = pairs[i].key
+        let v = pairs[i].value
+        if str_eq(k, "txtvers") {
+            ver_ok = str_eq(v, TXT_VERSION)
+        } else if str_eq(k, "id") {
+            gw_id = v.clone()
+        } else if str_eq(k, "proto") {
+            proto = v.clone()
+        } else if str_eq(k, "pair") {
+            takes_pair = str_eq(v, "1")
+        }
+    }
+    if !ver_ok || !gateway_id_ok(gw_id) || proto.len() == 0u64 {
+        return .None
+    }
+    .Some(NearbyGateway {
+        instance_name: instance_name.clone(),
+        gateway_id: gw_id,
+        proto_version: proto,
+        takes_pair: takes_pair,
+        ws_port: ws_port_of(pairs),
+    })
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8u16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_slice_bytes(mut out: Vec<u8>, s: [u8]) {
+    for i in 0u64..s.len() {
+        out.push(s[i])
+    }
+}
+
+priv fn clone_vec_u8(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() {
+        out.push(v[i])
+    }
+    out
+}
+
+/// Computes `SHA-256("reach-nearby-commit-v1" || nonce)` for step 1 (`ask`).
+pub fn compute_commit(nonce: [u8]) -> Result<Vec<u8>, NearbyDoorError> {
+    if nonce.len() != NONCE_LEN {
+        return .Err(.Shape)
+    }
+    let buf: Vec<u8> = Vec.with_capacity(COMMIT_DOMAIN.len() + NONCE_LEN)
+    push_str_bytes(mut buf, COMMIT_DOMAIN)
+    push_slice_bytes(mut buf, nonce)
+    .Ok(bm_aead_hkdf.sha256(buf.view_of()))
+}
+
+/// Builds the domain-separated SAS transcript binding gateway id, device label/kind, both ephemeral keys, and both nonces.
+pub fn build_sas_transcript(
+    gateway_id: str,
+    label: str,
+    kind: DeviceKind,
+    client_key: [u8],
+    door_key: [u8],
+    client_nonce: [u8],
+    door_nonce: [u8],
+) -> Result<Vec<u8>, NearbyDoorError> {
+    if !gateway_id_ok(gateway_id)
+        || !label_ok(label)
+        || client_key.len() != EPHEMERAL_KEY_LEN
+        || door_key.len() != EPHEMERAL_KEY_LEN
+        || client_nonce.len() != NONCE_LEN
+        || door_nonce.len() != NONCE_LEN
+    {
+        return .Err(.Shape)
+    }
+    let out: Vec<u8> = Vec.with_capacity(192u64)
+    push_str_bytes(mut out, TRANSCRIPT_DOMAIN)
+    push_u16_be(mut out, gateway_id.len().to_u16())
+    push_str_bytes(mut out, gateway_id)
+    push_u16_be(mut out, label.len().to_u16())
+    push_str_bytes(mut out, label)
+    let kw = kind.word()
+    push_u16_be(mut out, kw.len().to_u16())
+    push_str_bytes(mut out, kw)
+    push_slice_bytes(mut out, client_key)
+    push_slice_bytes(mut out, door_key)
+    push_slice_bytes(mut out, client_nonce)
+    push_slice_bytes(mut out, door_nonce)
+    .Ok(out)
+}
+
+/// Derives the 6-digit zero-padded numeric comparison SAS code from `transcript`.
+pub fn compute_sas_code(transcript: [u8]) -> str {
+    let digest = bm_aead_hkdf.sha256(transcript)
+    let raw = (digest[0u64].to_u32() << 24u32)
+        | (digest[1u64].to_u32() << 16u32)
+        | (digest[2u64].to_u32() << 8u32)
+        | digest[3u64].to_u32()
+    let code_num = (raw % 1_000_000u32).to_u64()
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    let div = 100000u64
+    for _i in 0u64..6u64 {
+        let d = (code_num / div) % 10u64
+        out.push_byte((48u64 + d).to_u8())
+        div = div / 10u64
+    }
+    out.into_str_lossy()
+}
+
+/// Derives the 32-byte invitation sealing key via RFC 5869 HKDF-SHA256 bound to `transcript`.
+pub fn derive_seal_key(shared_secret: [u8], transcript: [u8]) -> Result<Vec<u8>, NearbyDoorError> {
+    if shared_secret.len() != EPHEMERAL_KEY_LEN || transcript.len() == 0u64 {
+        return .Err(.Crypto)
+    }
+    let salt: Vec<u8> = []
+    push_str_bytes(mut salt, SEAL_SALT)
+    match bm_aead_hkdf.hkdf_derive(salt.view_of(), shared_secret, transcript, 32u64) {
+        .Ok(k) => .Ok(k),
+        .Err(_) => .Err(.Crypto),
+    }
+}
+
+priv fn fixed_single_use_nonce() -> Vec<u8> {
+    let n: Vec<u8> = Vec.with_capacity(12u64)
+    for _i in 0u64..12u64 {
+        n.push(0u8)
+    }
+    n
+}
+
+priv fn seal_aad_bytes() -> Vec<u8> {
+    let aad: Vec<u8> = []
+    push_str_bytes(mut aad, SEAL_AAD)
+    aad
+}
+
+/// Seals `invitation` under `(shared_secret, transcript)` via RFC 8439 ChaCha20-Poly1305.
+/// Returns `ciphertext || tag16` hex-encoded for transport.
+pub fn seal_invitation(
+    shared_secret: [u8],
+    transcript: [u8],
+    invitation: str,
+) -> Result<str, NearbyDoorError> {
+    if invitation.len() == 0u64 || invitation.len() > 512u64 {
+        return .Err(.Shape)
+    }
+    let key = derive_seal_key(shared_secret, transcript)?
+    let nonce = fixed_single_use_nonce()
+    let aad = seal_aad_bytes()
+    let pt: Vec<u8> = Vec.with_capacity(invitation.len())
+    push_str_bytes(mut pt, invitation)
+    let env = match bm_aead_hkdf.aead_seal(key.view_of(), nonce.view_of(), aad.view_of(), pt.view_of()) {
+        .Ok(e) => e,
+        .Err(_) => return .Err(.Crypto),
+    }
+    let wire: Vec<u8> = Vec.with_capacity(env.ciphertext.len() + env.tag.len())
+    push_slice_bytes(mut wire, env.ciphertext.view_of())
+    push_slice_bytes(mut wire, env.tag.view_of())
+    .Ok(bm_aead_hkdf.bytes_to_hex(wire.view_of()))
+}
+
+/// Authenticates and decrypts a hex-encoded `ciphertext || tag16` sealed invitation.
+pub fn open_invitation(
+    shared_secret: [u8],
+    transcript: [u8],
+    sealed_hex: str,
+) -> Result<str, NearbyDoorError> {
+    let wire = match bm_aead_hkdf.hex_to_bytes(sealed_hex) {
+        .Ok(b) => b,
+        .Err(_) => return .Err(.Crypto),
+    }
+    if wire.len() < 17u64 {
+        return .Err(.Crypto)
+    }
+    let ct_len = wire.len() - 16u64
+    let ct: Vec<u8> = Vec.with_capacity(ct_len)
+    let tag: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0u64..ct_len {
+        ct.push(wire[i])
+    }
+    for i in ct_len..wire.len() {
+        tag.push(wire[i])
+    }
+    let key = derive_seal_key(shared_secret, transcript)?
+    let nonce = fixed_single_use_nonce()
+    let aad = seal_aad_bytes()
+    let pt = match bm_aead_hkdf.aead_open(key.view_of(), nonce.view_of(), aad.view_of(), ct.view_of(), tag.view_of()) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(.Crypto),
+    }
+    let out = std.bytes.Bytes.with_capacity(pt.len())
+    for i in 0u64..pt.len() {
+        out.push_byte(pt[i])
+    }
+    .Ok(out.into_str_lossy())
+}
+
+// --- OS Loopback TCP helpers ---
+
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, NearbyDoorError> {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw < 0i32 {
+        return
+    }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn listen_tcp_loopback() -> Result<(i32, u16), NearbyDoorError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let listener = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.NetworkError),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err(.NetworkError)
+    }
+    let port_res: Result<u16, NearbyDoorError> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(.NetworkError),
+    }
+    match port_res {
+        .Ok(p) => .Ok((std.os.into_raw(move listener), p)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        },
+    }
+}
+
+priv fn poll_fd_ready(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, NearbyDoorError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.NetworkError),
+    }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let reg = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg {
+        std.sys.Poll.close(mut poll) ?? ()
+        return .Err(.NetworkError)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, NearbyDoorError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?
+            true
+        } catch {
+            err => is_retryable(err),
+        }
+        if !wait_ok {
+            break .Err(.NetworkError)
+        }
+        let hit = for i in 0u64..events.len() {
+            if events[i].token.raw == POLL_TOKEN {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            break .Ok(true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break .Ok(false)
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn accept_tcp_wait(listener_fd: i32, timeout_ms: u64) -> Result<i32, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<Option<i32>, NearbyDoorError> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !nb {
+                std.sys.Net.close_quiet(move client)
+                .Err(.NetworkError)
+            } else {
+                .Ok(.Some(std.os.into_raw(move client)))
+            }
+        } catch {
+            err => if is_retryable(err) { .Ok(.None) } else { .Err(.NetworkError) },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(cfd)) => return .Ok(cfd),
+            .Ok(.None) => {
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(listener_fd, false, rem_ms)? { return .Err(.TimedOut) }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+}
+
+priv fn connect_tcp_loopback(port: u16, timeout_ms: u64) -> Result<i32, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
+    let addr = std.sys.SocketAddr.localhost(port)
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.NetworkError),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !nb {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.NetworkError)
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+                .Ok(r) => r,
+                .Err(e) => { close_raw_fd(raw); return .Err(e) },
+            }
+            if !ready {
+                close_raw_fd(raw)
+                return .Err(.TimedOut)
+            }
+            let f = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let raw_after = std.os.into_raw(move f)
+            if !ok {
+                close_raw_fd(raw_after)
+                return .Err(.NetworkError)
+            }
+            .Ok(raw_after)
+        },
+    }
+}
+
+priv fn write_line_tcp(fd: i32, line: str, timeout_ms: u64) -> Result<(), NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if line.len() + 1u64 > LINE_MAX {
+        return .Err(.LineTooLong)
+    }
+    let tx = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    tx.push_str(line)
+    tx.push_byte(10u8)
+    let total = tx.len()
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { return .Err(.NetworkError) }
+                sent += n
+            },
+            .Err(err) => {
+                if !is_retryable(err) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, true, rem_ms)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_line_tcp(fd: i32, timeout_ms: u64) -> Result<str, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    loop {
+        if out.len() >= LINE_MAX {
+            return .Err(.LineTooLong)
+        }
+        let chunk = std.bytes.Bytes.with_capacity(1u64)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, 1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err(.Shape)
+                }
+                let b = chunk.byte(0u64)
+                if b == 10u8 {
+                    return .Ok(out.into_str_lossy())
+                }
+                if b != 13u8 {
+                    out.push_byte(b)
+                }
+            },
+            .Err(err) => {
+                if !is_retryable(err) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
+                if !poll_fd_ready(fd, false, rem_ms)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+}
+
+priv fn split_pipe_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..(line.len() + 1u64) {
+        let sep = if i == line.len() { true } else { line.byte(i) == 124u8 }
+        if sep {
+            let b = std.bytes.Bytes.with_capacity(i - start)
+            for j in start..i {
+                b.push_byte(line.byte(j))
+            }
+            out.push(b.into_str_lossy())
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn mint_request_id(seq: u64) -> str {
+    let alphabet: str = "abcdefghijklmnopqrstuvwxyz234567"
+    let b = std.bytes.Bytes.with_capacity(REQUEST_ID_LEN)
+    let x = seq.wrapping_mul(0x9e3779b97f4a7c15u64).wrapping_add(0x243f6a8885a308d3u64)
+    for _i in 0u64..REQUEST_ID_LEN {
+        let idx = (x & 31u64)
+        b.push_byte(alphabet.byte(idx))
+        x = (x >> 5u64) ^ (x.wrapping_mul(0x100000001b3u64) >> 13u64)
+    }
+    b.into_str_lossy()
+}
+
+/// Binds a live loopback `NearbyDoorServer` for `gateway_id`.
+pub fn NearbyDoorServer.bind_loopback(
+    gateway_id: str,
+    taking_requests: bool,
+) -> Result<NearbyDoorServer, NearbyDoorError> needs { std.sys.Net } {
+    if !gateway_id_ok(gateway_id) {
+        return .Err(.InvalidConfig)
+    }
+    let (fd, port) = listen_tcp_loopback()?
+    .Ok(NearbyDoorServer {
+        gateway_id: gateway_id.clone(),
+        taking_requests: taking_requests,
+        tcp_port: port,
+        pending: [],
+        approved_count: 0u64,
+        refused_count: 0u64,
+        commit_mismatch_count: 0u64,
+        expired_count: 0u64,
+        next_req_seq: 1u64,
+        tcp_fd: fd,
+        closed: false,
+    })
+}
+
+pub fn NearbyDoorServer.close(mut srv: NearbyDoorServer) needs { std.sys.Net } {
+    if !srv.closed {
+        close_raw_fd(srv.tcp_fd)
+        srv.tcp_fd = -1i32
+        srv.closed = true
+    }
+}
+
+/// Sweeps expired pending requests at `now_ms`.
+pub fn NearbyDoorServer.sweep_expired(mut srv: NearbyDoorServer, now_ms: u64) -> u64 {
+    let kept: Vec<PendingRequest> = []
+    let removed = 0u64
+    for i in 0u64..srv.pending.len() {
+        let req = srv.pending[i]
+        if now_ms >= req.expires_at_ms {
+            removed += 1u64
+        } else {
+            kept.push(PendingRequest {
+                request_id: req.request_id.clone(),
+                label: req.label.clone(),
+                kind: req.kind,
+                client_key: clone_vec_u8(req.client_key.view_of()),
+                door_key: clone_vec_u8(req.door_key.view_of()),
+                client_commit: clone_vec_u8(req.client_commit.view_of()),
+                door_nonce: clone_vec_u8(req.door_nonce.view_of()),
+                client_nonce: clone_vec_u8(req.client_nonce.view_of()),
+                revealed: req.revealed,
+                sas_code: req.sas_code.clone(),
+                expires_at_ms: req.expires_at_ms,
+            })
+        }
+    }
+    srv.pending = kept
+    srv.expired_count += removed
+    removed
+}
+
+/// Live client handle connected to a `NearbyDoorServer` for interactive SAS commit-reveal.
+pub struct NearbyDoorClient {
+    pub raw_fd: i32,
+    pub gateway_id: str,
+    pub label: str,
+    pub kind: DeviceKind,
+    pub client_key: Vec<u8>,
+    pub client_nonce: Vec<u8>,
+    pub door_key: Vec<u8>,
+    pub door_nonce: Vec<u8>,
+    pub request_id: str,
+    pub sas_code: str,
+    pub closed: bool,
+}
+
+/// Step 1 (client): connects to `door_port` and sends `ASK|1|<label>|<kind>|<client_key_hex>|<commit_hex>`.
+pub fn NearbyDoorClient.start_ask(
+    door_port: u16,
+    gateway_id: str,
+    label: str,
+    kind: DeviceKind,
+    client_key: [u8],
+    client_nonce: [u8],
+    timeout_ms: u64,
+) -> Result<NearbyDoorClient, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !gateway_id_ok(gateway_id) || !label_ok(label) || client_key.len() != EPHEMERAL_KEY_LEN || client_nonce.len() != NONCE_LEN {
+        return .Err(.Shape)
+    }
+    let commit = compute_commit(client_nonce)?
+    let fd = connect_tcp_loopback(door_port, timeout_ms)?
+    let line = std.bytes.Bytes.with_capacity(256u64)
+    line.push_str("ASK|1|")
+    line.push_str(label)
+    line.push_str("|")
+    line.push_str(kind.word())
+    line.push_str("|")
+    line.push_str(bm_aead_hkdf.bytes_to_hex(client_key))
+    line.push_str("|")
+    line.push_str(bm_aead_hkdf.bytes_to_hex(commit.view_of()))
+    match write_line_tcp(fd, line.into_str_lossy(), timeout_ms) {
+        .Ok(()) => {},
+        .Err(e) => { close_raw_fd(fd); return .Err(e) },
+    }
+    .Ok(NearbyDoorClient {
+        raw_fd: fd,
+        gateway_id: gateway_id.clone(),
+        label: label.clone(),
+        kind: kind,
+        client_key: clone_vec_u8(client_key),
+        client_nonce: clone_vec_u8(client_nonce),
+        door_key: [],
+        door_nonce: [],
+        request_id: "",
+        sas_code: "",
+        closed: false,
+    })
+}
+
+/// Step 2a (client): reads `HELD` (or `REFUSED`) and sends `REVEAL|<nonce_hex>`.
+pub fn NearbyDoorClient.read_held_and_reveal(
+    mut cli: NearbyDoorClient,
+    override_reveal_nonce: Option<Vec<u8>>,
+    timeout_ms: u64,
+) -> Result<(), NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cli.closed { return .Err(.SocketClosed) }
+    let held_line = read_line_tcp(cli.raw_fd, timeout_ms)?
+    let parts = split_pipe_fields(held_line)
+    if parts.len() == 2u64 && str_eq(parts[0u64], "REFUSED") {
+        let r = match refusal_from_word(parts[1u64]) { .Some(v) => v, .None => Refusal.Shape }
+        return .Err(.Refused(r))
+    }
+    if parts.len() != 4u64 || !str_eq(parts[0u64], "HELD") || !request_id_ok(parts[1u64]) {
+        return .Err(.Shape)
+    }
+    let dk = match bm_aead_hkdf.hex_to_bytes(parts[2u64]) { .Ok(v) => v, .Err(_) => return .Err(.Shape) }
+    let dn = match bm_aead_hkdf.hex_to_bytes(parts[3u64]) { .Ok(v) => v, .Err(_) => return .Err(.Shape) }
+    if dk.len() != EPHEMERAL_KEY_LEN || dn.len() != NONCE_LEN {
+        return .Err(.Shape)
+    }
+    cli.request_id = parts[1u64].clone()
+    cli.door_key = dk
+    cli.door_nonce = dn
+    let reveal_bytes = match override_reveal_nonce {
+        .Some(v) => v,
+        .None => clone_vec_u8(cli.client_nonce.view_of()),
+    }
+    let rev = std.bytes.Bytes.with_capacity(64u64)
+    rev.push_str("REVEAL|")
+    rev.push_str(bm_aead_hkdf.bytes_to_hex(reveal_bytes.view_of()))
+    write_line_tcp(cli.raw_fd, rev.into_str_lossy(), timeout_ms)
+}
+
+/// Step 2b (client): reads `WAITING` (or `REFUSED`) and computes the 6-digit SAS code.
+pub fn NearbyDoorClient.await_waiting(
+    mut cli: NearbyDoorClient,
+    timeout_ms: u64,
+) -> Result<str, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cli.closed { return .Err(.SocketClosed) }
+    let wait_line = read_line_tcp(cli.raw_fd, timeout_ms)?
+    let wparts = split_pipe_fields(wait_line)
+    if wparts.len() == 2u64 && str_eq(wparts[0u64], "REFUSED") {
+        let r = match refusal_from_word(wparts[1u64]) { .Some(v) => v, .None => Refusal.Shape }
+        return .Err(.Refused(r))
+    }
+    if wparts.len() != 2u64 || !str_eq(wparts[0u64], "WAITING") {
+        return .Err(.Shape)
+    }
+    let transcript = build_sas_transcript(
+        cli.gateway_id,
+        cli.label,
+        cli.kind,
+        cli.client_key.view_of(),
+        cli.door_key.view_of(),
+        cli.client_nonce.view_of(),
+        cli.door_nonce.view_of(),
+    )?
+    let code = compute_sas_code(transcript.view_of())
+    cli.sas_code = code.clone()
+    .Ok(code)
+}
+
+/// Combined step 2 for multi-threaded callers.
+pub fn NearbyDoorClient.finish_commit_reveal(
+    mut cli: NearbyDoorClient,
+    override_reveal_nonce: Option<Vec<u8>>,
+    timeout_ms: u64,
+) -> Result<str, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    cli.read_held_and_reveal(override_reveal_nonce, timeout_ms)?
+    cli.await_waiting(timeout_ms)
+}
+
+/// Step 3 (client): reads `SEALED` (or `REFUSED`) and authenticates + opens the ChaCha20-Poly1305 invitation.
+pub fn NearbyDoorClient.receive_decision(
+    mut cli: NearbyDoorClient,
+    shared_secret: [u8],
+    timeout_ms: u64,
+) -> Result<ClientPairOutcome, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if cli.closed { return .Err(.SocketClosed) }
+    let line = read_line_tcp(cli.raw_fd, timeout_ms)?
+    let parts = split_pipe_fields(line)
+    if parts.len() == 2u64 && str_eq(parts[0u64], "REFUSED") {
+        let r = match refusal_from_word(parts[1u64]) { .Some(v) => v, .None => Refusal.Shape }
+        return .Err(.Refused(r))
+    }
+    if parts.len() != 2u64 || !str_eq(parts[0u64], "SEALED") {
+        return .Err(.Shape)
+    }
+    let transcript = build_sas_transcript(
+        cli.gateway_id,
+        cli.label,
+        cli.kind,
+        cli.client_key.view_of(),
+        cli.door_key.view_of(),
+        cli.client_nonce.view_of(),
+        cli.door_nonce.view_of(),
+    )?
+    let inv = open_invitation(shared_secret, transcript.view_of(), parts[1u64])?
+    .Ok(ClientPairOutcome {
+        request_id: cli.request_id.clone(),
+        sas_code: cli.sas_code.clone(),
+        invitation: inv,
+    })
+}
+
+pub fn NearbyDoorClient.close(mut cli: NearbyDoorClient) needs { std.sys.Net } {
+    if !cli.closed {
+        close_raw_fd(cli.raw_fd)
+        cli.raw_fd = -1i32
+        cli.closed = true
+    }
+}
+
+/// Live server-side accepted SAS session handle, split across commit-reveal and owner decision
+/// so single-threaded tests and callers can step client and server deterministically on loopback TCP.
+pub struct AcceptedSasConn {
+    pub raw_fd: i32,
+    pub request_id: str,
+    pub label: str,
+    pub kind: DeviceKind,
+    pub sas_code: str,
+    pub transcript: Vec<u8>,
+    pub closed: bool,
+}
+
+/// Server step A: accepts one client TCP connection, validates `ASK`, checks `taking_requests`/`PENDING_MAX`, and sends `HELD`.
+pub fn NearbyDoorServer.accept_ask(
+    mut srv: NearbyDoorServer,
+    door_key: [u8],
+    door_nonce: [u8],
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<AcceptedSasConn, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if srv.closed { return .Err(.SocketClosed) }
+    if door_key.len() != EPHEMERAL_KEY_LEN || door_nonce.len() != NONCE_LEN {
+        return .Err(.InvalidConfig)
+    }
+    let _ = srv.sweep_expired(now_ms)
+    let cfd = accept_tcp_wait(srv.tcp_fd, timeout_ms)?
+    let ask_line = match read_line_tcp(cfd, timeout_ms) {
+        .Ok(l) => l,
+        .Err(e) => {
+            let _ = write_line_tcp(cfd, "REFUSED|shape", timeout_ms)
+            close_raw_fd(cfd)
+            srv.refused_count += 1u64
+            return .Err(e)
+        },
+    }
+    if !srv.taking_requests {
+        let _ = write_line_tcp(cfd, "REFUSED|off", timeout_ms)
+        close_raw_fd(cfd)
+        srv.refused_count += 1u64
+        return .Err(.Refused(.Off))
+    }
+    if srv.pending.len() >= PENDING_MAX {
+        let _ = write_line_tcp(cfd, "REFUSED|busy", timeout_ms)
+        close_raw_fd(cfd)
+        srv.refused_count += 1u64
+        return .Err(.Refused(.Busy))
+    }
+    let parts = split_pipe_fields(ask_line)
+    if parts.len() != 6u64 || !str_eq(parts[0u64], "ASK") || !str_eq(parts[1u64], "1") || !label_ok(parts[2u64]) {
+        let _ = write_line_tcp(cfd, "REFUSED|shape", timeout_ms)
+        close_raw_fd(cfd)
+        srv.refused_count += 1u64
+        return .Err(.Refused(.Shape))
+    }
+    let kind = match device_kind_from_word(parts[3u64]) {
+        .Some(k) => k,
+        .None => {
+            let _ = write_line_tcp(cfd, "REFUSED|shape", timeout_ms)
+            close_raw_fd(cfd)
+            srv.refused_count += 1u64
+            return .Err(.Refused(.Shape))
+        },
+    }
+    let ckey = match bm_aead_hkdf.hex_to_bytes(parts[4u64]) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let _ = write_line_tcp(cfd, "REFUSED|shape", timeout_ms)
+            close_raw_fd(cfd)
+            srv.refused_count += 1u64
+            return .Err(.Refused(.Shape))
+        },
+    }
+    let ccommit = match bm_aead_hkdf.hex_to_bytes(parts[5u64]) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let _ = write_line_tcp(cfd, "REFUSED|shape", timeout_ms)
+            close_raw_fd(cfd)
+            srv.refused_count += 1u64
+            return .Err(.Refused(.Shape))
+        },
+    }
+    if ckey.len() != EPHEMERAL_KEY_LEN || ccommit.len() != 32u64 {
+        let _ = write_line_tcp(cfd, "REFUSED|shape", timeout_ms)
+        close_raw_fd(cfd)
+        srv.refused_count += 1u64
+        return .Err(.Refused(.Shape))
+    }
+    let req_id = mint_request_id(srv.next_req_seq)
+    srv.next_req_seq += 1u64
+    let held = std.bytes.Bytes.with_capacity(160u64)
+    held.push_str("HELD|")
+    held.push_str(req_id)
+    held.push_str("|")
+    held.push_str(bm_aead_hkdf.bytes_to_hex(door_key))
+    held.push_str("|")
+    held.push_str(bm_aead_hkdf.bytes_to_hex(door_nonce))
+    match write_line_tcp(cfd, held.into_str_lossy(), timeout_ms) {
+        .Ok(()) => {},
+        .Err(e) => { close_raw_fd(cfd); return .Err(e) },
+    }
+    srv.pending.push(PendingRequest {
+        request_id: req_id.clone(),
+        label: parts[2u64].clone(),
+        kind: kind,
+        client_key: ckey,
+        door_key: clone_vec_u8(door_key),
+        client_commit: ccommit,
+        door_nonce: clone_vec_u8(door_nonce),
+        client_nonce: [],
+        revealed: false,
+        sas_code: "",
+        expires_at_ms: now_ms + REQUEST_TTL_MS,
+    })
+    .Ok(AcceptedSasConn {
+        raw_fd: cfd,
+        request_id: req_id,
+        label: parts[2u64].clone(),
+        kind: kind,
+        sas_code: "",
+        transcript: [],
+        closed: false,
+    })
+}
+
+priv fn find_pending_idx(pending: [PendingRequest], req_id: str) -> Option<u64> {
+    for i in 0u64..pending.len() {
+        if str_eq(pending[i].request_id, req_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_pending_by_id(mut pending: Vec<PendingRequest>, req_id: str) {
+    let kept: Vec<PendingRequest> = []
+    for i in 0u64..pending.len() {
+        let req = pending[i]
+        if !str_eq(req.request_id, req_id) {
+            kept.push(PendingRequest {
+                request_id: req.request_id.clone(),
+                label: req.label.clone(),
+                kind: req.kind,
+                client_key: clone_vec_u8(req.client_key.view_of()),
+                door_key: clone_vec_u8(req.door_key.view_of()),
+                client_commit: clone_vec_u8(req.client_commit.view_of()),
+                door_nonce: clone_vec_u8(req.door_nonce.view_of()),
+                client_nonce: clone_vec_u8(req.client_nonce.view_of()),
+                revealed: req.revealed,
+                sas_code: req.sas_code.clone(),
+                expires_at_ms: req.expires_at_ms,
+            })
+        }
+    }
+    pending = kept
+}
+
+/// Server step B: reads `REVEAL|<nonce_hex>`, verifies commitment via `ct_eq`, computes 6-digit SAS code, sends `WAITING`.
+pub fn NearbyDoorServer.verify_reveal(
+    mut srv: NearbyDoorServer,
+    mut conn: AcceptedSasConn,
+    timeout_ms: u64,
+) -> Result<str, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if conn.closed { return .Err(.SocketClosed) }
+    let idx = match find_pending_idx(srv.pending.view_of(), conn.request_id) {
+        .Some(i) => i,
+        .None => {
+            let _ = write_line_tcp(conn.raw_fd, "REFUSED|expired", timeout_ms)
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.refused_count += 1u64
+            return .Err(.Refused(.Expired))
+        },
+    }
+    let rev_line = match read_line_tcp(conn.raw_fd, timeout_ms) {
+        .Ok(l) => l,
+        .Err(e) => {
+            remove_pending_by_id(mut srv.pending, conn.request_id)
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.refused_count += 1u64
+            return .Err(e)
+        },
+    }
+    let parts = split_pipe_fields(rev_line)
+    if parts.len() != 2u64 || !str_eq(parts[0u64], "REVEAL") {
+        let _ = write_line_tcp(conn.raw_fd, "REFUSED|shape", timeout_ms)
+        remove_pending_by_id(mut srv.pending, conn.request_id)
+        close_raw_fd(conn.raw_fd)
+        conn.closed = true
+        srv.refused_count += 1u64
+        return .Err(.Refused(.Shape))
+    }
+    let cnonce = match bm_aead_hkdf.hex_to_bytes(parts[1u64]) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let _ = write_line_tcp(conn.raw_fd, "REFUSED|shape", timeout_ms)
+            remove_pending_by_id(mut srv.pending, conn.request_id)
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.refused_count += 1u64
+            return .Err(.Refused(.Shape))
+        },
+    }
+    let got_commit = match compute_commit(cnonce.view_of()) {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = write_line_tcp(conn.raw_fd, "REFUSED|commit", timeout_ms)
+            remove_pending_by_id(mut srv.pending, conn.request_id)
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.commit_mismatch_count += 1u64
+            srv.refused_count += 1u64
+            return .Err(.Refused(.Commit))
+        },
+    }
+    if !bm_aead_hkdf.ct_eq(got_commit.view_of(), srv.pending[idx].client_commit.view_of()) {
+        let _ = write_line_tcp(conn.raw_fd, "REFUSED|commit", timeout_ms)
+        remove_pending_by_id(mut srv.pending, conn.request_id)
+        close_raw_fd(conn.raw_fd)
+        conn.closed = true
+        srv.commit_mismatch_count += 1u64
+        srv.refused_count += 1u64
+        return .Err(.Refused(.Commit))
+    }
+    let transcript = build_sas_transcript(
+        srv.gateway_id,
+        srv.pending[idx].label,
+        srv.pending[idx].kind,
+        srv.pending[idx].client_key.view_of(),
+        srv.pending[idx].door_key.view_of(),
+        cnonce.view_of(),
+        srv.pending[idx].door_nonce.view_of(),
+    )?
+    let code = compute_sas_code(transcript.view_of())
+    srv.pending[idx].client_nonce = cnonce
+    srv.pending[idx].revealed = true
+    srv.pending[idx].sas_code = code.clone()
+    conn.sas_code = code.clone()
+    conn.transcript = transcript
+    let wait_msg = std.bytes.Bytes.with_capacity(32u64)
+    wait_msg.push_str("WAITING|")
+    wait_msg.push_u64(REQUEST_TTL_MS)
+    write_line_tcp(conn.raw_fd, wait_msg.into_str_lossy(), timeout_ms)?
+    .Ok(code)
+}
+
+/// Server step C: applies owner `Approve`/`Decline`, verifies SAS code via `ct_eq`, seals invitation with ChaCha20-Poly1305, and closes connection.
+pub fn NearbyDoorServer.complete_decision(
+    mut srv: NearbyDoorServer,
+    mut conn: AcceptedSasConn,
+    decision: OwnerDecision,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> Result<SasExchangeOutcome, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if conn.closed { return .Err(.SocketClosed) }
+    let idx_opt = find_pending_idx(srv.pending.view_of(), conn.request_id)
+    let expired = match idx_opt {
+        .Some(i) => now_ms >= srv.pending[i].expires_at_ms,
+        .None => true,
+    }
+    remove_pending_by_id(mut srv.pending, conn.request_id)
+    if expired {
+        let _ = write_line_tcp(conn.raw_fd, "REFUSED|expired", timeout_ms)
+        close_raw_fd(conn.raw_fd)
+        conn.closed = true
+        srv.expired_count += 1u64
+        srv.refused_count += 1u64
+        return .Ok(SasExchangeOutcome {
+            request_id: conn.request_id.clone(),
+            label: conn.label.clone(),
+            kind: conn.kind,
+            sas_code: conn.sas_code.clone(),
+            approved: false,
+            refusal: .Some(.Expired),
+        })
+    }
+    match decision {
+        .Decline => {
+            let _ = write_line_tcp(conn.raw_fd, "REFUSED|declined", timeout_ms)
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.refused_count += 1u64
+            .Ok(SasExchangeOutcome {
+                request_id: conn.request_id.clone(),
+                label: conn.label.clone(),
+                kind: conn.kind,
+                sas_code: conn.sas_code.clone(),
+                approved: false,
+                refusal: .Some(.Declined),
+            })
+        },
+        .Approve { code, invitation, shared_secret } => {
+            let expected_bytes: Vec<u8> = []
+            push_str_bytes(mut expected_bytes, conn.sas_code)
+            let got_bytes: Vec<u8> = []
+            push_str_bytes(mut got_bytes, code)
+            if !bm_aead_hkdf.ct_eq(expected_bytes.view_of(), got_bytes.view_of()) {
+                let _ = write_line_tcp(conn.raw_fd, "REFUSED|code", timeout_ms)
+                close_raw_fd(conn.raw_fd)
+                conn.closed = true
+                srv.refused_count += 1u64
+                return .Ok(SasExchangeOutcome {
+                    request_id: conn.request_id.clone(),
+                    label: conn.label.clone(),
+                    kind: conn.kind,
+                    sas_code: conn.sas_code.clone(),
+                    approved: false,
+                    refusal: .Some(.Code),
+                })
+            }
+            let sealed_hex = seal_invitation(shared_secret.view_of(), conn.transcript.view_of(), invitation)?
+            let resp = std.bytes.Bytes.with_capacity(sealed_hex.len() + 8u64)
+            resp.push_str("SEALED|")
+            resp.push_str(sealed_hex)
+            write_line_tcp(conn.raw_fd, resp.into_str_lossy(), timeout_ms)?
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.approved_count += 1u64
+            .Ok(SasExchangeOutcome {
+                request_id: conn.request_id.clone(),
+                label: conn.label.clone(),
+                kind: conn.kind,
+                sas_code: conn.sas_code.clone(),
+                approved: true,
+                refusal: .None,
+            })
+        },
+    }
+}
+
+/// Emits a redacted JSON snapshot of `NearbyDoorServer` (zero secrets, zero raw endpoints/ports).
+pub fn NearbyDoorServer.snapshot_json(srv: NearbyDoorServer) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"aead_sealed\":true,\"service_type\":\"_reach._tcp\",\"gateway_id\":\"")
+    out.push_str(srv.gateway_id)
+    out.push_str("\",\"taking_requests\":")
+    out.push_str(if srv.taking_requests { "true" } else { "false" })
+    out.push_str(",\"pending\":")
+    out.push_u64(srv.pending.len())
+    out.push_str(",\"approved\":")
+    out.push_u64(srv.approved_count)
+    out.push_str(",\"refused\":")
+    out.push_u64(srv.refused_count)
+    out.push_str(",\"commit_mismatches\":")
+    out.push_u64(srv.commit_mismatch_count)
+    out.push_str(",\"expired\":")
+    out.push_u64(srv.expired_count)
+    out.push_str(",\"endpoint\":\"<redacted>\",\"secrets\":\"<redacted>\"}")
+    out.into_str_lossy()
+}

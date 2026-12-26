@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: MIT
+/// `bs_reach_voice_live`: clean-room port of Reach voice protocol (`reach/voice/1`)
+/// 12-byte datagram framing, wrap-aware epoch fence, adaptive downlink jitter buffer
+/// (`DIRECT` vs `RELAYED`, FEC/PLC concealment, p95 shrink), and live loopback TCP-control + UDP-media carrier.
+namespace bs_reach_voice_live
+
+pub const VOICE_ALPN: str = "reach/voice/1"
+pub const VOICE_VERSION: u32 = 1u32
+pub const HEADER_LEN: u64 = 12u64
+pub const MAX_PACKET: u64 = 1275u64
+pub const MIN_DATAGRAM: u64 = 128u64
+pub const MAX_CONTROL: u64 = 1048576u64
+pub const RATE_HZ: u32 = 24000u32
+pub const FRAME_MS: u32 = 20u32
+pub const FRAME_SAMPLES: u32 = 480u32
+pub const UPLINK_KBPS: u32 = 24u32
+pub const REPLY_KBPS: u32 = 32u32
+pub const CLOSE_DONE: u32 = 0u32
+
+pub const FLAG_LAST: u8 = 1u8
+pub const FLAG_FEC: u8 = 2u8
+pub const FLAG_DTX: u8 = 4u8
+pub const FLAGS_KNOWN: u8 = 7u8
+
+pub const FILL_MAX: u32 = 50u32
+pub const IDLE_AFTER: u32 = 25u32
+pub const HELD_MAX: u64 = 512u64
+pub const SHRINK_EVERY_MS: u64 = 1000u64
+pub const NEAR_SILENT_RMS: u32 = 300u32
+pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
+pub const MAX_TIMEOUT_MS: u64 = 60000u64
+pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: codec payload bytes are opaque; caller supplies Opus and transport encryption"
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const POLL_TOKEN: u64 = 1u64
+priv const TCP_BACKLOG: i32 = 32i32
+
+@derive(Copy, Eq)
+pub enum VoiceKind {
+    Mic,
+    Reference,
+    Reply,
+}
+
+pub fn VoiceKind.to_byte(k: VoiceKind) -> u8 {
+    match k {
+        .Mic => 1u8,
+        .Reference => 2u8,
+        .Reply => 3u8,
+    }
+}
+
+pub fn voice_kind_from_byte(b: u8) -> Option<VoiceKind> {
+    if b == 1u8 { .Some(.Mic) }
+    else if b == 2u8 { .Some(.Reference) }
+    else if b == 3u8 { .Some(.Reply) }
+    else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum VoiceError {
+    ShortFrame,
+    UnknownKind,
+    UnknownFlags,
+    PacketTooLarge,
+    ControlTooLarge,
+    InvalidControl,
+    InvalidTimeout,
+    TimedOut,
+    SocketClosed,
+    NetworkError,
+}
+
+pub fn VoiceError.label(err: VoiceError) -> str {
+    match err {
+        .ShortFrame => "short_frame",
+        .UnknownKind => "unknown_kind",
+        .UnknownFlags => "unknown_flags",
+        .PacketTooLarge => "packet_too_large",
+        .ControlTooLarge => "control_too_large",
+        .InvalidControl => "invalid_control",
+        .InvalidTimeout => "invalid_timeout",
+        .TimedOut => "timed_out",
+        .SocketClosed => "socket_closed",
+        .NetworkError => "network_error",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct VoiceHeader {
+    pub kind: VoiceKind,
+    pub flags: u8,
+    pub epoch: u16,
+    pub seq: u32,
+    pub media_ts: u32,
+}
+
+pub struct VoiceDatagram {
+    pub header: VoiceHeader,
+    pub payload: Vec<u8>,
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8u16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24u32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn read_u16_be(s: [u8], off: u64) -> u16 {
+    (s[off].to_u16() << 8u16) | s[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(s: [u8], off: u64) -> u32 {
+    (s[off].to_u32() << 24u32)
+        | (s[off + 1u64].to_u32() << 16u32)
+        | (s[off + 2u64].to_u32() << 8u32)
+        | s[off + 3u64].to_u32()
+}
+
+priv fn clone_vec(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0u64..v.len() { out.push(v[i]) }
+    out
+}
+
+priv fn str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a.byte(i) != b.byte(i) { return false } }
+    true
+}
+
+/// Encodes a 12-byte voice header + non-empty payload (`1..=1275` bytes), failing closed on unknown flag bits.
+pub fn encode_voice_datagram(hdr: VoiceHeader, payload: [u8]) -> Result<Vec<u8>, VoiceError> {
+    if (hdr.flags & (255u8 ^ FLAGS_KNOWN)) != 0u8 { return .Err(.UnknownFlags) }
+    if payload.len() == 0u64 { return .Err(.ShortFrame) }
+    if payload.len() > MAX_PACKET { return .Err(.PacketTooLarge) }
+    let out: Vec<u8> = Vec.with_capacity(HEADER_LEN + payload.len())
+    out.push(hdr.kind.to_byte())
+    out.push(hdr.flags)
+    push_u16_be(mut out, hdr.epoch)
+    push_u32_be(mut out, hdr.seq)
+    push_u32_be(mut out, hdr.media_ts)
+    for i in 0u64..payload.len() { out.push(payload[i]) }
+    .Ok(out)
+}
+
+/// Decodes a voice datagram, failing closed on short packet, unknown kind, unknown flags, or oversize payload.
+pub fn decode_voice_datagram(wire: [u8]) -> Result<VoiceDatagram, VoiceError> {
+    if wire.len() <= HEADER_LEN { return .Err(.ShortFrame) }
+    let plen = wire.len() - HEADER_LEN
+    if plen > MAX_PACKET { return .Err(.PacketTooLarge) }
+    let kind = match voice_kind_from_byte(wire[0u64]) {
+        .Some(k) => k,
+        .None => return .Err(.UnknownKind),
+    }
+    let flags = wire[1u64]
+    if (flags & (255u8 ^ FLAGS_KNOWN)) != 0u8 { return .Err(.UnknownFlags) }
+    let hdr = VoiceHeader {
+        kind: kind,
+        flags: flags,
+        epoch: read_u16_be(wire, 2u64),
+        seq: read_u32_be(wire, 4u64),
+        media_ts: read_u32_be(wire, 8u64),
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in HEADER_LEN..wire.len() { payload.push(wire[i]) }
+    .Ok(VoiceDatagram { header: hdr, payload: payload })
+}
+
+/// Wrap-aware modular u16 epoch ordering (`a` is strictly newer than `b`).
+pub fn epoch_after(a: u16, b: u16) -> bool {
+    if a == b { return false }
+    let diff = a.wrapping_sub(b)
+    diff > 0u16 && diff < 32768u16
+}
+
+@derive(Copy, Eq)
+pub enum FenceVerdict {
+    Current,
+    Newer,
+    Stale,
+}
+
+@derive(Copy, Eq)
+pub struct EpochFence {
+    pub initialized: bool,
+    pub epoch: u16,
+}
+
+pub fn EpochFence.new() -> EpochFence {
+    EpochFence { initialized: false, epoch: 0u16 }
+}
+
+pub fn EpochFence.check(mut fence: EpochFence, incoming: u16) -> FenceVerdict {
+    if !fence.initialized {
+        fence.initialized = true
+        fence.epoch = incoming
+        return .Newer
+    }
+    if incoming == fence.epoch {
+        return .Current
+    }
+    if epoch_after(incoming, fence.epoch) {
+        fence.epoch = incoming
+        return .Newer
+    }
+    .Stale
+}
+
+@derive(Copy, Eq)
+pub struct JitterDepths {
+    pub start_ms: u32,
+    pub floor_ms: u32,
+    pub ceiling_ms: u32,
+}
+
+pub fn JitterDepths.direct() -> JitterDepths {
+    JitterDepths { start_ms: 40u32, floor_ms: 20u32, ceiling_ms: 120u32 }
+}
+
+pub fn JitterDepths.relayed() -> JitterDepths {
+    JitterDepths { start_ms: 60u32, floor_ms: 20u32, ceiling_ms: 200u32 }
+}
+
+pub fn JitterDepths.for_via(via: str) -> JitterDepths {
+    if str_eq(via, "direct") || str_eq(via, "local") {
+        JitterDepths.direct()
+    } else {
+        JitterDepths.relayed()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ReleaseKind {
+    Decoded,
+    FecRecovered,
+    Concealed,
+}
+
+@derive(Copy, Eq)
+pub struct ReleasedSlot {
+    pub epoch: u16,
+    pub slot: u32,
+    pub kind: ReleaseKind,
+    pub is_last: bool,
+    pub payload_len: u64,
+}
+
+@derive(Copy, Eq)
+pub struct HeldSlot {
+    pub slot: u32,
+    pub flags: u8,
+    pub rms: u32,
+    pub payload_len: u64,
+}
+
+@derive(Eq)
+pub struct JitterCounts {
+    pub arrived: u64,
+    pub released: u64,
+    pub decoded: u64,
+    pub fec_recovered: u64,
+    pub concealed: u64,
+    pub late: u64,
+    pub stale: u64,
+    pub duplicate: u64,
+    pub longest_fill_run: u32,
+    pub grew: u64,
+    pub shrank: u64,
+    pub depth_ms: u32,
+}
+
+/// Adaptive downlink voice jitter buffer mirroring `reach-iroh/src/voice_jitter.rs`.
+pub struct VoiceJitterBuffer {
+    pub depths: JitterDepths,
+    pub fence: EpochFence,
+    pub clock0_ms: u64,
+    pub has_epoch: bool,
+    pub epoch_done: bool,
+    pub next_slot: u32,
+    pub fill_run: u32,
+    pub last_shrink_ms: u64,
+    pub held: Vec<HeldSlot>,
+    pub counts: JitterCounts,
+}
+
+pub fn VoiceJitterBuffer.new(depths: JitterDepths) -> VoiceJitterBuffer {
+    VoiceJitterBuffer {
+        depths: depths,
+        fence: EpochFence.new(),
+        clock0_ms: 0u64,
+        has_epoch: false,
+        epoch_done: false,
+        next_slot: 0u32,
+        fill_run: 0u32,
+        last_shrink_ms: 0u64,
+        held: [],
+        counts: JitterCounts {
+            arrived: 0u64,
+            released: 0u64,
+            decoded: 0u64,
+            fec_recovered: 0u64,
+            concealed: 0u64,
+            late: 0u64,
+            stale: 0u64,
+            duplicate: 0u64,
+            longest_fill_run: 0u32,
+            grew: 0u64,
+            shrank: 0u64,
+            depth_ms: depths.start_ms,
+        },
+    }
+}
+
+priv fn find_held_slot(held: [HeldSlot], slot: u32) -> Option<u64> {
+    for i in 0u64..held.len() {
+        if held[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_held_slot(mut held: Vec<HeldSlot>, slot: u32) -> Option<HeldSlot> {
+    let found: Option<HeldSlot> = .None
+    let kept: Vec<HeldSlot> = []
+    for i in 0u64..held.len() {
+        let h = held[i]
+        if h.slot == slot && found is .None {
+            found = .Some(h)
+        } else {
+            kept.push(h)
+        }
+    }
+    held = kept
+    found
+}
+
+priv fn min_held_slot(held: [HeldSlot]) -> Option<u32> {
+    if held.len() == 0u64 { return .None }
+    let m = held[0u64].slot
+    for i in 1u64..held.len() {
+        if held[i].slot < m { m = held[i].slot }
+    }
+    .Some(m)
+}
+
+/// Explicitly advances to `new_epoch` (e.g. from control stream `audio_reset` / `turn_started`).
+pub fn VoiceJitterBuffer.advance_epoch(mut jb: VoiceJitterBuffer, new_epoch: u16) -> bool {
+    match jb.fence.check(new_epoch) {
+        .Newer => {
+            jb.held.clear()
+            jb.has_epoch = false
+            jb.epoch_done = false
+            jb.next_slot = 0u32
+            jb.fill_run = 0u32
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Pushes an incoming reply datagram into the jitter buffer at arrival time `now_ms`.
+pub fn VoiceJitterBuffer.push(
+    mut jb: VoiceJitterBuffer,
+    hdr: VoiceHeader,
+    payload_len: u64,
+    rms: u32,
+    now_ms: u64,
+) {
+    let verdict = jb.fence.check(hdr.epoch)
+    match verdict {
+        .Stale => {
+            jb.counts.stale += 1u64
+            return
+        },
+        .Newer => {
+            jb.held.clear()
+            jb.has_epoch = false
+            jb.epoch_done = false
+            jb.next_slot = 0u32
+            jb.fill_run = 0u32
+        },
+        .Current => {},
+    }
+    let slot = hdr.media_ts / FRAME_SAMPLES
+    if !jb.has_epoch {
+        jb.has_epoch = true
+        jb.epoch_done = false
+        jb.next_slot = slot
+        let off_ms = slot.to_u64() * FRAME_MS.to_u64()
+        jb.clock0_ms = if now_ms >= off_ms { now_ms - off_ms } else { 0u64 }
+        jb.last_shrink_ms = now_ms
+    }
+    if slot < jb.next_slot {
+        jb.counts.late += 1u64
+        if jb.counts.depth_ms + FRAME_MS <= jb.depths.ceiling_ms {
+            jb.counts.depth_ms += FRAME_MS
+            jb.counts.grew += 1u64
+        } else if jb.counts.depth_ms < jb.depths.ceiling_ms {
+            jb.counts.depth_ms = jb.depths.ceiling_ms
+            jb.counts.grew += 1u64
+        }
+        return
+    }
+    if find_held_slot(jb.held.view_of(), slot) is .Some(_) {
+        jb.counts.duplicate += 1u64
+        return
+    }
+    if jb.held.len() >= HELD_MAX {
+        return
+    }
+    jb.counts.arrived += 1u64
+    jb.held.push(HeldSlot {
+        slot: slot,
+        flags: hdr.flags,
+        rms: rms,
+        payload_len: payload_len,
+    })
+}
+
+/// Polls all slots due at `now_ms`, applying FEC recovery, PLC concealment, `FILL_MAX` skip, and adaptive depth shrink.
+pub fn VoiceJitterBuffer.poll(mut jb: VoiceJitterBuffer, now_ms: u64) -> Vec<ReleasedSlot> {
+    let out: Vec<ReleasedSlot> = []
+    if !jb.has_epoch || jb.epoch_done {
+        return out
+    }
+    // Skip pathological holes > FILL_MAX before lowest held slot
+    match min_held_slot(jb.held.view_of()) {
+        .Some(lo) => {
+            if lo > jb.next_slot && lo - jb.next_slot > FILL_MAX {
+                jb.next_slot = lo
+                jb.fill_run = 0u32
+            }
+        },
+        .None => {},
+    }
+    loop {
+        if jb.epoch_done { break }
+        let due_ms = jb.clock0_ms + jb.counts.depth_ms.to_u64() + jb.next_slot.to_u64() * FRAME_MS.to_u64()
+        if now_ms < due_ms {
+            break
+        }
+        let cur = jb.next_slot
+        match remove_held_slot(mut jb.held, cur) {
+            .Some(h) => {
+                jb.fill_run = 0u32
+                jb.counts.released += 1u64
+                jb.counts.decoded += 1u64
+                let is_last = (h.flags & FLAG_LAST) != 0u8
+                if is_last { jb.epoch_done = true }
+                if h.rms < NEAR_SILENT_RMS
+                    && jb.counts.depth_ms > jb.depths.floor_ms
+                    && now_ms >= jb.last_shrink_ms + SHRINK_EVERY_MS
+                {
+                    let next_d = if jb.counts.depth_ms >= jb.depths.floor_ms + FRAME_MS {
+                        jb.counts.depth_ms - FRAME_MS
+                    } else {
+                        jb.depths.floor_ms
+                    }
+                    jb.counts.depth_ms = next_d
+                    jb.counts.shrank += 1u64
+                    jb.last_shrink_ms = now_ms
+                }
+                out.push(ReleasedSlot {
+                    epoch: jb.fence.epoch,
+                    slot: cur,
+                    kind: .Decoded,
+                    is_last: is_last,
+                    payload_len: h.payload_len,
+                })
+                jb.next_slot += 1u32
+            },
+            .None => {
+                // Check next slot for FEC recovery
+                let has_fec = match find_held_slot(jb.held.view_of(), cur + 1u32) {
+                    .Some(nidx) => (jb.held[nidx].flags & FLAG_FEC) != 0u8,
+                    .None => false,
+                }
+                jb.fill_run += 1u32
+                if jb.fill_run > jb.counts.longest_fill_run {
+                    jb.counts.longest_fill_run = jb.fill_run
+                }
+                if jb.held.len() == 0u64 && jb.fill_run >= IDLE_AFTER {
+                    jb.epoch_done = true
+                    break
+                }
+                jb.counts.released += 1u64
+                let rkind = if has_fec {
+                    jb.counts.fec_recovered += 1u64
+                    ReleaseKind.FecRecovered
+                } else {
+                    jb.counts.concealed += 1u64
+                    ReleaseKind.Concealed
+                }
+                if jb.counts.depth_ms > jb.depths.floor_ms && now_ms >= jb.last_shrink_ms + SHRINK_EVERY_MS {
+                    let next_d = if jb.counts.depth_ms >= jb.depths.floor_ms + FRAME_MS {
+                        jb.counts.depth_ms - FRAME_MS
+                    } else {
+                        jb.depths.floor_ms
+                    }
+                    jb.counts.depth_ms = next_d
+                    jb.counts.shrank += 1u64
+                    jb.last_shrink_ms = now_ms
+                }
+                out.push(ReleasedSlot {
+                    epoch: jb.fence.epoch,
+                    slot: cur,
+                    kind: rkind,
+                    is_last: false,
+                    payload_len: 0u64,
+                })
+                jb.next_slot += 1u32
+            },
+        }
+    }
+    out
+}
+
+// --- Live OS Loopback TCP Control + UDP Media Carrier ---
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns.wrapping_sub(now_ns) }
+}
+
+priv fn is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, VoiceError> needs { std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
+    let token = std.sys.Token { raw: POLL_TOKEN }
+    let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let reg = try { std.sys.Poll.register(mut poll, raw, token, interest)?; true } catch { std.sys.IoError { .. } => false }
+    if !reg { std.sys.Poll.close(mut poll) ?? (); return .Err(.NetworkError) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Result<bool, VoiceError> = loop {
+        events.clear()
+        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+        let ok = try { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem_ns))?; true } catch { e => is_retryable(e) }
+        if !ok { break .Err(.NetworkError) }
+        let hit = for i in 0u64..events.len() { if events[i].token.raw == POLL_TOKEN { break true } } else { false }
+        if hit { break .Ok(true) }
+        if std.sys.Clock.now() >= deadline_ns { break .Ok(false) }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn bind_udp_loopback() -> Result<(i32, u16), VoiceError> needs { std.sys.Net } {
+    let fd = try { std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let ok = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
+    let pres: Result<u16, VoiceError> = if ok {
+        try { .Ok(std.sys.Net.local_port(f)?) } catch { std.sys.IoError { .. } => .Err(.NetworkError) }
+    } else { .Err(.NetworkError) }
+    let _ = std.os.into_raw(move f)
+    match pres {
+        .Ok(p) => .Ok((raw, p)),
+        .Err(e) => { close_raw_fd(raw); .Err(e) },
+    }
+}
+
+/// Writes a `u32 BE length + JSON` control frame on `fd`.
+pub fn write_control_frame(fd: i32, json: str, timeout_ms: u64) -> Result<(), VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if json.len() == 0u64 || json.len() > MAX_CONTROL { return .Err(.ControlTooLarge) }
+    let tx = std.bytes.Bytes.with_capacity(4u64 + json.len())
+    let n32 = json.len().to_u32()
+    tx.push_byte((n32 >> 24u32).to_u8())
+    tx.push_byte(((n32 >> 16u32) & 0xffu32).to_u8())
+    tx.push_byte(((n32 >> 8u32) & 0xffu32).to_u8())
+    tx.push_byte((n32 & 0xffu32).to_u8())
+    tx.push_str(json)
+    let total = tx.len()
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(f, tx, sent)?) } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => { if n == 0u64 { return .Err(.NetworkError) }; sent += n },
+            .Err(e) => {
+                if !is_retryable(e) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd(fd, true, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let out: Vec<u8> = Vec.with_capacity(want)
+    while out.len() < want {
+        let need = want - out.len()
+        let chunk = std.bytes.Bytes.with_capacity(need)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?) } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { return .Err(.InvalidControl) }
+                for i in 0u64..chunk.len() { out.push(chunk.byte(i)) }
+            },
+            .Err(e) => {
+                if !is_retryable(e) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+    .Ok(out)
+}
+
+/// Reads a `u32 BE length + JSON` control frame on `fd`, checking `MAX_CONTROL` before allocating.
+pub fn read_control_frame(fd: i32, timeout_ms: u64) -> Result<str, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = read_exact_tcp(fd, 4u64, timeout_ms)?
+    let n = read_u32_be(hdr.view_of(), 0u64).to_u64()
+    if n == 0u64 || n > MAX_CONTROL { return .Err(.ControlTooLarge) }
+    let body = read_exact_tcp(fd, n, timeout_ms)?
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { out.push_byte(body[i]) }
+    .Ok(out.into_str_lossy())
+}
+
+/// Live OS loopback voice session pair (TCP control + UDP media sockets).
+pub struct VoiceLoopbackPair {
+    pub ctrl_server_fd: i32,
+    pub ctrl_client_fd: i32,
+    pub udp_server_fd: i32,
+    pub udp_server_port: u16,
+    pub udp_client_fd: i32,
+    pub udp_client_port: u16,
+    pub closed: bool,
+    priv label: str,
+}
+
+pub fn VoiceLoopbackPair.open(timeout_ms: u64) -> Result<VoiceLoopbackPair, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let l = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG })?
+    } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
+    let _ = try { std.sys.Net.set_nonblocking(l, true)?; true } catch { std.sys.IoError { .. } => false }
+    let tport = try { std.sys.Net.local_port(l)? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move l); return .Err(.NetworkError) } }
+    let lraw = std.os.into_raw(move l)
+
+    let started = try {
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(tport))?
+    } catch { std.sys.IoError { .. } => { close_raw_fd(lraw); return .Err(.NetworkError) } }
+    let cfd = match started {
+        .Connected { fd } => {
+            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            std.os.into_raw(move fd)
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            let ready = match poll_fd(raw, true, timeout_ms) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); close_raw_fd(lraw); return .Err(e) } }
+            if !ready { close_raw_fd(raw); close_raw_fd(lraw); return .Err(.TimedOut) }
+            let f = std.os.from_raw(raw)
+            let ok = try { std.sys.Net.connect_finish(f)?; std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
+            let raw2 = std.os.into_raw(move f)
+            if !ok { close_raw_fd(raw2); close_raw_fd(lraw); return .Err(.NetworkError) }
+            raw2
+        },
+    }
+
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    let sfd = loop {
+        let lf = std.os.from_raw(lraw)
+        let acc: Result<Option<i32>, VoiceError> = try {
+            let s = std.sys.Net.accept_nonblocking(lf)?
+            let _ = try { std.sys.Net.set_nonblocking(s, true)?; true } catch { std.sys.IoError { .. } => false }
+            .Ok(.Some(std.os.into_raw(move s)))
+        } catch { e => if is_retryable(e) { .Ok(.None) } else { .Err(.NetworkError) } }
+        let _ = std.os.into_raw(move lf)
+        match acc {
+            .Ok(.Some(fd)) => break fd,
+            .Ok(.None) => {
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut) }
+                if !poll_fd(lraw, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? {
+                    close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut)
+                }
+            },
+            .Err(e) => { close_raw_fd(cfd); close_raw_fd(lraw); return .Err(e) },
+        }
+    }
+    close_raw_fd(lraw)
+
+    let (us_fd, us_port) = match bind_udp_loopback() {
+        .Ok(p) => p,
+        .Err(e) => { close_raw_fd(sfd); close_raw_fd(cfd); return .Err(e) },
+    }
+    let (uc_fd, uc_port) = match bind_udp_loopback() {
+        .Ok(p) => p,
+        .Err(e) => { close_raw_fd(us_fd); close_raw_fd(sfd); close_raw_fd(cfd); return .Err(e) },
+    }
+    .Ok(VoiceLoopbackPair {
+        ctrl_server_fd: sfd,
+        ctrl_client_fd: cfd,
+        udp_server_fd: us_fd,
+        udp_server_port: us_port,
+        udp_client_fd: uc_fd,
+        udp_client_port: uc_port,
+        closed: false,
+        label: "voice_loopback",
+    })
+}
+
+pub fn VoiceLoopbackPair.send_udp_datagram(
+    from_fd: i32,
+    to_port: u16,
+    hdr: VoiceHeader,
+    payload: [u8],
+) -> Result<u64, VoiceError> needs { std.sys.Net } {
+    let wire = encode_voice_datagram(hdr, payload)?
+    let f = std.os.from_raw(from_fd)
+    let res: Result<u64, VoiceError> = try {
+        .Ok(std.sys.Net.send_to(f, std.sys.SocketAddr.localhost(to_port), wire.view_of())?)
+    } catch { std.sys.IoError { .. } => .Err(.NetworkError) }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+pub fn VoiceLoopbackPair.recv_udp_datagram(
+    recv_fd: i32,
+    timeout_ms: u64,
+) -> Result<VoiceDatagram, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let f = std.os.from_raw(recv_fd)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, 2048u64)?)
+        } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                let raw: Vec<u8> = Vec.with_capacity(info.len)
+                for i in 0u64..info.len { raw.push(buf.byte(i)) }
+                return decode_voice_datagram(raw.view_of())
+            },
+            .Err(e) => {
+                if !is_retryable(e) { return .Err(.NetworkError) }
+                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd(recv_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+            },
+        }
+    }
+}
+
+pub fn VoiceLoopbackPair.close(mut p: VoiceLoopbackPair) needs { std.sys.Net } {
+    if !p.closed {
+        close_raw_fd(p.ctrl_server_fd)
+        close_raw_fd(p.ctrl_client_fd)
+        close_raw_fd(p.udp_server_fd)
+        close_raw_fd(p.udp_client_fd)
+        p.ctrl_server_fd = -1i32
+        p.ctrl_client_fd = -1i32
+        p.udp_server_fd = -1i32
+        p.udp_client_fd = -1i32
+        p.closed = true
+    }
+}
+
+pub fn VoiceJitterBuffer.snapshot_json(jb: VoiceJitterBuffer) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"framing_only\":true,\"alpn\":\"reach/voice/1\",\"arrived\":")
+    out.push_u64(jb.counts.arrived)
+    out.push_str(",\"released\":")
+    out.push_u64(jb.counts.released)
+    out.push_str(",\"decoded\":")
+    out.push_u64(jb.counts.decoded)
+    out.push_str(",\"fec_recovered\":")
+    out.push_u64(jb.counts.fec_recovered)
+    out.push_str(",\"concealed\":")
+    out.push_u64(jb.counts.concealed)
+    out.push_str(",\"late\":")
+    out.push_u64(jb.counts.late)
+    out.push_str(",\"stale\":")
+    out.push_u64(jb.counts.stale)
+    out.push_str(",\"duplicate\":")
+    out.push_u64(jb.counts.duplicate)
+    out.push_str(",\"depth_ms\":")
+    out.push_u64(jb.counts.depth_ms.to_u64())
+    out.push_str(",\"grew\":")
+    out.push_u64(jb.counts.grew)
+    out.push_str(",\"shrank\":")
+    out.push_u64(jb.counts.shrank)
+    out.push_str(",\"audio\":\"<redacted>\"}")
+    out.into_str_lossy()
+}
