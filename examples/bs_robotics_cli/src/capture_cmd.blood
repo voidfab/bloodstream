@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT
+namespace bs_robotics_cli
+
+/// The recorder only opens sources named by the caller. Loopback exercises
+/// both transports using generated readings. It never opens a user's port.
+pub struct CaptureOptions {
+    pub serial: Option<str>
+    pub baud: u32
+    pub lidar: bool
+    pub sample: bool
+    pub seconds: u64
+}
+
+priv fn capture_number(s: str, limit: u64) -> Result<u64,CliError> {
+    if s.is_empty() || s.len()>9u64 { return .Err(usage_err("expected a positive integer")) }
+    let n = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .Err(usage_err("expected decimal digits")) }
+        n = n*10u64+(b-48u8).to_u64()
+    }
+    if n==0u64 || n>limit { return .Err(usage_err("value outside capture limits")) }
+    .Ok(n)
+}
+
+priv fn parse_capture(args: [str]) -> Result<CliCommand,CliError> {
+    let serial: Option<str> = .None
+    let baud = 0u32
+    let lidar = false
+    let sample = false
+    let seconds = 0u64
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1u64
+        if flag == "--help" || flag == "-h" { return .Ok(.Help) }
+        if flag == "--lidar" && !lidar { lidar = true; continue }
+        if flag == "--loopback" && !sample { sample = true; continue }
+        if i >= args.len() { return .Err(usage_err("unknown option or missing argument in capture")) }
+        let value = args[i]
+        i += 1u64
+        if flag == "--seconds" && seconds == 0u64 {
+            seconds = capture_number(value,86400u64)?
+        } else if flag == "--serial" && serial is .None {
+            if bs_serial_live.validate_serial_path(value) is .Err(_) {
+                return .Err(usage_err("unsupported serial device path"))
+            }
+            serial = .Some(value.clone())
+        } else if flag == "--baud" && baud == 0u32 {
+            baud = capture_number(value,921600u64)?.to_u32()
+            if !bs_serial_live.is_valid_baud(baud) { return .Err(usage_err("unsupported baud rate")) }
+        } else {
+            return .Err(usage_err("unknown or repeated capture option"))
+        }
+    }
+    let connected = lidar || serial is .Some(_)
+    if sample == connected || (baud != 0u32 && serial is .None) {
+        return .Err(usage_err("select --serial, --lidar, both, or --loopback alone"))
+    }
+    if baud == 0u32 { baud = 115200u32 }
+    if seconds == 0u64 { seconds = if sample { 10u64 } else { 60u64 } }
+    .Ok(.Capture(CaptureOptions { serial, baud, lidar, sample, seconds }))
+}
+
+priv fn receipt_ms() -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns > 0i64 { stamp.ns.to_u64()/1_000_000u64 } else { 0u64 }
+}
+
+// Emit the original wire fields. GGA does not encode the date, and
+// BLDR timestamps can refer to a private device clock. Neither replaces
+// UTC host receipt time. No path, port or endpoint goes into the recording.
+priv fn record_header(kind: str, sample: bool, ms: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out,.First,"type",kind)
+    bs_io_core.json_append_kv_u64(mut out,.Next,"ts_ms",ms)
+    bs_io_core.json_append_kv_str(mut out,.Next,"clock","receipt")
+    if sample { json_kv_bool(mut out,.Next,"sample",true) }
+    out
+}
+
+priv fn serial_row(line: str, sample: bool, ms: u64) -> Option<str> {
+    if line.is_empty() || line.len()>2048u64 { return .None }
+    if line.byte(0u64) == 36u8 {
+        let raw = "${line}\r\n"
+        if bm_nmea_gnss.GgaFix.parse(raw) is .Err(_) && bm_nmea_gnss.RmcFix.parse(raw) is .Err(_) {
+            return .None
+        }
+    } else if line.byte(0u64) == B_LBRACE {
+        if !validate_json_syntax(line) || bm_sensor_bus.parse_json_reading(line) is .Err(_) {
+            return .None
+        }
+    } else {
+        let .Ok(values) = bm_sensor_bus.parse_kv_telemetry(line,ms) else { return .None }
+        if values.is_empty() { return .None }
+        for i in 0u64..values.len() {
+            let .Scalar { v } = values[i].value else { return .None }
+            if !std.f64.is_finite(v) { return .None }
+        }
+    }
+    let out = record_header("serial",sample,ms)
+    bs_io_core.json_append_kv_str(mut out,.Next,"line",line)
+    out.push_byte(B_RBRACE)
+    .Some(out.into_str_lossy())
+}
+
+// Re-encode the validated frame with the adapter. Hex preserves the exact
+// binary64 values and 64-bit sequence numbers through browser JSON readers.
+priv fn scan_row(frame: bs_lidar_udp_live.ScanFrame, sample: bool, ms: u64) -> Result<str,str> {
+    let bytes = match bs_lidar_udp_live.encode_scan_packet(frame.seq,frame.ts_us,frame.scan) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.label())
+    }
+    let out = record_header("bldr",sample,ms)
+    let digits = "0123456789abcdef"
+    out.push_str(",\"hex\":\"")
+    for i in 0u64..bytes.len() {
+        out.push_byte(digits.byte((bytes[i] >> 4u8).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15u8).to_u64()))
+    }
+    out.push_str("\"}")
+    .Ok(out.into_str_lossy())
+}
+
+priv struct Framer {
+    text: std.bytes.Bytes
+    discard: bool
+    rejected: u64
+}
+
+priv fn new_framer() -> Framer {
+    Framer { text: std.bytes.Bytes.with_capacity(256u64), discard: false, rejected: 0u64 }
+}
+
+// Carry partial lines across reads. Discard through LF after a framing
+// error so a suffix of a bad line can never be promoted to an observation.
+priv fn feed_serial(mut f: Framer, bytes: [u8], sample: bool, ms: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let n = f.text.len()
+        if b == B_LF {
+            if f.discard { f.rejected += 1u64 }
+            else if n > 0u64 {
+                let text = std.text.from_utf8_slice(f.text.view_of()) ?? ""
+                let line = if text.byte(n-1u64)==13u8 { str_slice(text,0u64,n-1u64) } else { text }
+                if serial_row(line,sample,ms) is .Some(row) { rows.push(row) }
+                else { f.rejected += 1u64 }
+            }
+            f.text = std.bytes.Bytes.with_capacity(256u64)
+            f.discard = false
+        } else if !f.discard {
+            if (b<32u8 && b!=13u8) || b>126u8 || n>=2049u64 || (n>0u64 && f.text.byte(n-1u64)==13u8) {
+                f.discard = true
+            } else { f.text.push_byte(b) }
+        }
+    }
+    move rows
+}
+
+priv fn serial_read(port: bs_serial_live.SerialPort, mut framer: Framer, sample: bool, wait: i32)
+    -> Result<u64,str> needs { bs_serial_live.SerialLiveSys, std.sys.Clock, std.sys.Stdio } {
+    let bytes = try {
+        port.read_bytes_timeout(4096u64,wait)?
+    } catch {
+        bs_serial_live.SerialError { code, .. } => {
+            if code == bs_serial_live.ERR_TIMEOUT { return .Ok(0u64) }
+            return .Err("serial read failed")
+        }
+    }
+    if bytes.is_empty() { return .Err("serial disconnected") }
+    let rows = feed_serial(mut framer,bytes.view_of(),sample,receipt_ms())
+    for i in 0u64..rows.len() {
+        if !write_stdout_line(rows[i]) { return .Err("write failed") }
+    }
+    .Ok(rows.len())
+}
+
+priv fn scan_read(mut rx: bs_lidar_udp_live.LidarUdpSocket, sample: bool, wait: u64, mut rejected: u64)
+    -> Result<bool,str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let (_,frame) = match rx.recv_frame(wait) {
+        .Ok(v) => v
+        .Err(.TimedOut) => return .Ok(false)
+        .Err(.NetworkError) => return .Err("LiDAR receive failed")
+        .Err(.SessionClosed) => return .Err("LiDAR socket closed")
+        .Err(_) => { rejected+=1u64; return .Ok(false) }
+    }
+    if !write_stdout_line(scan_row(frame,sample,receipt_ms())?) { return .Err("write failed") }
+    .Ok(true)
+}
+
+priv fn report_capture(total: u64, rejected: u64) -> Result<(),str> needs { std.sys.Stdio } {
+    write_stderr_line("capture: ${total} records, ${rejected} rejected")
+    if total == 0u64 { return .Err("no valid records") }
+    .Ok(())
+}
+
+// Real point-to-point UDP on loopback only. A local device adapter supplies
+// the binary scan packets. Continue collecting serial data between packets.
+priv fn collect(opts: CaptureOptions, port: Option<bs_serial_live.SerialPort>)
+    -> Result<(),str> needs { bs_serial_live.SerialLiveSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let end = std.sys.Clock.now()+opts.seconds*1_000_000_000u64
+    let framer = new_framer()
+    let n = 0u64
+    let rejected = 0u64
+    if opts.lidar {
+        let rx = match bs_lidar_udp_live.LidarUdpSocket.bind_loopback() {
+            .Ok(s) => s
+            .Err(_) => return .Err("could not bind local LiDAR receiver")
+        }
+        defer rx.close()
+        let local = rx.local_port()
+        write_stderr_line("BLDR v1 on 127.0.0.1:${local}")
+        while std.sys.Clock.now() < end {
+            if scan_read(mut rx,false,5u64,mut rejected)? { n += 1u64 }
+            if port is .Some(p) { n += serial_read(p,mut framer,false,1i32)? }
+        }
+    } else if port is .Some(p) {
+        while std.sys.Clock.now() < end {
+            n += serial_read(p,mut framer,false,80i32)?
+        }
+    }
+    if framer.discard || framer.text.len()>0u64 { rejected += 1u64 }
+    report_capture(n,rejected+framer.rejected)
+}
+
+priv fn loopback_serial(port: bs_serial_live.SerialPort, index: u64)
+    -> Result<(),str> needs { bs_serial_live.SerialLiveSys } {
+    // A generated path and two scalar channels. The sample flag survives
+    // export, so replaying a recently captured test can never indicate live.
+    let i = index%600u64
+    let lat = 1000u64+i
+    let lon = 2000u64+2u64*i
+    let secs = (index/10u64)%60u64
+    let tick = index%10u64
+    let utc = if secs < 10u64 { "12000${secs}" } else { "1200${secs}" }
+    let payload = "GPGGA,${utc}.${tick}00,4611.${lat},N,12211.${lon},W,1,08,0.9,12.5,M,0.0,M,,"
+    let check = bm_nmea_gnss.nmea_xor_checksum(payload)
+    let hex = "0123456789ABCDEF"
+    let wave = index.to_f64()*0.14
+    let pressure = (9000.0+500.0*std.f64.sin(wave)).to_u64()
+    let temp = (22.0+3.0*std.f64.cos(wave)).to_u64()
+    let out = std.bytes.Bytes.with_capacity(200u64)
+    out.push_byte(36u8)
+    out.push_str(payload)
+    out.push_byte(42u8)
+    out.push_byte(hex.byte((check >> 4u8).to_u64()))
+    out.push_byte(hex.byte((check & 15u8).to_u64()))
+    out.push_str("\r\nbench/pressure=${pressure},bench/temperature=${temp}\r\n")
+    let written = try { port.write_bytes(out.view_of())? } catch {
+        bs_serial_live.SerialError { .. } => return .Err("loopback write failed")
+    }
+    if written != out.len() { return .Err("short PTY write") }
+    .Ok(())
+}
+
+priv fn capture_loop(seconds: u64) -> Result<(),str>
+    needs { bs_serial_live.SerialLiveSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let pair = try { bs_serial_live.PtyPair.open()? } catch {
+        bs_serial_live.SerialError { .. } => return .Err("could not create a PTY")
+    }
+    defer close_pair(mut pair)
+    let rx = match bs_lidar_udp_live.LidarUdpSocket.bind_loopback() {
+        .Ok(s) => s
+        .Err(_) => return .Err("could not bind loopback receiver")
+    }
+    defer rx.close()
+    let tx = match bs_lidar_udp_live.LidarUdpSocket.bind_loopback() {
+        .Ok(s) => s
+        .Err(_) => return .Err("could not bind loopback sender")
+    }
+    defer tx.close()
+    tx.set_remote(rx.local_addr())
+    let start = std.sys.Clock.now()
+    let framer = new_framer()
+    let n = 0u64
+    let rejected = 0u64
+    for i in 0u64..(seconds*10u64) {
+        let target = start+i*100_000_000u64
+        let now = std.sys.Clock.now()
+        if now<target { std.sys.Clock.sleep(std.time.nanos(target-now)) }
+        loopback_serial(pair.master,i)?
+        for _attempt in 0u64..8u64 {
+            n += serial_read(pair.slave,mut framer,true,200i32)?
+            if n>=i*3u64+2u64 { break }
+        }
+        if n!=i*3u64+2u64 { return .Err("incomplete serial test batch") }
+        let t = i.to_f64()*0.05
+        let scan = slam_make_room_scan(bm_lidar_slam.Pose2D {
+            x: 1.2*std.f64.cos(t), y: 0.75*std.f64.sin(t), theta: 0.26*std.f64.sin(2.0*t)
+        },360u64)?
+        if tx.send_scan(i+1u64,i*100_000u64,scan) is .Err(_) { return .Err("loopback send failed") }
+        if !scan_read(mut rx,true,500u64,mut rejected)? { return .Err("loopback scan rejected") }
+        n += 1u64
+    }
+    report_capture(n,framer.rejected+rejected)
+}
+
+priv fn close_pair(mut pair: bs_serial_live.PtyPair) needs { bs_serial_live.SerialLiveSys, std.sys.Stdio } {
+    try { pair.close()? } catch {
+        bs_serial_live.SerialError { .. } => write_stderr_line("could not close PTY")
+    }
+}
+
+priv fn start_capture(opts: CaptureOptions) -> Result<(),str>
+    needs { bs_serial_live.SerialLiveSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if opts.sample { return capture_loop(opts.seconds) }
+    if opts.serial is .Some(path) {
+        let port = try { bs_serial_live.SerialPort.open(path,opts.baud)? } catch {
+            bs_serial_live.SerialError { .. } => return .Err("could not open the serial device")
+        }
+        let input: Option<bs_serial_live.SerialPort> = .Some(port)
+        let result = collect(opts,input)
+        let .Some(opened) = input else { return .Err("missing serial device") }
+        try { opened.close()? } catch {
+            bs_serial_live.SerialError { .. } => return .Err("could not close the serial device")
+        }
+        return result
+    }
+    collect(opts,.None)
+}
+
+priv fn run_capture(options: CaptureOptions) -> u8
+    needs { bs_serial_live.SerialLiveSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    match start_capture(options) {
+        .Ok(_) => EXIT_OK
+        .Err(message) => {
+            write_stderr_line("capture: ${message}")
+            EXIT_FAIL
+        }
+    }
+}
