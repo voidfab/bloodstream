@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: MIT
+namespace bs_reach_cli
+
+priv const BLOBS_PACK_NAME: str = "reach-assets.v1"
+priv const BLOBS_PACK_BYTES: u64 = 2800u64
+priv const BLOBS_PACK_CHUNK_SIZE: u32 = 512u32
+priv const BLOBS_PACK_CHUNK_COUNT: u32 = 6u32
+priv const BLOBS_PACK_SEED: u8 = 73u8
+
+pub struct BlobsReceipt {
+    pub ok: bool,
+    pub framing_only: bool,
+    pub endpoints_redacted: bool,
+    pub zero_secret_leakage: bool,
+    pub protocol: str,
+    pub loopback_bound: bool,
+    pub pack_name: str,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    pub chunk_count: u32,
+    pub root_hash: str,
+    pub content_sha256: str,
+    pub manifest_fetched_tcp: bool,
+    pub tcp_chunks_received: u64,
+    pub udp_chunks_received: u64,
+    pub pause_rejected_request: bool,
+    pub checkpoint_roundtrip_matched: bool,
+    pub checkpoint_have_count: u32,
+    pub corrupt_fault_injected: bool,
+    pub merkle_proof_rejected_corrupt: bool,
+    pub corrupted_chunks_rejected: u64,
+    pub resume_rounds: u64,
+    pub sha256_finalized_exact: bool,
+    pub cold_start_reload_exact: bool,
+    pub on_disk_tamper_detected: bool,
+    pub tamper_detections: u64,
+    pub lru_evictions: u64,
+    pub lru_eviction_verified: bool,
+    pub traversal_guard_rejected: bool,
+    pub snapshots_leak_free: bool,
+}
+
+priv fn blobs_make_payload(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let b = ((i.wrapping_mul(41u64).wrapping_add(seed.to_u64()).wrapping_add(i >> 7u64)) & 0xffu64).to_u8()
+        out.push(b)
+    }
+    move out
+}
+
+priv fn blobs_check_no_leak(text: str, tcp_port: u16, udp_port: u16) -> bool {
+    !text.contains("127.0.0.1")
+        && !text.contains("localhost")
+        && !text.contains("::1")
+        && !text.contains("/tmp/")
+        && !text.contains(u16_to_dec(tcp_port))
+        && !text.contains(u16_to_dec(udp_port))
+}
+
+priv fn blobs_verify_on_disk_tamper(
+    dst_dir: str,
+    digest: bm_reach_blobs.BlobHash,
+    pack_name: str,
+    original: [u8],
+) -> Result<(bool, u64), str> needs { std.sys.Fs } {
+    let store = match bs_reach_blobs_live.DiskBlobStore.open_default(dst_dir) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let bpath = store.blob_path(digest)
+    let tampered: Vec<u8> = Vec.with_capacity(original.len())
+    for i in 0u64..original.len() {
+        tampered.push(original[i])
+    }
+    if tampered.len() > 777u64 {
+        tampered[777u64] = tampered[777u64] ^ 0x5au8
+    }
+    try {
+        std.sys.Fs.write(bpath, tampered)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("tamper_write_failed: ${kind.message()}"),
+    }
+    let direct_bad = store.verify_blob_on_disk(digest) is .Err(.DigestMismatch)
+    store.clear_cache()
+    let get_bad = store.get_blob(digest) is .Err(.DigestMismatch)
+    let load_bad = store.load_pack(pack_name) is .Err(.DigestMismatch)
+    let count = store.tamper_detections()
+    .Ok((direct_bad && get_bad && load_bad && count == 3u64, count))
+}
+
+priv fn blobs_verify_lru_eviction(lru_dir: str) -> Result<(bool, u64), str> needs { std.sys.Fs, std.sys.Clock } {
+    let store = match bs_reach_blobs_live.DiskBlobStore.open(lru_dir, 2u64, 1048576u64) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let b1 = blobs_make_payload(384u64, 11u8)
+    let b2 = blobs_make_payload(384u64, 22u8)
+    let b3 = blobs_make_payload(384u64, 33u8)
+
+    let d1 = match store.put_blob(b1) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let d2 = match store.put_blob(b2) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let hit_ok = match store.get_blob(d1) {
+        .Ok(got) => vec_u8_eq(got, b1),
+        .Err(_) => false,
+    }
+    let d3 = match store.put_blob(b3) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let evicted_d2 = store.cache_len() == 2u64
+        && store.cache_evictions() == 1u64
+        && store.is_cached(d1)
+        && !store.is_cached(d2)
+        && store.is_cached(d3)
+
+    let reload_ok = match store.get_blob(d2) {
+        .Ok(got) => vec_u8_eq(got, b2),
+        .Err(_) => false,
+    }
+    let evicted_d1 = store.cache_misses() == 1u64
+        && store.cache_evictions() == 2u64
+        && store.is_cached(d2)
+        && !store.is_cached(d1)
+    .Ok((hit_ok && evicted_d2 && reload_ok && evicted_d1, store.cache_evictions()))
+}
+
+priv fn blobs_check_traversal_guards(
+    mut store: bs_reach_blobs_live.DiskBlobStore,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let r1 = bs_reach_blobs_live.validate_store_root("/tmp/safe/../escape") is .Err(.PathTraversal)
+    let r2 = bs_reach_blobs_live.validate_store_root("C:/tmp/blobs") is .Err(.WindowsDrivePath)
+    let r3 = bs_reach_blobs_live.validate_store_root("") is .Err(.EmptyPath)
+    let r4 = store.get_blob_by_hex("../etc/passwd") is .Err(.PathTraversal)
+    let r5 = store.delete_blob_by_hex("../secret") is .Err(.PathTraversal)
+    let r6 = store.put_pack("../escape", [1u8, 2u8], 256u32) is .Err(.PathTraversal)
+    let r7 = store.get_pack_manifest("sub/pack") is .Err(.PathTraversal)
+    let r8 = bs_reach_blobs_live.load_have_bitset_safe("/tmp/../evil.rbhv") is .Err(.PathTraversal)
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8
+}
+
+pub fn run_blobs_suite_in_dir(work_dir: str) -> Result<BlobsReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let sub = ensure_sub_dir(work_dir, "blobs")?
+    let src_dir = join_path(sub, "src_store")
+    let dst_dir = join_path(sub, "dst_store")
+    let lru_dir = join_path(sub, "lru_store")
+    let ckpt_path = join_path(sub, "progress.rbhv")
+
+    let src = match bs_reach_blobs_live.DiskBlobStore.open_default(src_dir) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let dst = match bs_reach_blobs_live.DiskBlobStore.open_default(dst_dir) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let payload = blobs_make_payload(BLOBS_PACK_BYTES, BLOBS_PACK_SEED)
+    let src_manifest = match src.put_pack(BLOBS_PACK_NAME, payload, BLOBS_PACK_CHUNK_SIZE) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+
+    let server = match bs_reach_blobs_live.BlobServer.bind_loopback() {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    defer bs_reach_blobs_live.BlobServer.close(mut server)
+
+    let client = match bs_reach_blobs_live.BlobClient.bind_loopback() {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    defer bs_reach_blobs_live.BlobClient.close(mut client)
+
+    let tp = server.tcp_port()
+    let up = server.udp_port()
+    let loopback_bound = tp > 0u16 && up > 0u16
+
+    let call_m = match client.begin_manifest_req_tcp(server.tcp_addr(), BLOBS_PACK_NAME, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let srv_m = match server.serve_one_tcp(mut src, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let manifest = match client.finish_manifest_tcp(mut call_m, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let manifest_fetched_tcp = srv_m.transport == .Tcp
+        && !srv_m.sent_error
+        && manifest.blob_manifest.pack_name == BLOBS_PACK_NAME
+        && manifest.blob_manifest.total_size == BLOBS_PACK_BYTES
+        && manifest.blob_manifest.chunk_size == BLOBS_PACK_CHUNK_SIZE
+        && manifest.blob_manifest.chunk_count == BLOBS_PACK_CHUNK_COUNT
+        && bm_reach_blobs.BlobHash.equals(manifest.blob_manifest.root_hash, src_manifest.blob_manifest.root_hash)
+        && bm_reach_blobs.BlobHash.equals(manifest.content_sha256, src_manifest.content_sha256)
+
+    let xfer = match bs_reach_blobs_live.ChunkTransfer.new(manifest.clone_manifest()) {
+        .Ok(x) => x,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let req_tcp = match xfer.next_chunk_request(2u32) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err("unexpected_complete_before_tcp"),
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let call_c = match client.begin_chunks_req_tcp(server.tcp_addr(), req_tcp, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let srv_c = match server.serve_one_tcp(mut src, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let tcp_frames = match client.finish_chunks_tcp(mut call_c, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(fs) => fs,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let tcp_ok = srv_c.chunks_sent == 2u32 && tcp_frames.len() == 2u64
+    for i in 0u64..tcp_frames.len() {
+        if !(xfer.accept_chunk(tcp_frames[i], .Tcp) is .Ok(.Accepted)) {
+            tcp_ok = false
+        }
+    }
+
+    xfer.pause()
+    let pause_rejected_request = xfer.paused && (xfer.next_chunk_request(4u32) is .Err(.TransferPaused))
+
+    match bs_reach_blobs_live.save_have_bitset_atomic(ckpt_path, xfer.have_bitset()) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let reloaded_bs = match bs_reach_blobs_live.load_have_bitset_safe(ckpt_path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let ckpt_next_ok = match reloaded_bs.next_missing_range(8u32) {
+        .Some(rng) => rng.start_chunk == 2u32 && rng.count == 4u32,
+        .None => false,
+    }
+    let checkpoint_have_count = reloaded_bs.have_count()
+    let checkpoint_roundtrip_matched = bm_reach_blobs.BlobHash.equals(
+        reloaded_bs.root_hash,
+        manifest.blob_manifest.root_hash,
+    )
+        && checkpoint_have_count == 2u32
+        && reloaded_bs.has_chunk(0u32)
+        && reloaded_bs.has_chunk(1u32)
+        && !reloaded_bs.has_chunk(2u32)
+        && ckpt_next_ok
+
+    xfer.resume()
+    server.inject_corrupt_chunk_once(3u32, 17u64, 0x5au8)
+
+    let req_udp1 = match xfer.next_chunk_request(8u32) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err("unexpected_complete_before_udp"),
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    match client.send_chunks_req_udp(server.udp_addr(), req_udp1) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let srv_udp1 = match server.serve_one_udp(mut src, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let udp_frames1 = match client.recv_chunks_udp(bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(fs) => fs,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let corrupt_fault_injected = srv_udp1.transport == .Udp && srv_udp1.fault_triggered && udp_frames1.len() == 4u64
+    let merkle_proof_rejected_corrupt = false
+    let udp_clean_ok = true
+    for i in 0u64..udp_frames1.len() {
+        let frame = udp_frames1[i]
+        if frame.chunk_idx == 3u32 {
+            let direct_err = bm_reach_blobs.verify_chunk_proof(
+                manifest.blob_manifest.root_hash,
+                frame.chunk_idx,
+                manifest.blob_manifest.chunk_count,
+                frame.data,
+                frame.proof,
+            ) is .Err(_)
+            let xfer_err = xfer.accept_chunk(frame, .Udp) is .Err(.ChunkRejected)
+            merkle_proof_rejected_corrupt = direct_err && xfer_err
+        } else if !(xfer.accept_chunk(frame, .Udp) is .Ok(.Accepted)) {
+            udp_clean_ok = false
+        }
+    }
+
+    let req_udp2 = match xfer.next_chunk_request(8u32) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err("unexpected_complete_before_retry"),
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let retry_range_ok = req_udp2.start_chunk == 3u32 && req_udp2.count == 1u32
+    match client.send_chunks_req_udp(server.udp_addr(), req_udp2) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let srv_udp2 = match server.serve_one_udp(mut src, bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(o) => o,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let udp_frames2 = match client.recv_chunks_udp(bs_reach_blobs_live.DEFAULT_TIMEOUT_MS) {
+        .Ok(fs) => fs,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let retry_ok = retry_range_ok
+        && !srv_udp2.fault_triggered
+        && srv_udp2.chunks_sent == 1u32
+        && udp_frames2.len() == 1u64
+        && (xfer.accept_chunk(udp_frames2[0u64], .Udp) is .Ok(.Accepted))
+        && xfer.is_complete()
+
+    let saved_sha = match xfer.finalize_and_persist(mut dst) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let sha256_finalized_exact = xfer.persisted
+        && bm_reach_blobs.BlobHash.equals(saved_sha, src_manifest.content_sha256)
+
+    let dst_reloaded = match bs_reach_blobs_live.DiskBlobStore.open_default(dst_dir) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let reloaded_blob = match dst_reloaded.get_blob(saved_sha) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let reloaded_manifest = match dst_reloaded.get_pack_manifest(BLOBS_PACK_NAME) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(bs_reach_blobs_live.BlobLiveError.label(e)),
+    }
+    let cold_start_reload_exact = vec_u8_eq(reloaded_blob, payload)
+        && bm_reach_blobs.BlobHash.equals(reloaded_manifest.blob_manifest.root_hash, src_manifest.blob_manifest.root_hash)
+        && bm_reach_blobs.BlobHash.equals(reloaded_manifest.content_sha256, src_manifest.content_sha256)
+
+    let snapshots_leak_free = blobs_check_no_leak(src.snapshot_json(), tp, up)
+        && blobs_check_no_leak(dst_reloaded.snapshot_json(), tp, up)
+        && blobs_check_no_leak(server.snapshot_json(), tp, up)
+        && blobs_check_no_leak(client.snapshot_json(), tp, up)
+        && blobs_check_no_leak(xfer.snapshot_json(), tp, up)
+
+    let (on_disk_tamper_detected, tamper_detections) = blobs_verify_on_disk_tamper(dst_dir, saved_sha, BLOBS_PACK_NAME, payload)?
+    let (lru_eviction_verified, lru_evictions) = blobs_verify_lru_eviction(lru_dir)?
+    let traversal_guard_rejected = blobs_check_traversal_guards(mut src)
+
+    let base_ok = loopback_bound
+        && manifest_fetched_tcp
+        && tcp_ok
+        && pause_rejected_request
+        && checkpoint_roundtrip_matched
+        && corrupt_fault_injected
+        && merkle_proof_rejected_corrupt
+        && udp_clean_ok
+        && retry_ok
+        && sha256_finalized_exact
+        && cold_start_reload_exact
+        && on_disk_tamper_detected
+        && lru_eviction_verified
+        && traversal_guard_rejected
+        && snapshots_leak_free
+
+    let draft = BlobsReceipt {
+        ok: base_ok,
+        framing_only: true,
+        endpoints_redacted: true,
+        zero_secret_leakage: snapshots_leak_free,
+        protocol: bm_reach_blobs.ALPN_BLOBS,
+        loopback_bound: loopback_bound,
+        pack_name: BLOBS_PACK_NAME,
+        total_size: manifest.blob_manifest.total_size,
+        chunk_size: manifest.blob_manifest.chunk_size,
+        chunk_count: manifest.blob_manifest.chunk_count,
+        root_hash: manifest.blob_manifest.root_hash.to_hex(),
+        content_sha256: saved_sha.to_hex(),
+        manifest_fetched_tcp: manifest_fetched_tcp,
+        tcp_chunks_received: xfer.tcp_chunks_received,
+        udp_chunks_received: xfer.udp_chunks_received,
+        pause_rejected_request: pause_rejected_request,
+        checkpoint_roundtrip_matched: checkpoint_roundtrip_matched,
+        checkpoint_have_count: checkpoint_have_count,
+        corrupt_fault_injected: corrupt_fault_injected,
+        merkle_proof_rejected_corrupt: merkle_proof_rejected_corrupt,
+        corrupted_chunks_rejected: xfer.corrupted_chunks_rejected,
+        resume_rounds: xfer.resume_rounds,
+        sha256_finalized_exact: sha256_finalized_exact,
+        cold_start_reload_exact: cold_start_reload_exact,
+        on_disk_tamper_detected: on_disk_tamper_detected,
+        tamper_detections: tamper_detections,
+        lru_evictions: lru_evictions,
+        lru_eviction_verified: lru_eviction_verified,
+        traversal_guard_rejected: traversal_guard_rejected,
+        snapshots_leak_free: snapshots_leak_free,
+    }
+    let j = render_blobs_json(draft)
+    let h = render_blobs_human(draft)
+    let outputs_clean = blobs_check_no_leak(j, tp, up) && blobs_check_no_leak(h, tp, up)
+    draft.zero_secret_leakage = draft.zero_secret_leakage && outputs_clean
+    draft.ok = base_ok && outputs_clean
+    .Ok(draft)
+}
+
+pub fn run_blobs_suite() -> Result<BlobsReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let dir = make_work_dir("blobs")?
+    defer remove_dir_quiet(dir)
+    run_blobs_suite_in_dir(dir)
+}
+
+pub fn push_blobs_json_fields(mut out: std.bytes.Bytes, r: BlobsReceipt) {
+    out.push_byte(B_LBRACE)
+    json_kv_bool(mut out, .First, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "framing_only", r.framing_only)
+    json_kv_bool(mut out, .Next, "endpoints_redacted", r.endpoints_redacted)
+    json_kv_bool(mut out, .Next, "zero_secret_leakage", r.zero_secret_leakage)
+    bs_io_core.json_append_kv_str(mut out, .Next, "protocol", r.protocol)
+    json_kv_bool(mut out, .Next, "loopback_bound", r.loopback_bound)
+    bs_io_core.json_append_kv_str(mut out, .Next, "pack_name", r.pack_name)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_size", r.total_size)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "chunk_size", r.chunk_size.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "chunk_count", r.chunk_count.to_u64())
+    bs_io_core.json_append_kv_str(mut out, .Next, "root_hash", r.root_hash)
+    bs_io_core.json_append_kv_str(mut out, .Next, "content_sha256", r.content_sha256)
+    json_kv_bool(mut out, .Next, "manifest_fetched_tcp", r.manifest_fetched_tcp)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "tcp_chunks_received", r.tcp_chunks_received)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "udp_chunks_received", r.udp_chunks_received)
+    json_kv_bool(mut out, .Next, "pause_rejected_request", r.pause_rejected_request)
+    json_kv_bool(mut out, .Next, "checkpoint_roundtrip_matched", r.checkpoint_roundtrip_matched)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "checkpoint_have_count", r.checkpoint_have_count.to_u64())
+    json_kv_bool(mut out, .Next, "corrupt_fault_injected", r.corrupt_fault_injected)
+    json_kv_bool(mut out, .Next, "merkle_proof_rejected_corrupt", r.merkle_proof_rejected_corrupt)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "corrupted_chunks_rejected", r.corrupted_chunks_rejected)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "resume_rounds", r.resume_rounds)
+    json_kv_bool(mut out, .Next, "sha256_finalized_exact", r.sha256_finalized_exact)
+    json_kv_bool(mut out, .Next, "cold_start_reload_exact", r.cold_start_reload_exact)
+    json_kv_bool(mut out, .Next, "on_disk_tamper_detected", r.on_disk_tamper_detected)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "tamper_detections", r.tamper_detections)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "lru_evictions", r.lru_evictions)
+    json_kv_bool(mut out, .Next, "lru_eviction_verified", r.lru_eviction_verified)
+    json_kv_bool(mut out, .Next, "traversal_guard_rejected", r.traversal_guard_rejected)
+    json_kv_bool(mut out, .Next, "snapshots_leak_free", r.snapshots_leak_free)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_blobs_json(r: BlobsReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", "bs_reach_cli.blobs.v1")
+    bs_io_core.json_append_kv_str(mut out, .Next, "version", CLI_VERSION)
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    bs_io_core.json_append_kv_str(mut out, .Next, "command", "blobs")
+    json_kv_bool(mut out, .Next, "framing_only", r.framing_only)
+    out.push_str(",\"blobs\":")
+    push_blobs_json_fields(mut out, r)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_blobs_human(r: BlobsReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bs_reach_cli blobs ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" framing_only=")
+    push_bool(mut out, r.framing_only)
+    out.push_str(" tcp_chunks=")
+    out.push_u64(r.tcp_chunks_received)
+    out.push_str(" udp_chunks=")
+    out.push_u64(r.udp_chunks_received)
+    out.push_str(" merkle_ok=")
+    push_bool(mut out, r.merkle_proof_rejected_corrupt)
+    out.push_str(" sha256_ok=")
+    push_bool(mut out, r.sha256_finalized_exact)
+    out.push_str(" tamper_ok=")
+    push_bool(mut out, r.on_disk_tamper_detected)
+    out.into_str_lossy()
+}

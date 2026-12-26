@@ -121,10 +121,6 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_vector_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_vector_store_live`, `bm_vector_ann` | `blood run bs_vector_cli.main -- --self-test` (`--human`) |
 | `examples/bs_sandbox_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_sandbox_exec_live`, `bm_expr_vm` | `blood run bs_sandbox_cli.main -- --self-test` (`--human`) |
 | `examples/bs_syslog_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_syslog_live` | `blood run bs_syslog_cli.main -- --self-test` (`--human`) |
-| `examples/bs_ctrl_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_control_loop_live`, `bm_pid_mpc` | `blood run bs_ctrl_cli.main -- --self-test` (`--human`) |
-| `examples/bs_nav_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_nav_planner_live`, `bm_astar_grid` | `blood run bs_nav_cli.main -- --self-test` (`--human`) |
-| `examples/bs_arm_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_arm_servo_live` | `blood run bs_arm_cli.main -- --self-test` (`--human`) |
-| `examples/bs_slam_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_lidar_udp_live` | `blood run bs_slam_cli.main -- --self-test` (`--human`) |
 | `examples/bs_spatial_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_spatial_audio_live` | `blood run bs_spatial_cli.main -- --self-test` (`--human`) |
 | `examples/bs_master_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_master_chain_live`, `bm_dynamics_master` | `blood run bs_master_cli.main -- --self-test` (`--human`) |
 | `examples/bs_pitch_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pitch_shift_live` | `blood run bs_pitch_cli.main -- --self-test` (`--human`) |
@@ -145,18 +141,6 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_qr_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_qr_code_live`, `bm_qr_barcode` | `blood run bs_qr_cli.main -- --self-test` (`--human`) |
 | `examples/bs_pdf_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_pdf_export_live`, `bm_pdf_mini` | `blood run bs_pdf_cli.main -- --self-test` (`--human`) |
 | `examples/bs_color_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_color_lut_live`, `bm_color_profile` | `blood run bs_color_cli.main -- --self-test` (`--human`) |
-| `examples/bs_stats_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_stats_csv_live`, `bm_stats_prob` | `blood run bs_stats_cli.main -- --self-test` (`--human`) |
-| `examples/bs_matrix_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_matrix_io_live`, `bm_linalg_dense` | `blood run bs_matrix_cli.main -- --self-test` (`--human`) |
-| `examples/bs_opt_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_opt_job_live`, `bm_opt_solver` | `blood run bs_opt_cli.main -- --self-test` (`--human`) |
-| `examples/bs_ode_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_ode_trace_live`, `bm_ode_sim` | `blood run bs_ode_cli.main -- --self-test` (`--human`) |
-| `examples/bs_reach_udp_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_udp_live`, `bm_reach_core`, `bm_reach_kit` | `blood run bs_reach_udp_cli.main -- --self-test` (`--human`; framing-only, no transport crypto) |
-| `examples/bs_reach_dnssd_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_dnssd_live`, `bm_reach_client` | `blood run bs_reach_dnssd_cli.main -- --self-test` (`--human`; redacted LAN discovery) |
-| `examples/bs_reach_relay_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_relay_live`, `bm_reach_core`, `bm_reach_client` | `blood run bs_reach_relay_cli.main -- --self-test` (`--human`; framing-only opaque relay) |
-| `examples/bs_reach_media_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_media_live`, `bm_reach_media` | `blood run bs_reach_media_cli.main -- --self-test` (`--human`) |
-| `examples/bs_reach_pairing_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_pairing_live`, `bm_reach_pairing` | `blood run bs_reach_pairing_cli.main -- --self-test` (`--human`; framing-only, redacted) |
-| `examples/bs_reach_doors_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_doors_live`, `bm_reach_doors` | `blood run bs_reach_doors_cli.main -- --self-test` (`--human`; framing-only, redacted) |
-| `examples/bs_reach_wake_cli` | `[.Net, .Clock, .Env, .Stdio]` | `bs_reach_wake_live`, `bm_reach_wake` | `blood run bs_reach_wake_cli.main -- --self-test` (`--human`; framing-only, redacted) |
-| `examples/bs_reach_blobs_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_reach_blobs_live`, `bm_reach_blobs` | `blood run bs_reach_blobs_cli.main -- --self-test` (`--human`) |
 | `examples/bs_cad_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{nurbs,csg,mesh_io,constraint}_live` | `blood run bs_cad_cli.main -- self-test` (`nurbs`/`csg`/`mesh`/`constraint`) |
 | `examples/bs_vision_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{vision_cv,homography,ocr_doc,tracker}_live` | `blood run bs_vision_cli.main -- self-test` (`cv`/`homography`/`ocr`/`tracker`) |
 | `examples/bs_db_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{sql_parse,rel_plan,mvcc_txn,columnar_vec}_live` | `blood run bs_db_cli.main -- self-test` (`sql`/`plan`/`mvcc`/`columnar`) |
@@ -181,6 +165,10 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_pipeline_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{build_runner,workflow_wal,config_watch,template_gen}_live` | `blood run bs_pipeline_cli.main -- self-test` (`build`/`workflow`/`config`/`template`) |
 | `examples/bs_broadcast_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{mp4_mux,mpeg_ts,abr_http,osc_dmx}_live` | `blood run bs_broadcast_cli.main -- self-test` (`mp4`/`mpeg-ts`/`abr`/`osc-dmx`) |
 | `examples/bs_video_post_cli` | `[.Fs, .Process, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{film_ffmpeg,motion_export,frame_pipe,caption_burn}_live` | `blood run bs_video_post_cli.main -- self-test` (`film`/`motion`/`frame-pipe`/`caption`) |
+| `examples/bs_reach_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_reach_{udp,dnssd,relay,media,pairing,doors,wake,blobs}_live` | `blood run bs_reach_cli.main -- self-test` (`udp`/`dnssd`/`relay`/`media`/`pairing`/`doors`/`wake`/`blobs`) |
+| `examples/bs_terminal_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{term_tty,term_chart,glyphfit_*}_live` | `blood run bs_terminal_cli.main -- self-test` (`tty`/`chart`/`image`/`mesh-3d`/`color`/`sticky`) |
+| `examples/bs_robotics_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{control_loop,nav_planner,arm_servo,lidar_udp}_live` | `blood run bs_robotics_cli.main -- self-test` (`ctrl`/`nav`/`arm`/`slam`) |
+| `examples/bs_math_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{stats_csv,matrix_io,opt_job,ode_trace}_live` | `blood run bs_math_cli.main -- self-test` (`stats`/`matrix`/`opt`/`ode`) |
 
 ## Requirements
 

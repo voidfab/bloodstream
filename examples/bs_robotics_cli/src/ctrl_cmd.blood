@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: MIT
+namespace bs_robotics_cli
+
+priv const CTRL_WATCHDOG_TIMEOUT_MS: u64 = 500u64
+priv const CTRL_MAX_AGE_US: u64 = 2000000u64
+priv const CTRL_PID_DT: f64 = 0.05f64
+priv const CTRL_PID_SETPOINT: f64 = 10.0f64
+priv const CTRL_PID_STEPS: u64 = 80u64
+priv const CTRL_PID_TOL: f64 = 0.25f64
+priv const CTRL_KALMAN_DT: f64 = 0.05f64
+priv const CTRL_KALMAN_STEPS: u64 = 40u64
+priv const CTRL_KALMAN_NOISE_AMP: f64 = 2.0f64
+priv const CTRL_KALMAN_MAX_RATIO: f64 = 0.25f64
+priv const CTRL_MPC_DT: f64 = 0.1f64
+priv const CTRL_MPC_SETPOINT: f64 = 50.0f64
+priv const CTRL_MPC_U_MAX: f64 = 3.0f64
+priv const CTRL_MPC_STEPS: u64 = 24u64
+priv const CTRL_FLOAT_EPS: f64 = 1.0e-9f64
+
+@derive(Copy)
+pub struct CtrlPidReceipt {
+    pub steps: u64,
+    pub setpoint: f64,
+    pub final_y: f64,
+    pub abs_error: f64,
+    pub telemetry_frames: u64,
+    pub corrupt_packets: u64,
+    pub seq_gaps: u64,
+    pub ok: bool,
+}
+
+@derive(Copy)
+pub struct CtrlKalmanReceipt {
+    pub steps: u64,
+    pub raw_mse: f64,
+    pub filtered_mse: f64,
+    pub variance_ratio: f64,
+    pub telemetry_frames: u64,
+    pub ok: bool,
+}
+
+@derive(Copy)
+pub struct CtrlMpcReceipt {
+    pub steps: u64,
+    pub u_max: f64,
+    pub max_abs_u: f64,
+    pub saturated_steps: u64,
+    pub final_y: f64,
+    pub telemetry_frames: u64,
+    pub bound_ok: bool,
+    pub ok: bool,
+}
+
+@derive(Copy)
+pub struct CtrlTamperReceipt {
+    pub tampered_sent: bool,
+    pub corrupt_packets: u64,
+    pub accepted_valid: u64,
+    pub decode_checksum_err: bool,
+    pub ok: bool,
+}
+
+pub struct CtrlReceipt {
+    pub ok: bool,
+    pub transport: str,
+    pub pid: CtrlPidReceipt,
+    pub kalman: CtrlKalmanReceipt,
+    pub mpc: CtrlMpcReceipt,
+    pub tamper: CtrlTamperReceipt,
+    pub elapsed_us: u64,
+}
+
+priv fn ctrl_default_pid_cfg() -> bm_pid_mpc.PidConfig {
+    bm_pid_mpc.PidConfig {
+        kp: 4.0f64,
+        ki: 2.5f64,
+        kd: 0.2f64,
+        deriv_tau: 0.05f64,
+        back_calc_gain: 1.0f64,
+        u_min: -20.0f64,
+        u_max: 20.0f64,
+        i_min: -15.0f64,
+        i_max: 15.0f64,
+    }
+}
+
+priv fn ctrl_default_mpc_cfg() -> bm_pid_mpc.Mpc1D {
+    bm_pid_mpc.Mpc1D {
+        a: 0.9f64,
+        b: 0.1f64,
+        horizon: 8u64,
+        q_err: 2.0f64,
+        q_term: 4.0f64,
+        r_u: 0.05f64,
+        r_du: 0.05f64,
+        u_max: CTRL_MPC_U_MAX,
+        du_max: 2.0f64,
+        max_iters: 40u64,
+        step_size: 0.1f64,
+        tolerance: 1.0e-5f64,
+    }
+}
+
+priv fn run_ctrl_pid_stage() -> Result<CtrlPidReceipt, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let cfg = bs_control_loop_live.ControlLoopConfig {
+        dt: CTRL_PID_DT,
+        watchdog_timeout_ms: CTRL_WATCHDOG_TIMEOUT_MS,
+        max_age_us: CTRL_MAX_AGE_US,
+        initial_setpoint: CTRL_PID_SETPOINT,
+        use_kalman: false,
+        mode: .Pid,
+    }
+    let runner = match bs_control_loop_live.ControlLoopRunner.bind_pid(cfg, ctrl_default_pid_cfg(), .None) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("ctrl_pid_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer runner.close()
+    let tel_rx = match bs_control_loop_live.TelemetryReceiver.bind_loopback(CTRL_MAX_AGE_US, 128u64) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("ctrl_pid_tel_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer tel_rx.close()
+    let model = match bm_pid_mpc.FirstOrderPlant.new(1.0f64, 0.4f64, 0.0f64) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("ctrl_pid_plant: ${bm_pid_mpc.ControlError.as_str(e)}"),
+    }
+    let plant = match bs_control_loop_live.PlantNode.bind_first_order(model, runner.local_addr(), CTRL_MAX_AGE_US) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("ctrl_pid_plant_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer plant.close()
+    runner.set_plant_addr(plant.local_addr())
+    runner.set_telemetry_addr(tel_rx.local_addr())
+
+    for seq in 1u64..(CTRL_PID_STEPS + 1u64) {
+        match runner.run_closed_loop_step(mut plant, seq, 0.0f64) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("ctrl_pid_step: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+        }
+    }
+    let drained = match tel_rx.drain(128u64) {
+        .Ok(n) => n,
+        .Err(e) => return .Err("ctrl_pid_tel_drain: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    let final_y = plant.output()
+    let abs_err = std.f64.abs(final_y - CTRL_PID_SETPOINT)
+    let ok = drained == CTRL_PID_STEPS
+        && abs_err <= CTRL_PID_TOL
+        && runner.stats.corrupt_packets == 0u64
+        && runner.stats.seq_gaps == 0u64
+    .Ok(CtrlPidReceipt {
+        steps: CTRL_PID_STEPS,
+        setpoint: CTRL_PID_SETPOINT,
+        final_y: final_y,
+        abs_error: abs_err,
+        telemetry_frames: drained,
+        corrupt_packets: runner.stats.corrupt_packets,
+        seq_gaps: runner.stats.seq_gaps,
+        ok: ok,
+    })
+}
+
+priv fn run_ctrl_kalman_stage() -> Result<CtrlKalmanReceipt, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let cfg = bs_control_loop_live.ControlLoopConfig {
+        dt: CTRL_KALMAN_DT,
+        watchdog_timeout_ms: CTRL_WATCHDOG_TIMEOUT_MS,
+        max_age_us: CTRL_MAX_AGE_US,
+        initial_setpoint: 0.0f64,
+        use_kalman: true,
+        mode: .Pid,
+    }
+    let pid = bm_pid_mpc.PidConfig {
+        kp: 0.0f64,
+        ki: 0.0f64,
+        kd: 0.0f64,
+        deriv_tau: 0.0f64,
+        back_calc_gain: 0.0f64,
+        u_min: -5.0f64,
+        u_max: 5.0f64,
+        i_min: -5.0f64,
+        i_max: 5.0f64,
+    }
+    let kf = match bm_pid_mpc.Kalman1D.new(0.0f64, 1.0f64, 0.01f64, 4.0f64) {
+        .Ok(k) => k,
+        .Err(e) => return .Err("ctrl_kalman_init: ${bm_pid_mpc.ControlError.as_str(e)}"),
+    }
+    let runner = match bs_control_loop_live.ControlLoopRunner.bind_pid(cfg, pid, .Some(kf)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("ctrl_kalman_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer runner.close()
+    let tel_rx = match bs_control_loop_live.TelemetryReceiver.bind_loopback(CTRL_MAX_AGE_US, 64u64) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("ctrl_kalman_tel_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer tel_rx.close()
+    let model = match bm_pid_mpc.FirstOrderPlant.new(1.0f64, 1.0f64, 0.0f64) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("ctrl_kalman_plant: ${bm_pid_mpc.ControlError.as_str(e)}"),
+    }
+    let plant = match bs_control_loop_live.PlantNode.bind_first_order(model, runner.local_addr(), CTRL_MAX_AGE_US) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("ctrl_kalman_plant_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer plant.close()
+    runner.set_plant_addr(plant.local_addr())
+    runner.set_telemetry_addr(tel_rx.local_addr())
+
+    let raw_sq = 0.0f64
+    let filt_sq = 0.0f64
+    for seq in 1u64..(CTRL_KALMAN_STEPS + 1u64) {
+        let noise = if (seq % 2u64) == 0u64 { CTRL_KALMAN_NOISE_AMP } else { 0.0f64 - CTRL_KALMAN_NOISE_AMP }
+        let frame = match runner.run_closed_loop_step(mut plant, seq, noise) {
+            .Ok(f) => f,
+            .Err(e) => return .Err("ctrl_kalman_step: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+        }
+        raw_sq += frame.measured * frame.measured
+        filt_sq += frame.filtered * frame.filtered
+    }
+    let drained = match tel_rx.drain(64u64) {
+        .Ok(n) => n,
+        .Err(e) => return .Err("ctrl_kalman_tel_drain: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    let steps_f = CTRL_KALMAN_STEPS.to_f64()
+    let raw_mse = raw_sq / steps_f
+    let filt_mse = filt_sq / steps_f
+    let ratio = if raw_mse > 0.0f64 { filt_mse / raw_mse } else { 1.0f64 }
+    let ok = drained == CTRL_KALMAN_STEPS && raw_mse > 0.0f64 && filt_mse < raw_mse * CTRL_KALMAN_MAX_RATIO
+    .Ok(CtrlKalmanReceipt {
+        steps: CTRL_KALMAN_STEPS,
+        raw_mse: raw_mse,
+        filtered_mse: filt_mse,
+        variance_ratio: ratio,
+        telemetry_frames: drained,
+        ok: ok,
+    })
+}
+
+priv fn run_ctrl_mpc_stage() -> Result<CtrlMpcReceipt, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let cfg = bs_control_loop_live.ControlLoopConfig {
+        dt: CTRL_MPC_DT,
+        watchdog_timeout_ms: CTRL_WATCHDOG_TIMEOUT_MS,
+        max_age_us: CTRL_MAX_AGE_US,
+        initial_setpoint: CTRL_MPC_SETPOINT,
+        use_kalman: false,
+        mode: .Mpc,
+    }
+    let runner = match bs_control_loop_live.ControlLoopRunner.bind_mpc(cfg, ctrl_default_mpc_cfg(), .None) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("ctrl_mpc_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer runner.close()
+    let tel_rx = match bs_control_loop_live.TelemetryReceiver.bind_loopback(CTRL_MAX_AGE_US, 64u64) {
+        .Ok(t) => t,
+        .Err(e) => return .Err("ctrl_mpc_tel_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer tel_rx.close()
+    let model = match bm_pid_mpc.FirstOrderPlant.new(1.0f64, 1.0f64, 0.0f64) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("ctrl_mpc_plant: ${bm_pid_mpc.ControlError.as_str(e)}"),
+    }
+    let plant = match bs_control_loop_live.PlantNode.bind_first_order(model, runner.local_addr(), CTRL_MAX_AGE_US) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("ctrl_mpc_plant_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer plant.close()
+    runner.set_plant_addr(plant.local_addr())
+    runner.set_telemetry_addr(tel_rx.local_addr())
+
+    let max_abs_u = 0.0f64
+    let saturated_steps = 0u64
+    let bound_ok = true
+    for seq in 1u64..(CTRL_MPC_STEPS + 1u64) {
+        let frame = match runner.run_closed_loop_step(mut plant, seq, 0.0f64) {
+            .Ok(f) => f,
+            .Err(e) => return .Err("ctrl_mpc_step: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+        }
+        let au = std.f64.abs(frame.control_u)
+        if au > max_abs_u {
+            max_abs_u = au
+        }
+        if au > CTRL_MPC_U_MAX + CTRL_FLOAT_EPS {
+            bound_ok = false
+        }
+        if frame.saturated {
+            saturated_steps += 1u64
+        }
+    }
+    let drained = match tel_rx.drain(64u64) {
+        .Ok(n) => n,
+        .Err(e) => return .Err("ctrl_mpc_tel_drain: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    let final_y = plant.output()
+    let ok = bound_ok && saturated_steps > 0u64 && final_y > 1.0f64 && drained == CTRL_MPC_STEPS
+    .Ok(CtrlMpcReceipt {
+        steps: CTRL_MPC_STEPS,
+        u_max: CTRL_MPC_U_MAX,
+        max_abs_u: max_abs_u,
+        saturated_steps: saturated_steps,
+        final_y: final_y,
+        telemetry_frames: drained,
+        bound_ok: bound_ok,
+        ok: ok,
+    })
+}
+
+priv fn run_ctrl_tamper_stage() -> Result<CtrlTamperReceipt, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let cfg = bs_control_loop_live.ControlLoopConfig {
+        dt: CTRL_PID_DT,
+        watchdog_timeout_ms: CTRL_WATCHDOG_TIMEOUT_MS,
+        max_age_us: CTRL_MAX_AGE_US,
+        initial_setpoint: 2.0f64,
+        use_kalman: false,
+        mode: .Pid,
+    }
+    let runner = match bs_control_loop_live.ControlLoopRunner.bind_pid(cfg, ctrl_default_pid_cfg(), .None) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("ctrl_tamper_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer runner.close()
+    let (sender_fd, _) = match bs_control_loop_live.bind_udp_nonblocking(std.sys.SocketAddr.localhost(0u16)) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("ctrl_tamper_sender_bind: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    defer bs_control_loop_live.close_raw_fd(sender_fd)
+
+    let now_us = bs_control_loop_live.monotonic_us()
+    let tampered = match bs_control_loop_live.encode_message(.Feedback(bs_control_loop_live.StateFeedback {
+        seq: 1u64,
+        ts_us: now_us,
+        measured: 99.0f64,
+    })) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("ctrl_tamper_encode: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    tampered[15u64] = tampered[15u64] ^ 0x01u8
+    let decode_checksum_err = bs_control_loop_live.decode_message(tampered) is .Err(.ChecksumMismatch)
+
+    let target = runner.local_addr()
+    match bs_control_loop_live.send_udp_bytes(sender_fd, target, tampered) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("ctrl_tamper_send_bad: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    match bs_control_loop_live.send_message(
+        sender_fd,
+        target,
+        .Feedback(bs_control_loop_live.StateFeedback {
+            seq: 2u64,
+            ts_us: bs_control_loop_live.monotonic_us(),
+            measured: 1.5f64,
+        }),
+    ) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("ctrl_tamper_send_good: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    let frame = match runner.step_once() {
+        .Ok(f) => f,
+        .Err(e) => return .Err("ctrl_tamper_step: ${bs_control_loop_live.ControlLoopError.label(e)}"),
+    }
+    let corrupt = runner.stats.corrupt_packets
+    let rx = runner.stats.rx_packets
+    let ok = decode_checksum_err
+        && corrupt == 1u64
+        && rx == 1u64
+        && std.f64.abs(frame.measured - 1.5f64) <= CTRL_FLOAT_EPS
+    .Ok(CtrlTamperReceipt {
+        tampered_sent: true,
+        corrupt_packets: corrupt,
+        accepted_valid: rx,
+        decode_checksum_err: decode_checksum_err,
+        ok: ok,
+    })
+}
+
+pub fn run_ctrl_suite() -> Result<CtrlReceipt, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let start_ns = bs_io_core.now_ns()
+    let pid = run_ctrl_pid_stage()?
+    let kalman = run_ctrl_kalman_stage()?
+    let mpc = run_ctrl_mpc_stage()?
+    let tamper = run_ctrl_tamper_stage()?
+    let ok = pid.ok && kalman.ok && mpc.ok && tamper.ok
+    let elapsed_us = bs_io_core.elapsed_us(start_ns, bs_io_core.now_ns())
+    .Ok(CtrlReceipt {
+        ok: ok,
+        transport: "udp_loopback",
+        pid: pid,
+        kalman: kalman,
+        mpc: mpc,
+        tamper: tamper,
+        elapsed_us: elapsed_us,
+    })
+}
+
+pub fn push_ctrl_json_fields(mut out: std.bytes.Bytes, r: CtrlReceipt) {
+    out.push_byte(B_LBRACE)
+    json_kv_bool(mut out, .First, "ok", r.ok)
+    bs_io_core.json_append_kv_str(mut out, .Next, "transport", r.transport)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", r.elapsed_us)
+
+    out.push_str(",\"pid\":{")
+    bs_io_core.json_append_kv_u64(mut out, .First, "steps", r.pid.steps)
+    json_kv_f64(mut out, .Next, "setpoint", r.pid.setpoint)
+    json_kv_f64(mut out, .Next, "final_y", r.pid.final_y)
+    json_kv_f64(mut out, .Next, "abs_error", r.pid.abs_error)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "telemetry_frames", r.pid.telemetry_frames)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "corrupt_packets", r.pid.corrupt_packets)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "seq_gaps", r.pid.seq_gaps)
+    json_kv_bool(mut out, .Next, "ok", r.pid.ok)
+    out.push_byte(B_RBRACE)
+
+    out.push_str(",\"kalman\":{")
+    bs_io_core.json_append_kv_u64(mut out, .First, "steps", r.kalman.steps)
+    json_kv_f64(mut out, .Next, "raw_mse", r.kalman.raw_mse)
+    json_kv_f64(mut out, .Next, "filtered_mse", r.kalman.filtered_mse)
+    json_kv_f64(mut out, .Next, "variance_ratio", r.kalman.variance_ratio)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "telemetry_frames", r.kalman.telemetry_frames)
+    json_kv_bool(mut out, .Next, "ok", r.kalman.ok)
+    out.push_byte(B_RBRACE)
+
+    out.push_str(",\"mpc\":{")
+    bs_io_core.json_append_kv_u64(mut out, .First, "steps", r.mpc.steps)
+    json_kv_f64(mut out, .Next, "u_max", r.mpc.u_max)
+    json_kv_f64(mut out, .Next, "max_abs_u", r.mpc.max_abs_u)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "saturated_steps", r.mpc.saturated_steps)
+    json_kv_f64(mut out, .Next, "final_y", r.mpc.final_y)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "telemetry_frames", r.mpc.telemetry_frames)
+    json_kv_bool(mut out, .Next, "bound_ok", r.mpc.bound_ok)
+    json_kv_bool(mut out, .Next, "ok", r.mpc.ok)
+    out.push_byte(B_RBRACE)
+
+    out.push_str(",\"tamper\":{")
+    json_kv_bool(mut out, .First, "tampered_sent", r.tamper.tampered_sent)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "corrupt_packets", r.tamper.corrupt_packets)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "accepted_valid", r.tamper.accepted_valid)
+    json_kv_bool(mut out, .Next, "decode_checksum_err", r.tamper.decode_checksum_err)
+    json_kv_bool(mut out, .Next, "ok", r.tamper.ok)
+    out.push_byte(B_RBRACE)
+
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_ctrl_json(r: CtrlReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", "bs_robotics_cli.ctrl.v1")
+    bs_io_core.json_append_kv_str(mut out, .Next, "version", CLI_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "command", "ctrl")
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "endpoints_redacted", true)
+    out.push_str(",\"ctrl\":")
+    push_ctrl_json_fields(mut out, r)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_ctrl_human(r: CtrlReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("bs_robotics_cli ctrl ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" transport=")
+    out.push_str(r.transport)
+    out.push_str(" elapsed_us=")
+    out.push_u64(r.elapsed_us)
+    out.push_str("\n  pid: ok=")
+    push_bool(mut out, r.pid.ok)
+    out.push_str(" steps=")
+    out.push_u64(r.pid.steps)
+    out.push_str(" telemetry=")
+    out.push_u64(r.pid.telemetry_frames)
+    out.push_str(" corrupt=")
+    out.push_u64(r.pid.corrupt_packets)
+    out.push_str(" seq_gaps=")
+    out.push_u64(r.pid.seq_gaps)
+    out.push_str("\n  kalman: ok=")
+    push_bool(mut out, r.kalman.ok)
+    out.push_str(" steps=")
+    out.push_u64(r.kalman.steps)
+    out.push_str(" telemetry=")
+    out.push_u64(r.kalman.telemetry_frames)
+    out.push_str("\n  mpc: ok=")
+    push_bool(mut out, r.mpc.ok)
+    out.push_str(" steps=")
+    out.push_u64(r.mpc.steps)
+    out.push_str(" saturated_steps=")
+    out.push_u64(r.mpc.saturated_steps)
+    out.push_str(" bound_ok=")
+    push_bool(mut out, r.mpc.bound_ok)
+    out.push_str("\n  tamper: ok=")
+    push_bool(mut out, r.tamper.ok)
+    out.push_str(" corrupt_packets=")
+    out.push_u64(r.tamper.corrupt_packets)
+    out.push_str(" accepted_valid=")
+    out.push_u64(r.tamper.accepted_valid)
+    out.push_str(" decode_checksum_err=")
+    push_bool(mut out, r.tamper.decode_checksum_err)
+    out.into_str_lossy()
+}

@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT
+namespace bs_robotics_cli
+
+priv const SLAM_TIMEOUT_MS: u64 = 500u64
+priv const SLAM_MAP_WIDTH: u64 = 64u64
+priv const SLAM_MAP_HEIGHT: u64 = 64u64
+priv const SLAM_SCAN_RAYS: u64 = 72u64
+priv const SLAM_MAX_ICP_RMSE_LIMIT: f64 = 0.25f64
+
+pub struct SlamReceipt {
+    pub ok: bool,
+    pub loopback_bound: bool,
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub node_count: u64,
+    pub edge_count: u64,
+    pub loop_closures: u64,
+    pub icp_converged: bool,
+    pub max_icp_rmse: f64,
+    pub drift_before: f64,
+    pub drift_after: f64,
+    pub cost_before: f64,
+    pub cost_after: f64,
+    pub pgm_width: u64,
+    pub pgm_height: u64,
+    pub pgm_bytes: u64,
+    pub pgm_crc32c: u32,
+    pub pgm_occupied: u64,
+    pub pgm_free: u64,
+    pub pgm_unknown: u64,
+    pub pgm_roundtrip_ok: bool,
+    pub crc_guard_rejected: bool,
+    pub nan_guard_rejected: bool,
+    pub traversal_guard_rejected: bool,
+    pub closed_cleanly: bool,
+    pub elapsed_us: u64,
+}
+
+@derive(Copy)
+priv struct SlamDriftCheck {
+    pub drift_before: f64,
+    pub drift_after: f64,
+    pub cost_before: f64,
+    pub cost_after: f64,
+}
+
+priv fn slam_nan_f64() -> f64 {
+    std.f64.from_bits(0x7ff8000000000000u64)
+}
+
+priv fn slam_pos_inf_f64() -> f64 {
+    std.f64.from_bits(0x7ff0000000000000u64)
+}
+
+priv fn slam_make_session_cfg() -> bs_lidar_udp_live.SlamSessionConfig {
+    let icp = bm_lidar_slam.IcpConfig {
+        max_iters: 60u64,
+        max_corr_dist: 1.5f64,
+        trans_eps: 1.0e-6f64,
+        rot_eps: 1.0e-6f64,
+        min_correspondences: 3u64,
+    }
+    let relax = bm_lidar_slam.RelaxConfig {
+        max_iters: 120u64,
+        step_size: 0.5f64,
+        tol: 1.0e-7f64,
+    }
+    bs_lidar_udp_live.SlamSessionConfig {
+        map_width: SLAM_MAP_WIDTH,
+        map_height: SLAM_MAP_HEIGHT,
+        map_resolution: 0.25f64,
+        origin_x: -8.0f64,
+        origin_y: -8.0f64,
+        icp_cfg: icp,
+        relax_cfg: relax,
+        odom_info_xy: 1.0f64,
+        odom_info_theta: 1.0f64,
+        loop_info_xy: 8.0f64,
+        loop_info_theta: 8.0f64,
+        loop_min_gap: 3u64,
+        loop_dist_thresh: 1.5f64,
+        loop_max_rmse: 0.25f64,
+    }
+}
+
+priv fn slam_make_room_scan(sensor_pose: bm_lidar_slam.Pose2D, n_rays: u64) -> Result<bm_lidar_slam.LaserScan, str> {
+    let min_x = -4.0f64
+    let max_x = 5.0f64
+    let min_y = -3.0f64
+    let max_y = 4.0f64
+    let angle_inc = bm_lidar_slam.TWO_PI / n_rays.to_f64()
+    let ranges: Vec<f64> = Vec.with_capacity(n_rays)
+    for i in 0u64..n_rays {
+        let ang = sensor_pose.theta + i.to_f64() * angle_inc
+        let dx = std.f64.cos(ang)
+        let dy = std.f64.sin(ang)
+        let best_t = 20.0f64
+        if dx > 1.0e-9f64 {
+            let t = (max_x - sensor_pose.x) / dx
+            if t > 0.0f64 && t < best_t { best_t = t }
+        } else if dx < -1.0e-9f64 {
+            let t = (min_x - sensor_pose.x) / dx
+            if t > 0.0f64 && t < best_t { best_t = t }
+        }
+        if dy > 1.0e-9f64 {
+            let t = (max_y - sensor_pose.y) / dy
+            if t > 0.0f64 && t < best_t { best_t = t }
+        } else if dy < -1.0e-9f64 {
+            let t = (min_y - sensor_pose.y) / dy
+            if t > 0.0f64 && t < best_t { best_t = t }
+        }
+        ranges.push(best_t)
+    }
+    match bm_lidar_slam.LaserScan.new(0.0f64, angle_inc, 0.1f64, 15.0f64, ranges.view_of()) {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err("slam_scan: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+}
+
+priv fn slam_verify_loop_drift_relaxation() -> Result<SlamDriftCheck, str> {
+    let g = bm_lidar_slam.PoseGraph2D.new()
+    let _ = match bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 }) {
+        .Ok(id) => id,
+        .Err(e) => return .Err("slam_drift_n0: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    let _ = match bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 1.0f64, y: 0.1f64, theta: 0.05f64 }) {
+        .Ok(id) => id,
+        .Err(e) => return .Err("slam_drift_n1: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    let _ = match bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 1.1f64, y: 1.15f64, theta: 0.10f64 }) {
+        .Ok(id) => id,
+        .Err(e) => return .Err("slam_drift_n2: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    let _ = match bm_lidar_slam.PoseGraph2D.add_node(mut g, bm_lidar_slam.Pose2D { x: 0.35f64, y: 0.28f64, theta: 0.15f64 }) {
+        .Ok(id) => id,
+        .Err(e) => return .Err("slam_drift_n3: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    match bm_lidar_slam.PoseGraph2D.add_odometry_edge(mut g, 0u64, 1u64, bm_lidar_slam.Pose2D { x: 1.0f64, y: 0.1f64, theta: 0.05f64 }, 1.0f64, 1.0f64) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("slam_drift_e01: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    match bm_lidar_slam.PoseGraph2D.add_odometry_edge(mut g, 1u64, 2u64, bm_lidar_slam.Pose2D { x: 0.1f64, y: 1.05f64, theta: 0.05f64 }, 1.0f64, 1.0f64) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("slam_drift_e12: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    match bm_lidar_slam.PoseGraph2D.add_odometry_edge(mut g, 2u64, 3u64, bm_lidar_slam.Pose2D { x: -0.75f64, y: -0.87f64, theta: 0.05f64 }, 1.0f64, 1.0f64) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("slam_drift_e23: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    match bm_lidar_slam.PoseGraph2D.add_loop_closure_edge(mut g, 0u64, 3u64, bm_lidar_slam.Pose2D.identity(), 10.0f64, 10.0f64) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("slam_drift_lc: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    let before = match bm_lidar_slam.PoseGraph2D.node_at(g, 3u64) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("slam_drift_before: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    let drift_before = std.f64.sqrt(before.x * before.x + before.y * before.y)
+    let relax = match bm_lidar_slam.PoseGraph2D.relax(mut g, bm_lidar_slam.RelaxConfig.default()) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("slam_drift_relax: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    let after = match bm_lidar_slam.PoseGraph2D.node_at(g, 3u64) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("slam_drift_after: ${bm_lidar_slam.SlamError.as_str(e)}"),
+    }
+    let drift_after = std.f64.sqrt(after.x * after.x + after.y * after.y)
+    .Ok(SlamDriftCheck {
+        drift_before: drift_before,
+        drift_after: drift_after,
+        cost_before: relax.initial_cost,
+        cost_after: relax.final_cost,
+    })
+}
+
+priv fn slam_check_nan_guard() -> bool {
+    let nan_scan = bm_lidar_slam.LaserScan {
+        angle_min: 0.0f64,
+        angle_inc: 0.2f64,
+        range_min: 0.1f64,
+        range_max: 10.0f64,
+        ranges: [1.0f64, slam_nan_f64(), 2.0f64],
+    }
+    let enc_nan = bs_lidar_udp_live.encode_scan_packet(1u64, 100u64, nan_scan) is .Err(.NonFiniteInput)
+    let inf_scan = bm_lidar_slam.LaserScan {
+        angle_min: 0.0f64,
+        angle_inc: 0.2f64,
+        range_min: 0.1f64,
+        range_max: 10.0f64,
+        ranges: [1.0f64, slam_pos_inf_f64(), 2.0f64],
+    }
+    let enc_inf = bs_lidar_udp_live.encode_scan_packet(2u64, 200u64, inf_scan) is .Err(.NonFiniteInput)
+    let good = match slam_make_room_scan(bm_lidar_slam.Pose2D.identity(), 4u64) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let raw = match bs_lidar_udp_live.encode_scan_packet(3u64, 300u64, good) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    let nan_bits = slam_nan_f64().to_bits()
+    for i in 0u64..8u64 {
+        raw[bs_lidar_udp_live.WIRE_HEADER_SIZE + i] = ((nan_bits >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    let body_len = raw.len() - bs_lidar_udp_live.WIRE_TRAILER_SIZE
+    let new_crc = bs_lidar_udp_live.crc32c_slice(raw.view_of(), 0u64, body_len)
+    for i in 0u64..4u64 {
+        raw[body_len + i] = ((new_crc >> (i * 8u64).to_u32()) & 0xffu32).to_u8()
+    }
+    let dec_nan = bs_lidar_udp_live.decode_scan_packet(raw.view_of()) is .Err(.NonFiniteInput)
+    enc_nan && enc_inf && dec_nan
+}
+
+priv fn slam_check_traversal_guard(sess: bs_lidar_udp_live.LidarSlamSession) -> bool needs { std.sys.Fs } {
+    let v = bs_lidar_udp_live.validate_map_path("/tmp/../etc/map.pgm") is .Err(.PathTraversal)
+    let exp = bs_lidar_udp_live.LidarSlamSession.export_pgm_atomic(sess, "/tmp/../escape.pgm") is .Err(.PathTraversal)
+    let rd = bs_lidar_udp_live.read_pgm_file_safe("../escape.pgm") is .Err(.PathTraversal)
+    v && exp && rd
+}
+
+pub fn run_slam_suite_in_dir(
+    work_dir: str,
+) -> Result<SlamReceipt, str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let sess = match bs_lidar_udp_live.LidarSlamSession.bind_loopback(slam_make_session_cfg()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("slam_bind_sess: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+    }
+    defer bs_lidar_udp_live.LidarSlamSession.close(mut sess)
+    let tx = match bs_lidar_udp_live.LidarUdpSocket.bind_loopback() {
+        .Ok(s) => s,
+        .Err(e) => return .Err("slam_bind_tx: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+    }
+    defer bs_lidar_udp_live.LidarUdpSocket.close(mut tx)
+
+    let loopback_bound = bs_lidar_udp_live.LidarSlamSession.local_port(sess) > 0u16
+    bs_lidar_udp_live.LidarUdpSocket.set_remote(mut tx, bs_lidar_udp_live.LidarSlamSession.local_addr(sess))
+
+    let loop_poses: Vec<bm_lidar_slam.Pose2D> = [
+        bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 },
+        bm_lidar_slam.Pose2D { x: 0.30f64, y: 0.0f64, theta: 0.0f64 },
+        bm_lidar_slam.Pose2D { x: 0.30f64, y: 0.30f64, theta: 0.05f64 },
+        bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.30f64, theta: 0.05f64 },
+        bm_lidar_slam.Pose2D { x: 0.0f64, y: 0.0f64, theta: 0.0f64 },
+    ]
+    let frames_sent = 0u64
+    let frames_received = 0u64
+    let all_converged = true
+    let max_rmse = 0.0f64
+
+    for i in 0u64..loop_poses.len() {
+        let scan = slam_make_room_scan(loop_poses[i], SLAM_SCAN_RAYS)?
+        match bs_lidar_udp_live.LidarUdpSocket.send_scan(mut tx, i + 1u64, (i + 1u64) * 20000u64, scan) {
+            .Ok(_) => { frames_sent += 1u64 },
+            .Err(e) => return .Err("slam_send_scan: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+        }
+        match bs_lidar_udp_live.LidarSlamSession.recv_and_ingest(mut sess, SLAM_TIMEOUT_MS) {
+            .Ok(out) => {
+                frames_received += 1u64
+                if !out.icp_converged {
+                    all_converged = false
+                }
+                if out.icp_rmse > max_rmse {
+                    max_rmse = out.icp_rmse
+                }
+            },
+            .Err(e) => return .Err("slam_recv_ingest: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+        }
+    }
+
+    let lc_relax = match bs_lidar_udp_live.LidarSlamSession.add_loop_closure_and_relax(
+        mut sess,
+        0u64,
+        4u64,
+        bm_lidar_slam.Pose2D.identity(),
+        10.0f64,
+        10.0f64,
+    ) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("slam_loop_closure: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+    }
+    let drift = slam_verify_loop_drift_relaxation()?
+
+    let pgm_path = join_path(work_dir, "slam_map.pgm")
+    bs_io_core.remove_file_quiet(pgm_path)
+    defer bs_io_core.remove_file_quiet(pgm_path)
+    let report = match bs_lidar_udp_live.LidarSlamSession.export_pgm_atomic(sess, pgm_path) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("slam_export_pgm: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+    }
+    let (pgm_read_bytes, pgm_crc32c) = match read_bytes_crc_core(pgm_path, bs_io_core.DEFAULT_MAX_FILE_BYTES) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("slam_io_core_pgm: ${bs_io_core.IoCoreError.label(e)}"),
+    }
+    let pgm = match bs_lidar_udp_live.read_pgm_file_safe(pgm_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("slam_read_pgm: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+    }
+    let has_occ = false
+    let has_free = false
+    for i in 0u64..pgm.pixels.len() {
+        if pgm.pixels[i] < 90u8 { has_occ = true }
+        if pgm.pixels[i] > 165u8 { has_free = true }
+    }
+    let pgm_roundtrip_ok = report.width == SLAM_MAP_WIDTH
+        && report.height == SLAM_MAP_HEIGHT
+        && pgm.width == SLAM_MAP_WIDTH
+        && pgm.height == SLAM_MAP_HEIGHT
+        && pgm.max_val == 255u8
+        && pgm.pixels.len() == SLAM_MAP_WIDTH * SLAM_MAP_HEIGHT
+        && pgm_read_bytes == report.bytes_written
+        && pgm_crc32c != 0u32
+        && report.occupied_cells > 10u64
+        && report.free_cells > 40u64
+        && report.occupied_cells + report.free_cells + report.unknown_cells == SLAM_MAP_WIDTH * SLAM_MAP_HEIGHT
+        && has_occ
+        && has_free
+
+    let bad_scan = slam_make_room_scan(bm_lidar_slam.Pose2D.identity(), 24u64)?
+    let bad_pkt = match bs_lidar_udp_live.encode_scan_packet(99u64, 99999u64, bad_scan) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("slam_bad_encode: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+    }
+    bad_pkt[bad_pkt.len() - 1u64] = bad_pkt[bad_pkt.len() - 1u64] ^ 0xFFu8
+    match bs_lidar_udp_live.LidarUdpSocket.send_raw(mut tx, bad_pkt.view_of()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("slam_bad_send: ${bs_lidar_udp_live.LidarUdpError.label(e)}"),
+    }
+    let crc_rejected = bs_lidar_udp_live.LidarSlamSession.recv_and_ingest(mut sess, SLAM_TIMEOUT_MS) is .Err(.CrcMismatch)
+    let snap = bs_lidar_udp_live.LidarSlamSession.snapshot_json(sess)
+    let crc_guard_ok = crc_rejected && snap.contains("\"rx_rejected\":1")
+
+    let nan_guard_ok = slam_check_nan_guard()
+    let traversal_guard_ok = slam_check_traversal_guard(sess)
+
+    let node_count = bs_lidar_udp_live.LidarSlamSession.node_count(sess)
+    let edge_count = bs_lidar_udp_live.LidarSlamSession.edge_count(sess)
+    let loop_closures = bs_lidar_udp_live.LidarSlamSession.loop_closure_count(sess)
+    let ok = loopback_bound
+        && frames_sent == 5u64
+        && frames_received == 5u64
+        && node_count == 5u64
+        && edge_count >= 5u64
+        && loop_closures >= 1u64
+        && all_converged
+        && max_rmse < SLAM_MAX_ICP_RMSE_LIMIT
+        && lc_relax.final_cost <= lc_relax.initial_cost
+        && drift.drift_after < drift.drift_before
+        && drift.cost_after < drift.cost_before
+        && pgm_roundtrip_ok
+        && crc_guard_ok
+        && nan_guard_ok
+        && traversal_guard_ok
+    let elapsed_us = bs_io_core.elapsed_us(start_ns, bs_io_core.now_ns())
+
+    .Ok(SlamReceipt {
+        ok: ok,
+        loopback_bound: loopback_bound,
+        frames_sent: frames_sent,
+        frames_received: frames_received,
+        node_count: node_count,
+        edge_count: edge_count,
+        loop_closures: loop_closures,
+        icp_converged: all_converged,
+        max_icp_rmse: max_rmse,
+        drift_before: drift.drift_before,
+        drift_after: drift.drift_after,
+        cost_before: drift.cost_before,
+        cost_after: drift.cost_after,
+        pgm_width: report.width,
+        pgm_height: report.height,
+        pgm_bytes: report.bytes_written,
+        pgm_crc32c: pgm_crc32c,
+        pgm_occupied: report.occupied_cells,
+        pgm_free: report.free_cells,
+        pgm_unknown: report.unknown_cells,
+        pgm_roundtrip_ok: pgm_roundtrip_ok,
+        crc_guard_rejected: crc_guard_ok,
+        nan_guard_rejected: nan_guard_ok,
+        traversal_guard_rejected: traversal_guard_ok,
+        closed_cleanly: true,
+        elapsed_us: elapsed_us,
+    })
+}
+
+pub fn run_slam_suite() -> Result<SlamReceipt, str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let dir = make_work_dir("slam")?
+    defer remove_dir_quiet(dir)
+    run_slam_suite_in_dir(dir)
+}
+
+pub fn push_slam_json_fields(mut out: std.bytes.Bytes, r: SlamReceipt) {
+    out.push_byte(B_LBRACE)
+    json_kv_bool(mut out, .First, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "loopback_bound", r.loopback_bound)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "frames_sent", r.frames_sent)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "frames_received", r.frames_received)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "node_count", r.node_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "edge_count", r.edge_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "loop_closures", r.loop_closures)
+    json_kv_bool(mut out, .Next, "icp_converged", r.icp_converged)
+    json_kv_f64(mut out, .Next, "max_icp_rmse", r.max_icp_rmse)
+    json_kv_f64(mut out, .Next, "drift_before", r.drift_before)
+    json_kv_f64(mut out, .Next, "drift_after", r.drift_after)
+    json_kv_f64(mut out, .Next, "cost_before", r.cost_before)
+    json_kv_f64(mut out, .Next, "cost_after", r.cost_after)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pgm_width", r.pgm_width)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pgm_height", r.pgm_height)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pgm_bytes", r.pgm_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "pgm_crc32c", bs_io_core.format_hex_u32(r.pgm_crc32c))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pgm_occupied", r.pgm_occupied)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pgm_free", r.pgm_free)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pgm_unknown", r.pgm_unknown)
+    json_kv_bool(mut out, .Next, "pgm_roundtrip_ok", r.pgm_roundtrip_ok)
+    json_kv_bool(mut out, .Next, "crc_guard_rejected", r.crc_guard_rejected)
+    json_kv_bool(mut out, .Next, "nan_guard_rejected", r.nan_guard_rejected)
+    json_kv_bool(mut out, .Next, "traversal_guard_rejected", r.traversal_guard_rejected)
+    json_kv_bool(mut out, .Next, "closed_cleanly", r.closed_cleanly)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", r.elapsed_us)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_slam_json(r: SlamReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1280u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", "bs_robotics_cli.slam.v1")
+    bs_io_core.json_append_kv_str(mut out, .Next, "version", CLI_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "command", "slam")
+    json_kv_bool(mut out, .Next, "ok", r.ok)
+    json_kv_bool(mut out, .Next, "endpoints_redacted", true)
+    json_kv_bool(mut out, .Next, "paths_redacted", true)
+    out.push_str(",\"slam\":")
+    push_slam_json_fields(mut out, r)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_slam_human(r: SlamReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(400u64)
+    out.push_str("bs_robotics_cli slam ok=")
+    push_bool(mut out, r.ok)
+    out.push_str(" loopback_bound=")
+    push_bool(mut out, r.loopback_bound)
+    out.push_str(" elapsed_us=")
+    out.push_u64(r.elapsed_us)
+    out.push_str("\n  udp: sent=")
+    out.push_u64(r.frames_sent)
+    out.push_str(" received=")
+    out.push_u64(r.frames_received)
+    out.push_str(" icp_converged=")
+    push_bool(mut out, r.icp_converged)
+    out.push_str(" max_icp_rmse=")
+    push_f64_json(mut out, r.max_icp_rmse)
+    out.push_str("\n  graph: nodes=")
+    out.push_u64(r.node_count)
+    out.push_str(" edges=")
+    out.push_u64(r.edge_count)
+    out.push_str(" loop_closures=")
+    out.push_u64(r.loop_closures)
+    out.push_str(" drift=")
+    push_f64_json(mut out, r.drift_before)
+    out.push_str("->")
+    push_f64_json(mut out, r.drift_after)
+    out.push_str("\n  pgm: ")
+    out.push_u64(r.pgm_width)
+    out.push_str("x")
+    out.push_u64(r.pgm_height)
+    out.push_str(" bytes=")
+    out.push_u64(r.pgm_bytes)
+    out.push_str(" occupied=")
+    out.push_u64(r.pgm_occupied)
+    out.push_str(" free=")
+    out.push_u64(r.pgm_free)
+    out.push_str(" roundtrip_ok=")
+    push_bool(mut out, r.pgm_roundtrip_ok)
+    out.push_str("\n  guards: crc=")
+    push_bool(mut out, r.crc_guard_rejected)
+    out.push_str(" nan=")
+    push_bool(mut out, r.nan_guard_rejected)
+    out.push_str(" traversal=")
+    push_bool(mut out, r.traversal_guard_rejected)
+    out.into_str_lossy()
+}
