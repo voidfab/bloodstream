@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MIT
+namespace bs_sparse_pde_live
+
+@derive(Copy, Eq, Show)
+pub enum KrylovMethod {
+    Cg,
+    PcgIc0,
+    PcgJacobi,
+    PcgSsor,
+    BicgstabIlu0,
+    BicgstabJacobi,
+    GmresIlu0,
+    GmresJacobi,
+}
+
+pub fn KrylovMethod.label(m: KrylovMethod) -> str {
+    match m {
+        .Cg => "cg",
+        .PcgIc0 => "pcg_ic0",
+        .PcgJacobi => "pcg_jacobi",
+        .PcgSsor => "pcg_ssor",
+        .BicgstabIlu0 => "bicgstab_ilu0",
+        .BicgstabJacobi => "bicgstab_jacobi",
+        .GmresIlu0 => "gmres_ilu0",
+        .GmresJacobi => "gmres_jacobi",
+    }
+}
+
+@derive(Copy)
+pub struct KrylovRunConfig {
+    pub method: KrylovMethod,
+    pub max_iters: u64,
+    pub tol: f64,
+    pub restart: u64,
+    pub ssor_omega: f64,
+}
+
+pub fn KrylovRunConfig.defaults(method: KrylovMethod) -> KrylovRunConfig {
+    KrylovRunConfig {
+        method: method,
+        max_iters: 1000u64,
+        tol: 1.0e-10f64,
+        restart: 30u64,
+        ssor_omega: 1.2f64,
+    }
+}
+
+pub struct KrylovLiveReport {
+    pub matrix_name: str,
+    pub rhs_name: str,
+    pub dim: u64,
+    pub nnz: u64,
+    pub method: KrylovMethod,
+    pub status: bm_krylov_solve.SolveStatus,
+    pub iterations: u64,
+    pub restarts: u64,
+    pub matvecs: u64,
+    pub initial_residual: f64,
+    pub final_residual: f64,
+    pub relative_residual: f64,
+    pub verified_residual: f64,
+    pub history: Vec<f64>,
+    pub solution: Vec<f64>,
+    pub steady_state_allocs: u64,
+    pub state_hash: u64,
+    pub elapsed_us: u64,
+}
+
+pub fn csr_to_krylov_csr(a: bm_sparse_csr.CsrMatrix) -> Result<bm_krylov_solve.KrylovCsr, SparsePdeError> {
+    if a.rows != a.cols || a.rows == 0u64 {
+        return .Err(.DimensionMismatch)
+    }
+    let rp: Vec<u64> = Vec.with_capacity(a.row_ptr.len())
+    for i in 0u64..a.row_ptr.len() {
+        rp.push(a.row_ptr[i])
+    }
+    let ci: Vec<u64> = Vec.with_capacity(a.col_idx.len())
+    for i in 0u64..a.col_idx.len() {
+        ci.push(a.col_idx[i])
+    }
+    let vals: Vec<f64> = Vec.with_capacity(a.values.len())
+    for i in 0u64..a.values.len() {
+        vals.push(a.values[i])
+    }
+    match bm_krylov_solve.KrylovCsr.from_parts(a.rows, rp, ci, vals) {
+        .Ok(k) => .Ok(k),
+        .Err(e) => .Err(krylov_err(e)),
+    }
+}
+
+priv fn precond_kind_for(cfg: KrylovRunConfig) -> bm_krylov_solve.PrecondKind {
+    match cfg.method {
+        .Cg => .None,
+        .PcgIc0 => .Ic0,
+        .PcgJacobi => .Jacobi,
+        .PcgSsor => .Ssor { omega: cfg.ssor_omega },
+        .BicgstabIlu0 => .Ilu0,
+        .BicgstabJacobi => .Jacobi,
+        .GmresIlu0 => .Ilu0,
+        .GmresJacobi => .Jacobi,
+    }
+}
+
+priv fn dispatch_krylov_solve(
+    kmat: bm_krylov_solve.KrylovCsr,
+    b: Vec<f64>,
+    precond: bm_krylov_solve.KrylovPrecond,
+    mut x: Vec<f64>,
+    scfg: bm_krylov_solve.SolverConfig,
+    method: KrylovMethod,
+    mut ws: bm_krylov_solve.KrylovWorkspace,
+) -> Result<bm_krylov_solve.SolveReport, bm_krylov_solve.KrylovError> {
+    match method {
+        .Cg => bm_krylov_solve.solve_cg_into(kmat, b, mut x, scfg, mut ws),
+        .PcgIc0 | .PcgJacobi | .PcgSsor => {
+            bm_krylov_solve.solve_pcg_into(kmat, b, precond, mut x, scfg, mut ws)
+        }
+        .BicgstabIlu0 | .BicgstabJacobi => {
+            bm_krylov_solve.solve_bicgstab_into(kmat, b, precond, mut x, scfg, mut ws)
+        }
+        .GmresIlu0 | .GmresJacobi => {
+            bm_krylov_solve.solve_gmres_into(kmat, b, precond, mut x, scfg, mut ws)
+        }
+    }
+}
+
+pub fn solve_krylov_memory(
+    a: bm_sparse_csr.CsrMatrix,
+    b: Vec<f64>,
+    cfg: KrylovRunConfig,
+    matrix_name: str,
+    rhs_name: str,
+) -> Result<KrylovLiveReport, SparsePdeError> needs { std.sys.Clock } {
+    if a.rows != a.cols || a.rows == 0u64 || b.len() != a.rows {
+        return .Err(.DimensionMismatch)
+    }
+    if cfg.max_iters == 0u64 || !std.f64.is_finite(cfg.tol) || cfg.tol <= 0.0f64 || cfg.restart == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let t0 = bs_io_core.now_ns()
+    let kmat = csr_to_krylov_csr(a)?
+    let n = kmat.n
+    let nnz = kmat.values.len()
+    let pkind = precond_kind_for(cfg)
+    let precond = match bm_krylov_solve.build_preconditioner(kmat, pkind) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(krylov_err(e)),
+    }
+    let max_hist = if cfg.max_iters + 4u64 > bm_krylov_solve.MAX_HISTORY {
+        bm_krylov_solve.MAX_HISTORY
+    } else {
+        cfg.max_iters + 4u64
+    }
+    let ws = match bm_krylov_solve.KrylovWorkspace.new(n, cfg.restart, max_hist) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(krylov_err(e)),
+    }
+    let scfg = bm_krylov_solve.SolverConfig.create(cfg.max_iters, cfg.tol, cfg.restart)
+    let x: Vec<f64> = Vec.filled(n, 0.0f64)
+    let r_buf: Vec<f64> = Vec.filled(n, 0.0f64)
+
+    let a0 = std.perf.heap_allocs()
+    let rep = match dispatch_krylov_solve(kmat, b, precond, mut x, scfg, cfg.method, mut ws) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(krylov_err(e)),
+    }
+    let a1 = std.perf.heap_allocs()
+    let steady_allocs = alloc_delta(a0, a1)
+
+    let true_res_norm = match bm_krylov_solve.residual_into(kmat, x, b, mut r_buf) {
+        .Ok(rn) => rn,
+        .Err(e) => return .Err(krylov_err(e)),
+    }
+    let b_norm = bm_krylov_solve.vec_norm2(b, n)
+    let verified_rel = if b_norm > 0.0f64 { true_res_norm / b_norm } else { true_res_norm }
+
+    let hlen = if rep.history_len <= ws.res_history.len() { rep.history_len } else { ws.res_history.len() }
+    let history: Vec<f64> = Vec.with_capacity(hlen)
+    for i in 0u64..hlen {
+        history.push(ws.res_history[i])
+    }
+    let shash = bm_krylov_solve.krylov_state_hash(ws)
+    let t1 = bs_io_core.now_ns()
+
+    .Ok(KrylovLiveReport {
+        matrix_name: bs_io_core.sanitize_source_name(matrix_name),
+        rhs_name: bs_io_core.sanitize_source_name(rhs_name),
+        dim: n,
+        nnz: nnz,
+        method: cfg.method,
+        status: rep.status,
+        iterations: rep.iterations,
+        restarts: rep.restarts,
+        matvecs: rep.matvecs,
+        initial_residual: rep.initial_residual,
+        final_residual: rep.final_residual,
+        relative_residual: rep.relative_residual,
+        verified_residual: verified_rel,
+        history: move history,
+        solution: move x,
+        steady_state_allocs: steady_allocs,
+        state_hash: shash,
+        elapsed_us: bs_io_core.elapsed_us(t0, t1),
+    })
+}
+
+pub fn solve_krylov_files(
+    mtx_path: str,
+    rhs_path: str,
+    cfg: KrylovRunConfig,
+    max_bytes: u64,
+) -> Result<KrylovLiveReport, SparsePdeError> needs { std.sys.Fs, std.sys.Clock } {
+    let mdoc = load_mtx_file(mtx_path, max_bytes)?
+    let vdoc = load_vec_file(rhs_path, max_bytes)?
+    solve_krylov_memory(mdoc.matrix, vdoc.values, cfg, mdoc.source_name, vdoc.source_name)
+}
+
+pub fn krylov_report_to_json(r: KrylovLiveReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + r.history.len() * 16u64)
+    out.push_str("{")
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", LIVE_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "stage", "krylov")
+    bs_io_core.json_append_kv_str(mut out, .Next, "matrix", r.matrix_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "rhs", r.rhs_name)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "dim", r.dim)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "nnz", r.nnz)
+    bs_io_core.json_append_kv_str(mut out, .Next, "method", KrylovMethod.label(r.method))
+    bs_io_core.json_append_kv_str(mut out, .Next, "status", bm_krylov_solve.SolveStatus.label(r.status))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "iterations", r.iterations)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "restarts", r.restarts)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "matvecs", r.matvecs)
+    json_append_kv_sci(mut out, .Next, "initial_residual", r.initial_residual)
+    json_append_kv_sci(mut out, .Next, "final_residual", r.final_residual)
+    json_append_kv_sci(mut out, .Next, "relative_residual", r.relative_residual)
+    json_append_kv_sci(mut out, .Next, "verified_residual", r.verified_residual)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "steady_state_allocs", r.steady_state_allocs)
+    bs_io_core.json_append_kv_str(mut out, .Next, "state_hash", bs_io_core.format_hex_u64(r.state_hash))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", r.elapsed_us)
+    out.push_str(",\"residual_history\":[")
+    for i in 0u64..r.history.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_f64_sci(mut out, r.history[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+pub fn export_krylov_report_json_atomic(
+    path: str,
+    r: KrylovLiveReport,
+) -> Result<bs_io_core.WriteReceipt, SparsePdeError> needs { std.sys.Fs, std.sys.Clock } {
+    let payload = str_to_buf(krylov_report_to_json(r))
+    match bs_io_core.write_file_atomic(path, payload) {
+        .Ok(wr) => .Ok(wr),
+        .Err(e) => .Err(io_err(e)),
+    }
+}
+
+pub fn persist_krylov_solution_and_report(
+    sol_path: str,
+    report_json_path: str,
+    r: KrylovLiveReport,
+) -> Result<(bs_io_core.WriteReceipt, bs_io_core.WriteReceipt), SparsePdeError> needs { std.sys.Fs, std.sys.Clock } {
+    let sol_rcpt = save_vec_file_atomic(sol_path, r.solution)?
+    let rep_rcpt = export_krylov_report_json_atomic(report_json_path, r)?
+    .Ok((sol_rcpt, rep_rcpt))
+}
