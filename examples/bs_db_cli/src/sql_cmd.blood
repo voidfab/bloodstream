@@ -1,0 +1,1087 @@
+// SPDX-License-Identifier: MIT
+namespace bs_db_cli
+
+@derive(Copy, Eq, Show)
+pub enum FormatAction {
+    CheckOnly,
+    WriteInPlace,
+}
+
+pub enum SqlSubcommand {
+    Help,
+    Check {
+        sql_path: str,
+        schema_path: Option<str>,
+        out_path: Option<str>,
+        format: OutputFormat,
+    },
+    Format {
+        sql_path: str,
+        action: FormatAction,
+        format: OutputFormat,
+    },
+    LintDir {
+        dir_path: str,
+        schema_path: Option<str>,
+        scan_scope: bs_sql_parse_live.DirScanScope,
+        out_path: Option<str>,
+        format: OutputFormat,
+    },
+}
+
+pub struct SqlCheckReceipt {
+    pub schema_name: Option<str>,
+    pub schema_tables: u64,
+    pub report: bs_sql_parse_live.SqlFileReport,
+    pub export_receipt: Option<bs_sql_parse_live.ExportReceipt>,
+}
+
+pub struct SqlFormatReceipt {
+    pub action: FormatAction,
+    pub output_name: str,
+    pub statement_count: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub crc32c_before: u32,
+    pub crc32c_after: u32,
+    pub canonical_hash: u64,
+    pub changed: bool,
+    pub written: bool,
+    pub idempotent_verified: bool,
+    pub elapsed_us: u64,
+    pub formatted_sql: str,
+}
+
+pub struct SqlLintDirReceipt {
+    pub schema_name: Option<str>,
+    pub schema_tables: u64,
+    pub recursive: bool,
+    pub report: bs_sql_parse_live.DirectoryLintReport,
+    pub export_receipt: Option<bs_sql_parse_live.ExportReceipt>,
+}
+
+pub struct SqlDemoStage {
+    pub ok: bool,
+    pub schema_name: str,
+    pub query_name: str,
+    pub table_count: u64,
+    pub statement_count: u64,
+    pub diagnostic_count: u64,
+    pub metrics: bs_sql_parse_live.AstMetrics,
+    pub check_canonical_hash: u64,
+    pub format_canonical_hash: u64,
+    pub format_changed_first_pass: bool,
+    pub format_unchanged_second_pass: bool,
+    pub roundtrip_verified: bool,
+    pub report_export: bs_sql_parse_live.ExportReceipt,
+    pub zero_host_path_leak: bool,
+    pub elapsed_us: u64,
+}
+
+priv fn map_sql_io_err(err: std.sys.IoError) -> bs_sql_parse_live.SqlLiveError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn sql_reject_target_if_symlink_or_dir(path: str) -> Result<(), bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(map_sql_io_err(e)),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 2i32 {
+        return .Err(.IsDir)
+    }
+    if status == 3i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn sql_validate_opt_output(opt: Option<str>) -> Result<Option<str>, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    match opt {
+        .Some(p) => {
+            let vp = bs_sql_parse_live.validate_safe_path(p)?
+            sql_reject_target_if_symlink_or_dir(vp)?
+            .Ok(.Some(vp))
+        }
+        .None => .Ok(.None),
+    }
+}
+
+pub fn read_text_file_safe(path: str, max_bytes: u64) -> Result<str, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    let valid_path = bs_sql_parse_live.validate_safe_path(path)?
+    let lst = try {
+        std.sys.Fs.lstat(valid_path)?
+    } catch {
+        e => return .Err(map_sql_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let fd = try {
+        std.sys.Fs.open(valid_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(map_sql_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(map_sql_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    if st.len > max_bytes {
+        return .Err(.MaxFileBytesExceeded)
+    }
+    let out = std.bytes.Bytes.with_capacity(st.len)
+    if st.len == 0u64 {
+        return .Ok("")
+    }
+    let pos = 0u64
+    let rem = st.len
+    let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
+    while rem > 0u64 {
+        let want = if rem > IO_CHUNK_BYTES { IO_CHUNK_BYTES } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(map_sql_io_err(e)),
+        }
+        if got == 0u64 {
+            break
+        }
+        if out.len() + got > max_bytes {
+            return .Err(.MaxFileBytesExceeded)
+        }
+        for i in 0u64..got {
+            out.push_byte(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn write_raw_text_file(path: str, text: str) -> Result<(), bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs } {
+    let data = str_to_vec_u8(text)
+    try {
+        std.sys.Fs.write(path, data)?
+        .Ok(())
+    } catch {
+        e => .Err(map_sql_io_err(e)),
+    }
+}
+
+priv fn parse_sql_check_args(args: [str], start: u64) -> Result<SqlSubcommand, CliError> {
+    let sql_path: Option<str> = .None
+    let schema_path: Option<str> = .None
+    let out_path: Option<str> = .None
+    let format = OutputFormat.Human
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i += 1u64
+        } else if arg == "--sql" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --sql"))
+            }
+            sql_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--schema" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --schema"))
+            }
+            schema_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --out"))
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if is_flag_token(arg) {
+            return .Err(usage_err("unknown flag for sql check: ${arg}"))
+        } else {
+            return .Err(usage_err("unexpected positional argument for sql check: ${arg}"))
+        }
+    }
+    let sp = match sql_path {
+        .Some(p) => p,
+        .None => return .Err(usage_err("sql check requires --sql <path>")),
+    }
+    .Ok(.Check {
+        sql_path: sp,
+        schema_path: schema_path,
+        out_path: out_path,
+        format: format,
+    })
+}
+
+priv fn parse_sql_format_args(args: [str], start: u64) -> Result<SqlSubcommand, CliError> {
+    let sql_path: Option<str> = .None
+    let action = FormatAction.CheckOnly
+    let format = OutputFormat.Human
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i += 1u64
+        } else if arg == "--write" {
+            action = FormatAction.WriteInPlace
+            i += 1u64
+        } else if arg == "--sql" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --sql"))
+            }
+            sql_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if is_flag_token(arg) {
+            return .Err(usage_err("unknown flag for sql format: ${arg}"))
+        } else {
+            return .Err(usage_err("unexpected positional argument for sql format: ${arg}"))
+        }
+    }
+    let sp = match sql_path {
+        .Some(p) => p,
+        .None => return .Err(usage_err("sql format requires --sql <path>")),
+    }
+    .Ok(.Format {
+        sql_path: sp,
+        action: action,
+        format: format,
+    })
+}
+
+priv fn parse_sql_lint_dir_args(args: [str], start: u64) -> Result<SqlSubcommand, CliError> {
+    let dir_path: Option<str> = .None
+    let schema_path: Option<str> = .None
+    let scan_scope = bs_sql_parse_live.DirScanScope.TopLevelOnly
+    let out_path: Option<str> = .None
+    let format = OutputFormat.Human
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return .Ok(.Help)
+        } else if arg == "--json" {
+            format = OutputFormat.Json
+            i += 1u64
+        } else if arg == "--recursive" {
+            scan_scope = .Recursive { max_depth: bs_sql_parse_live.DEFAULT_MAX_SCAN_DEPTH }
+            i += 1u64
+        } else if arg == "--dir" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --dir"))
+            }
+            dir_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--schema" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --schema"))
+            }
+            schema_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err(usage_err("missing value for --out"))
+            }
+            out_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if is_flag_token(arg) {
+            return .Err(usage_err("unknown flag for sql lint-dir: ${arg}"))
+        } else {
+            return .Err(usage_err("unexpected positional argument for sql lint-dir: ${arg}"))
+        }
+    }
+    let dp = match dir_path {
+        .Some(p) => p,
+        .None => return .Err(usage_err("sql lint-dir requires --dir <path>")),
+    }
+    .Ok(.LintDir {
+        dir_path: dp,
+        schema_path: schema_path,
+        scan_scope: scan_scope,
+        out_path: out_path,
+        format: format,
+    })
+}
+
+pub fn parse_sql_args(args: [str], start: u64) -> Result<SqlSubcommand, CliError> {
+    if start >= args.len() {
+        return .Err(usage_err("sql requires subcommand: check|format|lint-dir"))
+    }
+    let sub = args[start]
+    if sub == "help" || sub == "--help" || sub == "-h" {
+        return .Ok(.Help)
+    } else if sub == "check" {
+        return parse_sql_check_args(args, start + 1u64)
+    } else if sub == "format" {
+        return parse_sql_format_args(args, start + 1u64)
+    } else if sub == "lint-dir" {
+        return parse_sql_lint_dir_args(args, start + 1u64)
+    }
+    .Err(usage_err("unknown sql subcommand: ${sub}"))
+}
+
+priv fn load_opt_sql_catalog(
+    schema_path: Option<str>,
+    cfg: bs_sql_parse_live.SqlLiveConfig,
+) -> Result<(bm_sql_parse.SchemaCatalog, Option<str>, u64), bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    match schema_path {
+        .Some(sp) => {
+            let valid_sp = bs_sql_parse_live.validate_safe_path(sp)?
+            let loaded = bs_sql_parse_live.load_schema_file(valid_sp, cfg)?
+            let sname = loaded.source_name.clone()
+            let tcount = loaded.table_count
+            .Ok((move loaded.catalog, .Some(sname), tcount))
+        }
+        .None => .Ok((bm_sql_parse.SchemaCatalog.new(), .None, 0u64)),
+    }
+}
+
+pub fn run_sql_check_cmd(
+    sql_path: str,
+    schema_path: Option<str>,
+    out_path: Option<str>,
+) -> Result<SqlCheckReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_sql = bs_sql_parse_live.validate_safe_path(sql_path)?
+    let valid_out = sql_validate_opt_output(out_path)?
+
+    let cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let has_schema = match schema_path {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_schema {
+        cfg.schema_mode = .ApplyFileDdl
+    }
+    let (catalog, schema_name, schema_tables) = load_opt_sql_catalog(schema_path, cfg)?
+    let report = bs_sql_parse_live.check_sql_file(valid_sql, catalog, cfg)?
+
+    let export_rcpt: Option<bs_sql_parse_live.ExportReceipt> = match valid_out {
+        .Some(op) => .Some(bs_sql_parse_live.write_file_report_json(op, report, cfg)?),
+        .None => .None,
+    }
+
+    .Ok(SqlCheckReceipt {
+        schema_name: schema_name,
+        schema_tables: schema_tables,
+        report: move report,
+        export_receipt: move export_rcpt,
+    })
+}
+
+priv fn format_sql_preview(
+    valid_sql: str,
+    cfg: bs_sql_parse_live.SqlLiveConfig,
+) -> Result<SqlFormatReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let src = read_text_file_safe(valid_sql, cfg.max_bytes)?
+    let raw_bytes = str_to_vec_u8(src)
+    let bytes_before = raw_bytes.len()
+    let crc_before = if bytes_before > 0u64 { std.hash.crc32c(raw_bytes[0u64..bytes_before]) } else { 0u32 }
+    let slices = bs_sql_parse_live.split_sql_statements(src)
+    if slices.len() == 0u64 {
+        return .Err(.EmptySqlInput)
+    }
+
+    let formatted_buf = std.bytes.Bytes.with_capacity(bytes_before + 32u64)
+    let orig_hashes: Vec<u64> = Vec.with_capacity(slices.len())
+    let orig_canons: Vec<str> = Vec.with_capacity(slices.len())
+    let canon_hash = FNV64_OFFSET
+
+    for i in 0u64..slices.len() {
+        let sl = slices[i]
+        let stmt = match bm_sql_parse.parse_stmt_with_limits(sl.sql, cfg.parse_limits) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let line = sl.start_line + e.span.line - 1u32
+                let col = if e.span.line == 1u32 { sl.start_col + e.span.col - 1u32 } else { e.span.col }
+                return .Err(.SqlCoreFailed { kind: e.kind, line: line, col: col })
+            }
+        }
+        let canon = bm_sql_parse.format_stmt(stmt)
+        let sh = bm_sql_parse.sql_state_hash(stmt)
+        let reparsed = match bm_sql_parse.parse_stmt_with_limits(canon, cfg.parse_limits) {
+            .Ok(r) => r,
+            .Err(_) => return .Err(.RoundtripMismatch),
+        }
+        if !bm_sql_parse.stmt_eq(stmt, reparsed) {
+            return .Err(.RoundtripMismatch)
+        }
+        if bm_sql_parse.format_stmt(reparsed) != canon || bm_sql_parse.sql_state_hash(reparsed) != sh {
+            return .Err(.RoundtripMismatch)
+        }
+        formatted_buf.push_str(canon)
+        formatted_buf.push_str(";\n")
+        orig_hashes.push(sh)
+        orig_canons.push(canon)
+        canon_hash = fnv64_mix_u64(canon_hash, sh)
+    }
+
+    let formatted_text = formatted_buf.into_str_lossy()
+    let reparsed_slices = bs_sql_parse_live.split_sql_statements(formatted_text)
+    if reparsed_slices.len() != slices.len() {
+        return .Err(.RoundtripMismatch)
+    }
+    for i in 0u64..reparsed_slices.len() {
+        let rs = match bm_sql_parse.parse_stmt_with_limits(reparsed_slices[i].sql, cfg.parse_limits) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(.RoundtripMismatch),
+        }
+        if bm_sql_parse.format_stmt(rs) != orig_canons[i] || bm_sql_parse.sql_state_hash(rs) != orig_hashes[i] {
+            return .Err(.RoundtripMismatch)
+        }
+    }
+
+    let out_bytes = str_to_vec_u8(formatted_text)
+    let bytes_after = out_bytes.len()
+    if bytes_after > cfg.max_export_bytes {
+        return .Err(.MaxExportBytesExceeded)
+    }
+    let crc_after = if bytes_after > 0u64 { std.hash.crc32c(out_bytes[0u64..bytes_after]) } else { 0u32 }
+    let elapsed_us = timer.elapsed_ns() / NS_PER_US
+
+    .Ok(SqlFormatReceipt {
+        action: FormatAction.CheckOnly,
+        output_name: bs_sql_parse_live.sanitize_source_name(valid_sql),
+        statement_count: slices.len(),
+        bytes_before: bytes_before,
+        bytes_after: bytes_after,
+        crc32c_before: crc_before,
+        crc32c_after: crc_after,
+        canonical_hash: canon_hash,
+        changed: formatted_text != src,
+        written: false,
+        idempotent_verified: true,
+        elapsed_us: elapsed_us,
+        formatted_sql: formatted_text,
+    })
+}
+
+pub fn run_sql_format_cmd(
+    sql_path: str,
+    action: FormatAction,
+) -> Result<SqlFormatReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_sql = bs_sql_parse_live.validate_safe_path(sql_path)?
+    let cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    match action {
+        .CheckOnly => format_sql_preview(valid_sql, cfg),
+        .WriteInPlace => {
+            cfg.write_policy = .SkipIfUnchanged
+            let rcpt = bs_sql_parse_live.format_sql_file_atomic(valid_sql, cfg)?
+            let final_sql = read_text_file_safe(valid_sql, cfg.max_bytes)?
+            .Ok(SqlFormatReceipt {
+                action: FormatAction.WriteInPlace,
+                output_name: rcpt.output_name,
+                statement_count: rcpt.statement_count,
+                bytes_before: rcpt.bytes_before,
+                bytes_after: rcpt.bytes_after,
+                crc32c_before: rcpt.crc32c_before,
+                crc32c_after: rcpt.crc32c_after,
+                canonical_hash: rcpt.canonical_hash,
+                changed: rcpt.changed,
+                written: rcpt.changed,
+                idempotent_verified: rcpt.idempotent_verified,
+                elapsed_us: rcpt.elapsed_us,
+                formatted_sql: final_sql,
+            })
+        }
+    }
+}
+
+pub fn run_sql_lint_dir_cmd(
+    dir_path: str,
+    schema_path: Option<str>,
+    scan_scope: bs_sql_parse_live.DirScanScope,
+    out_path: Option<str>,
+) -> Result<SqlLintDirReceipt, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_dir = bs_sql_parse_live.validate_safe_path(dir_path)?
+    let valid_out = sql_validate_opt_output(out_path)?
+
+    let sql_cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let has_schema = match schema_path {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_schema {
+        sql_cfg.schema_mode = .ApplyFileDdl
+    }
+    let (catalog, schema_name, schema_tables) = load_opt_sql_catalog(schema_path, sql_cfg)?
+
+    let dcfg = bs_sql_parse_live.DirectoryLintConfig.defaults()
+    dcfg.sql = sql_cfg
+    dcfg.scan_scope = scan_scope
+    let is_recursive = match scan_scope {
+        .TopLevelOnly => false,
+        .Recursive { max_depth: _ } => true,
+    }
+
+    let report = bs_sql_parse_live.lint_sql_directory(valid_dir, catalog, dcfg)?
+    let export_rcpt: Option<bs_sql_parse_live.ExportReceipt> = match valid_out {
+        .Some(op) => .Some(bs_sql_parse_live.write_sql_report_json(op, report, sql_cfg)?),
+        .None => .None,
+    }
+
+    .Ok(SqlLintDirReceipt {
+        schema_name: schema_name,
+        schema_tables: schema_tables,
+        recursive: is_recursive,
+        report: move report,
+        export_receipt: move export_rcpt,
+    })
+}
+
+priv fn demo_sql_schema() -> str {
+    "CREATE TABLE users (\n  id BIGINT PRIMARY KEY,\n  name TEXT NOT NULL,\n  region TEXT NOT NULL,\n  active BOOLEAN NOT NULL\n);\n\nCREATE TABLE orders (\n  id BIGINT PRIMARY KEY,\n  user_id BIGINT NOT NULL,\n  amount DOUBLE NOT NULL,\n  status TEXT NOT NULL\n);\n"
+}
+
+priv fn demo_sql_queries() -> str {
+    "with   active_users  as  (\n  select  id , name , region  from  users  where  active = true\n)\nselect  u.name , u.region , sum(o.amount) as total_spent\nfrom  active_users u\ninner join  orders o on u.id = o.user_id\ngroup by  u.name , u.region\norder by  total_spent desc\nlimit 10;\n\nselect  id , user_id , amount , row_number() over (partition by user_id order by amount desc) as rank_in_user\nfrom  orders\nwhere  amount > 0.0;\n"
+}
+
+pub fn run_sql_demo_stage(clean_dir: str) -> Result<SqlDemoStage, bs_sql_parse_live.SqlLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let schema_p = join_path(clean_dir, "demo_schema.sql")
+    let query_p = join_path(clean_dir, "demo_analytics.sql")
+    let report_p = join_path(clean_dir, "demo_sql_report.json")
+    write_raw_text_file(schema_p, demo_sql_schema())?
+    write_raw_text_file(query_p, demo_sql_queries())?
+
+    let cfg = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let loaded = bs_sql_parse_live.load_schema_file(schema_p, cfg)?
+    let check_rep = bs_sql_parse_live.check_sql_file(query_p, loaded.catalog, cfg)?
+    let export_rcpt = bs_sql_parse_live.write_file_report_json(report_p, check_rep, cfg)?
+    let report_raw = read_text_file_safe(report_p, bs_sql_parse_live.DEFAULT_MAX_EXPORT_BYTES)?
+
+    let fmt_cfg1 = bs_sql_parse_live.SqlLiveConfig.defaults()
+    let fmt1 = bs_sql_parse_live.format_sql_file_atomic(query_p, fmt_cfg1)?
+    let fmt_cfg2 = bs_sql_parse_live.SqlLiveConfig.defaults()
+    fmt_cfg2.write_policy = .SkipIfUnchanged
+    let fmt2 = bs_sql_parse_live.format_sql_file_atomic(query_p, fmt_cfg2)?
+
+    let recheck = bs_sql_parse_live.check_sql_file(query_p, loaded.catalog, cfg)?
+
+    let roundtrip_ok = fmt1.idempotent_verified
+        && fmt2.idempotent_verified
+        && fmt1.changed
+        && !fmt2.changed
+        && fmt1.canonical_hash == fmt2.canonical_hash
+        && recheck.ok
+        && recheck.canonical_hash == check_rep.canonical_hash
+    let no_leak = has_no_host_leak(report_raw)
+    let all_ok = check_rep.ok
+        && loaded.table_count == 2u64
+        && check_rep.statement_count == 2u64
+        && check_rep.diagnostics.len() == 0u64
+        && check_rep.metrics.ctes >= 1u64
+        && check_rep.metrics.joins >= 1u64
+        && check_rep.metrics.windows >= 1u64
+        && roundtrip_ok
+        && no_leak
+
+    let elapsed_us = timer.elapsed_ns() / NS_PER_US
+    .Ok(SqlDemoStage {
+        ok: all_ok,
+        schema_name: loaded.source_name,
+        query_name: check_rep.source_name,
+        table_count: loaded.table_count,
+        statement_count: check_rep.statement_count,
+        diagnostic_count: check_rep.diagnostics.len(),
+        metrics: check_rep.metrics,
+        check_canonical_hash: check_rep.canonical_hash,
+        format_canonical_hash: fmt1.canonical_hash,
+        format_changed_first_pass: fmt1.changed,
+        format_unchanged_second_pass: !fmt2.changed,
+        roundtrip_verified: roundtrip_ok,
+        report_export: move export_rcpt,
+        zero_host_path_leak: no_leak,
+        elapsed_us: elapsed_us,
+    })
+}
+
+priv fn push_sql_metrics_json(mut out: std.bytes.Bytes, m: bs_sql_parse_live.AstMetrics) {
+    out.push_str("{\"expr_nodes\":")
+    out.push_u64(m.expr_nodes)
+    out.push_str(",\"select_blocks\":")
+    out.push_u64(m.select_blocks)
+    out.push_str(",\"set_exprs\":")
+    out.push_u64(m.set_exprs)
+    out.push_str(",\"queries\":")
+    out.push_u64(m.queries)
+    out.push_str(",\"ctes\":")
+    out.push_u64(m.ctes)
+    out.push_str(",\"joins\":")
+    out.push_u64(m.joins)
+    out.push_str(",\"windows\":")
+    out.push_u64(m.windows)
+    out.push_byte(B_RBRACE)
+}
+
+priv fn push_sql_diag_json(mut out: std.bytes.Bytes, d: bs_sql_parse_live.FileDiagnostic) {
+    out.push_str("{\"stage\":")
+    push_json_str(mut out, bs_sql_parse_live.DiagnosticStage.label(d.stage))
+    out.push_str(",\"statement_index\":")
+    out.push_u64(d.statement_index)
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, bm_sql_parse.SqlErrorKind.name(d.kind))
+    out.push_str(",\"message\":")
+    push_json_str(mut out, d.message)
+    out.push_str(",\"line\":")
+    out.push_u64(d.span.line.to_u64())
+    out.push_str(",\"col\":")
+    out.push_u64(d.span.col.to_u64())
+    out.push_str(",\"start\":")
+    out.push_u64(d.span.start)
+    out.push_str(",\"end\":")
+    out.push_u64(d.span.end)
+    out.push_byte(B_RBRACE)
+}
+
+priv fn push_sql_export_json(mut out: std.bytes.Bytes, r: bs_sql_parse_live.ExportReceipt) {
+    out.push_str("{\"output_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.output_name))
+    out.push_str(",\"bytes_written\":")
+    out.push_u64(r.bytes_written)
+    out.push_str(",\"crc32c\":")
+    out.push_u64(r.crc32c.to_u64())
+    out.push_str(",\"deterministic_hash\":\"")
+    push_u64_hex(mut out, r.deterministic_hash)
+    out.push_str("\",\"elapsed_us\":")
+    out.push_u64(r.elapsed_us)
+    out.push_byte(B_RBRACE)
+}
+
+priv fn push_opt_sql_export_json(mut out: std.bytes.Bytes, opt: Option<bs_sql_parse_live.ExportReceipt>) {
+    match opt {
+        .Some(r) => push_sql_export_json(mut out, r),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_sql_str_json(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(s)),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_sql_demo_stage_json(mut out: std.bytes.Bytes, r: SqlDemoStage) {
+    out.push_str("{\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str(",\"schema_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.schema_name))
+    out.push_str(",\"query_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.query_name))
+    out.push_str(",\"table_count\":")
+    out.push_u64(r.table_count)
+    out.push_str(",\"statement_count\":")
+    out.push_u64(r.statement_count)
+    out.push_str(",\"diagnostic_count\":")
+    out.push_u64(r.diagnostic_count)
+    out.push_str(",\"metrics\":")
+    push_sql_metrics_json(mut out, r.metrics)
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, r.check_canonical_hash)
+    out.push_str("\",\"format_canonical_hash\":\"")
+    push_u64_hex(mut out, r.format_canonical_hash)
+    out.push_str("\",\"roundtrip\":{\"verified\":")
+    out.push_str(if r.roundtrip_verified { "true" } else { "false" })
+    out.push_str(",\"changed_first_pass\":")
+    out.push_str(if r.format_changed_first_pass { "true" } else { "false" })
+    out.push_str(",\"unchanged_second_pass\":")
+    out.push_str(if r.format_unchanged_second_pass { "true" } else { "false" })
+    out.push_str("},\"export\":")
+    push_sql_export_json(mut out, r.report_export)
+    out.push_str(",\"zero_host_path_leak\":")
+    out.push_str(if r.zero_host_path_leak { "true" } else { "false" })
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(r.elapsed_us)
+    out.push_byte(B_RBRACE)
+}
+
+pub fn render_sql_check_json(r: SqlCheckReceipt) -> str {
+    let rep = r.report
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(CLI_SCHEMA)
+    out.push_str("\",\"ok\":")
+    out.push_str(if rep.ok { "true" } else { "false" })
+    out.push_str(",\"command\":\"sql.check\",\"source_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(rep.source_name))
+    out.push_str(",\"schema_name\":")
+    push_opt_sql_str_json(mut out, r.schema_name)
+    out.push_str(",\"schema_tables\":")
+    out.push_u64(r.schema_tables)
+    out.push_str(",\"raw_bytes\":")
+    out.push_u64(rep.raw_bytes)
+    out.push_str(",\"crc32c\":")
+    out.push_u64(rep.crc32c.to_u64())
+    out.push_str(",\"statement_count\":")
+    out.push_u64(rep.statement_count)
+    out.push_str(",\"diagnostic_count\":")
+    out.push_u64(rep.diagnostics.len())
+    out.push_str(",\"metrics\":")
+    push_sql_metrics_json(mut out, rep.metrics)
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, rep.canonical_hash)
+    out.push_str("\",\"statements\":[")
+    for i in 0u64..rep.statements.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let st = rep.statements[i]
+        out.push_str("{\"index\":")
+        out.push_u64(st.index)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, st.kind_name)
+        out.push_str(",\"state_hash\":\"")
+        push_u64_hex(mut out, st.state_hash)
+        out.push_str("\",\"column_count\":")
+        out.push_u64(st.result_columns.len())
+        out.push_str(",\"diagnostic_count\":")
+        out.push_u64(st.diagnostics.len())
+        out.push_byte(B_RBRACE)
+    }
+    out.push_str("],\"diagnostics\":[")
+    for i in 0u64..rep.diagnostics.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_sql_diag_json(mut out, rep.diagnostics[i])
+    }
+    out.push_str("],\"export\":")
+    push_opt_sql_export_json(mut out, r.export_receipt)
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(rep.elapsed_us)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_sql_check_human(r: SqlCheckReceipt) -> str {
+    let rep = r.report
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("bs_db_cli sql check ok=")
+    out.push_str(if rep.ok { "true" } else { "false" })
+    out.push_str("\n  source         : ")
+    out.push_str(bs_sql_parse_live.sanitize_source_name(rep.source_name))
+    out.push_str(" (bytes=")
+    out.push_u64(rep.raw_bytes)
+    out.push_str(" statements=")
+    out.push_u64(rep.statement_count)
+    out.push_str(")")
+    match r.schema_name {
+        .Some(sn) => {
+            out.push_str("\n  schema         : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(sn))
+            out.push_str(" (tables=")
+            out.push_u64(r.schema_tables)
+            out.push_str(")")
+        }
+        .None => {}
+    }
+    out.push_str("\n  canonical_hash : ")
+    push_u64_hex(mut out, rep.canonical_hash)
+    out.push_str("\n  metrics        : ctes=")
+    out.push_u64(rep.metrics.ctes)
+    out.push_str(" joins=")
+    out.push_u64(rep.metrics.joins)
+    out.push_str(" windows=")
+    out.push_u64(rep.metrics.windows)
+    out.push_str(" expr_nodes=")
+    out.push_u64(rep.metrics.expr_nodes)
+    for i in 0u64..rep.diagnostics.len() {
+        let d = rep.diagnostics[i]
+        out.push_str("\n  diag[")
+        out.push_u64(i)
+        out.push_str("]        : ")
+        out.push_u64(d.span.line.to_u64())
+        out.push_str(":")
+        out.push_u64(d.span.col.to_u64())
+        out.push_str(" [")
+        out.push_str(bs_sql_parse_live.DiagnosticStage.label(d.stage))
+        out.push_str("/")
+        out.push_str(bm_sql_parse.SqlErrorKind.name(d.kind))
+        out.push_str("] ")
+        out.push_str(d.message)
+    }
+    match r.export_receipt {
+        .Some(ex) => {
+            out.push_str("\n  report_out     : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(ex.output_name))
+            out.push_str(" bytes=")
+            out.push_u64(ex.bytes_written)
+            out.push_str(" crc32c=")
+            out.push_u64(ex.crc32c.to_u64())
+        }
+        .None => {}
+    }
+    out.into_str_lossy()
+}
+
+pub fn render_sql_format_json(r: SqlFormatReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let act = match r.action {
+        .CheckOnly => "check",
+        .WriteInPlace => "write",
+    }
+    out.push_str("{\"schema\":\"")
+    out.push_str(CLI_SCHEMA)
+    out.push_str("\",\"ok\":true,\"command\":\"sql.format\",\"action\":")
+    push_json_str(mut out, act)
+    out.push_str(",\"output_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(r.output_name))
+    out.push_str(",\"statement_count\":")
+    out.push_u64(r.statement_count)
+    out.push_str(",\"bytes_before\":")
+    out.push_u64(r.bytes_before)
+    out.push_str(",\"bytes_after\":")
+    out.push_u64(r.bytes_after)
+    out.push_str(",\"crc32c_before\":")
+    out.push_u64(r.crc32c_before.to_u64())
+    out.push_str(",\"crc32c_after\":")
+    out.push_u64(r.crc32c_after.to_u64())
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, r.canonical_hash)
+    out.push_str("\",\"changed\":")
+    out.push_str(if r.changed { "true" } else { "false" })
+    out.push_str(",\"written\":")
+    out.push_str(if r.written { "true" } else { "false" })
+    out.push_str(",\"idempotent_verified\":")
+    out.push_str(if r.idempotent_verified { "true" } else { "false" })
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(r.elapsed_us)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_sql_format_human(r: SqlFormatReceipt) -> str {
+    match r.action {
+        .CheckOnly => r.formatted_sql.clone(),
+        .WriteInPlace => {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("bs_db_cli sql format ok=true\n  file           : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(r.output_name))
+            out.push_str("\n  statements     : ")
+            out.push_u64(r.statement_count)
+            out.push_str(" changed=")
+            out.push_str(if r.changed { "true" } else { "false" })
+            out.push_str(" written=")
+            out.push_str(if r.written { "true" } else { "false" })
+            out.push_str(" idempotent=")
+            out.push_str(if r.idempotent_verified { "true" } else { "false" })
+            out.push_str("\n  bytes          : ")
+            out.push_u64(r.bytes_before)
+            out.push_str(" -> ")
+            out.push_u64(r.bytes_after)
+            out.push_str("\n  canonical_hash : ")
+            push_u64_hex(mut out, r.canonical_hash)
+            out.into_str_lossy()
+        }
+    }
+}
+
+pub fn render_sql_lint_dir_json(r: SqlLintDirReceipt) -> str {
+    let rep = r.report
+    let all_ok = rep.files_failed == 0u64
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"schema\":\"")
+    out.push_str(CLI_SCHEMA)
+    out.push_str("\",\"ok\":")
+    out.push_str(if all_ok { "true" } else { "false" })
+    out.push_str(",\"command\":\"sql.lint-dir\",\"root_name\":")
+    push_json_str(mut out, bs_sql_parse_live.sanitize_source_name(rep.root_name))
+    out.push_str(",\"schema_name\":")
+    push_opt_sql_str_json(mut out, r.schema_name)
+    out.push_str(",\"schema_tables\":")
+    out.push_u64(r.schema_tables)
+    out.push_str(",\"recursive\":")
+    out.push_str(if r.recursive { "true" } else { "false" })
+    out.push_str(",\"files_scanned\":")
+    out.push_u64(rep.files_scanned)
+    out.push_str(",\"files_passed\":")
+    out.push_u64(rep.files_passed)
+    out.push_str(",\"files_failed\":")
+    out.push_u64(rep.files_failed)
+    out.push_str(",\"total_statements\":")
+    out.push_u64(rep.total_statements)
+    out.push_str(",\"total_diagnostics\":")
+    out.push_u64(rep.total_diagnostics)
+    out.push_str(",\"total_metrics\":")
+    push_sql_metrics_json(mut out, rep.total_metrics)
+    out.push_str(",\"canonical_hash\":\"")
+    push_u64_hex(mut out, rep.canonical_hash)
+    out.push_str("\",\"files\":[")
+    for i in 0u64..rep.files.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let f = rep.files[i]
+        out.push_str("{\"relative_path\":")
+        push_json_str(mut out, f.relative_path)
+        out.push_str(",\"ok\":")
+        out.push_str(if f.ok { "true" } else { "false" })
+        out.push_str(",\"statement_count\":")
+        out.push_u64(f.statement_count)
+        out.push_str(",\"diagnostic_count\":")
+        out.push_u64(f.diagnostics.len())
+        out.push_str(",\"canonical_hash\":\"")
+        push_u64_hex(mut out, f.canonical_hash)
+        out.push_str("\"}")
+    }
+    out.push_str("],\"export\":")
+    push_opt_sql_export_json(mut out, r.export_receipt)
+    out.push_str(",\"total_elapsed_us\":")
+    out.push_u64(rep.total_elapsed_us)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+pub fn render_sql_lint_dir_human(r: SqlLintDirReceipt) -> str {
+    let rep = r.report
+    let all_ok = rep.files_failed == 0u64
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("bs_db_cli sql lint-dir ok=")
+    out.push_str(if all_ok { "true" } else { "false" })
+    out.push_str("\n  root           : ")
+    out.push_str(bs_sql_parse_live.sanitize_source_name(rep.root_name))
+    out.push_str(" (recursive=")
+    out.push_str(if r.recursive { "true" } else { "false" })
+    out.push_str(")\n  summary        : scanned=")
+    out.push_u64(rep.files_scanned)
+    out.push_str(" passed=")
+    out.push_u64(rep.files_passed)
+    out.push_str(" failed=")
+    out.push_u64(rep.files_failed)
+    out.push_str(" statements=")
+    out.push_u64(rep.total_statements)
+    out.push_str(" diagnostics=")
+    out.push_u64(rep.total_diagnostics)
+    out.push_str("\n  canonical_hash : ")
+    push_u64_hex(mut out, rep.canonical_hash)
+    for i in 0u64..rep.files.len() {
+        let f = rep.files[i]
+        out.push_str("\n  file           : ")
+        out.push_str(f.relative_path)
+        out.push_str(" ok=")
+        out.push_str(if f.ok { "true" } else { "false" })
+        out.push_str(" stmts=")
+        out.push_u64(f.statement_count)
+        out.push_str(" diags=")
+        out.push_u64(f.diagnostics.len())
+    }
+    match r.export_receipt {
+        .Some(ex) => {
+            out.push_str("\n  report_out     : ")
+            out.push_str(bs_sql_parse_live.sanitize_source_name(ex.output_name))
+            out.push_str(" bytes=")
+            out.push_u64(ex.bytes_written)
+            out.push_str(" crc32c=")
+            out.push_u64(ex.crc32c.to_u64())
+        }
+        .None => {}
+    }
+    out.into_str_lossy()
+}
+
+pub fn dispatch_sql_cmd(sub: SqlSubcommand) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match sub {
+        .Help => if write_stdout_line(usage_text()) { EXIT_OK } else { EXIT_ERROR },
+        .Check { sql_path, schema_path, out_path, format } => {
+            let receipt = match run_sql_check_cmd(sql_path, schema_path, out_path) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let lbl = bs_sql_parse_live.SqlLiveError.label(e)
+                    write_stderr_line("sql check failed: ${lbl}")
+                    return EXIT_ERROR
+                }
+            }
+            let ok = receipt.report.ok
+            let body = match format {
+                .Json => render_sql_check_json(receipt),
+                .Human => render_sql_check_human(receipt),
+            }
+            if !write_stdout_line(body) {
+                return EXIT_ERROR
+            }
+            if ok { EXIT_OK } else { EXIT_ERROR }
+        }
+        .Format { sql_path, action, format } => {
+            let receipt = match run_sql_format_cmd(sql_path, action) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let lbl = bs_sql_parse_live.SqlLiveError.label(e)
+                    write_stderr_line("sql format failed: ${lbl}")
+                    return EXIT_ERROR
+                }
+            }
+            let body = match format {
+                .Json => render_sql_format_json(receipt),
+                .Human => render_sql_format_human(receipt),
+            }
+            if write_stdout_line(body) { EXIT_OK } else { EXIT_ERROR }
+        }
+        .LintDir { dir_path, schema_path, scan_scope, out_path, format } => {
+            let receipt = match run_sql_lint_dir_cmd(dir_path, schema_path, scan_scope, out_path) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    let lbl = bs_sql_parse_live.SqlLiveError.label(e)
+                    write_stderr_line("sql lint-dir failed: ${lbl}")
+                    return EXIT_ERROR
+                }
+            }
+            let ok = receipt.report.files_failed == 0u64
+            let body = match format {
+                .Json => render_sql_lint_dir_json(receipt),
+                .Human => render_sql_lint_dir_human(receipt),
+            }
+            if !write_stdout_line(body) {
+                return EXIT_ERROR
+            }
+            if ok { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}
