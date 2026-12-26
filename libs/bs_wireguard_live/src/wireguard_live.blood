@@ -1,0 +1,1564 @@
+// SPDX-License-Identifier: MIT
+/// Clean-room pure-Blood WireGuard (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`) protocol
+/// implementation and live OS loopback UDP tunnel (`std.crypto` + `std.sys.Net`, zero FFI).
+namespace bs_wireguard_live
+
+pub const CONSTRUCTION: str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+pub const IDENTIFIER: str = "WireGuard v1 zx2c4 Jason@zx2c4.com"
+pub const LABEL_MAC1: str = "mac1----"
+pub const LABEL_COOKIE: str = "cookie--"
+
+pub const MSG_TYPE_INITIATION: u8 = 1u8
+pub const MSG_TYPE_RESPONSE: u8 = 2u8
+pub const MSG_TYPE_COOKIE: u8 = 3u8
+pub const MSG_TYPE_TRANSPORT: u8 = 4u8
+
+pub const INITIATION_LEN: u64 = 148u64
+pub const RESPONSE_LEN: u64 = 92u64
+pub const TRANSPORT_HEADER_LEN: u64 = 16u64
+pub const AEAD_TAG_LEN: u64 = 16u64
+pub const TRANSPORT_MIN_LEN: u64 = 32u64
+pub const MAX_TRANSPORT_PAYLOAD: u64 = 16384u64
+pub const MAX_UDP_PACKET: u64 = 16416u64
+pub const REPLAY_WINDOW_SIZE: u64 = 128u64
+pub const REJECT_AFTER_MESSAGES: u64 = 18446744073709551600u64
+
+priv const TAI64_UNIX_OFFSET: u64 = 4611686018427387914u64
+priv const NANOS_PER_SEC: u64 = 1000000000u64
+priv const NS_PER_MS: u64 = 1000000u64
+priv const MAX_TIMEOUT_MS: u64 = 30000u64
+priv const BLAKE2S_BLOCK_LEN: u64 = 64u64
+
+@derive(Copy, Eq)
+pub enum WireGuardError {
+    InvalidLength,
+    InvalidMessageType,
+    NonZeroReserved,
+    BadMac1,
+    DhFailed,
+    Blake2sFailed,
+    AeadSealFailed,
+    AeadAuthFailed,
+    UnknownPeer,
+    UnknownSessionIndex,
+    InvalidTimestamp,
+    TimestampReplay,
+    ReplayRejected,
+    CounterExhausted,
+    NoActiveSession,
+    NoPendingHandshake,
+    PayloadTooLarge,
+    InvalidTimeout,
+    NetworkError,
+    TimedOut,
+}
+
+@derive(Copy, Eq)
+pub enum PeerRole {
+    Initiator,
+    Responder,
+}
+
+@derive(Copy, Eq)
+pub struct Tai64n {
+    pub seconds: u64,
+    pub nanos: u32,
+}
+
+@derive(Copy, Eq)
+pub struct ReplayWindow {
+    pub initialized: bool,
+    pub highest: u64,
+    priv bitmap_lo: u64,
+    priv bitmap_hi: u64,
+}
+
+@derive(Copy, Eq)
+pub struct StaticKeyPair {
+    pub private_key: [u8; 32],
+    pub public_key: [u8; 32],
+}
+
+pub struct HandshakeState {
+    pub chaining_key: [u8; 32],
+    pub hash: [u8; 32],
+    pub ephemeral_private: [u8; 32],
+    pub ephemeral_public: [u8; 32],
+    pub local_index: u32,
+    pub remote_index: u32,
+}
+
+pub struct TransportSession {
+    pub local_index: u32,
+    pub remote_index: u32,
+    pub send_key: [u8; 32],
+    pub recv_key: [u8; 32],
+    pub send_counter: u64,
+    pub replay_window: ReplayWindow,
+}
+
+pub struct WireGuardPeer {
+    pub role: PeerRole,
+    pub local_static: StaticKeyPair,
+    pub peer_static_pub: [u8; 32],
+    pub psk: [u8; 32],
+    pub pending: Option<HandshakeState>,
+    pub session: Option<TransportSession>,
+    pub has_last_timestamp: bool,
+    pub last_timestamp: [u8; 12],
+    pub next_index: u32,
+    pub handshakes_completed: u64,
+    pub rekey_count: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub rejected_packets: u64,
+}
+
+pub struct UdpEndpoint {
+    priv raw_fd: i32,
+    pub port: u16,
+    priv kind: str,
+}
+
+@derive(Copy, Eq)
+pub struct WireGuardUdpSuiteReport {
+    pub ok: bool,
+    pub handshake_ok: bool,
+    pub keys_matched: bool,
+    pub keys_directional: bool,
+    pub bidir_data_ok: bool,
+    pub replay_rejected: bool,
+    pub tamper_rejected: bool,
+    pub untampered_after_tamper_ok: bool,
+    pub wrong_psk_rejected: bool,
+    pub tai64n_replay_rejected: bool,
+    pub rekey_ok: bool,
+    pub old_session_rejected: bool,
+    pub post_rekey_data_ok: bool,
+    pub snapshot_redacted: bool,
+    pub initiator_tx: u64,
+    pub initiator_rx: u64,
+    pub responder_tx: u64,
+    pub responder_rx: u64,
+    pub rekey_count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Byte / encoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_str(mut out: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn push_arr32(mut out: Vec<u8>, src: [u8; 32]) {
+    for i in 0u64..32u64 {
+        out.push(src[i])
+    }
+}
+
+priv fn push_arr16(mut out: Vec<u8>, src: [u8; 16]) {
+    for i in 0u64..16u64 {
+        out.push(src[i])
+    }
+}
+
+priv fn push_arr12(mut out: Vec<u8>, src: [u8; 12]) {
+    for i in 0u64..12u64 {
+        out.push(src[i])
+    }
+}
+
+priv fn push_slice(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+}
+
+priv fn arr32_to_vec(src: [u8; 32]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        v.push(src[i])
+    }
+    v
+}
+
+priv fn vec_slice_to_arr32(src: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = src[off.wrapping_add(i)]
+    }
+    out
+}
+
+priv fn vec_slice_to_arr16(src: [u8], off: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = src[off.wrapping_add(i)]
+    }
+    out
+}
+
+priv fn vec_slice_to_arr12(src: [u8], off: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 {
+        out[i] = src[off.wrapping_add(i)]
+    }
+    out
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, val: u32) {
+    out.push((val & 0xffu32).to_u8())
+    out.push(((val >> 8u32) & 0xffu32).to_u8())
+    out.push(((val >> 16u32) & 0xffu32).to_u8())
+    out.push(((val >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u32_le(src: [u8], off: u64) -> u32 {
+    let b0 = src[off].to_u32()
+    let b1 = src[off.wrapping_add(1u64)].to_u32() << 8u32
+    let b2 = src[off.wrapping_add(2u64)].to_u32() << 16u32
+    let b3 = src[off.wrapping_add(3u64)].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, val: u64) {
+    for i in 0u64..8u64 {
+        out.push(((val >> i.wrapping_mul(8u64)) & 0xffu64).to_u8())
+    }
+}
+
+priv fn read_u64_le(src: [u8], off: u64) -> u64 {
+    let acc = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (src[off.wrapping_add(i)].to_u64() << i.wrapping_mul(8u64))
+    }
+    acc
+}
+
+priv fn wg_nonce(counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0u64..8u64 {
+        n[4u64.wrapping_add(i)] = ((counter >> i.wrapping_mul(8u64)) & 0xffu64).to_u8()
+    }
+    n
+}
+
+priv fn ct_eq32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let va = arr32_to_vec(a)
+    let vb = arr32_to_vec(b)
+    std.crypto.ct_eq(va.view_of(), vb.view_of())
+}
+
+priv fn is_all_zero32(k: [u8; 32]) -> bool {
+    let z: [u8; 32] = [0u8; 32]
+    ct_eq32(k, z)
+}
+
+priv fn bytes_to_hex(src: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(src.len().wrapping_mul(2u64))
+    for i in 0u64..src.len() {
+        let b = src[i].to_u64()
+        out.push_byte(hex.byte((b >> 4u64) & 0xfu64))
+        out.push_byte(hex.byte(b & 0xfu64))
+    }
+    out.into_str_lossy()
+}
+
+priv fn u64_to_str(val: u64) -> str {
+    if val == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = Vec.with_capacity(20u64)
+    let cur = val
+    for _ in 0u64..20u64 {
+        if cur == 0u64 {
+            break
+        }
+        digits.push((48u64.wrapping_add(cur % 10u64)).to_u8())
+        cur = cur / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let n = digits.len()
+    for i in 0u64..n {
+        out.push_byte(digits[n.wrapping_sub(1u64).wrapping_sub(i)])
+    }
+    out.into_str_lossy()
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len().wrapping_sub(needle.len()).wrapping_add(1u64)
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack.byte(i.wrapping_add(j)) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// WireGuard Cryptographic Primitives (BLAKE2s, HMAC-BLAKE2s, KDF1/2/3, X25519, AEAD)
+// ---------------------------------------------------------------------------
+
+/// `Hash(input) = BLAKE2s-256(input)`.
+pub fn wg_hash(data: [u8]) -> [u8; 32] {
+    std.crypto.blake2s_256(data)
+}
+
+/// `Hash(a || b) = BLAKE2s-256(a || b)`.
+pub fn wg_hash2(a: [u8], b: [u8]) -> [u8; 32] {
+    let buf: Vec<u8> = Vec.with_capacity(a.len().wrapping_add(b.len()))
+    push_slice(mut buf, a)
+    push_slice(mut buf, b)
+    std.crypto.blake2s_256(buf.view_of())
+}
+
+/// `Mac(key, input) = BLAKE2s-128(key, input)`.
+pub fn wg_mac(key: [u8; 32], data: [u8]) -> Result<[u8; 16], WireGuardError> {
+    let kv = arr32_to_vec(key)
+    let digest = match try std.crypto.blake2s_keyed(kv.view_of(), data, 16u64) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.Blake2sFailed),
+    }
+    if digest.len() != 16u64 {
+        return .Err(.Blake2sFailed)
+    }
+    .Ok(vec_slice_to_arr16(digest.view_of(), 0u64))
+}
+
+/// RFC 2104 `HMAC-BLAKE2s-256(key, input)` (64-byte block size).
+pub fn hmac_blake2s(key: [u8], data: [u8]) -> [u8; 32] {
+    let block: Vec<u8> = Vec.with_capacity(BLAKE2S_BLOCK_LEN)
+    for _ in 0u64..BLAKE2S_BLOCK_LEN {
+        block.push(0u8)
+    }
+    if key.len() > BLAKE2S_BLOCK_LEN {
+        let hk = std.crypto.blake2s_256(key)
+        for i in 0u64..32u64 {
+            block[i] = hk[i]
+        }
+    } else {
+        for i in 0u64..key.len() {
+            block[i] = key[i]
+        }
+    }
+    let inner_in: Vec<u8> = Vec.with_capacity(BLAKE2S_BLOCK_LEN.wrapping_add(data.len()))
+    for i in 0u64..BLAKE2S_BLOCK_LEN {
+        inner_in.push(block[i] ^ 0x36u8)
+    }
+    push_slice(mut inner_in, data)
+    let inner_hash = std.crypto.blake2s_256(inner_in.view_of())
+
+    let outer_in: Vec<u8> = Vec.with_capacity(BLAKE2S_BLOCK_LEN.wrapping_add(32u64))
+    for i in 0u64..BLAKE2S_BLOCK_LEN {
+        outer_in.push(block[i] ^ 0x5cu8)
+    }
+    push_arr32(mut outer_in, inner_hash)
+    std.crypto.blake2s_256(outer_in.view_of())
+}
+
+/// WireGuard `KDF1(key, input) -> T1`.
+pub fn kdf1(key: [u8; 32], input: [u8]) -> [u8; 32] {
+    let kv = arr32_to_vec(key)
+    let prk = hmac_blake2s(kv.view_of(), input)
+    let prkv = arr32_to_vec(prk)
+    let c1: Vec<u8> = [1u8]
+    hmac_blake2s(prkv.view_of(), c1.view_of())
+}
+
+/// WireGuard `KDF2(key, input) -> (T1, T2)`.
+pub fn kdf2(key: [u8; 32], input: [u8]) -> ([u8; 32], [u8; 32]) {
+    let kv = arr32_to_vec(key)
+    let prk = hmac_blake2s(kv.view_of(), input)
+    let prkv = arr32_to_vec(prk)
+    let c1: Vec<u8> = [1u8]
+    let t1 = hmac_blake2s(prkv.view_of(), c1.view_of())
+    let c2: Vec<u8> = Vec.with_capacity(33u64)
+    push_arr32(mut c2, t1)
+    c2.push(2u8)
+    let t2 = hmac_blake2s(prkv.view_of(), c2.view_of())
+    (t1, t2)
+}
+
+/// WireGuard `KDF3(key, input) -> (T1, T2, T3)`.
+pub fn kdf3(key: [u8; 32], input: [u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let kv = arr32_to_vec(key)
+    let prk = hmac_blake2s(kv.view_of(), input)
+    let prkv = arr32_to_vec(prk)
+    let c1: Vec<u8> = [1u8]
+    let t1 = hmac_blake2s(prkv.view_of(), c1.view_of())
+    let c2: Vec<u8> = Vec.with_capacity(33u64)
+    push_arr32(mut c2, t1)
+    c2.push(2u8)
+    let t2 = hmac_blake2s(prkv.view_of(), c2.view_of())
+    let c3: Vec<u8> = Vec.with_capacity(33u64)
+    push_arr32(mut c3, t2)
+    c3.push(3u8)
+    let t3 = hmac_blake2s(prkv.view_of(), c3.view_of())
+    (t1, t2, t3)
+}
+
+/// Derives an X25519 static keypair from a 32-byte private key.
+pub fn StaticKeyPair.from_private(private_key: [u8; 32]) -> StaticKeyPair {
+    let pub_key = std.crypto.x25519_public(private_key)
+    StaticKeyPair { private_key: private_key, public_key: pub_key }
+}
+
+priv fn dh_shared(priv_key: [u8; 32], pub_key: [u8; 32]) -> Result<[u8; 32], WireGuardError> {
+    let res = match try std.crypto.x25519_shared(priv_key, pub_key) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.DhFailed),
+    }
+    if is_all_zero32(res) {
+        return .Err(.DhFailed)
+    }
+    .Ok(res)
+}
+
+priv fn aead_seal(
+    key: [u8; 32],
+    counter: u64,
+    plain: [u8],
+    aad: [u8],
+) -> Result<Vec<u8>, WireGuardError> {
+    let nonce = wg_nonce(counter)
+    let out = std.bytes.Bytes.with_capacity(plain.len().wrapping_add(AEAD_TAG_LEN))
+    if (try std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)) is .Err(_) {
+        return .Err(.AeadSealFailed)
+    }
+    let vec: Vec<u8> = Vec.with_capacity(out.len())
+    for i in 0u64..out.len() {
+        vec.push(out.byte(i))
+    }
+    .Ok(vec)
+}
+
+priv fn aead_open(
+    key: [u8; 32],
+    counter: u64,
+    sealed: [u8],
+    aad: [u8],
+) -> Result<Vec<u8>, WireGuardError> {
+    if sealed.len() < AEAD_TAG_LEN {
+        return .Err(.InvalidLength)
+    }
+    let nonce = wg_nonce(counter)
+    let out = std.bytes.Bytes.with_capacity(sealed.len().wrapping_sub(AEAD_TAG_LEN))
+    if (try std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out)) is .Err(_) {
+        return .Err(.AeadAuthFailed)
+    }
+    let vec: Vec<u8> = Vec.with_capacity(out.len())
+    for i in 0u64..out.len() {
+        vec.push(out.byte(i))
+    }
+    .Ok(vec)
+}
+
+priv fn initial_chaining_and_hash() -> ([u8; 32], [u8; 32]) {
+    let c_in: Vec<u8> = Vec.with_capacity(CONSTRUCTION.len())
+    push_str(mut c_in, CONSTRUCTION)
+    let c0 = wg_hash(c_in.view_of())
+
+    let h_in: Vec<u8> = Vec.with_capacity(32u64.wrapping_add(IDENTIFIER.len()))
+    push_arr32(mut h_in, c0)
+    push_str(mut h_in, IDENTIFIER)
+    let h0 = wg_hash(h_in.view_of())
+    (c0, h0)
+}
+
+priv fn mac1_key_for_pub(peer_static_pub: [u8; 32]) -> [u8; 32] {
+    let buf: Vec<u8> = Vec.with_capacity(LABEL_MAC1.len().wrapping_add(32u64))
+    push_str(mut buf, LABEL_MAC1)
+    push_arr32(mut buf, peer_static_pub)
+    wg_hash(buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// TAI64N Timestamps (12 bytes big-endian)
+// ---------------------------------------------------------------------------
+
+/// Constructs a TAI64N timestamp from Unix seconds and nanoseconds (`nanos < 1_000_000_000`).
+pub fn Tai64n.from_unix(unix_secs: u64, nanos: u32) -> Result<Tai64n, WireGuardError> {
+    if nanos.to_u64() >= NANOS_PER_SEC {
+        return .Err(.InvalidTimestamp)
+    }
+    .Ok(Tai64n {
+        seconds: TAI64_UNIX_OFFSET.wrapping_add(unix_secs),
+        nanos: nanos,
+    })
+}
+
+/// Encodes a TAI64N timestamp as 12 big-endian bytes (`seconds[8] || nanos[4]`).
+pub fn Tai64n.encode(ts: Tai64n) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0u64..8u64 {
+        let sh = (7u64.wrapping_sub(i)).wrapping_mul(8u64)
+        out[i] = ((ts.seconds >> sh) & 0xffu64).to_u8()
+    }
+    for i in 0u64..4u64 {
+        let sh = (3u64.wrapping_sub(i)).wrapping_mul(8u64)
+        out[8u64.wrapping_add(i)] = ((ts.nanos.to_u64() >> sh) & 0xffu64).to_u8()
+    }
+    out
+}
+
+/// Decodes and validates a 12-byte big-endian TAI64N timestamp.
+pub fn Tai64n.decode(raw: [u8; 12]) -> Result<Tai64n, WireGuardError> {
+    let secs = 0u64
+    for i in 0u64..8u64 {
+        secs = (secs << 8u64) | raw[i].to_u64()
+    }
+    let nanos = 0u32
+    for i in 0u64..4u64 {
+        nanos = (nanos << 8u32) | raw[8u64.wrapping_add(i)].to_u32()
+    }
+    if nanos.to_u64() >= NANOS_PER_SEC {
+        return .Err(.InvalidTimestamp)
+    }
+    .Ok(Tai64n { seconds: secs, nanos: nanos })
+}
+
+/// Returns `true` iff big-endian TAI64N `candidate` is strictly greater than `previous`.
+pub fn tai64n_is_greater(candidate: [u8; 12], previous: [u8; 12]) -> bool {
+    for i in 0u64..12u64 {
+        if candidate[i] > previous[i] {
+            return true
+        }
+        if candidate[i] < previous[i] {
+            return false
+        }
+    }
+    false
+}
+
+/// Generates a monotonic TAI64N timestamp derived from `std.sys.Clock.now()` plus `step_ns`.
+pub fn tai64n_from_clock(step_ns: u64) -> [u8; 12] needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now().wrapping_add(step_ns)
+    let secs = now_ns / NANOS_PER_SEC
+    let nanos = (now_ns % NANOS_PER_SEC).to_u32()
+    let ts = Tai64n {
+        seconds: TAI64_UNIX_OFFSET.wrapping_add(secs),
+        nanos: nanos,
+    }
+    ts.encode()
+}
+
+// ---------------------------------------------------------------------------
+// 128-bit Sliding Anti-Replay Window
+// ---------------------------------------------------------------------------
+
+/// Creates an empty 128-bit sliding anti-replay window.
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow {
+        initialized: false,
+        highest: 0u64,
+        bitmap_lo: 0u64,
+        bitmap_hi: 0u64,
+    }
+}
+
+/// Non-mutating check whether `counter` would be accepted (call before AEAD open).
+pub fn ReplayWindow.would_accept(w: ReplayWindow, counter: u64) -> bool {
+    if counter >= REJECT_AFTER_MESSAGES {
+        return false
+    }
+    if !w.initialized {
+        return true
+    }
+    if counter > w.highest {
+        return true
+    }
+    let diff = w.highest.wrapping_sub(counter)
+    if diff >= REPLAY_WINDOW_SIZE {
+        return false
+    }
+    if diff < 64u64 {
+        let mask = 1u64 << diff
+        return (w.bitmap_lo & mask) == 0u64
+    }
+    let mask = 1u64 << diff.wrapping_sub(64u64)
+    (w.bitmap_hi & mask) == 0u64
+}
+
+/// Commits an authenticated `counter` into the sliding window (call ONLY after AEAD open succeeds).
+pub fn ReplayWindow.record(mut w: ReplayWindow, counter: u64) -> Result<(), WireGuardError> {
+    if !w.would_accept(counter) {
+        return .Err(.ReplayRejected)
+    }
+    if !w.initialized {
+        w.initialized = true
+        w.highest = counter
+        w.bitmap_lo = 1u64
+        w.bitmap_hi = 0u64
+        return .Ok(())
+    }
+    if counter > w.highest {
+        let shift = counter.wrapping_sub(w.highest)
+        if shift >= REPLAY_WINDOW_SIZE {
+            w.bitmap_lo = 1u64
+            w.bitmap_hi = 0u64
+        } else if shift >= 64u64 {
+            w.bitmap_hi = w.bitmap_lo << shift.wrapping_sub(64u64)
+            w.bitmap_lo = 1u64
+        } else {
+            w.bitmap_hi = (w.bitmap_hi << shift) | (w.bitmap_lo >> (64u64.wrapping_sub(shift)))
+            w.bitmap_lo = (w.bitmap_lo << shift) | 1u64
+        }
+        w.highest = counter
+        return .Ok(())
+    }
+    let diff = w.highest.wrapping_sub(counter)
+    if diff < 64u64 {
+        w.bitmap_lo = w.bitmap_lo | (1u64 << diff)
+    } else {
+        w.bitmap_hi = w.bitmap_hi | (1u64 << diff.wrapping_sub(64u64))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// WireGuard Peer State Machine (Noise_IKpsk2 + Type 1/2/4 + Rekey)
+// ---------------------------------------------------------------------------
+
+/// Constructs a WireGuard peer with static keys, remote static public key, and 32-byte PSK
+/// (use `[0u8; 32]` when no pre-shared key is configured).
+pub fn WireGuardPeer.new(
+    role: PeerRole,
+    local_static_priv: [u8; 32],
+    peer_static_pub: [u8; 32],
+    psk: [u8; 32],
+    initial_index: u32,
+) -> WireGuardPeer {
+    let start_idx = if initial_index == 0u32 { 1u32 } else { initial_index }
+    WireGuardPeer {
+        role: role,
+        local_static: StaticKeyPair.from_private(local_static_priv),
+        peer_static_pub: peer_static_pub,
+        psk: psk,
+        pending: .None,
+        session: .None,
+        has_last_timestamp: false,
+        last_timestamp: [0u8; 12],
+        next_index: start_idx,
+        handshakes_completed: 0u64,
+        rekey_count: 0u64,
+        tx_packets: 0u64,
+        rx_packets: 0u64,
+        rejected_packets: 0u64,
+    }
+}
+
+priv fn WireGuardPeer.alloc_index(mut p: WireGuardPeer) -> u32 {
+    let idx = p.next_index
+    let next = idx.wrapping_add(1u32)
+    p.next_index = if next == 0u32 { 1u32 } else { next }
+    idx
+}
+
+/// Derives a fresh domain-separated ephemeral private key using `Clock.now()` and peer state.
+pub fn WireGuardPeer.derive_ephemeral(p: WireGuardPeer, domain_tag: u64) -> [u8; 32] needs { std.sys.Clock } {
+    let buf: Vec<u8> = Vec.with_capacity(80u64)
+    push_str(mut buf, "wg-ephemeral-v1:")
+    push_arr32(mut buf, p.local_static.private_key)
+    push_u64_le(mut buf, std.sys.Clock.now())
+    push_u64_le(mut buf, domain_tag)
+    push_u32_le(mut buf, p.next_index)
+    push_u64_le(mut buf, p.handshakes_completed)
+    wg_hash(buf.view_of())
+}
+
+/// Initiator: creates a 148-byte Type 1 Handshake Initiation packet with explicit ephemeral key
+/// and 12-byte TAI64N timestamp.
+pub fn WireGuardPeer.create_initiation(
+    mut p: WireGuardPeer,
+    ephemeral_priv: [u8; 32],
+    tai64n_bytes: [u8; 12],
+) -> Result<Vec<u8>, WireGuardError> {
+    let _ = Tai64n.decode(tai64n_bytes)?
+    let (c0, h0) = initial_chaining_and_hash()
+    let peer_pub_v = arr32_to_vec(p.peer_static_pub)
+    let h = wg_hash2(arr32_to_vec(h0).view_of(), peer_pub_v.view_of())
+
+    let eph_pub = std.crypto.x25519_public(ephemeral_priv)
+    let eph_pub_v = arr32_to_vec(eph_pub)
+    let c = kdf1(c0, eph_pub_v.view_of())
+    h = wg_hash2(arr32_to_vec(h).view_of(), eph_pub_v.view_of())
+
+    // es = DH(E_i^priv, S_r^pub)
+    let es = dh_shared(ephemeral_priv, p.peer_static_pub)?
+    let (c_es, k_es) = kdf2(c, arr32_to_vec(es).view_of())
+    c = c_es
+
+    let enc_static = aead_seal(
+        k_es,
+        0u64,
+        arr32_to_vec(p.local_static.public_key).view_of(),
+        arr32_to_vec(h).view_of(),
+    )?
+    if enc_static.len() != 48u64 {
+        return .Err(.AeadSealFailed)
+    }
+    h = wg_hash2(arr32_to_vec(h).view_of(), enc_static.view_of())
+
+    // ss = DH(S_i^priv, S_r^pub)
+    let ss = dh_shared(p.local_static.private_key, p.peer_static_pub)?
+    let (c_ss, k_ss) = kdf2(c, arr32_to_vec(ss).view_of())
+    c = c_ss
+
+    let ts_v: Vec<u8> = Vec.with_capacity(12u64)
+    push_arr12(mut ts_v, tai64n_bytes)
+    let enc_ts = aead_seal(k_ss, 0u64, ts_v.view_of(), arr32_to_vec(h).view_of())?
+    if enc_ts.len() != 28u64 {
+        return .Err(.AeadSealFailed)
+    }
+    h = wg_hash2(arr32_to_vec(h).view_of(), enc_ts.view_of())
+
+    let sender_idx = WireGuardPeer.alloc_index(mut p)
+    let msg: Vec<u8> = Vec.with_capacity(INITIATION_LEN)
+    msg.push(MSG_TYPE_INITIATION)
+    msg.push(0u8)
+    msg.push(0u8)
+    msg.push(0u8)
+    push_u32_le(mut msg, sender_idx)
+    push_arr32(mut msg, eph_pub)
+    push_slice(mut msg, enc_static.view_of())
+    push_slice(mut msg, enc_ts.view_of())
+
+    let mac1_k = mac1_key_for_pub(p.peer_static_pub)
+    let mac1 = wg_mac(mac1_k, msg.view_of())?
+    push_arr16(mut msg, mac1)
+    let mac2: [u8; 16] = [0u8; 16]
+    push_arr16(mut msg, mac2)
+
+    p.pending = .Some(HandshakeState {
+        chaining_key: c,
+        hash: h,
+        ephemeral_private: ephemeral_priv,
+        ephemeral_public: eph_pub,
+        local_index: sender_idx,
+        remote_index: 0u32,
+    })
+    .Ok(msg)
+}
+
+/// Responder: verifies a 148-byte Type 1 Handshake Initiation (MAC1, `es`/`ss`, static pubkey,
+/// monotonic TAI64N), produces a 92-byte Type 2 Handshake Response (`ee`/`se`/PSK `KDF3`), and
+/// installs the newly derived active transport session (invalidating any previous session).
+pub fn WireGuardPeer.handle_initiation_and_respond(
+    mut p: WireGuardPeer,
+    packet: [u8],
+    responder_ephemeral_priv: [u8; 32],
+) -> Result<Vec<u8>, WireGuardError> {
+    if packet.len() != INITIATION_LEN {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.InvalidLength)
+    }
+    if packet[0u64] != MSG_TYPE_INITIATION {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.InvalidMessageType)
+    }
+    if packet[1u64] != 0u8 || packet[2u64] != 0u8 || packet[3u64] != 0u8 {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.NonZeroReserved)
+    }
+
+    // Verify mac1 before any DH work
+    let body_116: Vec<u8> = Vec.with_capacity(116u64)
+    for i in 0u64..116u64 {
+        body_116.push(packet[i])
+    }
+    let recv_mac1: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 116u64..132u64 {
+        recv_mac1.push(packet[i])
+    }
+    let mac1_k = mac1_key_for_pub(p.local_static.public_key)
+    let expected_mac1 = wg_mac(mac1_k, body_116.view_of())?
+    let exp_mac1_v: Vec<u8> = Vec.with_capacity(16u64)
+    push_arr16(mut exp_mac1_v, expected_mac1)
+    if !std.crypto.ct_eq(exp_mac1_v.view_of(), recv_mac1.view_of()) {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.BadMac1)
+    }
+
+    let peer_sender_index = read_u32_le(packet, 4u64)
+    let peer_eph_pub = vec_slice_to_arr32(packet, 8u64)
+    let enc_static: Vec<u8> = Vec.with_capacity(48u64)
+    for i in 40u64..88u64 {
+        enc_static.push(packet[i])
+    }
+    let enc_ts: Vec<u8> = Vec.with_capacity(28u64)
+    for i in 88u64..116u64 {
+        enc_ts.push(packet[i])
+    }
+
+    let (c0, h0) = initial_chaining_and_hash()
+    let h = wg_hash2(
+        arr32_to_vec(h0).view_of(),
+        arr32_to_vec(p.local_static.public_key).view_of(),
+    )
+    let peer_eph_v = arr32_to_vec(peer_eph_pub)
+    let c = kdf1(c0, peer_eph_v.view_of())
+    h = wg_hash2(arr32_to_vec(h).view_of(), peer_eph_v.view_of())
+
+    // es = DH(S_r^priv, E_i^pub)
+    let es = match dh_shared(p.local_static.private_key, peer_eph_pub) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    let (c_es, k_es) = kdf2(c, arr32_to_vec(es).view_of())
+    c = c_es
+
+    let dec_static = match aead_open(k_es, 0u64, enc_static.view_of(), arr32_to_vec(h).view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    if dec_static.len() != 32u64 {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.UnknownPeer)
+    }
+    let initiator_static_pub = vec_slice_to_arr32(dec_static.view_of(), 0u64)
+    if !ct_eq32(initiator_static_pub, p.peer_static_pub) {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.UnknownPeer)
+    }
+    h = wg_hash2(arr32_to_vec(h).view_of(), enc_static.view_of())
+
+    // ss = DH(S_r^priv, S_i^pub)
+    let ss = match dh_shared(p.local_static.private_key, initiator_static_pub) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    let (c_ss, k_ss) = kdf2(c, arr32_to_vec(ss).view_of())
+    c = c_ss
+
+    let dec_ts = match aead_open(k_ss, 0u64, enc_ts.view_of(), arr32_to_vec(h).view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    if dec_ts.len() != 12u64 {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.InvalidTimestamp)
+    }
+    let ts_arr = vec_slice_to_arr12(dec_ts.view_of(), 0u64)
+    let _ = match Tai64n.decode(ts_arr) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    if p.has_last_timestamp && !tai64n_is_greater(ts_arr, p.last_timestamp) {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.TimestampReplay)
+    }
+    h = wg_hash2(arr32_to_vec(h).view_of(), enc_ts.view_of())
+
+    // Construct Type 2 Handshake Response
+    let resp_eph_pub = std.crypto.x25519_public(responder_ephemeral_priv)
+    let resp_eph_v = arr32_to_vec(resp_eph_pub)
+    c = kdf1(c, resp_eph_v.view_of())
+    h = wg_hash2(arr32_to_vec(h).view_of(), resp_eph_v.view_of())
+
+    // ee = DH(E_r^priv, E_i^pub)
+    let ee = dh_shared(responder_ephemeral_priv, peer_eph_pub)?
+    c = kdf1(c, arr32_to_vec(ee).view_of())
+
+    // se = DH(E_r^priv, S_i^pub)
+    let se = dh_shared(responder_ephemeral_priv, initiator_static_pub)?
+    c = kdf1(c, arr32_to_vec(se).view_of())
+
+    // psk mixing via KDF3
+    let (c_psk, tau, k_resp) = kdf3(c, arr32_to_vec(p.psk).view_of())
+    c = c_psk
+    h = wg_hash2(arr32_to_vec(h).view_of(), arr32_to_vec(tau).view_of())
+
+    let empty_plain: Vec<u8> = []
+    let enc_nothing = aead_seal(k_resp, 0u64, empty_plain.view_of(), arr32_to_vec(h).view_of())?
+    if enc_nothing.len() != 16u64 {
+        return .Err(.AeadSealFailed)
+    }
+    h = wg_hash2(arr32_to_vec(h).view_of(), enc_nothing.view_of())
+
+    let local_idx = WireGuardPeer.alloc_index(mut p)
+    let resp: Vec<u8> = Vec.with_capacity(RESPONSE_LEN)
+    resp.push(MSG_TYPE_RESPONSE)
+    resp.push(0u8)
+    resp.push(0u8)
+    resp.push(0u8)
+    push_u32_le(mut resp, local_idx)
+    push_u32_le(mut resp, peer_sender_index)
+    push_arr32(mut resp, resp_eph_pub)
+    push_slice(mut resp, enc_nothing.view_of())
+
+    let resp_mac1_k = mac1_key_for_pub(initiator_static_pub)
+    let resp_mac1 = wg_mac(resp_mac1_k, resp.view_of())?
+    push_arr16(mut resp, resp_mac1)
+    let resp_mac2: [u8; 16] = [0u8; 16]
+    push_arr16(mut resp, resp_mac2)
+
+    // Transport keys: (T_i_send, T_i_recv) = KDF2(C, empty)
+    // Responder sends with T_i_recv and receives with T_i_send.
+    let empty_in: Vec<u8> = []
+    let (t_i_send, t_i_recv) = kdf2(c, empty_in.view_of())
+
+    if p.session is .Some(_) {
+        p.rekey_count = p.rekey_count.wrapping_add(1u64)
+    }
+    p.has_last_timestamp = true
+    p.last_timestamp = ts_arr
+    p.handshakes_completed = p.handshakes_completed.wrapping_add(1u64)
+    p.session = .Some(TransportSession {
+        local_index: local_idx,
+        remote_index: peer_sender_index,
+        send_key: t_i_recv,
+        recv_key: t_i_send,
+        send_counter: 0u64,
+        replay_window: ReplayWindow.new(),
+    })
+    .Ok(resp)
+}
+
+/// Initiator: verifies a 92-byte Type 2 Handshake Response (`mac1`, `ee`, `se`, PSK `KDF3`,
+/// `encrypted_nothing`) and installs the newly derived active transport session.
+pub fn WireGuardPeer.handle_response(
+    mut p: WireGuardPeer,
+    packet: [u8],
+) -> Result<(), WireGuardError> {
+    if packet.len() != RESPONSE_LEN {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.InvalidLength)
+    }
+    if packet[0u64] != MSG_TYPE_RESPONSE {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.InvalidMessageType)
+    }
+    if packet[1u64] != 0u8 || packet[2u64] != 0u8 || packet[3u64] != 0u8 {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.NonZeroReserved)
+    }
+    let hs = match p.pending {
+        .Some(st) => st,
+        .None => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(.NoPendingHandshake)
+        },
+    }
+
+    let remote_idx = read_u32_le(packet, 4u64)
+    let recv_idx = read_u32_le(packet, 8u64)
+    if recv_idx != hs.local_index {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.UnknownSessionIndex)
+    }
+
+    let body_60: Vec<u8> = Vec.with_capacity(60u64)
+    for i in 0u64..60u64 {
+        body_60.push(packet[i])
+    }
+    let recv_mac1: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 60u64..76u64 {
+        recv_mac1.push(packet[i])
+    }
+    let mac1_k = mac1_key_for_pub(p.local_static.public_key)
+    let expected_mac1 = wg_mac(mac1_k, body_60.view_of())?
+    let exp_mac1_v: Vec<u8> = Vec.with_capacity(16u64)
+    push_arr16(mut exp_mac1_v, expected_mac1)
+    if !std.crypto.ct_eq(exp_mac1_v.view_of(), recv_mac1.view_of()) {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.BadMac1)
+    }
+
+    let resp_eph_pub = vec_slice_to_arr32(packet, 12u64)
+    let enc_nothing: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 44u64..60u64 {
+        enc_nothing.push(packet[i])
+    }
+
+    let resp_eph_v = arr32_to_vec(resp_eph_pub)
+    let c = kdf1(hs.chaining_key, resp_eph_v.view_of())
+    let h = wg_hash2(arr32_to_vec(hs.hash).view_of(), resp_eph_v.view_of())
+
+    // ee = DH(E_i^priv, E_r^pub)
+    let ee = match dh_shared(hs.ephemeral_private, resp_eph_pub) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    c = kdf1(c, arr32_to_vec(ee).view_of())
+
+    // se = DH(S_i^priv, E_r^pub)
+    let se = match dh_shared(p.local_static.private_key, resp_eph_pub) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    c = kdf1(c, arr32_to_vec(se).view_of())
+
+    // psk mixing via KDF3
+    let (c_psk, tau, k_resp) = kdf3(c, arr32_to_vec(p.psk).view_of())
+    c = c_psk
+    h = wg_hash2(arr32_to_vec(h).view_of(), arr32_to_vec(tau).view_of())
+
+    let opened = match aead_open(k_resp, 0u64, enc_nothing.view_of(), arr32_to_vec(h).view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+    if opened.len() != 0u64 {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.AeadAuthFailed)
+    }
+
+    let empty_in: Vec<u8> = []
+    let (t_i_send, t_i_recv) = kdf2(c, empty_in.view_of())
+
+    if p.session is .Some(_) {
+        p.rekey_count = p.rekey_count.wrapping_add(1u64)
+    }
+    p.pending = .None
+    p.handshakes_completed = p.handshakes_completed.wrapping_add(1u64)
+    p.session = .Some(TransportSession {
+        local_index: hs.local_index,
+        remote_index: remote_idx,
+        send_key: t_i_send,
+        recv_key: t_i_recv,
+        send_counter: 0u64,
+        replay_window: ReplayWindow.new(),
+    })
+    .Ok(())
+}
+
+/// Encrypts a plaintext payload into a WireGuard Type 4 Transport Data packet.
+pub fn WireGuardPeer.seal_transport(
+    mut p: WireGuardPeer,
+    plaintext: [u8],
+) -> Result<Vec<u8>, WireGuardError> {
+    if plaintext.len() > MAX_TRANSPORT_PAYLOAD {
+        return .Err(.PayloadTooLarge)
+    }
+    let sess = match p.session {
+        .Some(s) => s,
+        .None => return .Err(.NoActiveSession),
+    }
+    if sess.send_counter >= REJECT_AFTER_MESSAGES {
+        return .Err(.CounterExhausted)
+    }
+    let counter = sess.send_counter
+    let empty_aad: Vec<u8> = []
+    let sealed = aead_seal(sess.send_key, counter, plaintext, empty_aad.view_of())?
+
+    let pkt: Vec<u8> = Vec.with_capacity(TRANSPORT_HEADER_LEN.wrapping_add(sealed.len()))
+    pkt.push(MSG_TYPE_TRANSPORT)
+    pkt.push(0u8)
+    pkt.push(0u8)
+    pkt.push(0u8)
+    push_u32_le(mut pkt, sess.remote_index)
+    push_u64_le(mut pkt, counter)
+    push_slice(mut pkt, sealed.view_of())
+
+    sess.send_counter = counter.wrapping_add(1u64)
+    p.session = .Some(sess)
+    p.tx_packets = p.tx_packets.wrapping_add(1u64)
+    .Ok(pkt)
+}
+
+/// Authenticates, decrypts, and anti-replay-checks a WireGuard Type 4 Transport Data packet.
+/// Replay window state is updated ONLY after AEAD authentication succeeds.
+pub fn WireGuardPeer.open_transport(
+    mut p: WireGuardPeer,
+    packet: [u8],
+) -> Result<Vec<u8>, WireGuardError> {
+    if packet.len() < TRANSPORT_MIN_LEN || packet.len() > MAX_UDP_PACKET {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.InvalidLength)
+    }
+    if packet[0u64] != MSG_TYPE_TRANSPORT {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.InvalidMessageType)
+    }
+    if packet[1u64] != 0u8 || packet[2u64] != 0u8 || packet[3u64] != 0u8 {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.NonZeroReserved)
+    }
+    let sess = match p.session {
+        .Some(s) => s,
+        .None => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(.NoActiveSession)
+        },
+    }
+    let recv_idx = read_u32_le(packet, 4u64)
+    if recv_idx != sess.local_index {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.UnknownSessionIndex)
+    }
+    let counter = read_u64_le(packet, 8u64)
+    if !sess.replay_window.would_accept(counter) {
+        p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+        return .Err(.ReplayRejected)
+    }
+
+    let cipher_len = packet.len().wrapping_sub(TRANSPORT_HEADER_LEN)
+    let cipher: Vec<u8> = Vec.with_capacity(cipher_len)
+    for i in TRANSPORT_HEADER_LEN..packet.len() {
+        cipher.push(packet[i])
+    }
+    let empty_aad: Vec<u8> = []
+    let plain = match aead_open(sess.recv_key, counter, cipher.view_of(), empty_aad.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p.rejected_packets = p.rejected_packets.wrapping_add(1u64)
+            return .Err(e)
+        },
+    }
+
+    let win = sess.replay_window
+    ReplayWindow.record(mut win, counter)?
+    sess.replay_window = win
+    p.session = .Some(sess)
+    p.rx_packets = p.rx_packets.wrapping_add(1u64)
+    .Ok(plain)
+}
+
+priv fn pubkey_fingerprint(pub_key: [u8; 32]) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(42u64)
+    push_str(mut buf, "wg-pub-fp:")
+    push_arr32(mut buf, pub_key)
+    let digest = wg_hash(buf.view_of())
+    let short: Vec<u8> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        short.push(digest[i])
+    }
+    bytes_to_hex(short.view_of())
+}
+
+/// Returns a redacted JSON summary of peer state. Never leaks private keys, PSKs,
+/// ephemeral secrets, or transport session keys.
+pub fn WireGuardPeer.redacted_snapshot(p: WireGuardPeer) -> str {
+    let role_s = match p.role {
+        .Initiator => "initiator",
+        .Responder => "responder",
+    }
+    let local_fp = pubkey_fingerprint(p.local_static.public_key)
+    let peer_fp = pubkey_fingerprint(p.peer_static_pub)
+    let psk_set = if is_all_zero32(p.psk) { "false" } else { "true" }
+    let (active_s, local_idx, remote_idx) = match p.session {
+        .Some(s) => ("true", s.local_index.to_u64(), s.remote_index.to_u64()),
+        .None => ("false", 0u64, 0u64),
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"role\":\"")
+    out.push_str(role_s)
+    out.push_str("\",\"local_pub_fp\":\"")
+    out.push_str(local_fp)
+    out.push_str("\",\"peer_pub_fp\":\"")
+    out.push_str(peer_fp)
+    out.push_str("\",\"psk_configured\":")
+    out.push_str(psk_set)
+    out.push_str(",\"session_active\":")
+    out.push_str(active_s)
+    out.push_str(",\"local_index\":")
+    out.push_str(u64_to_str(local_idx))
+    out.push_str(",\"remote_index\":")
+    out.push_str(u64_to_str(remote_idx))
+    out.push_str(",\"handshakes_completed\":")
+    out.push_str(u64_to_str(p.handshakes_completed))
+    out.push_str(",\"rekey_count\":")
+    out.push_str(u64_to_str(p.rekey_count))
+    out.push_str(",\"tx_packets\":")
+    out.push_str(u64_to_str(p.tx_packets))
+    out.push_str(",\"rx_packets\":")
+    out.push_str(u64_to_str(p.rx_packets))
+    out.push_str(",\"rejected_packets\":")
+    out.push_str(u64_to_str(p.rejected_packets))
+    out.push_str(",\"keys_redacted\":true}")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Live OS Non-Blocking Loopback UDP Helpers (`std.sys.Net` + `std.sys.Clock`)
+// ---------------------------------------------------------------------------
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EAGAIN || code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Binds a real OS non-blocking loopback UDP socket on `127.0.0.1:0`.
+pub fn UdpEndpoint.bind_loopback() -> Result<UdpEndpoint, WireGuardError> needs { std.sys.Net } {
+    let fd_res: Result<std.os.Fd, WireGuardError> = try {
+        .Ok(std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let fd = fd_res?
+    let raw = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw)
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let port_res: Result<u16, WireGuardError> = if nb_ok {
+        try {
+            .Ok(std.sys.Net.local_port(f)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+        }
+    } else {
+        .Err(.NetworkError)
+    }
+    let _ = std.os.into_raw(move f)
+    match port_res {
+        .Ok(p) => .Ok(UdpEndpoint { raw_fd: raw, port: p, kind: "udp4" }),
+        .Err(e) => {
+            if raw >= 0i32 {
+                let cfd = std.os.from_raw(raw)
+                std.sys.Net.close_quiet(move cfd)
+            }
+            .Err(e)
+        },
+    }
+}
+
+/// Returns the bound loopback `SocketAddr`.
+pub fn UdpEndpoint.addr(ep: UdpEndpoint) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(ep.port)
+}
+
+/// Closes the OS UDP socket descriptor cleanly.
+pub fn UdpEndpoint.close(mut ep: UdpEndpoint) needs { std.sys.Net } {
+    if ep.raw_fd >= 0i32 {
+        let fd = std.os.from_raw(ep.raw_fd)
+        std.sys.Net.close_quiet(move fd)
+        ep.raw_fd = -1i32
+    }
+}
+
+/// Sends one UDP datagram to `target`.
+pub fn UdpEndpoint.send_to(
+    ep: UdpEndpoint,
+    target: std.sys.SocketAddr,
+    payload: [u8],
+) -> Result<u64, WireGuardError> needs { std.sys.Net } {
+    if payload.len() > MAX_UDP_PACKET {
+        return .Err(.PayloadTooLarge)
+    }
+    let f = std.os.from_raw(ep.raw_fd)
+    let res: Result<u64, WireGuardError> = try {
+        .Ok(std.sys.Net.send_to(f, target, payload)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err(.NetworkError),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Receives one UDP datagram within `timeout_ms` milliseconds.
+pub fn UdpEndpoint.recv_from(
+    ep: UdpEndpoint,
+    timeout_ms: u64,
+) -> Result<(std.sys.SocketAddr, Vec<u8>), WireGuardError> needs { std.sys.Net, std.sys.Clock } {
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return .Err(.InvalidTimeout)
+    }
+    let deadline_ns = std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+    let probe_cap = MAX_UDP_PACKET.wrapping_add(1u64)
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
+        let f = std.os.from_raw(ep.raw_fd)
+        let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(info) => {
+                if info.len > MAX_UDP_PACKET {
+                    return .Err(.PayloadTooLarge)
+                }
+                let out: Vec<u8> = Vec.with_capacity(info.len)
+                for i in 0u64..info.len {
+                    out.push(buf.byte(i))
+                }
+                return .Ok((info.addr, out))
+            },
+            .Err(err) => {
+                if !is_would_block(err) {
+                    return .Err(.NetworkError)
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    return .Err(.TimedOut)
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            },
+        }
+    }
+}
+
+priv fn make_test_seed(tag: u8) -> [u8; 32] {
+    let src: Vec<u8> = Vec.with_capacity(24u64)
+    push_str(mut src, "bs-wg-live-seed:")
+    src.push(tag)
+    wg_hash(src.view_of())
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len())
+    push_str(mut v, s)
+    v
+}
+
+/// Runs a full live OS loopback UDP WireGuard tunnel verification suite:
+/// - Type 1 Initiation -> Type 2 Response handshake over real UDP sockets
+/// - Identical derived directional transport keys check
+/// - Bidirectional encrypted Type 4 data exchange
+/// - Duplicate-counter replay rejection
+/// - 1-bit ciphertext tamper rejection (without corrupting replay window)
+/// - Wrong-PSK handshake rejection
+/// - TAI64N handshake replay rejection
+/// - Full live rekey deriving fresh indices/keys and invalidating old session
+/// - Redacted snapshot secret-leak check
+pub fn run_wireguard_udp_suite() -> Result<WireGuardUdpSuiteReport, WireGuardError> needs { std.sys.Net, std.sys.Clock } {
+    let ep_init = UdpEndpoint.bind_loopback()?
+    let ep_resp = match UdpEndpoint.bind_loopback() {
+        .Ok(ep) => ep,
+        .Err(e) => {
+            UdpEndpoint.close(mut ep_init)
+            return .Err(e)
+        },
+    }
+    defer {
+        UdpEndpoint.close(mut ep_init)
+        UdpEndpoint.close(mut ep_resp)
+    }
+
+    let init_priv = make_test_seed(1u8)
+    let resp_priv = make_test_seed(2u8)
+    let psk = make_test_seed(3u8)
+    let init_pub = std.crypto.x25519_public(init_priv)
+    let resp_pub = std.crypto.x25519_public(resp_priv)
+
+    let initiator = WireGuardPeer.new(.Initiator, init_priv, resp_pub, psk, 100u32)
+    let responder = WireGuardPeer.new(.Responder, resp_priv, init_pub, psk, 200u32)
+
+    // 1. Handshake 1 over real loopback UDP
+    let eph_i1 = initiator.derive_ephemeral(1u64)
+    let ts1 = tai64n_from_clock(1000u64)
+    let msg1 = WireGuardPeer.create_initiation(mut initiator, eph_i1, ts1)?
+    let _ = ep_init.send_to(ep_resp.addr(), msg1.view_of())?
+    let (from_init, recv_msg1) = ep_resp.recv_from(2000u64)?
+    let eph_r1 = responder.derive_ephemeral(2u64)
+    let msg2 = WireGuardPeer.handle_initiation_and_respond(mut responder, recv_msg1.view_of(), eph_r1)?
+    let _ = ep_resp.send_to(from_init, msg2.view_of())?
+    let (_, recv_msg2) = ep_init.recv_from(2000u64)?
+    WireGuardPeer.handle_response(mut initiator, recv_msg2.view_of())?
+
+    let (init_send1, init_recv1) = match initiator.session {
+        .Some(s) => (s.send_key, s.recv_key),
+        .None => return .Err(.NoActiveSession),
+    }
+    let (resp_send1, resp_recv1) = match responder.session {
+        .Some(s) => (s.send_key, s.recv_key),
+        .None => return .Err(.NoActiveSession),
+    }
+    let keys_matched = ct_eq32(init_send1, resp_recv1) && ct_eq32(init_recv1, resp_send1)
+    let keys_directional = !ct_eq32(init_send1, init_recv1)
+
+    // 2. Bidirectional Type 4 encrypted payloads over UDP
+    let p_c2s = str_to_vec("wireguard-live-initiator-to-responder-001")
+    let pkt_c2s = WireGuardPeer.seal_transport(mut initiator, p_c2s.view_of())?
+    let _ = ep_init.send_to(ep_resp.addr(), pkt_c2s.view_of())?
+    let (_, wire_c2s) = ep_resp.recv_from(2000u64)?
+    let open_c2s = WireGuardPeer.open_transport(mut responder, wire_c2s.view_of())?
+
+    let p_s2c = str_to_vec("wireguard-live-responder-to-initiator-002")
+    let pkt_s2c = WireGuardPeer.seal_transport(mut responder, p_s2c.view_of())?
+    let _ = ep_resp.send_to(ep_init.addr(), pkt_s2c.view_of())?
+    let (_, wire_s2c) = ep_init.recv_from(2000u64)?
+    let open_s2c = WireGuardPeer.open_transport(mut initiator, wire_s2c.view_of())?
+    let bidir_data_ok = std.crypto.ct_eq(open_c2s.view_of(), p_c2s.view_of())
+        && std.crypto.ct_eq(open_s2c.view_of(), p_s2c.view_of())
+
+    // 3. Duplicate-counter replay rejection over UDP
+    let _ = ep_init.send_to(ep_resp.addr(), pkt_c2s.view_of())?
+    let (_, wire_dup) = ep_resp.recv_from(2000u64)?
+    let replay_rejected = match WireGuardPeer.open_transport(mut responder, wire_dup.view_of()) {
+        .Err(.ReplayRejected) => true,
+        _ => false,
+    }
+
+    // 4. 1-bit ciphertext tamper rejection (must NOT advance replay window)
+    let p_tamper = str_to_vec("tamper-resistance-check-payload")
+    let pkt_valid = WireGuardPeer.seal_transport(mut initiator, p_tamper.view_of())?
+    let pkt_bad: Vec<u8> = Vec.with_capacity(pkt_valid.len())
+    push_slice(mut pkt_bad, pkt_valid.view_of())
+    pkt_bad[20u64] = pkt_bad[20u64] ^ 0x01u8
+    let _ = ep_init.send_to(ep_resp.addr(), pkt_bad.view_of())?
+    let (_, wire_bad) = ep_resp.recv_from(2000u64)?
+    let tamper_rejected = match WireGuardPeer.open_transport(mut responder, wire_bad.view_of()) {
+        .Err(.AeadAuthFailed) => true,
+        _ => false,
+    }
+    // Untampered original with same counter must still succeed
+    let _ = ep_init.send_to(ep_resp.addr(), pkt_valid.view_of())?
+    let (_, wire_good) = ep_resp.recv_from(2000u64)?
+    let open_good = WireGuardPeer.open_transport(mut responder, wire_good.view_of())?
+    let untampered_after_tamper_ok = std.crypto.ct_eq(open_good.view_of(), p_tamper.view_of())
+
+    // 5. Wrong-PSK rejection over UDP
+    let bad_psk = make_test_seed(99u8)
+    let bad_init = WireGuardPeer.new(.Initiator, init_priv, resp_pub, bad_psk, 300u32)
+    let bad_resp = WireGuardPeer.new(.Responder, resp_priv, init_pub, psk, 400u32)
+    let bad_m1 = WireGuardPeer.create_initiation(mut bad_init, make_test_seed(41u8), tai64n_from_clock(2000u64))?
+    let _ = ep_init.send_to(ep_resp.addr(), bad_m1.view_of())?
+    let (_, bad_r1) = ep_resp.recv_from(2000u64)?
+    let bad_m2 = WireGuardPeer.handle_initiation_and_respond(mut bad_resp, bad_r1.view_of(), make_test_seed(42u8))?
+    let _ = ep_resp.send_to(ep_init.addr(), bad_m2.view_of())?
+    let (_, bad_r2) = ep_init.recv_from(2000u64)?
+    let wrong_psk_rejected = match WireGuardPeer.handle_response(mut bad_init, bad_r2.view_of()) {
+        .Err(.AeadAuthFailed) => true,
+        _ => false,
+    }
+
+    // 6. TAI64N handshake replay rejection over UDP
+    let _ = ep_init.send_to(ep_resp.addr(), msg1.view_of())?
+    let (_, replayed_m1) = ep_resp.recv_from(2000u64)?
+    let tai64n_replay_rejected = match WireGuardPeer.handle_initiation_and_respond(
+        mut responder,
+        replayed_m1.view_of(),
+        make_test_seed(43u8),
+    ) {
+        .Err(.TimestampReplay) => true,
+        _ => false,
+    }
+
+    // 7. Capture an old-session packet before rekeying, then perform full live rekey over UDP
+    let old_sess_pkt = WireGuardPeer.seal_transport(mut initiator, str_to_vec("stale-session-msg").view_of())?
+    let eph_i2 = initiator.derive_ephemeral(11u64)
+    let ts2 = tai64n_from_clock(5000000u64)
+    let rk_m1 = WireGuardPeer.create_initiation(mut initiator, eph_i2, ts2)?
+    let _ = ep_init.send_to(ep_resp.addr(), rk_m1.view_of())?
+    let (rk_from, rk_recv1) = ep_resp.recv_from(2000u64)?
+    let eph_r2 = responder.derive_ephemeral(12u64)
+    let rk_m2 = WireGuardPeer.handle_initiation_and_respond(mut responder, rk_recv1.view_of(), eph_r2)?
+    let _ = ep_resp.send_to(rk_from, rk_m2.view_of())?
+    let (_, rk_recv2) = ep_init.recv_from(2000u64)?
+    WireGuardPeer.handle_response(mut initiator, rk_recv2.view_of())?
+
+    let (init_send2, init_recv2) = match initiator.session {
+        .Some(s) => (s.send_key, s.recv_key),
+        .None => return .Err(.NoActiveSession),
+    }
+    let (resp_send2, resp_recv2) = match responder.session {
+        .Some(s) => (s.send_key, s.recv_key),
+        .None => return .Err(.NoActiveSession),
+    }
+    let rekey_ok = ct_eq32(init_send2, resp_recv2)
+        && ct_eq32(init_recv2, resp_send2)
+        && !ct_eq32(init_send1, init_send2)
+        && !ct_eq32(init_recv1, init_recv2)
+
+    // Old session index must now be rejected
+    let _ = ep_init.send_to(ep_resp.addr(), old_sess_pkt.view_of())?
+    let (_, wire_old) = ep_resp.recv_from(2000u64)?
+    let old_session_rejected = match WireGuardPeer.open_transport(mut responder, wire_old.view_of()) {
+        .Err(.UnknownSessionIndex) => true,
+        _ => false,
+    }
+
+    // Post-rekey bidirectional transport must succeed
+    let p_rk = str_to_vec("post-rekey-encrypted-udp-payload")
+    let pkt_rk = WireGuardPeer.seal_transport(mut initiator, p_rk.view_of())?
+    let _ = ep_init.send_to(ep_resp.addr(), pkt_rk.view_of())?
+    let (_, wire_rk) = ep_resp.recv_from(2000u64)?
+    let open_rk = WireGuardPeer.open_transport(mut responder, wire_rk.view_of())?
+    let post_rekey_data_ok = std.crypto.ct_eq(open_rk.view_of(), p_rk.view_of())
+
+    // 8. Redacted snapshot check (must never contain hex of private key, PSK, or session keys)
+    let snap = initiator.redacted_snapshot()
+    let priv_hex = bytes_to_hex(arr32_to_vec(init_priv).view_of())
+    let psk_hex = bytes_to_hex(arr32_to_vec(psk).view_of())
+    let send_hex = bytes_to_hex(arr32_to_vec(init_send2).view_of())
+    let recv_hex = bytes_to_hex(arr32_to_vec(init_recv2).view_of())
+    let snapshot_redacted = str_contains(snap, "\"keys_redacted\":true")
+        && !str_contains(snap, priv_hex)
+        && !str_contains(snap, psk_hex)
+        && !str_contains(snap, send_hex)
+        && !str_contains(snap, recv_hex)
+
+    let all_ok = keys_matched
+        && keys_directional
+        && bidir_data_ok
+        && replay_rejected
+        && tamper_rejected
+        && untampered_after_tamper_ok
+        && wrong_psk_rejected
+        && tai64n_replay_rejected
+        && rekey_ok
+        && old_session_rejected
+        && post_rekey_data_ok
+        && snapshot_redacted
+
+    .Ok(WireGuardUdpSuiteReport {
+        ok: all_ok,
+        handshake_ok: true,
+        keys_matched: keys_matched,
+        keys_directional: keys_directional,
+        bidir_data_ok: bidir_data_ok,
+        replay_rejected: replay_rejected,
+        tamper_rejected: tamper_rejected,
+        untampered_after_tamper_ok: untampered_after_tamper_ok,
+        wrong_psk_rejected: wrong_psk_rejected,
+        tai64n_replay_rejected: tai64n_replay_rejected,
+        rekey_ok: rekey_ok,
+        old_session_rejected: old_session_rejected,
+        post_rekey_data_ok: post_rekey_data_ok,
+        snapshot_redacted: snapshot_redacted,
+        initiator_tx: initiator.tx_packets,
+        initiator_rx: initiator.rx_packets,
+        responder_tx: responder.tx_packets,
+        responder_rx: responder.rx_packets,
+        rekey_count: initiator.rekey_count,
+    })
+}

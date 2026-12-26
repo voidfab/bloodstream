@@ -111,6 +111,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_reverb_render_live` | `[.Fs, .Clock]` | `bm_audio_reverb`, `bm_audio_codec_pcm` | Real on-disk 8x8 Hadamard FDN stereo mastering reverb & 6-preset IR WAV renderer (`O_NOFOLLOW`, atomic rename), cold-start Schroeder `T30`/`RT60` auditor & PostIndustrial EDC SVG plotter |
 | `libs/bs_audio_bwf_live` | `[.Fs, .Clock]` | `bm_audio_codec_pcm` | Real on-disk Broadcast Wave (`BWF`/`RF64`/`AIFF` preserving `bext`+`cue`) transcoder, `.blac` Fixed-LPC+Rice bit-exact lossless archiver (`CRC-16/IBM`) & G.711/IMA-ADPCM telecom codec |
 | `libs/bs_realtime_live` | `[.Net, .Clock, .Fs]` | `tls`, `tls.io` | Pure-Blood resumable ordered event stream ring (`epoch_id`/`seq`, gap->snapshot handoff), SSE `Last-Event-ID` framing with CRLF guards & live loopback TLS 1.3 SSE reconnect/resume |
+| `libs/bs_wireguard_live` | `[.Net, .Clock]` | `std.crypto` (zero external deps, zero FFI) | Clean-room WireGuard `Noise_IKpsk2` (BLAKE2s/HMAC/KDF1-3, X25519, ChaCha20-Poly1305, TAI64N, 128-bit sliding replay window, Type 1/2/4, rekey) & live OS loopback UDP tunnel |
 
 ## Runnable CLI Examples
 

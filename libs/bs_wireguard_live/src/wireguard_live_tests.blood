@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MIT
+namespace bs_wireguard_live
+
+priv fn test_key(seed: u8) -> [u8; 32] {
+    let v: Vec<u8> = [seed, seed ^ 0x5au8, seed.wrapping_add(17u8), 0xa5u8]
+    wg_hash(v.view_of())
+}
+
+priv fn ascii_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+test "HMAC-BLAKE2s and KDF1 KDF2 KDF3 are deterministic and domain-separated" {
+    let key = test_key(1u8)
+    let input = ascii_vec("wireguard-kdf-test-input")
+    let k1 = kdf1(key, input.view_of())
+    let (k2_a, k2_b) = kdf2(key, input.view_of())
+    let (k3_a, k3_b, k3_c) = kdf3(key, input.view_of())
+
+    assert ct_eq32(k1, k2_a)
+    assert ct_eq32(k2_a, k3_a)
+    assert ct_eq32(k2_b, k3_b)
+    assert !ct_eq32(k3_a, k3_b)
+    assert !ct_eq32(k3_b, k3_c)
+    assert !ct_eq32(k3_a, k3_c)
+
+    // Long HMAC key (> 64 bytes) hashes key first per RFC 2104
+    let long_key: Vec<u8> = Vec.with_capacity(80u64)
+    for i in 0u64..80u64 {
+        long_key.push((i & 0xffu64).to_u8())
+    }
+    let h_long = hmac_blake2s(long_key.view_of(), input.view_of())
+    let hashed_k = wg_hash(long_key.view_of())
+    let h_prehashed = hmac_blake2s(arr32_to_vec(hashed_k).view_of(), input.view_of())
+    assert ct_eq32(h_long, h_prehashed)
+}
+
+test "TAI64N encoding validation and strict monotonic comparison" {
+    let t1 = match Tai64n.from_unix(1700000000u64, 500u32) {
+        .Ok(t) => t,
+        .Err(_) => { assert false; return },
+    }
+    let t2 = match Tai64n.from_unix(1700000000u64, 501u32) {
+        .Ok(t) => t,
+        .Err(_) => { assert false; return },
+    }
+    let t3 = match Tai64n.from_unix(1700000001u64, 0u32) {
+        .Ok(t) => t,
+        .Err(_) => { assert false; return },
+    }
+    let b1 = t1.encode()
+    let b2 = t2.encode()
+    let b3 = t3.encode()
+
+    assert tai64n_is_greater(b2, b1)
+    assert tai64n_is_greater(b3, b2)
+    assert !tai64n_is_greater(b1, b1)
+    assert !tai64n_is_greater(b1, b2)
+
+    let d1 = match Tai64n.decode(b1) {
+        .Ok(t) => t,
+        .Err(_) => { assert false; return },
+    }
+    assert d1 == t1
+    assert match Tai64n.from_unix(10u64, 1000000000u32) {
+        .Err(.InvalidTimestamp) => true,
+        _ => false,
+    }
+}
+
+test "128-bit sliding ReplayWindow rejects duplicates and stale packets while allowing reordering" {
+    let win = ReplayWindow.new()
+    assert win.would_accept(0u64)
+    assert ReplayWindow.record(mut win, 0u64) is .Ok(_)
+    assert !win.would_accept(0u64)
+    assert match ReplayWindow.record(mut win, 0u64) {
+        .Err(.ReplayRejected) => true,
+        _ => false,
+    }
+
+    // Jump forward and accept out-of-order packets within window
+    assert ReplayWindow.record(mut win, 10u64) is .Ok(_)
+    assert ReplayWindow.record(mut win, 5u64) is .Ok(_)
+    assert ReplayWindow.record(mut win, 9u64) is .Ok(_)
+    assert !win.would_accept(5u64)
+    assert !win.would_accept(9u64)
+    assert !win.would_accept(10u64)
+    assert win.would_accept(1u64)
+
+    // Advance across 64-bit word boundary
+    assert ReplayWindow.record(mut win, 70u64) is .Ok(_)
+    assert !win.would_accept(0u64)
+    assert !win.would_accept(5u64)
+    assert win.would_accept(6u64)
+    assert ReplayWindow.record(mut win, 6u64) is .Ok(_)
+    assert !win.would_accept(6u64)
+
+    // Advance past 128-bit window; counter 0..19 are now too old
+    assert ReplayWindow.record(mut win, 140u64) is .Ok(_)
+    assert !win.would_accept(12u64)
+    assert win.would_accept(13u64)
+    assert !win.would_accept(70u64)
+    assert !win.would_accept(REJECT_AFTER_MESSAGES)
+}
+
+test "Noise_IKpsk2 handshake wire lengths MAC1 verification and transport encryption" {
+    let i_priv = test_key(10u8)
+    let r_priv = test_key(20u8)
+    let psk = test_key(30u8)
+    let i_pub = std.crypto.x25519_public(i_priv)
+    let r_pub = std.crypto.x25519_public(r_priv)
+
+    let init = WireGuardPeer.new(.Initiator, i_priv, r_pub, psk, 11u32)
+    let resp = WireGuardPeer.new(.Responder, r_priv, i_pub, psk, 22u32)
+
+    let ts = match Tai64n.from_unix(1735000000u64, 123456u32) {
+        .Ok(t) => t.encode(),
+        .Err(_) => { assert false; return },
+    }
+    let m1 = match WireGuardPeer.create_initiation(mut init, test_key(11u8), ts) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert m1.len() == INITIATION_LEN
+    assert m1[0u64] == MSG_TYPE_INITIATION
+
+    // Flip 1 bit in MAC1 -> responder rejects with BadMac1
+    let m1_bad_mac: Vec<u8> = Vec.with_capacity(m1.len())
+    for i in 0u64..m1.len() {
+        m1_bad_mac.push(m1[i])
+    }
+    m1_bad_mac[120u64] = m1_bad_mac[120u64] ^ 0x80u8
+    assert match WireGuardPeer.handle_initiation_and_respond(mut resp, m1_bad_mac.view_of(), test_key(21u8)) {
+        .Err(.BadMac1) => true,
+        _ => false,
+    }
+
+    // Valid Type 1 -> Type 2 (92 bytes)
+    let m2 = match WireGuardPeer.handle_initiation_and_respond(mut resp, m1.view_of(), test_key(21u8)) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert m2.len() == RESPONSE_LEN
+    assert m2[0u64] == MSG_TYPE_RESPONSE
+
+    // Initiator processes Type 2
+    assert WireGuardPeer.handle_response(mut init, m2.view_of()) is .Ok(_)
+
+    // Bidirectional transport including empty keepalive packet (32 bytes)
+    let keepalive: Vec<u8> = []
+    let ka_pkt = match WireGuardPeer.seal_transport(mut init, keepalive.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert ka_pkt.len() == TRANSPORT_MIN_LEN
+    let ka_open = match WireGuardPeer.open_transport(mut resp, ka_pkt.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert ka_open.len() == 0u64
+
+    let body = ascii_vec("hello-wireguard-transport")
+    let pkt = match WireGuardPeer.seal_transport(mut resp, body.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let opened = match WireGuardPeer.open_transport(mut init, pkt.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert std.crypto.ct_eq(opened.view_of(), body.view_of())
+}
+
+test "unknown peer and non-zero reserved header bytes fail closed" {
+    let i_priv = test_key(50u8)
+    let r_priv = test_key(51u8)
+    let other_priv = test_key(52u8)
+    let psk: [u8; 32] = [0u8; 32]
+    let r_pub = std.crypto.x25519_public(r_priv)
+    let other_pub = std.crypto.x25519_public(other_priv)
+
+    let init = WireGuardPeer.new(.Initiator, i_priv, r_pub, psk, 1u32)
+    // Responder expects `other_pub`, not `i_pub`
+    let resp = WireGuardPeer.new(.Responder, r_priv, other_pub, psk, 2u32)
+    let ts = match Tai64n.from_unix(1735000100u64, 1u32) {
+        .Ok(t) => t.encode(),
+        .Err(_) => { assert false; return },
+    }
+    let m1 = match WireGuardPeer.create_initiation(mut init, test_key(53u8), ts) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert match WireGuardPeer.handle_initiation_and_respond(mut resp, m1.view_of(), test_key(54u8)) {
+        .Err(.UnknownPeer) => true,
+        _ => false,
+    }
+
+    // Non-zero reserved header byte rejected
+    let bad_hdr: Vec<u8> = Vec.with_capacity(m1.len())
+    for i in 0u64..m1.len() {
+        bad_hdr.push(m1[i])
+    }
+    bad_hdr[2u64] = 1u8
+    assert match WireGuardPeer.handle_initiation_and_respond(mut resp, bad_hdr.view_of(), test_key(55u8)) {
+        .Err(.NonZeroReserved) => true,
+        _ => false,
+    }
+}
+
+test "live OS loopback UDP WireGuard tunnel handshake transport replay tamper wrong-PSK TAI64N and rekey" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let rep = match run_wireguard_udp_suite() {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.ok
+        assert rep.handshake_ok
+        assert rep.keys_matched
+        assert rep.keys_directional
+        assert rep.bidir_data_ok
+        assert rep.replay_rejected
+        assert rep.tamper_rejected
+        assert rep.untampered_after_tamper_ok
+        assert rep.wrong_psk_rejected
+        assert rep.tai64n_replay_rejected
+        assert rep.rekey_ok
+        assert rep.old_session_rejected
+        assert rep.post_rekey_data_ok
+        assert rep.snapshot_redacted
+        assert rep.rekey_count == 1u64
+        assert rep.initiator_tx >= 3u64
+        assert rep.responder_rx >= 3u64
+    }
+}
+
+test "out-of-order Type 4 delivery PSK key separation and live UDP timeout guard" {
+    let i_priv = test_key(70u8)
+    let r_priv = test_key(71u8)
+    let i_pub = std.crypto.x25519_public(i_priv)
+    let r_pub = std.crypto.x25519_public(r_priv)
+    let psk_zero: [u8; 32] = [0u8; 32]
+    let psk_set = test_key(72u8)
+    let ts = match Tai64n.from_unix(1735000200u64, 42u32) {
+        .Ok(t) => t.encode(),
+        .Err(_) => { assert false; return },
+    }
+
+    let i0 = WireGuardPeer.new(.Initiator, i_priv, r_pub, psk_zero, 1u32)
+    let r0 = WireGuardPeer.new(.Responder, r_priv, i_pub, psk_zero, 2u32)
+    let m1_0 = match WireGuardPeer.create_initiation(mut i0, test_key(73u8), ts) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let m2_0 = match WireGuardPeer.handle_initiation_and_respond(mut r0, m1_0.view_of(), test_key(74u8)) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert WireGuardPeer.handle_response(mut i0, m2_0.view_of()) is .Ok(_)
+
+    let i1 = WireGuardPeer.new(.Initiator, i_priv, r_pub, psk_set, 1u32)
+    let r1 = WireGuardPeer.new(.Responder, r_priv, i_pub, psk_set, 2u32)
+    let m1_1 = match WireGuardPeer.create_initiation(mut i1, test_key(73u8), ts) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let m2_1 = match WireGuardPeer.handle_initiation_and_respond(mut r1, m1_1.view_of(), test_key(74u8)) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert WireGuardPeer.handle_response(mut i1, m2_1.view_of()) is .Ok(_)
+
+    let k0 = match i0.session { .Some(s) => s.send_key, .None => { assert false; return } }
+    let k1 = match i1.session { .Some(s) => s.send_key, .None => { assert false; return } }
+    assert !ct_eq32(k0, k1)
+
+    // Seal 3 packets, deliver out-of-order: #2, #0, #1, then reject duplicate #1
+    let p0 = match WireGuardPeer.seal_transport(mut i1, ascii_vec("pkt-0").view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let p1 = match WireGuardPeer.seal_transport(mut i1, ascii_vec("pkt-1").view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let p2 = match WireGuardPeer.seal_transport(mut i1, ascii_vec("pkt-2").view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+
+    let o2 = match WireGuardPeer.open_transport(mut r1, p2.view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let o0 = match WireGuardPeer.open_transport(mut r1, p0.view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let o1 = match WireGuardPeer.open_transport(mut r1, p1.view_of()) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert std.crypto.ct_eq(o0.view_of(), ascii_vec("pkt-0").view_of())
+    assert std.crypto.ct_eq(o1.view_of(), ascii_vec("pkt-1").view_of())
+    assert std.crypto.ct_eq(o2.view_of(), ascii_vec("pkt-2").view_of())
+    assert match WireGuardPeer.open_transport(mut r1, p1.view_of()) {
+        .Err(.ReplayRejected) => true,
+        _ => false,
+    }
+
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ep = match UdpEndpoint.bind_loopback() { .Ok(e) => e, .Err(_) => { assert false; return } }
+        defer { UdpEndpoint.close(mut ep) }
+        assert match ep.recv_from(15u64) { .Err(.TimedOut) => true, _ => false }
+        assert match ep.recv_from(999999u64) { .Err(.InvalidTimeout) => true, _ => false }
+    }
+}
