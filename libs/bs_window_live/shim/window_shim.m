@@ -1,0 +1,1087 @@
+#include "window_shim.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__APPLE__)
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#include <pthread.h>
+#endif
+
+#define BS_WIN_ERR_BUF_SIZE 512u
+#define BS_WIN_MAX_PUMP 64u
+
+static _Thread_local char g_last_error[BS_WIN_ERR_BUF_SIZE];
+static _Thread_local size_t g_last_error_len = 0u;
+
+static void bs_win_clear_error(void) {
+    g_last_error[0] = '\0';
+    g_last_error_len = 0u;
+}
+
+static void bs_win_set_error(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(g_last_error, sizeof(g_last_error), fmt, args);
+    va_end(args);
+    if (n <= 0) {
+        g_last_error[0] = '\0';
+        g_last_error_len = 0u;
+    } else if ((size_t)n >= sizeof(g_last_error)) {
+        g_last_error_len = sizeof(g_last_error) - 1u;
+    } else {
+        g_last_error_len = (size_t)n;
+    }
+}
+
+uint64_t bs_win_last_error(uint8_t *buf, size_t len) {
+    if (buf != NULL && len > 0u && g_last_error_len > 0u) {
+        size_t n = g_last_error_len < len ? g_last_error_len : len;
+        memcpy(buf, g_last_error, n);
+    }
+    return (uint64_t)g_last_error_len;
+}
+
+typedef struct {
+    uint32_t kind;
+    uint32_t u0;
+    uint32_t u1;
+    uint32_t u2;
+    uint32_t u3;
+    uint64_t u64;
+    double f0;
+    double f1;
+    double f2;
+    double f3;
+    uint8_t text[BS_WIN_TEXT_CAP];
+    size_t text_len;
+} BsWinRawEvent;
+
+typedef struct {
+    BsWinRawEvent items[BS_WIN_QUEUE_CAP];
+    size_t head;
+    size_t len;
+    uint64_t dropped;
+} BsWinRing;
+
+static double bs_win_sanitize_dt(double dt_s) {
+    if (!isfinite(dt_s) || dt_s <= 0.0) {
+        return 0.0;
+    }
+    if (dt_s > BS_WIN_MAX_DT_S) {
+        return BS_WIN_MAX_DT_S;
+    }
+    return dt_s;
+}
+
+static size_t bs_win_clamp_utf8_len(const uint8_t *src, size_t len) {
+    if (src == NULL || len == 0u) {
+        return 0u;
+    }
+    size_t n = len < BS_WIN_TEXT_CAP ? len : BS_WIN_TEXT_CAP;
+    if (len > BS_WIN_TEXT_CAP) {
+        while (n > 0u && (src[n] & 0xC0u) == 0x80u) {
+            n--;
+        }
+    }
+    return n;
+}
+
+static void bs_win_ring_push(BsWinRing *q, const BsWinRawEvent *ev) {
+    if (q->len == BS_WIN_QUEUE_CAP) {
+        q->head = (q->head + 1u) % BS_WIN_QUEUE_CAP;
+        q->len--;
+        q->dropped++;
+    }
+    size_t idx = (q->head + q->len) % BS_WIN_QUEUE_CAP;
+    q->items[idx] = *ev;
+    q->len++;
+}
+
+static bool bs_win_ring_pop(BsWinRing *q, BsWinRawEvent *out) {
+    if (q->len == 0u) {
+        return false;
+    }
+    *out = q->items[q->head];
+    q->head = (q->head + 1u) % BS_WIN_QUEUE_CAP;
+    q->len--;
+    return true;
+}
+
+#if defined(__APPLE__)
+
+@class BsWinDelegate;
+
+@interface BsWinMetalView : NSView
+@end
+
+@implementation BsWinMetalView
+- (BOOL)wantsUpdateLayer {
+    return YES;
+}
+- (CALayer *)makeBackingLayer {
+    return [CAMetalLayer layer];
+}
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+@end
+
+typedef struct {
+    bool used;
+    bool headless;
+    bool shown;
+    bool focused;
+    bool pointer_locked;
+    uint32_t gen;
+    uint32_t flags;
+    uint32_t logical_w;
+    uint32_t logical_h;
+    double scale;
+    NSWindow *window;
+    BsWinMetalView *view;
+    CAMetalLayer *layer;
+    BsWinDelegate *delegate;
+    BsWinRing queue;
+} BsWinSlot;
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static BsWinSlot g_slots[BS_WIN_MAX_HANDLES];
+static uint32_t g_next_gen = 1u;
+static bool g_atexit_registered = false;
+static bool g_os_cursor_locked = false;
+
+static void bs_win_reset_slot_locked(BsWinSlot *s) {
+    s->used = false;
+    s->headless = false;
+    s->shown = false;
+    s->focused = false;
+    s->pointer_locked = false;
+    s->gen = 0u;
+    s->flags = 0u;
+    s->logical_w = 0u;
+    s->logical_h = 0u;
+    s->scale = 1.0;
+    s->window = nil;
+    s->view = nil;
+    s->layer = nil;
+    s->delegate = nil;
+    memset(&s->queue, 0, sizeof(s->queue));
+}
+
+static bool bs_win_sync_os_cursor_locked(void) {
+    bool want_locked = false;
+    for (uint32_t i = 0u; i < BS_WIN_MAX_HANDLES; i++) {
+        if (g_slots[i].used && !g_slots[i].headless && g_slots[i].pointer_locked) {
+            want_locked = true;
+            break;
+        }
+    }
+    if (want_locked == g_os_cursor_locked) {
+        return false;
+    }
+    g_os_cursor_locked = want_locked;
+    return true;
+}
+
+static void bs_win_apply_os_cursor(bool lock) {
+    if (lock) {
+        CGAssociateMouseAndMouseCursorPosition(false);
+        CGDisplayHideCursor(CGMainDisplayID());
+    } else {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        CGDisplayShowCursor(CGMainDisplayID());
+    }
+}
+
+static void bs_win_atexit_unlock(void) {
+    bool unlock = false;
+    pthread_mutex_lock(&g_mu);
+    for (uint32_t i = 0u; i < BS_WIN_MAX_HANDLES; i++) {
+        if (g_slots[i].used && g_slots[i].pointer_locked && !g_slots[i].headless) {
+            g_slots[i].pointer_locked = false;
+        }
+    }
+    if (bs_win_sync_os_cursor_locked()) {
+        unlock = !g_os_cursor_locked;
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (unlock) {
+        bs_win_apply_os_cursor(false);
+    }
+}
+
+static uint64_t bs_win_make_handle(uint32_t slot, uint32_t gen) {
+    return (((uint64_t)gen) << 32u) | (uint64_t)(slot + 1u);
+}
+
+static bool bs_win_lookup_locked(uint64_t handle, uint32_t *out_slot) {
+    if (handle == 0u) {
+        return false;
+    }
+    uint32_t raw_slot = (uint32_t)(handle & 0xFFFFFFFFu);
+    uint32_t gen = (uint32_t)(handle >> 32u);
+    if (raw_slot == 0u || gen == 0u) {
+        return false;
+    }
+    uint32_t slot = raw_slot - 1u;
+    if (slot >= BS_WIN_MAX_HANDLES) {
+        return false;
+    }
+    if (!g_slots[slot].used || g_slots[slot].gen != gen) {
+        return false;
+    }
+    *out_slot = slot;
+    return true;
+}
+
+static void bs_win_sync_layer_locked(BsWinSlot *s) {
+    if (s->headless || s->window == nil || s->view == nil) {
+        return;
+    }
+    NSRect content = [s->view bounds];
+    double lw = content.size.width > 1.0 ? (double)content.size.width : (double)s->logical_w;
+    double lh = content.size.height > 1.0 ? (double)content.size.height : (double)s->logical_h;
+    s->logical_w = (uint32_t)llround(lw);
+    s->logical_h = (uint32_t)llround(lh);
+    bool high_dpi = (s->flags & BS_WIN_FLAG_HIGH_DPI) != 0u;
+    double backing = high_dpi ? (double)[s->window backingScaleFactor] : 1.0;
+    if (!isfinite(backing) || backing <= 0.0) {
+        backing = 1.0;
+    }
+    s->scale = backing;
+    if (s->layer != nil) {
+        s->layer.contentsScale = backing;
+        s->layer.drawableSize = CGSizeMake(lw * backing, lh * backing);
+    }
+}
+
+static void bs_win_push_delegate_event(uint64_t handle, const BsWinRawEvent *ev, bool unlock_on_ev) {
+    bool os_changed = false;
+    bool os_locked = false;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (bs_win_lookup_locked(handle, &idx)) {
+        BsWinSlot *s = &g_slots[idx];
+        if (ev->kind == BS_WIN_EVT_FOCUS_CHANGED) {
+            s->focused = (ev->u0 != 0u);
+        } else if (ev->kind == BS_WIN_EVT_RESIZE) {
+            s->logical_w = ev->u0;
+            s->logical_h = ev->u1;
+            s->scale = ev->f0;
+        }
+        if (unlock_on_ev && s->pointer_locked) {
+            s->pointer_locked = false;
+            os_changed = bs_win_sync_os_cursor_locked();
+            os_locked = g_os_cursor_locked;
+        }
+        bs_win_ring_push(&s->queue, ev);
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (os_changed) {
+        bs_win_apply_os_cursor(os_locked);
+    }
+}
+
+@interface BsWinDelegate : NSObject <NSWindowDelegate>
+@property (nonatomic, assign) uint64_t handle;
+@end
+
+@implementation BsWinDelegate
+- (void)windowDidResize:(NSNotification *)note {
+    NSWindow *win = (NSWindow *)note.object;
+    if (win == nil || win.contentView == nil) {
+        return;
+    }
+    NSRect bounds = [win.contentView bounds];
+    uint32_t w = (uint32_t)(bounds.size.width > 0.0 ? llround(bounds.size.width) : 0);
+    uint32_t h = (uint32_t)(bounds.size.height > 0.0 ? llround(bounds.size.height) : 0);
+    double scale = 1.0;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (bs_win_lookup_locked(self.handle, &idx)) {
+        bs_win_sync_layer_locked(&g_slots[idx]);
+        scale = g_slots[idx].scale;
+    }
+    pthread_mutex_unlock(&g_mu);
+    BsWinRawEvent ev = {0};
+    ev.kind = BS_WIN_EVT_RESIZE;
+    ev.u0 = w;
+    ev.u1 = h;
+    ev.f0 = scale;
+    bs_win_push_delegate_event(self.handle, &ev, false);
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    (void)note;
+    BsWinRawEvent ev = {0};
+    ev.kind = BS_WIN_EVT_FOCUS_CHANGED;
+    ev.u0 = 1u;
+    bs_win_push_delegate_event(self.handle, &ev, false);
+}
+
+- (void)windowDidResignKey:(NSNotification *)note {
+    (void)note;
+    BsWinRawEvent ev = {0};
+    ev.kind = BS_WIN_EVT_FOCUS_CHANGED;
+    ev.u0 = 0u;
+    bs_win_push_delegate_event(self.handle, &ev, true);
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    BsWinRawEvent ev = {0};
+    ev.kind = BS_WIN_EVT_CLOSE;
+    bs_win_push_delegate_event(self.handle, &ev, true);
+    return NO;
+}
+@end
+
+static uint32_t bs_win_map_mods(NSEventModifierFlags flags) {
+    uint32_t mods = 0u;
+    if ((flags & NSEventModifierFlagShift) != 0) {
+        mods |= BS_WIN_MOD_SHIFT;
+    }
+    if ((flags & NSEventModifierFlagControl) != 0) {
+        mods |= BS_WIN_MOD_CTRL;
+    }
+    if ((flags & NSEventModifierFlagOption) != 0) {
+        mods |= BS_WIN_MOD_ALT;
+    }
+    if ((flags & NSEventModifierFlagCommand) != 0) {
+        mods |= BS_WIN_MOD_META;
+    }
+    return mods;
+}
+
+static bool bs_win_has_display(void) {
+    uint32_t count = 0u;
+    CGError err = CGGetActiveDisplayList(0u, NULL, &count);
+    return err == kCGErrorSuccess && count > 0u;
+}
+
+static NSString *bs_win_validate_title(const uint8_t *title, size_t title_len) {
+    if (title == NULL || title_len == 0u || title_len > BS_WIN_MAX_TITLE_LEN) {
+        bs_win_set_error("window title length %zu out of bounds (1..=%u)", title_len, BS_WIN_MAX_TITLE_LEN);
+        return nil;
+    }
+    for (size_t i = 0u; i < title_len; i++) {
+        uint8_t b = title[i];
+        if (b < 0x20u || b == 0x7Fu) {
+            bs_win_set_error("window title contains control byte at index %zu", i);
+            return nil;
+        }
+    }
+    NSString *s = [[NSString alloc] initWithBytes:title
+                                           length:(NSUInteger)title_len
+                                         encoding:NSUTF8StringEncoding];
+    if (s == nil || s.length == 0u) {
+        bs_win_set_error("window title is not valid non-empty UTF-8");
+        return nil;
+    }
+    return s;
+}
+
+static void bs_win_pump_nsevent_locked(BsWinSlot *s, uint64_t handle, bool *out_unlock_os) {
+    if (s->headless || s->window == nil || ![NSThread isMainThread]) {
+        return;
+    }
+    if (NSApp == nil) {
+        return;
+    }
+    for (uint32_t n = 0u; n < BS_WIN_MAX_PUMP; n++) {
+        NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                         untilDate:[NSDate distantPast]
+                                            inMode:NSDefaultRunLoopMode
+                                           dequeue:YES];
+        if (ev == nil) {
+            break;
+        }
+        NSEventType t = ev.type;
+        if (ev.window != nil && ev.window != s->window) {
+            if (s->shown) {
+                [NSApp sendEvent:ev];
+            }
+            continue;
+        }
+        switch (t) {
+        case NSEventTypeMouseMoved:
+        case NSEventTypeLeftMouseDragged:
+        case NSEventTypeRightMouseDragged:
+        case NSEventTypeOtherMouseDragged: {
+            NSPoint loc = [ev locationInWindow];
+            double h = (double)s->logical_h;
+            BsWinRawEvent re = {0};
+            re.kind = BS_WIN_EVT_POINTER_MOVE;
+            re.f0 = (double)loc.x;
+            re.f1 = h - (double)loc.y;
+            re.f2 = (double)[ev deltaX];
+            re.f3 = (double)[ev deltaY];
+            re.u0 = s->pointer_locked ? 1u : 0u;
+            bs_win_ring_push(&s->queue, &re);
+            break;
+        }
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeLeftMouseUp: {
+            BsWinRawEvent re = {0};
+            re.kind = BS_WIN_EVT_POINTER_BUTTON;
+            re.u0 = 0u;
+            re.u1 = (t == NSEventTypeLeftMouseDown) ? 1u : 0u;
+            re.u2 = bs_win_map_mods([ev modifierFlags]);
+            bs_win_ring_push(&s->queue, &re);
+            break;
+        }
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeRightMouseUp: {
+            BsWinRawEvent re = {0};
+            re.kind = BS_WIN_EVT_POINTER_BUTTON;
+            re.u0 = 1u;
+            re.u1 = (t == NSEventTypeRightMouseDown) ? 1u : 0u;
+            re.u2 = bs_win_map_mods([ev modifierFlags]);
+            bs_win_ring_push(&s->queue, &re);
+            break;
+        }
+        case NSEventTypeOtherMouseDown:
+        case NSEventTypeOtherMouseUp: {
+            BsWinRawEvent re = {0};
+            re.kind = BS_WIN_EVT_POINTER_BUTTON;
+            re.u0 = (uint32_t)[ev buttonNumber];
+            re.u1 = (t == NSEventTypeOtherMouseDown) ? 1u : 0u;
+            re.u2 = bs_win_map_mods([ev modifierFlags]);
+            bs_win_ring_push(&s->queue, &re);
+            break;
+        }
+        case NSEventTypeScrollWheel: {
+            BsWinRawEvent re = {0};
+            re.kind = BS_WIN_EVT_SCROLL;
+            re.f0 = (double)[ev scrollingDeltaX];
+            re.f1 = (double)[ev scrollingDeltaY];
+            re.u0 = [ev hasPreciseScrollingDeltas] ? 1u : 0u;
+            bs_win_ring_push(&s->queue, &re);
+            break;
+        }
+        case NSEventTypeKeyDown:
+        case NSEventTypeKeyUp: {
+            uint32_t kc = (uint32_t)[ev keyCode];
+            bool pressed = (t == NSEventTypeKeyDown);
+            if (pressed && kc == BS_WIN_KEY_ESCAPE && s->pointer_locked) {
+                s->pointer_locked = false;
+                *out_unlock_os = true;
+            }
+            BsWinRawEvent re = {0};
+            re.kind = BS_WIN_EVT_KEY;
+            re.u0 = kc;
+            re.u1 = pressed ? 1u : 0u;
+            re.u2 = [ev isARepeat] ? 1u : 0u;
+            re.u3 = bs_win_map_mods([ev modifierFlags]);
+            bs_win_ring_push(&s->queue, &re);
+            if (pressed) {
+                NSString *chars = [ev characters];
+                if (chars != nil && chars.length > 0u) {
+                    unichar ch0 = [chars characterAtIndex:0u];
+                    bool is_fn_key = (ch0 >= 0xF700u && ch0 <= 0xF8FFu);
+                    if (!is_fn_key && ch0 >= 0x20u && ch0 != 0x7Fu) {
+                        const char *utf8 = [chars UTF8String];
+                        if (utf8 != NULL) {
+                            BsWinRawEvent te = {0};
+                            te.kind = BS_WIN_EVT_TEXT_INPUT;
+                            size_t slen = strlen(utf8);
+                            size_t copy_n = bs_win_clamp_utf8_len((const uint8_t *)utf8, slen);
+                            if (copy_n > 0u) {
+                                memcpy(te.text, utf8, copy_n);
+                                te.text_len = copy_n;
+                                bs_win_ring_push(&s->queue, &te);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        default:
+            if (s->shown) {
+                [NSApp sendEvent:ev];
+            }
+            break;
+        }
+        (void)handle;
+    }
+}
+
+int32_t bs_win_create(
+    const uint8_t *title,
+    size_t title_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t flags,
+    uint64_t *out_handle) {
+    bs_win_clear_error();
+    if (out_handle == NULL) {
+        bs_win_set_error("out_handle is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_handle = 0u;
+    if (width < BS_WIN_MIN_DIM || width > BS_WIN_MAX_DIM ||
+        height < BS_WIN_MIN_DIM || height > BS_WIN_MAX_DIM) {
+        bs_win_set_error("window dimensions %ux%u out of bounds (%u..=%u)",
+            width, height, BS_WIN_MIN_DIM, BS_WIN_MAX_DIM);
+        return BS_WIN_ERR_RANGE;
+    }
+    if ((flags & ~BS_WIN_FLAG_ALL) != 0u) {
+        bs_win_set_error("unknown window flags 0x%x", flags);
+        return BS_WIN_ERR_INVALID;
+    }
+    @autoreleasepool {
+        NSString *ns_title = bs_win_validate_title(title, title_len);
+        if (ns_title == nil) {
+            return BS_WIN_ERR_INVALID;
+        }
+        bool headless = (flags & BS_WIN_FLAG_HEADLESS) != 0u;
+        if (!headless) {
+            if (![NSThread isMainThread]) {
+                bs_win_set_error("non-headless window creation requires the main thread");
+                return BS_WIN_ERR_THREAD;
+            }
+            if (!bs_win_has_display()) {
+                bs_win_set_error("no active display available for AppKit window creation");
+                return BS_WIN_ERR_NO_DISPLAY;
+            }
+        }
+
+        uint32_t slot_idx = BS_WIN_MAX_HANDLES;
+        uint32_t gen = 0u;
+        pthread_mutex_lock(&g_mu);
+        if (!g_atexit_registered) {
+            atexit(bs_win_atexit_unlock);
+            g_atexit_registered = true;
+        }
+        for (uint32_t i = 0u; i < BS_WIN_MAX_HANDLES; i++) {
+            if (!g_slots[i].used) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx >= BS_WIN_MAX_HANDLES) {
+            pthread_mutex_unlock(&g_mu);
+            bs_win_set_error("window handle table full (%u)", BS_WIN_MAX_HANDLES);
+            return BS_WIN_ERR_NO_SLOTS;
+        }
+        gen = g_next_gen++;
+        if (g_next_gen == 0u) {
+            g_next_gen = 1u;
+        }
+        uint64_t handle = bs_win_make_handle(slot_idx, gen);
+        bs_win_reset_slot_locked(&g_slots[slot_idx]);
+        g_slots[slot_idx].used = true;
+        g_slots[slot_idx].headless = headless;
+        g_slots[slot_idx].focused = true;
+        g_slots[slot_idx].gen = gen;
+        g_slots[slot_idx].flags = flags;
+        g_slots[slot_idx].logical_w = width;
+        g_slots[slot_idx].logical_h = height;
+        g_slots[slot_idx].scale = 1.0;
+        pthread_mutex_unlock(&g_mu);
+
+        if (headless) {
+            *out_handle = handle;
+            return BS_WIN_OK;
+        }
+
+        @try {
+            (void)[NSApplication sharedApplication];
+            NSWindowStyleMask mask = NSWindowStyleMaskTitled |
+                NSWindowStyleMaskClosable |
+                NSWindowStyleMaskMiniaturizable;
+            if ((flags & BS_WIN_FLAG_RESIZABLE) != 0u) {
+                mask |= NSWindowStyleMaskResizable;
+            }
+            NSRect rect = NSMakeRect(0.0, 0.0, (CGFloat)width, (CGFloat)height);
+            NSWindow *win = [[NSWindow alloc] initWithContentRect:rect
+                                                        styleMask:mask
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+            if (win == nil) {
+                @throw [NSException exceptionWithName:@"BsWinCreateFailed"
+                                               reason:@"NSWindow init returned nil"
+                                             userInfo:nil];
+            }
+            win.releasedWhenClosed = NO;
+            win.title = ns_title;
+            win.acceptsMouseMovedEvents = YES;
+
+            BsWinMetalView *view = [[BsWinMetalView alloc] initWithFrame:rect];
+            view.wantsLayer = YES;
+            CAMetalLayer *layer = (CAMetalLayer *)view.layer;
+            if (layer == nil || ![layer isKindOfClass:[CAMetalLayer class]]) {
+                layer = [CAMetalLayer layer];
+                view.layer = layer;
+            }
+            bool high_dpi = (flags & BS_WIN_FLAG_HIGH_DPI) != 0u;
+            double backing = high_dpi ? (double)[win backingScaleFactor] : 1.0;
+            if (!isfinite(backing) || backing <= 0.0) {
+                backing = 1.0;
+            }
+            layer.contentsScale = backing;
+            layer.drawableSize = CGSizeMake((CGFloat)width * backing, (CGFloat)height * backing);
+            layer.displaySyncEnabled = ((flags & BS_WIN_FLAG_VSYNC) != 0u);
+            win.contentView = view;
+
+            BsWinDelegate *del = [[BsWinDelegate alloc] init];
+            del.handle = handle;
+            win.delegate = del;
+            [win orderOut:nil];
+
+            pthread_mutex_lock(&g_mu);
+            g_slots[slot_idx].window = win;
+            g_slots[slot_idx].view = view;
+            g_slots[slot_idx].layer = layer;
+            g_slots[slot_idx].delegate = del;
+            g_slots[slot_idx].scale = backing;
+            pthread_mutex_unlock(&g_mu);
+
+            *out_handle = handle;
+            return BS_WIN_OK;
+        } @catch (NSException *ex) {
+            pthread_mutex_lock(&g_mu);
+            bs_win_reset_slot_locked(&g_slots[slot_idx]);
+            pthread_mutex_unlock(&g_mu);
+            bs_win_set_error("AppKit window creation failed: %s",
+                ex.reason != nil ? [ex.reason UTF8String] : "unknown exception");
+            return BS_WIN_ERR_NO_DISPLAY;
+        }
+    }
+}
+
+int32_t bs_win_show(uint64_t handle) {
+    bs_win_clear_error();
+    NSWindow *win = nil;
+    bool headless = false;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    headless = g_slots[idx].headless;
+    win = g_slots[idx].window;
+    g_slots[idx].shown = true;
+    pthread_mutex_unlock(&g_mu);
+
+    if (headless) {
+        return BS_WIN_OK;
+    }
+    if (![NSThread isMainThread]) {
+        bs_win_set_error("bs_win_show requires the main thread");
+        return BS_WIN_ERR_THREAD;
+    }
+    @autoreleasepool {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [win makeKeyAndOrderFront:nil];
+    }
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_layer_ptr(uint64_t handle, uint64_t *out_ptr) {
+    bs_win_clear_error();
+    if (out_ptr == NULL) {
+        bs_win_set_error("out_ptr is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_ptr = 0u;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    CAMetalLayer *layer = g_slots[idx].layer;
+    *out_ptr = (layer != nil) ? (uint64_t)(uintptr_t)(__bridge void *)layer : 0u;
+    pthread_mutex_unlock(&g_mu);
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_drawable_size(
+    uint64_t handle,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    double *out_scale) {
+    bs_win_clear_error();
+    if (out_w == NULL || out_h == NULL || out_scale == NULL) {
+        bs_win_set_error("drawable_size output pointer is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_w = 0u;
+    *out_h = 0u;
+    *out_scale = 1.0;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    BsWinSlot *s = &g_slots[idx];
+    if (!s->headless && [NSThread isMainThread]) {
+        bs_win_sync_layer_locked(s);
+    }
+    double scale = s->scale;
+    uint32_t pw = (uint32_t)llround((double)s->logical_w * scale);
+    uint32_t ph = (uint32_t)llround((double)s->logical_h * scale);
+    *out_w = pw;
+    *out_h = ph;
+    *out_scale = scale;
+    pthread_mutex_unlock(&g_mu);
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_set_pointer_lock(uint64_t handle, uint32_t locked) {
+    bs_win_clear_error();
+    bool target = (locked != 0u);
+    bool os_changed = false;
+    bool os_locked = false;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    g_slots[idx].pointer_locked = target;
+    os_changed = bs_win_sync_os_cursor_locked();
+    os_locked = g_os_cursor_locked;
+    pthread_mutex_unlock(&g_mu);
+
+    if (os_changed) {
+        bs_win_apply_os_cursor(os_locked);
+    }
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_pointer_locked(uint64_t handle, uint32_t *out_locked) {
+    bs_win_clear_error();
+    if (out_locked == NULL) {
+        bs_win_set_error("out_locked is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_locked = 0u;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    *out_locked = g_slots[idx].pointer_locked ? 1u : 0u;
+    pthread_mutex_unlock(&g_mu);
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_vsync_hz(uint64_t handle, double *out_hz) {
+    bs_win_clear_error();
+    if (out_hz == NULL) {
+        bs_win_set_error("out_hz is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_hz = BS_WIN_DEFAULT_VSYNC_HZ;
+    NSWindow *win = nil;
+    bool headless = false;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    headless = g_slots[idx].headless;
+    win = g_slots[idx].window;
+    pthread_mutex_unlock(&g_mu);
+
+    if (headless || win == nil || ![NSThread isMainThread]) {
+        return BS_WIN_OK;
+    }
+    @autoreleasepool {
+        NSScreen *screen = win.screen != nil ? win.screen : [NSScreen mainScreen];
+        double hz = BS_WIN_DEFAULT_VSYNC_HZ;
+        if (screen != nil) {
+            if (@available(macOS 12.0, *)) {
+                NSInteger max_fps = [screen maximumFramesPerSecond];
+                if (max_fps > 0) {
+                    hz = (double)max_fps;
+                }
+            }
+        }
+        if (!isfinite(hz) || hz < 24.0) {
+            hz = BS_WIN_DEFAULT_VSYNC_HZ;
+        } else if (hz > 480.0) {
+            hz = 480.0;
+        }
+        *out_hz = hz;
+    }
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_push_synthetic_event(
+    uint64_t handle,
+    uint32_t kind,
+    uint32_t u0,
+    uint32_t u1,
+    uint32_t u2,
+    uint32_t u3,
+    uint64_t u64,
+    double f0,
+    double f1,
+    double f2,
+    double f3,
+    const uint8_t *text,
+    size_t text_len) {
+    bs_win_clear_error();
+    if (kind < BS_WIN_EVT_CLOSE || kind > BS_WIN_EVT_TICK) {
+        bs_win_set_error("invalid synthetic event kind %u", kind);
+        return BS_WIN_ERR_INVALID;
+    }
+    BsWinRawEvent ev = {0};
+    ev.kind = kind;
+    ev.u0 = u0;
+    ev.u1 = u1;
+    ev.u2 = u2;
+    ev.u3 = u3;
+    ev.u64 = u64;
+    ev.f0 = (kind == BS_WIN_EVT_TICK) ? bs_win_sanitize_dt(f0) : f0;
+    ev.f1 = f1;
+    ev.f2 = f2;
+    ev.f3 = f3;
+    if (kind == BS_WIN_EVT_TEXT_INPUT && text != NULL && text_len > 0u) {
+        size_t copy_n = bs_win_clamp_utf8_len(text, text_len);
+        memcpy(ev.text, text, copy_n);
+        ev.text_len = copy_n;
+    }
+
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    bs_win_ring_push(&g_slots[idx].queue, &ev);
+    pthread_mutex_unlock(&g_mu);
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_poll_event(
+    uint64_t handle,
+    uint32_t *out_kind,
+    uint32_t *out_u0,
+    uint32_t *out_u1,
+    uint32_t *out_u2,
+    uint32_t *out_u3,
+    uint64_t *out_u64,
+    double *out_f0,
+    double *out_f1,
+    double *out_f2,
+    double *out_f3,
+    uint8_t *out_text,
+    size_t text_cap,
+    uint64_t *out_text_len) {
+    bs_win_clear_error();
+    if (out_kind == NULL || out_u0 == NULL || out_u1 == NULL ||
+        out_u2 == NULL || out_u3 == NULL || out_u64 == NULL ||
+        out_f0 == NULL || out_f1 == NULL || out_f2 == NULL ||
+        out_f3 == NULL || out_text_len == NULL) {
+        bs_win_set_error("poll_event output pointer is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_kind = BS_WIN_EVT_NONE;
+    *out_u0 = 0u;
+    *out_u1 = 0u;
+    *out_u2 = 0u;
+    *out_u3 = 0u;
+    *out_u64 = 0u;
+    *out_f0 = 0.0;
+    *out_f1 = 0.0;
+    *out_f2 = 0.0;
+    *out_f3 = 0.0;
+    *out_text_len = 0u;
+
+    bool os_changed = false;
+    bool os_locked = false;
+    BsWinRawEvent ev = {0};
+    bool got = false;
+
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    BsWinSlot *s = &g_slots[idx];
+    bool unlock_os = false;
+    bs_win_pump_nsevent_locked(s, handle, &unlock_os);
+    if (unlock_os) {
+        os_changed = bs_win_sync_os_cursor_locked();
+        os_locked = g_os_cursor_locked;
+    }
+    got = bs_win_ring_pop(&s->queue, &ev);
+    pthread_mutex_unlock(&g_mu);
+
+    if (os_changed) {
+        bs_win_apply_os_cursor(os_locked);
+    }
+
+    if (!got) {
+        return BS_WIN_OK;
+    }
+    *out_kind = ev.kind;
+    *out_u0 = ev.u0;
+    *out_u1 = ev.u1;
+    *out_u2 = ev.u2;
+    *out_u3 = ev.u3;
+    *out_u64 = ev.u64;
+    *out_f0 = ev.f0;
+    *out_f1 = ev.f1;
+    *out_f2 = ev.f2;
+    *out_f3 = ev.f3;
+    if (ev.text_len > 0u && out_text != NULL && text_cap > 0u) {
+        size_t copy_n = ev.text_len < text_cap ? ev.text_len : text_cap;
+        memcpy(out_text, ev.text, copy_n);
+        *out_text_len = (uint64_t)copy_n;
+    }
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_queue_stats(uint64_t handle, uint64_t *out_len, uint64_t *out_dropped) {
+    bs_win_clear_error();
+    if (out_len == NULL || out_dropped == NULL) {
+        bs_win_set_error("queue_stats output pointer is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_len = 0u;
+    *out_dropped = 0u;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    *out_len = (uint64_t)g_slots[idx].queue.len;
+    *out_dropped = g_slots[idx].queue.dropped;
+    pthread_mutex_unlock(&g_mu);
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_destroy(uint64_t handle) {
+    bs_win_clear_error();
+    NSWindow *win = nil;
+    BsWinDelegate *del = nil;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    win = g_slots[idx].window;
+    del = g_slots[idx].delegate;
+    bs_win_reset_slot_locked(&g_slots[idx]);
+    bool os_changed = bs_win_sync_os_cursor_locked();
+    bool os_locked = g_os_cursor_locked;
+    pthread_mutex_unlock(&g_mu);
+
+    if (os_changed) {
+        bs_win_apply_os_cursor(os_locked);
+    }
+    if (win != nil) {
+        if ([NSThread isMainThread]) {
+            @autoreleasepool {
+                win.delegate = nil;
+                win.contentView = nil;
+                [win orderOut:nil];
+                [win close];
+            }
+        }
+    }
+    (void)del;
+    return BS_WIN_OK;
+}
+
+#else
+
+int32_t bs_win_create(
+    const uint8_t *title, size_t title_len,
+    uint32_t width, uint32_t height, uint32_t flags, uint64_t *out_handle) {
+    (void)title; (void)title_len; (void)width; (void)height; (void)flags;
+    if (out_handle != NULL) { *out_handle = 0u; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_show(uint64_t handle) {
+    (void)handle;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_layer_ptr(uint64_t handle, uint64_t *out_ptr) {
+    (void)handle; if (out_ptr != NULL) { *out_ptr = 0u; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_drawable_size(uint64_t handle, uint32_t *out_w, uint32_t *out_h, double *out_scale) {
+    (void)handle; (void)out_w; (void)out_h; (void)out_scale;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_set_pointer_lock(uint64_t handle, uint32_t locked) {
+    (void)handle; (void)locked;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_pointer_locked(uint64_t handle, uint32_t *out_locked) {
+    (void)handle; if (out_locked != NULL) { *out_locked = 0u; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_vsync_hz(uint64_t handle, double *out_hz) {
+    (void)handle; if (out_hz != NULL) { *out_hz = BS_WIN_DEFAULT_VSYNC_HZ; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_push_synthetic_event(
+    uint64_t handle, uint32_t kind, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
+    uint64_t u64, double f0, double f1, double f2, double f3, const uint8_t *text, size_t text_len) {
+    (void)handle; (void)kind; (void)u0; (void)u1; (void)u2; (void)u3;
+    (void)u64; (void)f0; (void)f1; (void)f2; (void)f3; (void)text; (void)text_len;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_poll_event(
+    uint64_t handle, uint32_t *out_kind, uint32_t *out_u0, uint32_t *out_u1, uint32_t *out_u2,
+    uint32_t *out_u3, uint64_t *out_u64, double *out_f0, double *out_f1, double *out_f2,
+    double *out_f3, uint8_t *out_text, size_t text_cap, uint64_t *out_text_len) {
+    (void)handle; (void)out_kind; (void)out_u0; (void)out_u1; (void)out_u2; (void)out_u3;
+    (void)out_u64; (void)out_f0; (void)out_f1; (void)out_f2; (void)out_f3;
+    (void)out_text; (void)text_cap; (void)out_text_len;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_queue_stats(uint64_t handle, uint64_t *out_len, uint64_t *out_dropped) {
+    (void)handle; (void)out_len; (void)out_dropped;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_destroy(uint64_t handle) {
+    (void)handle;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+
+#endif
