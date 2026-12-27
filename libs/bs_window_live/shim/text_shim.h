@@ -54,6 +54,17 @@ int32_t bs_write_png_rgba(
     uint32_t height,
     uint32_t stride);
 
+int32_t bs_win_bake_sdf_atlas_r8(
+    uint8_t *out_r8,
+    size_t out_len,
+    uint32_t atlas_w,
+    uint32_t atlas_h,
+    uint32_t cell_px,
+    uint32_t grid_cols,
+    double font_size,
+    double spread_px,
+    uint32_t *out_populated);
+
 #ifdef __cplusplus
 }
 #endif

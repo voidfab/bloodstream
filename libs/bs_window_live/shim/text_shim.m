@@ -426,6 +426,210 @@ int32_t bs_write_png_rgba(
     return BS_WIN_OK;
 }
 
+static void bs_edt_1d(const double *f, uint32_t n, double *d, int32_t *v, double *z) {
+    int32_t k = 0;
+    v[0] = 0;
+    z[0] = -1e20;
+    z[1] = 1e20;
+    for (uint32_t q = 1u; q < n; q++) {
+        double fq = f[q] + (double)q * (double)q;
+        double s = 0.0;
+        for (;;) {
+            int32_t r = v[k];
+            double fr = f[r] + (double)r * (double)r;
+            s = (fq - fr) / (2.0 * ((double)q - (double)r));
+            if (s > z[k]) break;
+            k--;
+        }
+        k++;
+        v[k] = (int32_t)q;
+        z[k] = s;
+        z[k + 1] = 1e20;
+    }
+    k = 0;
+    for (uint32_t q = 0u; q < n; q++) {
+        while (z[k + 1] < (double)q) k++;
+        double dx = (double)q - (double)v[k];
+        d[q] = dx * dx + f[v[k]];
+    }
+}
+
+static void bs_edt_2d(double *grid, uint32_t w, uint32_t h, double *f_buf, double *d_buf, int32_t *v_idx, double *z_pos) {
+    for (uint32_t x = 0u; x < w; x++) {
+        for (uint32_t y = 0u; y < h; y++) {
+            f_buf[y] = grid[(size_t)y * (size_t)w + (size_t)x];
+        }
+        bs_edt_1d(f_buf, h, d_buf, v_idx, z_pos);
+        for (uint32_t y = 0u; y < h; y++) {
+            grid[(size_t)y * (size_t)w + (size_t)x] = d_buf[y];
+        }
+    }
+    for (uint32_t y = 0u; y < h; y++) {
+        double *row = grid + (size_t)y * (size_t)w;
+        bs_edt_1d(row, w, d_buf, v_idx, z_pos);
+        memcpy(row, d_buf, (size_t)w * sizeof(double));
+    }
+}
+
+int32_t bs_win_bake_sdf_atlas_r8(
+    uint8_t *out_r8,
+    size_t out_len,
+    uint32_t atlas_w,
+    uint32_t atlas_h,
+    uint32_t cell_px,
+    uint32_t grid_cols,
+    double font_size,
+    double spread_px,
+    uint32_t *out_populated) {
+    if (out_populated != NULL) *out_populated = 0u;
+    if (out_r8 == NULL || atlas_w == 0u || atlas_h == 0u || atlas_w > 2048u || atlas_h > 2048u) {
+        bs_win_shim_set_error("invalid SDF atlas dimensions");
+        return BS_WIN_ERR_INVALID;
+    }
+    if ((uint64_t)atlas_w * (uint64_t)atlas_h > (uint64_t)out_len) {
+        bs_win_shim_set_error("SDF atlas output buffer too small");
+        return BS_WIN_ERR_RANGE;
+    }
+    if (cell_px < 8u || cell_px > 128u || grid_cols == 0u || grid_cols > 64u) {
+        bs_win_shim_set_error("SDF atlas cell or grid size out of range");
+        return BS_WIN_ERR_RANGE;
+    }
+    const uint32_t ascii_count = 95u;
+    uint32_t grid_rows = (ascii_count + grid_cols - 1u) / grid_cols;
+    if ((uint64_t)grid_cols * (uint64_t)cell_px > (uint64_t)atlas_w ||
+        (uint64_t)grid_rows * (uint64_t)cell_px > (uint64_t)atlas_h) {
+        bs_win_shim_set_error("SDF atlas grid exceeds texture bounds");
+        return BS_WIN_ERR_RANGE;
+    }
+    if (!isfinite(font_size) || font_size < 4.0 || font_size > 128.0 ||
+        !isfinite(spread_px) || spread_px < 1.0 || spread_px > 32.0) {
+        bs_win_shim_set_error("SDF atlas font_size or spread_px out of range");
+        return BS_WIN_ERR_RANGE;
+    }
+
+    memset(out_r8, 0, (size_t)atlas_w * (size_t)atlas_h);
+    const uint32_t ss = 4u;
+    uint32_t sw = cell_px * ss;
+    uint32_t sh = cell_px * ss;
+    size_t s_count = (size_t)sw * (size_t)sh;
+    int32_t rc = BS_WIN_OK;
+    uint32_t populated = 0u;
+
+    uint8_t *mask = (uint8_t *)calloc(s_count, 1u);
+    double *d_in = (double *)malloc(s_count * sizeof(double));
+    double *d_out = (double *)malloc(s_count * sizeof(double));
+    double *f_buf = (double *)malloc((size_t)sw * sizeof(double));
+    double *d_buf = (double *)malloc((size_t)sw * sizeof(double));
+    int32_t *v_idx = (int32_t *)malloc((size_t)sw * sizeof(int32_t));
+    double *z_pos = (double *)malloc(((size_t)sw + 1u) * sizeof(double));
+    if (mask == NULL || d_in == NULL || d_out == NULL ||
+        f_buf == NULL || d_buf == NULL || v_idx == NULL || z_pos == NULL) {
+        free(mask); free(d_in); free(d_out);
+        free(f_buf); free(d_buf); free(v_idx); free(z_pos);
+        bs_win_shim_set_error("failed to allocate SDF atlas scratch buffers");
+        return BS_WIN_ERR_OS;
+    }
+
+    @autoreleasepool {
+        CTFontRef font = bs_retain_cached_font(font_size * (double)ss, BS_TEXT_STYLE_MONO | BS_TEXT_STYLE_MEDIUM);
+        if (font == NULL) {
+            bs_win_shim_set_error("failed to create CoreText monospace font for SDF atlas");
+            rc = BS_WIN_ERR_OS;
+        } else {
+            CGColorSpaceRef gray_cs = CGColorSpaceCreateDeviceGray();
+            CGContextRef ctx = CGBitmapContextCreate(
+                mask, (size_t)sw, (size_t)sh, 8u, (size_t)sw, gray_cs,
+                (CGBitmapInfo)kCGImageAlphaNone);
+            CGColorSpaceRelease(gray_cs);
+            CGColorRef white = CGColorCreateGenericGray(1.0, 1.0);
+            if (ctx == NULL || white == NULL) {
+                if (ctx != NULL) CGContextRelease(ctx);
+                if (white != NULL) CGColorRelease(white);
+                CFRelease(font);
+                bs_win_shim_set_error("failed to create CoreGraphics context for SDF atlas");
+                rc = BS_WIN_ERR_OS;
+            } else {
+                CGContextSetAllowsAntialiasing(ctx, true);
+                CGContextSetShouldAntialias(ctx, true);
+                CGContextSetAllowsFontSmoothing(ctx, false);
+                CGContextSetShouldSmoothFonts(ctx, false);
+                CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+                CGContextSetShouldSubpixelPositionFonts(ctx, true);
+                CGContextSetTextDrawingMode(ctx, kCGTextFill);
+                double asc = (double)CTFontGetAscent(font);
+                double desc = (double)CTFontGetDescent(font);
+                double baseline_y = ((double)sh - (asc - desc)) * 0.5;
+                double inf = (double)(sw * sw + sh * sh + 16u);
+                for (uint32_t slot = 0u; slot < ascii_count; slot++) {
+                    if (slot == 0u) {
+                        populated++;
+                        continue;
+                    }
+                    uint8_t ch = (uint8_t)(32u + slot);
+                    memset(mask, 0, s_count);
+                    double adv = 0.0;
+                    CTLineRef line = bs_make_line(&ch, 1u, font, white, &adv, NULL, NULL);
+                    if (line == NULL) {
+                        continue;
+                    }
+                    double ox = ((double)sw - adv) * 0.5;
+                    CGContextSetTextPosition(ctx, (CGFloat)ox, (CGFloat)baseline_y);
+                    CTLineDraw(line, ctx);
+                    CFRelease(line);
+
+                    bool any_on = false;
+                    bool any_off = false;
+                    for (size_t p = 0u; p < s_count; p++) {
+                        bool inside = mask[p] >= 128u;
+                        if (inside) any_on = true;
+                        else any_off = true;
+                        d_out[p] = inside ? 0.0 : inf;
+                        d_in[p] = inside ? inf : 0.0;
+                    }
+                    if (!any_on || !any_off) {
+                        continue;
+                    }
+                    bs_edt_2d(d_out, sw, sh, f_buf, d_buf, v_idx, z_pos);
+                    bs_edt_2d(d_in, sw, sh, f_buf, d_buf, v_idx, z_pos);
+
+                    uint32_t bx = (slot % grid_cols) * cell_px;
+                    uint32_t by = (slot / grid_cols) * cell_px;
+                    for (uint32_t cy = 0u; cy < cell_px; cy++) {
+                        for (uint32_t cx = 0u; cx < cell_px; cx++) {
+                            double sum_sd = 0.0;
+                            for (uint32_t sy = 1u; sy <= 2u; sy++) {
+                                uint32_t py = cy * ss + sy;
+                                for (uint32_t sx = 1u; sx <= 2u; sx++) {
+                                    uint32_t px = cx * ss + sx;
+                                    size_t idx = (size_t)py * (size_t)sw + (size_t)px;
+                                    double di = sqrt(d_in[idx]);
+                                    double do_ = sqrt(d_out[idx]);
+                                    double sd_sub = (di > 0.0 ? di - 0.5 : 0.0) - (do_ > 0.0 ? do_ - 0.5 : 0.0);
+                                    sum_sd += sd_sub;
+                                }
+                            }
+                            double sd_px = (sum_sd * 0.25) / (double)ss;
+                            double raw_v = 127.5 + (sd_px / spread_px) * 127.5;
+                            out_r8[(size_t)(by + cy) * (size_t)atlas_w + (size_t)(bx + cx)] = bs_clamp_u8(raw_v);
+                        }
+                    }
+                    populated++;
+                }
+                CGColorRelease(white);
+                CGContextRelease(ctx);
+                CFRelease(font);
+            }
+        }
+    }
+
+    free(mask); free(d_in); free(d_out);
+    free(f_buf); free(d_buf); free(v_idx); free(z_pos);
+    if (rc == BS_WIN_OK && out_populated != NULL) {
+        *out_populated = populated;
+    }
+    return rc;
+}
+
 #else
 
 int32_t bs_win_measure_text_rgba(
@@ -456,6 +660,17 @@ int32_t bs_write_png_rgba(
     (void)path; (void)path_len; (void)rgba; (void)rgba_len;
     (void)width; (void)height; (void)stride;
     bs_win_shim_set_error("CoreGraphics PNG writing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+
+int32_t bs_win_bake_sdf_atlas_r8(
+    uint8_t *out_r8, size_t out_len, uint32_t atlas_w, uint32_t atlas_h,
+    uint32_t cell_px, uint32_t grid_cols, double font_size, double spread_px,
+    uint32_t *out_populated) {
+    (void)out_r8; (void)out_len; (void)atlas_w; (void)atlas_h;
+    (void)cell_px; (void)grid_cols; (void)font_size; (void)spread_px;
+    if (out_populated != NULL) *out_populated = 0u;
+    bs_win_shim_set_error("CoreText SDF atlas baking is only implemented on macOS");
     return BS_WIN_ERR_UNSUPPORTED;
 }
 

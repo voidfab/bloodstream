@@ -663,6 +663,402 @@ priv fn run_remote_single(
     EXIT_OK
 }
 
+pub linear struct SseDemoServer {
+    priv listener_fd: i32,
+    pub port: u16,
+}
+
+priv fn sse_close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn sse_is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn sse_deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ns_per_ms = 1000000u64
+    let max_u64 = 18446744073709551615u64
+    let max_ms = max_u64 / ns_per_ms
+    let delta = if timeout_ms > max_ms { max_u64 } else { timeout_ms * ns_per_ms }
+    if max_u64 - now < delta { max_u64 } else { now + delta }
+}
+
+priv fn sse_poll_ready(
+    fd: i32,
+    want_write: bool,
+    timeout_ms: u64,
+) -> Result<bool, str> needs { std.sys.Poll, std.sys.Clock } {
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => return .Err("sse poll open failed"),
+    }
+    let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let token = std.sys.Token { raw: fd.to_u64() + 1u64 }
+    let reg_res: Result<(), str> = try {
+        std.sys.Poll.register(mut poll, fd, token, interest)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("sse poll register failed"),
+    }
+    match reg_res {
+        .Ok(()) => {}
+        .Err(msg) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            return .Err(msg)
+        }
+    }
+    let deadline = sse_deadline_ns(timeout_ms)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let out: Result<bool, str> = loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break .Ok(false)
+        }
+        events.clear()
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))?)
+        } catch {
+            err => .Err(err),
+        }
+        match waited {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break .Ok(false)
+                }
+                let hit = false
+                for i in 0u64..events.len() {
+                    let ev = events[i]
+                    if ev.token.raw == token.raw {
+                        if want_write && (ev.writable || ev.hangup || ev.error) { hit = true }
+                        else if !want_write && (ev.readable || ev.hangup || ev.error) { hit = true }
+                    }
+                }
+                if hit { break .Ok(true) }
+            }
+            .Err(err) => {
+                if sse_is_retryable(err) { continue }
+                break .Err("sse poll wait failed")
+            }
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+pub fn SseDemoServer.bind_loopback(port: u16) -> Result<SseDemoServer, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+    } catch {
+        _ => return .Err("failed to bind loopback SSE listener"),
+    }
+    let nb_res: Result<(), str> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to set SSE listener nonblocking"),
+    }
+    match nb_res {
+        .Ok(()) => {}
+        .Err(msg) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err(msg)
+        }
+    }
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("failed to read SSE listener port")
+        }
+    }
+    .Ok(SseDemoServer { listener_fd: std.os.into_raw(move listener), port: bound_port })
+}
+
+pub fn SseDemoServer.close(move srv: SseDemoServer) needs { std.sys.Net } {
+    let SseDemoServer { listener_fd: raw, port: _ } = move srv
+    sse_close_raw_fd(raw)
+}
+
+priv fn sse_accept_one(
+    listener_fd: i32,
+    timeout_ms: u64,
+) -> Result<i32, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = sse_deadline_ns(timeout_ms)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let acc: Result<i32, i32> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_res: Result<(), str> = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                .Ok(())
+            } catch {
+                std.sys.IoError { .. } => .Err("failed to set accepted SSE client nonblocking"),
+            }
+            match nb_res {
+                .Ok(()) => .Ok(std.os.into_raw(move client)),
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move client)
+                    .Err(1i32)
+                }
+            }
+        } catch {
+            err => if sse_is_retryable(err) { .Err(0i32) } else { .Err(1i32) },
+        }
+        let _ = std.os.into_raw(move l)
+        match acc {
+            .Ok(cfd) => return .Ok(cfd),
+            .Err(code) => {
+                if code != 0i32 {
+                    return .Err("sse accept failed")
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    return .Err("sse accept timed out")
+                }
+                let rem_ms = (deadline - now + 999999u64) / 1000000u64
+                if !sse_poll_ready(listener_fd, false, rem_ms)? {
+                    return .Err("sse accept timed out")
+                }
+            }
+        }
+    }
+}
+
+priv fn sse_write_all(
+    fd: i32,
+    text: str,
+    timeout_ms: u64,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = text.len()
+    if total == 0u64 {
+        return .Ok(true)
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    tx.push_str(text)
+    let deadline = sse_deadline_ns(timeout_ms)
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Ok(false)
+                }
+                sent += n
+            }
+            .Err(err) => {
+                if sse_is_retryable(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        return .Ok(false)
+                    }
+                    let rem_ms = (deadline - now + 999999u64) / 1000000u64
+                    if !sse_poll_ready(fd, true, rem_ms)? {
+                        return .Ok(false)
+                    }
+                } else {
+                    return .Ok(false)
+                }
+            }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn sse_has_hdr_end(buf: std.bytes.Bytes) -> bool {
+    let n = buf.len()
+    if n >= 4u64 {
+        for i in 0u64..(n - 3u64) {
+            if buf.byte(i) == 13u8 && buf.byte(i + 1u64) == 10u8 && buf.byte(i + 2u64) == 13u8 && buf.byte(i + 3u64) == 10u8 {
+                return true
+            }
+        }
+    }
+    if n >= 2u64 {
+        for i in 0u64..(n - 1u64) {
+            if buf.byte(i) == 10u8 && buf.byte(i + 1u64) == 10u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sse_read_request(
+    fd: i32,
+    timeout_ms: u64,
+) -> Result<Option<str>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req = std.bytes.Bytes.with_capacity(512u64)
+    let chunk = std.bytes.Bytes.with_capacity(512u64)
+    let deadline = sse_deadline_ns(timeout_ms)
+    loop {
+        if sse_has_hdr_end(req) {
+            return .Ok(.Some(req.into_str_lossy()))
+        }
+        if req.len() >= MAX_SSE_REQ_BYTES {
+            return .Ok(.Some(""))
+        }
+        let ask = MAX_SSE_REQ_BYTES - req.len()
+        let take = if ask < 512u64 { ask } else { 512u64 }
+        chunk.clear()
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, take)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Ok(.None)
+                }
+                for i in 0u64..chunk.len() {
+                    req.push_byte(chunk.byte(i))
+                }
+            }
+            .Err(err) => {
+                if sse_is_retryable(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        return .Ok(.None)
+                    }
+                    let rem_ms = (deadline - now + 999999u64) / 1000000u64
+                    if !sse_poll_ready(fd, false, rem_ms)? {
+                        return .Ok(.None)
+                    }
+                } else {
+                    return .Ok(.None)
+                }
+            }
+        }
+    }
+}
+
+pub fn serve_sse_once(
+    srv: SseDemoServer,
+    ticks: u64,
+    tick_ms: u64,
+    accept_timeout_ms: u64,
+) -> Result<(u64, bool), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if ticks == 0u64 || ticks > MAX_SSE_TICKS {
+        return .Err("ticks out of range")
+    }
+    let cfd = sse_accept_one(srv.listener_fd, accept_timeout_ms)?
+    let req_opt = match sse_read_request(cfd, DEFAULT_TIMEOUT_MS) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            sse_close_raw_fd(cfd)
+            return .Err(msg)
+        }
+    }
+    let req = match req_opt {
+        .Some(s) => s,
+        .None => {
+            sse_close_raw_fd(cfd)
+            return .Ok((0u64, true))
+        }
+    }
+    let status = parse_sse_http_request(req)
+    if status != 200u16 {
+        let resp = if status == 405u16 {
+            "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        } else if status == 404u16 {
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        } else {
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        }
+        let _w = sse_write_all(cfd, resp, DEFAULT_TIMEOUT_MS)
+        sse_close_raw_fd(cfd)
+        return .Ok((0u64, false))
+    }
+    let hdr_ok = match sse_write_all(cfd, sse_response_headers(), DEFAULT_TIMEOUT_MS) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            sse_close_raw_fd(cfd)
+            return .Err(msg)
+        }
+    }
+    if !hdr_ok {
+        sse_close_raw_fd(cfd)
+        return .Ok((0u64, true))
+    }
+    let sent = 0u64
+    let disconnected = for i in 1u64..(ticks + 1u64) {
+        let chunk = format_sse_chunk(format_sse_demo_frame(i))
+        let wrote = match sse_write_all(cfd, chunk, DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                sse_close_raw_fd(cfd)
+                return .Err(msg)
+            }
+        }
+        if !wrote {
+            break true
+        }
+        sent += 1u64
+        if tick_ms > 0u64 && i < ticks {
+            std.sys.Clock.sleep(std.time.millis(tick_ms.to_i64()))
+        }
+    } else {
+        false
+    }
+    if !disconnected {
+        match sse_write_all(cfd, "0\r\n\r\n", DEFAULT_TIMEOUT_MS) {
+            .Ok(v) => { if !v { disconnected = true } }
+            .Err(_) => { disconnected = true }
+        }
+    }
+    sse_close_raw_fd(cfd)
+    .Ok((sent, disconnected))
+}
+
+priv fn run_serve_sse(port: u16, ticks: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let srv = match SseDemoServer.bind_loopback(port) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            write_stderr_safe(msg, .None)
+            return EXIT_FAIL
+        }
+    }
+    let res = serve_sse_once(srv, ticks, bs_spatial_console_live.DEFAULT_TELEMETRY_TICK_MS, 60000u64)
+    SseDemoServer.close(move srv)
+    match res {
+        .Ok((sent, disc)) => {
+            let json = render_serve_sse_receipt_json(sent, disc)
+            if !has_no_leak(json, .None) {
+                write_stderr_safe("redaction check failed on serve-sse receipt", .None)
+                return EXIT_FAIL
+            }
+            write_stdout_line(json)
+            EXIT_OK
+        }
+        .Err(msg) => {
+            write_stderr_safe(msg, .None)
+            EXIT_FAIL
+        }
+    }
+}
+
 pub fn run_cli(
     args: [str],
 ) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } {
@@ -734,6 +1130,7 @@ pub fn run_cli(
             }
             run_remote_dpad(opts.port, tok, evs, .ToggleOverview)
         }
+        .ServeSse { ticks } => run_serve_sse(opts.port, ticks)
         other => {
             let tok = match read_token_from_env(opts.token_env) {
                 .Ok(t) => t,
