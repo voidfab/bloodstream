@@ -121,6 +121,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_code_video_live` | `[.Fs, .Process, .Clock]` | `bm_code_video`, `bs_io_core` | Pure-Blood fail-closed code-video bundle renderer, verifier & direct-argv `ffmpeg` H.264/AAC `+faststart` MP4 muxer (`O_NOFOLLOW`, traversal/option-injection guards, PPM `P6`/WAV/`ftyp` checks, CRC32C/FNV-1a manifests & path-redacted JSON receipts) |
 [1;31m[K+|[m[K `libs/bs_agent_control_live` | `[.Net, .Fs, .Clock]` | `bm_agent_control`, `bs_io_core` | Pure-Blood loopback-only HTTP/1.1 + line-delimited TCP JSON-RPC 2.0 / MCP-compatible agent control server & client (constant-time bearer auth, bounded payloads/macros, pose capture/reset, TV-pipe frame metadata) and atomic `0600` CRC32C redacted audit export |
 [1;31m[K+|[m[K `libs/bs_scene_script_live` | `[.Fs, .Clock]` | `bm_scene_script`, `bs_io_core` | Pure-Blood fail-closed 3D scene script runner, raycast PPM `P6`, 4-view orthographic SVG blueprint & geometry audit emitter/verifier (`O_NOFOLLOW`, traversal guards, strict-audit gate, CRC32C/FNV-1a-64 manifests & path-redacted JSON receipts) |
+| `libs/bs_oath_proofs_live` | `[.Fs, .Clock]` | `bm_oath_proofs`, `bs_io_core` | Pure-Blood fail-closed declarative proof-audit runner (`SortedProof`, verified binary search, prime sieve witnesses & refinement checks), atomic `witness_bundle.json`/`audit_report.json`/`proof_manifest.json` emitter & verifier (`O_NOFOLLOW`, traversal guards, CRC32C/FNV-1a-64 digests & path-redacted JSON receipts) |
 
 ## Runnable CLI Examples
 
