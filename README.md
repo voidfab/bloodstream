@@ -113,6 +113,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_realtime_live` | `[.Net, .Clock, .Fs]` | `tls`, `tls.io` | Pure-Blood resumable ordered event stream ring (`epoch_id`/`seq`, gap->snapshot handoff), SSE `Last-Event-ID` framing with CRLF guards & live loopback TLS 1.3 SSE reconnect/resume |
 | `libs/bs_wireguard_live` | `[.Net, .Clock]` | `std.crypto` (zero external deps, zero FFI) | Clean-room WireGuard `Noise_IKpsk2` (BLAKE2s/HMAC/KDF1-3, X25519, ChaCha20-Poly1305, TAI64N, 128-bit sliding replay window, Type 1/2/4, rekey) & live OS loopback UDP tunnel |
 | `libs/bs_vtracer_live` | `[.Fs, .Clock]` | `bm_vtracer`, `bs_io_core` | Pure-Blood bounded Netpbm PPM (`P6`)/PGM (`P5`) reader/writer (`O_NOFOLLOW`, traversal guards, atomic rename) vectorizing raster images to standalone SVG & millimeter-scaled DXF (`LWPOLYLINE`) with path-redacted JSON audit receipts |
+| `libs/bs_hex_geo_live` | `[.Fs, .Clock]` | `bm_hex_grid`, `bs_io_core` | Pure-Blood bounded CSV (`lat,lon,weight`) hexagonal spatial indexing, k-ring queries, parent-resolution rollups, atomic `0600` RFC 7946 GeoJSON `FeatureCollection` export & path/coordinate-redacted JSON audit receipts |
 
 ## Runnable CLI Examples
 

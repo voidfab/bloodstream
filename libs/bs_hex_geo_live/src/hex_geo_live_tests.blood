@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: MIT
+namespace bs_hex_geo_live
+
+priv fn make_test_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_hex_geo_live_test_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let dir = out.into_str_lossy()
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        _ => { assert false }
+    }
+    dir
+}
+
+priv fn remove_dir_quiet_t(dir: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(dir)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn join_path_t(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 2u64)
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn str_contains_t(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_occurrences_t(hay: str, needle: str) -> u64 {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return 0u64
+    }
+    let count = 0u64
+    let i = 0u64
+    let lim = hay.len() - needle.len() + 1u64
+    while i < lim {
+        let matched = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn write_csv_t(path: str, content: str) needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(content.len())
+    out.push_str(content)
+    let _r = match bs_io_core.write_file_atomic(path, out.into_buf()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            bs_io_core.WriteReceipt { output_name: "", bytes_written: 0u64, crc32c: 0u32 }
+        }
+    }
+}
+
+priv fn approx_eq_t(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "01_csv_ingest_disk_aggregation_and_canonical_ordering" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("01_csv_agg")
+        defer remove_dir_quiet_t(dir)
+
+        let csv_path = join_path_t(dir, "sensors.csv")
+        // Two points very close in San Francisco (same res-4 cell), one in Tokyo, one in London.
+        let csv_data = "lat,lon,weight\n37.774900,-122.419400,2.5\n37.774910,-122.419410,1.25\n35.676200,139.650300,10.0\n51.507400,-0.127800,4.75\n"
+        write_csv_t(csv_path, csv_data)
+
+        let buckets = match index_csv_file_to_cells(csv_path, 4u8, CsvGeoLimits.default()) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        assert buckets.len() == 3u64
+
+        // Verify canonical ascending raw cell ordering and exact totals.
+        let total_count = 0u64
+        let total_weight = 0.0f64
+        for i in 0u64..buckets.len() {
+            if i > 0u64 {
+                assert buckets[i - 1u64].cell.raw < buckets[i].cell.raw
+            }
+            let r = match bm_hex_grid.HexCell.resolution(buckets[i].cell) {
+                .Ok(v) => v,
+                .Err(_) => { assert false; return }
+            }
+            assert r == 4u8
+            total_count += buckets[i].count
+            total_weight += buckets[i].weight_sum
+        }
+        assert total_count == 4u64
+        assert approx_eq_t(total_weight, 18.5f64, 1.0e-9f64)
+
+        // Confirm SF bucket aggregated both nearby points into count=2, weight_sum=3.75.
+        let sf_coord = match bm_hex_grid.GeoCoord.new(37.7749f64, -122.4194f64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let sf_cell = match bm_hex_grid.lat_lon_to_cell(sf_coord, 4u8) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let found_sf = false
+        for i in 0u64..buckets.len() {
+            if buckets[i].cell == sf_cell {
+                assert buckets[i].count == 2u64
+                assert approx_eq_t(buckets[i].weight_sum, 3.75f64, 1.0e-9f64)
+                found_sf = true
+            }
+        }
+        assert found_sf
+    }
+}
+
+test "02_k_ring_query_and_hierarchical_parent_rollup" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("02_kring_rollup")
+        defer remove_dir_quiet_t(dir)
+
+        // Generate a parent cell at res 2, expand its 7 children at res 3, plus a faraway res-3 cell.
+        let origin_geo = match bm_hex_grid.GeoCoord.new(40.7128f64, -74.0060f64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let parent_cell = match bm_hex_grid.lat_lon_to_cell(origin_geo, 2u8) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let children = match bm_hex_grid.cell_to_children(parent_cell, 3u8) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert children.len() == 7u64
+
+        // Write CSV containing center of each of the 7 children (weight 1.5 each) + Sydney (weight 9.0).
+        let csv_b = std.bytes.Bytes.new()
+        csv_b.push_str("lat,lon,weight\n")
+        for i in 0u64..children.len() {
+            let c = match bm_hex_grid.cell_to_lat_lon(children[i]) {
+                .Ok(g) => g,
+                .Err(_) => { assert false; return }
+            }
+            push_f64_dp(mut csv_b, c.lat_deg, 6u64)
+            csv_b.push_str(",")
+            push_f64_dp(mut csv_b, c.lon_deg, 6u64)
+            csv_b.push_str(",1.5\n")
+        }
+        csv_b.push_str("-33.868800,151.209300,9.0\n")
+        let csv_path = join_path_t(dir, "cluster.csv")
+        write_csv_t(csv_path, csv_b.into_str_lossy())
+
+        let buckets = match index_csv_file_to_cells(csv_path, 3u8, CsvGeoLimits.default()) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return }
+        }
+        assert buckets.len() == 8u64
+
+        // Digit-0 child sits at the center of the 7-child cluster; k=1 disk covers all 7 children, excluding Sydney.
+        let center_child = children[0u64]
+        let ring0 = match query_k_ring_buckets(buckets, center_child, 0u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert ring0.len() == 1u64 && ring0[0u64].cell == center_child
+
+        let ring1 = match query_k_ring_buckets(buckets, center_child, 1u32) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert ring1.len() == 7u64
+        let ring1_w = 0.0f64
+        for i in 0u64..ring1.len() {
+            ring1_w += ring1[i].weight_sum
+        }
+        assert approx_eq_t(ring1_w, 10.5f64, 1.0e-9f64)
+
+        // Roll up all 8 res-3 buckets to res 2: the 7 children collapse into 1 parent cell + Sydney's parent = 2 buckets.
+        let rolled = match rollup_to_parent_res(buckets, 2u8) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert rolled.len() == 2u64
+        let found_parent = false
+        let rolled_total_count = 0u64
+        let rolled_total_weight = 0.0f64
+        for i in 0u64..rolled.len() {
+            rolled_total_count += rolled[i].count
+            rolled_total_weight += rolled[i].weight_sum
+            if rolled[i].cell == parent_cell {
+                assert rolled[i].count == 7u64
+                assert approx_eq_t(rolled[i].weight_sum, 10.5f64, 1.0e-9f64)
+                found_parent = true
+            }
+        }
+        assert found_parent
+        assert rolled_total_count == 8u64
+        assert approx_eq_t(rolled_total_weight, 19.5f64, 1.0e-9f64)
+
+        // Reject invalid rollup to finer resolution.
+        assert match rollup_to_parent_res(buckets, 5u8) {
+            .Err(.Hex { err: .InvalidResolution }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "03_geojson_export_0600_atomic_write_and_disk_reload" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("03_geojson_rt")
+        defer remove_dir_quiet_t(dir)
+
+        let in_csv = join_path_t(dir, "points.csv")
+        let out_geojson = join_path_t(dir, "cells.geojson")
+        let out_receipt = join_path_t(dir, "cells_receipt.json")
+        let csv_data = "37.774900,-122.419400,3.25\n37.774910,-122.419410,1.75\n48.856600,2.352200,7.5\n"
+        write_csv_t(in_csv, csv_data)
+
+        let rec = match index_csv_to_geojson_file(in_csv, out_geojson, 3u8, CsvGeoLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec.paths_redacted && rec.coords_redacted
+        assert rec.input_name == "points.csv" && rec.output_name == "cells.geojson"
+        assert rec.resolution == 3u8 && rec.rows_parsed == 3u64 && rec.bucket_count == 2u64
+        assert approx_eq_t(rec.total_weight, 12.5f64, 1.0e-9f64)
+        assert rec.output_bytes > 0u64 && rec.crc32c != 0u32
+
+        // Verify 0600 file permissions on GeoJSON output.
+        let st_res: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.lstat(out_geojson)?) } catch { _ => .Err(()) }
+        let st = match st_res {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert (st.mode & 0x1ffu16) == 0x180u16
+
+        // Reload GeoJSON from disk and validate RFC 7946 structure, CRC32C, and closed 6-vertex rings.
+        let geojson = match read_hex_geojson_file(out_geojson, MAX_GEOJSON_BYTES) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert geojson.len() == rec.output_bytes
+        assert bs_io_core.crc32c_str(geojson) == rec.crc32c
+        assert str_contains_t(geojson, "{\"type\":\"FeatureCollection\",\"features\":[")
+        assert count_occurrences_t(geojson, "\"type\":\"Feature\"") == 2u64
+        assert count_occurrences_t(geojson, "\"type\":\"Polygon\"") == 2u64
+        assert str_contains_t(geojson, "\"resolution\":3")
+        assert str_contains_t(geojson, "\"count\":2,\"weight_sum\":5")
+        assert str_contains_t(geojson, "\"count\":1,\"weight_sum\":7.5")
+
+        // Verify exact closed boundary coordinates for SF cell ([lon,lat] order, 7th == 1st vertex).
+        let sf_coord = match bm_hex_grid.GeoCoord.new(37.7749f64, -122.4194f64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let sf_cell = match bm_hex_grid.lat_lon_to_cell(sf_coord, 3u8) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let sf_hex = match bm_hex_grid.HexCell.to_hex_str(sf_cell) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        let sf_verts = match bm_hex_grid.cell_boundary(sf_cell) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return }
+        }
+        assert sf_verts.len() == 6u64
+        let ring_b = std.bytes.Bytes.new()
+        ring_b.push_str("\"coordinates\":[[")
+        for v in 0u64..6u64 {
+            if v > 0u64 { ring_b.push_str(",") }
+            push_geojson_pos(mut ring_b, sf_verts[v])
+        }
+        ring_b.push_str(",")
+        push_geojson_pos(mut ring_b, sf_verts[0u64])
+        ring_b.push_str("]]")
+        assert str_contains_t(geojson, sf_hex)
+        assert str_contains_t(geojson, ring_b.into_str_lossy())
+
+        // Write and verify 0600 redacted receipt JSON (no host paths or raw input coordinates leaked).
+        let _wr = match write_receipt_json_file(out_receipt, rec) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let rec_st_res: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.lstat(out_receipt)?) } catch { _ => .Err(()) }
+        let rec_st = match rec_st_res {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert (rec_st.mode & 0x1ffu16) == 0x180u16
+
+        let rec_json = match read_hex_geojson_file(out_receipt, MAX_GEOJSON_BYTES) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert str_contains_t(rec_json, "\"paths_redacted\":true")
+        assert str_contains_t(rec_json, "\"coords_redacted\":true")
+        assert str_contains_t(rec_json, "\"input_name\":\"points.csv\"")
+        assert str_contains_t(rec_json, "\"output_name\":\"cells.geojson\"")
+        assert str_contains_t(rec_json, "\"bucket_count\":2")
+        assert str_contains_t(rec_json, "\"crc32c\":\"0x")
+        assert !str_contains_t(rec_json, "/tmp/")
+        assert !str_contains_t(rec_json, dir)
+        assert !str_contains_t(rec_json, "37.7749")
+        assert !str_contains_t(rec_json, "-122.4194")
+        assert !str_contains_t(rec_json, "48.8566")
+    }
+}
+
+test "04_path_traversal_and_symlink_guards" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("04_sec_guards")
+        defer remove_dir_quiet_t(dir)
+
+        let real_csv = join_path_t(dir, "real.csv")
+        let link_csv = join_path_t(dir, "link.csv")
+        let real_out = join_path_t(dir, "real.geojson")
+        let link_out = join_path_t(dir, "link.geojson")
+        let ok_out = join_path_t(dir, "ok.geojson")
+
+        write_csv_t(real_csv, "lat,lon,weight\n10.0,20.0,1.0\n")
+        write_csv_t(real_out, "sentinel")
+        try {
+            std.sys.Fs.symlink(real_csv, link_csv)?
+            std.sys.Fs.symlink(real_out, link_out)?
+        } catch {
+            _ => { assert false }
+        }
+
+        let lim = CsvGeoLimits.default()
+        // Path traversal rejected on input and output.
+        assert match index_csv_file_to_cells("../etc/passwd", 2u8, lim) {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match index_csv_to_geojson_file(real_csv, "/tmp/../evil.geojson", 2u8, lim) {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match read_hex_geojson_file("../secret.geojson", MAX_GEOJSON_BYTES) {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+
+        // Symlink rejected on input (`O_NOFOLLOW`) and output (`lstat`).
+        assert match index_csv_file_to_cells(link_csv, 2u8, lim) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        assert match index_csv_to_geojson_file(link_csv, ok_out, 2u8, lim) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        assert match index_csv_to_geojson_file(real_csv, link_out, 2u8, lim) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        // Symlink target must remain untouched.
+        let kept = match read_hex_geojson_file(real_out, MAX_GEOJSON_BYTES) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert kept == "sentinel"
+    }
+}
+
+test "05_invalid_coords_nan_malformed_rows_and_bounds_rejected" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("05_rejections")
+        defer remove_dir_quiet_t(dir)
+
+        let lim = CsvGeoLimits.default()
+
+        // NaN latitude rejected.
+        let p_nan = join_path_t(dir, "nan.csv")
+        write_csv_t(p_nan, "NaN,10.0,1.0\n")
+        assert match index_csv_file_to_cells(p_nan, 2u8, lim) {
+            .Err(.InvalidCoord { line: 1u64 }) => true,
+            _ => false,
+        }
+
+        // Inf longitude rejected.
+        let p_inf = join_path_t(dir, "inf.csv")
+        write_csv_t(p_inf, "10.0,Infinity,1.0\n")
+        assert match index_csv_file_to_cells(p_inf, 2u8, lim) {
+            .Err(.InvalidCoord { line: 1u64 }) => true,
+            _ => false,
+        }
+
+        // Out-of-range latitude (> 90) rejected.
+        let p_lat = join_path_t(dir, "bad_lat.csv")
+        write_csv_t(p_lat, "lat,lon,weight\n95.0,10.0,1.0\n")
+        assert match index_csv_file_to_cells(p_lat, 2u8, lim) {
+            .Err(.InvalidCoord { line: 2u64 }) => true,
+            _ => false,
+        }
+
+        // Out-of-range longitude (< -180) rejected.
+        let p_lon = join_path_t(dir, "bad_lon.csv")
+        write_csv_t(p_lon, "10.0,-181.5,1.0\n")
+        assert match index_csv_file_to_cells(p_lon, 2u8, lim) {
+            .Err(.InvalidCoord { line: 1u64 }) => true,
+            _ => false,
+        }
+
+        // NaN weight rejected.
+        let p_w = join_path_t(dir, "bad_weight.csv")
+        write_csv_t(p_w, "10.0,20.0,-nan\n")
+        assert match index_csv_file_to_cells(p_w, 2u8, lim) {
+            .Err(.InvalidWeight { line: 1u64 }) => true,
+            _ => false,
+        }
+
+        // Malformed column count rejected.
+        let p_cols = join_path_t(dir, "bad_cols.csv")
+        write_csv_t(p_cols, "10.0,20.0\n")
+        assert match index_csv_file_to_cells(p_cols, 2u8, lim) {
+            .Err(.MalformedRow { line: 1u64 }) => true,
+            _ => false,
+        }
+
+        // Oversized file cap rejected.
+        let p_big = join_path_t(dir, "big.csv")
+        write_csv_t(p_big, "lat,lon,weight\n10.0,20.0,1.0\n11.0,21.0,2.0\n12.0,22.0,3.0\n")
+        let tight_bytes = CsvGeoLimits {
+            max_file_bytes: 24u64,
+            max_rows: 100u64,
+            max_buckets: 100u64,
+            has_header: true,
+        }
+        assert match index_csv_file_to_cells(p_big, 2u8, tight_bytes) {
+            .Err(.Io { err: .MaxFileBytesExceeded }) => true,
+            _ => false,
+        }
+
+        // Max rows cap rejected.
+        let tight_rows = CsvGeoLimits {
+            max_file_bytes: 4096u64,
+            max_rows: 2u64,
+            max_buckets: 100u64,
+            has_header: true,
+        }
+        assert match index_csv_file_to_cells(p_big, 2u8, tight_rows) {
+            .Err(.MaxRowsExceeded) => true,
+            _ => false,
+        }
+
+        // Invalid resolution (> MAX_RESOLUTION) rejected.
+        assert match index_csv_file_to_cells(p_big, 11u8, lim) {
+            .Err(.InvalidResolution) => true,
+            _ => false,
+        }
+    }
+}
+
+test "06_receipt_sanitizer_blocks_handcrafted_host_paths" {
+    let forged = HexGeoReceipt {
+        paths_redacted: false,
+        coords_redacted: false,
+        input_name: "/private/var/secret/tenant_z/fleet_gps.csv",
+        output_name: "/var/folders/aa/bb/export.geojson",
+        resolution: 5u8,
+        rows_parsed: 120u64,
+        bucket_count: 14u64,
+        total_weight: 42.5f64,
+        output_bytes: 4096u64,
+        crc32c: 0xAABBCCDDu32,
+        elapsed_us: 88u64,
+    }
+    let json = render_receipt_json(forged)
+    assert str_contains_t(json, "\"paths_redacted\":true")
+    assert str_contains_t(json, "\"coords_redacted\":true")
+    assert str_contains_t(json, "\"input_name\":\"fleet_gps.csv\"")
+    assert str_contains_t(json, "\"output_name\":\"export.geojson\"")
+    assert str_contains_t(json, "\"crc32c\":\"0xaabbccdd\"")
+    assert !str_contains_t(json, "/private/var/")
+    assert !str_contains_t(json, "tenant_z")
+    assert !str_contains_t(json, "/var/folders/")
+}

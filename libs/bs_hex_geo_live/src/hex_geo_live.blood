@@ -1,0 +1,933 @@
+// SPDX-License-Identifier: MIT
+namespace bs_hex_geo_live
+
+/// Maximum on-disk CSV file size in bytes (16 MiB).
+pub const MAX_CSV_FILE_BYTES: u64 = 16777216u64
+/// Maximum geospatial CSV data rows accepted in a single ingest.
+pub const MAX_CSV_ROWS: u64 = 250000u64
+/// Maximum distinct hex buckets accepted or emitted in a single batch.
+pub const MAX_BUCKETS: u64 = 65536u64
+/// Maximum serialized GeoJSON FeatureCollection size in bytes (32 MiB).
+pub const MAX_GEOJSON_BYTES: u64 = 33554432u64
+/// POSIX `0600` owner read/write mode for atomic GeoJSON and receipt files.
+pub const FILE_MODE_PRIVATE: u32 = 0x180u32
+
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_COMMA: u8 = 44u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_DEL: u8 = 127u8
+
+priv const COORD_PLACES: u64 = 6u64
+priv const WEIGHT_PLACES: u64 = 6u64
+priv const MAX_SCALED_F64: f64 = 9.0e12f64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+
+/// Fail-closed error type for `bs_hex_geo_live` operations.
+@derive(Copy, Eq, Show)
+pub enum HexGeoError {
+    Io { err: bs_io_core.IoCoreError },
+    Hex { err: bm_hex_grid.HexError },
+    InvalidUtf8,
+    EmptyCsv,
+    MalformedRow { line: u64 },
+    InvalidCoord { line: u64 },
+    InvalidWeight { line: u64 },
+    MaxRowsExceeded,
+    MaxBucketsExceeded,
+    InvalidResolution,
+    InvalidOption,
+    OutputTooLarge,
+}
+
+/// Returns a stable snake_case error identifier.
+pub fn HexGeoError.label(err: HexGeoError) -> str {
+    match err {
+        .Io { err: e } => bs_io_core.IoCoreError.label(e),
+        .Hex { err: e } => bm_hex_grid.HexError.label(e),
+        .InvalidUtf8 => "invalid_utf8",
+        .EmptyCsv => "empty_csv",
+        .MalformedRow { line: _ } => "malformed_row",
+        .InvalidCoord { line: _ } => "invalid_coord",
+        .InvalidWeight { line: _ } => "invalid_weight",
+        .MaxRowsExceeded => "max_rows_exceeded",
+        .MaxBucketsExceeded => "max_buckets_exceeded",
+        .InvalidResolution => "invalid_resolution",
+        .InvalidOption => "invalid_option",
+        .OutputTooLarge => "output_too_large",
+    }
+}
+
+/// Ingestion bounds for CSV geospatial point files (`lat,lon,weight`).
+@derive(Copy, Eq, Show)
+pub struct CsvGeoLimits {
+    pub max_file_bytes: u64,
+    pub max_rows: u64,
+    pub max_buckets: u64,
+    pub has_header: bool,
+}
+
+/// Returns conservative default bounds for CSV geospatial ingestion.
+pub fn CsvGeoLimits.default() -> CsvGeoLimits {
+    CsvGeoLimits {
+        max_file_bytes: MAX_CSV_FILE_BYTES,
+        max_rows: MAX_CSV_ROWS,
+        max_buckets: MAX_BUCKETS,
+        has_header: false,
+    }
+}
+
+/// Returns default bounds configured to skip a leading CSV header line.
+pub fn CsvGeoLimits.with_header() -> CsvGeoLimits {
+    CsvGeoLimits {
+        max_file_bytes: MAX_CSV_FILE_BYTES,
+        max_rows: MAX_CSV_ROWS,
+        max_buckets: MAX_BUCKETS,
+        has_header: true,
+    }
+}
+
+/// Validated WGS 84 geographic point with finite numeric weight.
+@derive(Copy, Show)
+pub struct GeoPoint {
+    pub coord: bm_hex_grid.GeoCoord,
+    pub weight: f64,
+}
+
+/// Aggregated hexagonal cell bucket holding observation count and summed weight.
+@derive(Copy, Show)
+pub struct HexBucket {
+    pub cell: bm_hex_grid.HexCell,
+    pub count: u64,
+    pub weight_sum: f64,
+}
+
+/// Path- and coordinate-redacted JSON audit receipt for a live hex indexing run.
+pub struct HexGeoReceipt {
+    pub paths_redacted: bool,
+    pub coords_redacted: bool,
+    pub input_name: str,
+    pub output_name: str,
+    pub resolution: u8,
+    pub rows_parsed: u64,
+    pub bucket_count: u64,
+    pub total_weight: f64,
+    pub output_bytes: u64,
+    pub crc32c: u32,
+    pub elapsed_us: u64,
+}
+
+@derive(Copy)
+priv struct AggEntry {
+    raw: u64,
+    count: u64,
+    weight: f64,
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= B_UPPER_A && b <= B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let n = s.len()
+    let lo = 0u64
+    while lo < n && (s.byte(lo) == B_SPACE || s.byte(lo) == B_TAB) {
+        lo += 1u64
+    }
+    let hi = n
+    while hi > lo && (s.byte(hi - 1u64) == B_SPACE || s.byte(hi - 1u64) == B_TAB) {
+        hi -= 1u64
+    }
+    if lo == 0u64 && hi == n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_nonfinite_token(s: str) -> bool {
+    str_eq_ascii_ci(s, "nan")
+        || str_eq_ascii_ci(s, "+nan")
+        || str_eq_ascii_ci(s, "-nan")
+        || str_eq_ascii_ci(s, "inf")
+        || str_eq_ascii_ci(s, "+inf")
+        || str_eq_ascii_ci(s, "-inf")
+        || str_eq_ascii_ci(s, "infinity")
+        || str_eq_ascii_ci(s, "+infinity")
+        || str_eq_ascii_ci(s, "-infinity")
+}
+
+priv fn validate_limits(limits: CsvGeoLimits) -> Result<(), HexGeoError> {
+    if limits.max_file_bytes == 0u64 || limits.max_file_bytes > MAX_CSV_FILE_BYTES {
+        return .Err(.InvalidOption)
+    }
+    if limits.max_rows == 0u64 || limits.max_rows > MAX_CSV_ROWS {
+        return .Err(.InvalidOption)
+    }
+    if limits.max_buckets == 0u64 || limits.max_buckets > MAX_BUCKETS {
+        return .Err(.InvalidOption)
+    }
+    .Ok(())
+}
+
+priv fn parse_finite_f64_token(tok: str) -> Result<f64, ()> {
+    let trimmed = trim_ascii_ws(tok)
+    if trimmed.len() == 0u64 || is_nonfinite_token(trimmed) {
+        return .Err(())
+    }
+    let val = try {
+        std.num.parse_f64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .Err(()),
+    }
+    if !std.f64.is_finite(val) {
+        return .Err(())
+    }
+    .Ok(val)
+}
+
+priv fn slice_str(s: str, start: u64, end_excl: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end_excl - start)
+    for i in start..end_excl {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn split_three_csv_fields(line: str, line_no: u64) -> Result<(str, str, str), HexGeoError> {
+    let n = line.len()
+    let c1 = n
+    let c2 = n
+    let commas = 0u64
+    for i in 0u64..n {
+        let b = line.byte(i)
+        if b < B_SPACE && b != B_TAB {
+            return .Err(.MalformedRow { line: line_no })
+        }
+        if b == B_DEL || b == B_QUOTE {
+            return .Err(.MalformedRow { line: line_no })
+        }
+        if b == B_COMMA {
+            if commas == 0u64 {
+                c1 = i
+            } else if commas == 1u64 {
+                c2 = i
+            } else {
+                return .Err(.MalformedRow { line: line_no })
+            }
+            commas += 1u64
+        }
+    }
+    if commas != 2u64 {
+        return .Err(.MalformedRow { line: line_no })
+    }
+    .Ok((slice_str(line, 0u64, c1), slice_str(line, c1 + 1u64, c2), slice_str(line, c2 + 1u64, n)))
+}
+
+priv fn is_standard_header(f0: str, f1: str, f2: str) -> bool {
+    let a = trim_ascii_ws(f0)
+    let b = trim_ascii_ws(f1)
+    let c = trim_ascii_ws(f2)
+    let lat_ok = str_eq_ascii_ci(a, "lat") || str_eq_ascii_ci(a, "latitude")
+    let lon_ok = str_eq_ascii_ci(b, "lon") || str_eq_ascii_ci(b, "lng") || str_eq_ascii_ci(b, "longitude")
+    let w_ok = str_eq_ascii_ci(c, "weight") || str_eq_ascii_ci(c, "value")
+    lat_ok && lon_ok && w_ok
+}
+
+/// Parses bounded UTF-8 `lat,lon,weight` CSV bytes into validated `GeoPoint` entries.
+pub fn parse_geo_csv_bytes(data: [u8], limits: CsvGeoLimits) -> Result<Vec<GeoPoint>, HexGeoError> {
+    validate_limits(limits)?
+    if data.len() > limits.max_file_bytes {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    let text = try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8),
+    }
+
+    let points: Vec<GeoPoint> = []
+    let n = text.len()
+    let pos = 0u64
+    let line_no = 0u64
+    let seen_non_empty = false
+
+    while pos < n {
+        let start = pos
+        while pos < n && text.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let end_excl = pos
+        if pos < n && text.byte(pos) == B_LF {
+            pos += 1u64
+        }
+        if end_excl > start && text.byte(end_excl - 1u64) == B_CR {
+            end_excl -= 1u64
+        }
+        line_no += 1u64
+
+        let raw_line = slice_str(text, start, end_excl)
+        let trimmed_line = trim_ascii_ws(raw_line)
+        if trimmed_line.len() == 0u64 {
+            continue
+        }
+
+        let (f0, f1, f2) = split_three_csv_fields(trimmed_line, line_no)?
+        if !seen_non_empty {
+            seen_non_empty = true
+            if limits.has_header || is_standard_header(f0, f1, f2) {
+                continue
+            }
+        }
+
+        if points.len() >= limits.max_rows {
+            return .Err(.MaxRowsExceeded)
+        }
+
+        let lat = match parse_finite_f64_token(f0) {
+            .Ok(v) => v,
+            .Err(()) => return .Err(.InvalidCoord { line: line_no }),
+        }
+        let lon = match parse_finite_f64_token(f1) {
+            .Ok(v) => v,
+            .Err(()) => return .Err(.InvalidCoord { line: line_no }),
+        }
+        let weight = match parse_finite_f64_token(f2) {
+            .Ok(v) => v,
+            .Err(()) => return .Err(.InvalidWeight { line: line_no }),
+        }
+        let coord = match bm_hex_grid.GeoCoord.new(lat, lon) {
+            .Ok(c) => c,
+            .Err(_) => return .Err(.InvalidCoord { line: line_no }),
+        }
+        points.push(GeoPoint { coord: coord, weight: weight })
+    }
+
+    if points.len() == 0u64 {
+        return .Err(.EmptyCsv)
+    }
+    .Ok(points)
+}
+
+priv fn sift_down_agg(mut arr: Vec<AggEntry>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl {
+            break
+        }
+        let swap_idx = root
+        if arr[swap_idx].raw < arr[left].raw {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end_excl && arr[swap_idx].raw < arr[right].raw {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_agg_entries(mut arr: Vec<AggEntry>) {
+    let n = arr.len()
+    if n < 2u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_agg(mut arr, i, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end_excl]
+        arr[end_excl] = tmp
+        sift_down_agg(mut arr, 0u64, end_excl)
+    }
+}
+
+priv fn merge_agg_entries(
+    mut entries: Vec<AggEntry>,
+    max_buckets: u64,
+) -> Result<Vec<HexBucket>, HexGeoError> {
+    if entries.len() == 0u64 {
+        let empty: Vec<HexBucket> = []
+        return .Ok(empty)
+    }
+    sort_agg_entries(mut entries)
+    let out: Vec<HexBucket> = []
+    let idx = 0u64
+    let n = entries.len()
+    while idx < n {
+        if out.len() >= max_buckets {
+            return .Err(.MaxBucketsExceeded)
+        }
+        let cur_raw = entries[idx].raw
+        let cur_count = entries[idx].count
+        let cur_weight = entries[idx].weight
+        idx += 1u64
+        while idx < n && entries[idx].raw == cur_raw {
+            cur_count += entries[idx].count
+            cur_weight += entries[idx].weight
+            if !std.f64.is_finite(cur_weight) {
+                return .Err(.InvalidWeight { line: 0u64 })
+            }
+            idx += 1u64
+        }
+        out.push(HexBucket {
+            cell: bm_hex_grid.HexCell { raw: cur_raw },
+            count: cur_count,
+            weight_sum: cur_weight,
+        })
+    }
+    .Ok(out)
+}
+
+/// Aggregates validated geographic points into canonically sorted `HexBucket` cells at `res`.
+pub fn aggregate_points_to_cells(
+    points: [GeoPoint],
+    res: u8,
+    max_buckets: u64,
+) -> Result<Vec<HexBucket>, HexGeoError> {
+    if res > bm_hex_grid.MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    if max_buckets == 0u64 || max_buckets > MAX_BUCKETS {
+        return .Err(.InvalidOption)
+    }
+    let entries: Vec<AggEntry> = Vec.with_capacity<AggEntry>(points.len())
+    for i in 0u64..points.len() {
+        let pt = points[i]
+        if !std.f64.is_finite(pt.weight) {
+            return .Err(.InvalidWeight { line: i + 1u64 })
+        }
+        let cell = match bm_hex_grid.lat_lon_to_cell(pt.coord, res) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Hex { err: e }),
+        }
+        entries.push(AggEntry { raw: cell.raw, count: 1u64, weight: pt.weight })
+    }
+    merge_agg_entries(mut entries, max_buckets)
+}
+
+/// Safely reads an on-disk `lat,lon,weight` CSV file (`O_NOFOLLOW`, bounded) and aggregates points into hex buckets.
+pub fn index_csv_file_to_cells(
+    in_path: str,
+    res: u8,
+    limits: CsvGeoLimits,
+) -> Result<Vec<HexBucket>, HexGeoError> needs { std.sys.Fs } {
+    validate_limits(limits)?
+    if res > bm_hex_grid.MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    let raw = match bs_io_core.read_regular_file_safe(in_path, limits.max_file_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let points = parse_geo_csv_bytes(std.buf.view_of(raw), limits)?
+    aggregate_points_to_cells(points, res, limits.max_buckets)
+}
+
+priv fn sift_down_u64(mut arr: Vec<u64>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl {
+            break
+        }
+        let swap_idx = root
+        if arr[swap_idx] < arr[left] {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end_excl && arr[swap_idx] < arr[right] {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_u64(mut arr: Vec<u64>) {
+    let n = arr.len()
+    if n < 2u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_u64(mut arr, i, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end_excl]
+        arr[end_excl] = tmp
+        sift_down_u64(mut arr, 0u64, end_excl)
+    }
+}
+
+priv fn binary_search_u64(sorted: [u64], target: u64) -> bool {
+    let lo = 0u64
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = sorted[mid]
+        if v == target {
+            return true
+        }
+        if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Filters `buckets` to cells within the filled `k`-ring disk around `origin_cell` (same resolution).
+pub fn query_k_ring_buckets(
+    buckets: [HexBucket],
+    origin_cell: bm_hex_grid.HexCell,
+    k: u32,
+) -> Result<Vec<HexBucket>, HexGeoError> {
+    let origin_res = match bm_hex_grid.HexCell.resolution(origin_cell) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Hex { err: e }),
+    }
+    let disk = match bm_hex_grid.grid_disk(origin_cell, k) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(.Hex { err: e }),
+    }
+    let disk_raws: Vec<u64> = Vec.with_capacity<u64>(disk.len())
+    for i in 0u64..disk.len() {
+        disk_raws.push(disk[i].raw)
+    }
+    sort_u64(mut disk_raws)
+
+    let matched: Vec<AggEntry> = []
+    for i in 0u64..buckets.len() {
+        let b = buckets[i]
+        let b_res = match bm_hex_grid.HexCell.resolution(b.cell) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(.Hex { err: e }),
+        }
+        if b_res != origin_res {
+            return .Err(.InvalidResolution)
+        }
+        if !std.f64.is_finite(b.weight_sum) {
+            return .Err(.InvalidWeight { line: 0u64 })
+        }
+        if binary_search_u64(disk_raws, b.cell.raw) {
+            matched.push(AggEntry { raw: b.cell.raw, count: b.count, weight: b.weight_sum })
+        }
+    }
+    merge_agg_entries(mut matched, MAX_BUCKETS)
+}
+
+/// Rolls up `buckets` to ancestor resolution `parent_res`, merging counts and weights per parent cell.
+pub fn rollup_to_parent_res(
+    buckets: [HexBucket],
+    parent_res: u8,
+) -> Result<Vec<HexBucket>, HexGeoError> {
+    if parent_res > bm_hex_grid.MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    if buckets.len() > MAX_BUCKETS {
+        return .Err(.MaxBucketsExceeded)
+    }
+    let entries: Vec<AggEntry> = Vec.with_capacity<AggEntry>(buckets.len())
+    for i in 0u64..buckets.len() {
+        let b = buckets[i]
+        if !std.f64.is_finite(b.weight_sum) {
+            return .Err(.InvalidWeight { line: 0u64 })
+        }
+        let parent = match bm_hex_grid.cell_to_parent(b.cell, parent_res) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(.Hex { err: e }),
+        }
+        entries.push(AggEntry { raw: parent.raw, count: b.count, weight: b.weight_sum })
+    }
+    merge_agg_entries(mut entries, MAX_BUCKETS)
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    if places == 0u64 {
+        return
+    }
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = places
+    let probe = frac
+    while last_nonzero > 0u64 && (probe % 10u64) == 0u64 {
+        probe /= 10u64
+        last_nonzero -= 1u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_dp(mut out: std.bytes.Bytes, val: f64, places: u64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let abs_v = std.f64.abs(val)
+    let eff_places = if abs_v > MAX_SCALED_F64 { 0u64 } else { places }
+    let mult = 1.0f64
+    let scale = 1u64
+    for _i in 0u64..eff_places {
+        mult *= 10.0f64
+        scale *= 10u64
+    }
+    let scaled = std.f64.round(abs_v * mult).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    out.push_u64(scaled / scale)
+    push_fixed_digits(mut out, scaled % scale, eff_places)
+}
+
+priv fn push_geojson_pos(mut out: std.bytes.Bytes, c: bm_hex_grid.GeoCoord) {
+    // RFC 7946 §3.1.1: GeoJSON positions are [longitude, latitude].
+    out.push_str("[")
+    push_f64_dp(mut out, c.lon_deg, COORD_PLACES)
+    out.push_str(",")
+    push_f64_dp(mut out, c.lat_deg, COORD_PLACES)
+    out.push_str("]")
+}
+
+/// Exports `buckets` as a valid RFC 7946 GeoJSON `FeatureCollection` of closed 6-vertex hexagon `Polygon` features.
+pub fn export_geojson_feature_collection(buckets: [HexBucket]) -> Result<str, HexGeoError> {
+    if buckets.len() > MAX_BUCKETS {
+        return .Err(.MaxBucketsExceeded)
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + buckets.len() * 320u64)
+    out.push_str("{\"type\":\"FeatureCollection\",\"features\":[")
+    for i in 0u64..buckets.len() {
+        let b = buckets[i]
+        if !std.f64.is_finite(b.weight_sum) {
+            return .Err(.InvalidWeight { line: 0u64 })
+        }
+        let res = match bm_hex_grid.HexCell.resolution(b.cell) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(.Hex { err: e }),
+        }
+        let hex_id = match bm_hex_grid.HexCell.to_hex_str(b.cell) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(.Hex { err: e }),
+        }
+        let boundary = match bm_hex_grid.cell_boundary(b.cell) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(.Hex { err: e }),
+        }
+        if boundary.len() != 6u64 {
+            return .Err(.Hex { err: .InvalidCell })
+        }
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("{\"type\":\"Feature\",\"id\":\"")
+        out.push_str(hex_id)
+        out.push_str("\",\"properties\":{")
+        bs_io_core.json_append_kv_str(mut out, .First, "cell", hex_id)
+        bs_io_core.json_append_kv_u64(mut out, .Next, "resolution", res.to_u64())
+        bs_io_core.json_append_kv_u64(mut out, .Next, "count", b.count)
+        bs_io_core.json_append_kv_f64(mut out, .Next, "weight_sum", b.weight_sum, WEIGHT_PLACES)
+        out.push_str("},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[")
+        for v in 0u64..6u64 {
+            if v > 0u64 {
+                out.push_str(",")
+            }
+            push_geojson_pos(mut out, boundary[v])
+        }
+        // RFC 7946 §3.1.6: close the linear ring by repeating the first vertex.
+        out.push_str(",")
+        push_geojson_pos(mut out, boundary[0u64])
+        out.push_str("]]}}")
+        if out.len() > MAX_GEOJSON_BYTES {
+            return .Err(.OutputTooLarge)
+        }
+    }
+    out.push_str("]}\n")
+    if out.len() > MAX_GEOJSON_BYTES {
+        return .Err(.OutputTooLarge)
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn map_sys_io_err(err: std.sys.IoError) -> bs_io_core.IoCoreError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .Exists => .Exists,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn reject_target_if_symlink_or_dir(path: str) -> Result<(), HexGeoError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(.Io { err: map_sys_io_err(e) }),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.Io { err: .SymlinkRejected })
+    }
+    if status == 2i32 {
+        return .Err(.Io { err: .IsDir })
+    }
+    if status == 3i32 {
+        return .Err(.Io { err: .NotRegularFile })
+    }
+    .Ok(())
+}
+
+priv fn str_to_buf(s: str) -> buf<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    out.into_buf()
+}
+
+priv fn write_file_atomic_0600(
+    path: str,
+    data: buf<u8>,
+) -> Result<bs_io_core.WriteReceipt, HexGeoError> needs { std.sys.Fs } {
+    let valid_path = match bs_io_core.validate_safe_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    reject_target_if_symlink_or_dir(valid_path)?
+    let slice = std.buf.view_of(data)
+    let len = slice.len()
+    let crc = bs_io_core.crc32c(slice)
+
+    let af = try {
+        std.sys.AtomicFile.create(valid_path, FILE_MODE_PRIVATE)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    let wr: Result<(), HexGeoError> = try {
+        if len > 0u64 {
+            std.sys.AtomicFile.write_all(af, slice)?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    match wr {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match reject_target_if_symlink_or_dir(valid_path) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    .Ok(bs_io_core.WriteReceipt {
+        output_name: bs_io_core.sanitize_source_name(valid_path),
+        bytes_written: len,
+        crc32c: crc,
+    })
+}
+
+/// Atomically writes `buckets` as a `0600` RFC 7946 GeoJSON `FeatureCollection` file with symlink and traversal guards.
+pub fn write_hex_geojson_file(
+    out_path: str,
+    buckets: [HexBucket],
+) -> Result<bs_io_core.WriteReceipt, HexGeoError> needs { std.sys.Fs, std.sys.Clock } {
+    let _stamp = bs_io_core.now_ns()
+    let geojson = export_geojson_feature_collection(buckets)?
+    write_file_atomic_0600(out_path, str_to_buf(geojson))
+}
+
+/// Safely reads a bounded UTF-8 GeoJSON file from disk via `bs_io_core` (`O_NOFOLLOW`, traversal guarded).
+pub fn read_hex_geojson_file(
+    in_path: str,
+    max_bytes: u64,
+) -> Result<str, HexGeoError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 || max_bytes > MAX_GEOJSON_BYTES {
+        return .Err(.InvalidOption)
+    }
+    let raw = match bs_io_core.read_regular_file_safe(in_path, max_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let slice = std.buf.view_of(raw)
+    let out = std.bytes.Bytes.with_capacity(slice.len())
+    out.push_bytes(slice)
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+/// End-to-end bounded CSV ingest -> hex aggregation at `res` -> atomic `0600` GeoJSON export -> redacted receipt.
+pub fn index_csv_to_geojson_file(
+    in_path: str,
+    out_geojson_path: str,
+    res: u8,
+    limits: CsvGeoLimits,
+) -> Result<HexGeoReceipt, HexGeoError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_in = match bs_io_core.validate_safe_path(in_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let valid_out = match bs_io_core.validate_safe_path(out_geojson_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let buckets = index_csv_file_to_cells(valid_in, res, limits)?
+    let rows_parsed = 0u64
+    let total_weight = 0.0f64
+    for i in 0u64..buckets.len() {
+        rows_parsed += buckets[i].count
+        total_weight += buckets[i].weight_sum
+        if !std.f64.is_finite(total_weight) {
+            return .Err(.InvalidWeight { line: 0u64 })
+        }
+    }
+    let write_rec = write_hex_geojson_file(valid_out, buckets)?
+    let end_ns = bs_io_core.now_ns()
+    .Ok(HexGeoReceipt {
+        paths_redacted: true,
+        coords_redacted: true,
+        input_name: bs_io_core.sanitize_source_name(valid_in),
+        output_name: write_rec.output_name,
+        resolution: res,
+        rows_parsed: rows_parsed,
+        bucket_count: buckets.len(),
+        total_weight: total_weight,
+        output_bytes: write_rec.bytes_written,
+        crc32c: write_rec.crc32c,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+/// Renders a deterministic, path- and coordinate-redacted JSON audit receipt.
+pub fn render_receipt_json(receipt: HexGeoReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"paths_redacted\":")
+    // Force redaction flags true regardless of caller struct state.
+    if receipt.paths_redacted {
+        out.push_str("true")
+    } else {
+        out.push_str("true")
+    }
+    out.push_str(",\"coords_redacted\":")
+    if receipt.coords_redacted {
+        out.push_str("true")
+    } else {
+        out.push_str("true")
+    }
+    let safe_in = bs_io_core.sanitize_source_name(receipt.input_name)
+    let safe_out = bs_io_core.sanitize_source_name(receipt.output_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "input_name", safe_in)
+    bs_io_core.json_append_kv_str(mut out, .Next, "output_name", safe_out)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "resolution", receipt.resolution.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "rows_parsed", receipt.rows_parsed)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "bucket_count", receipt.bucket_count)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "total_weight", receipt.total_weight, WEIGHT_PLACES)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "output_bytes", receipt.output_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "crc32c", bs_io_core.format_hex_u32(receipt.crc32c))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", receipt.elapsed_us)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Atomically writes a path- and coordinate-redacted `0600` JSON audit receipt to disk.
+pub fn write_receipt_json_file(
+    path: str,
+    receipt: HexGeoReceipt,
+) -> Result<bs_io_core.WriteReceipt, HexGeoError> needs { std.sys.Fs, std.sys.Clock } {
+    let _stamp = bs_io_core.now_ns()
+    let json = render_receipt_json(receipt)
+    write_file_atomic_0600(path, str_to_buf(json))
+}
