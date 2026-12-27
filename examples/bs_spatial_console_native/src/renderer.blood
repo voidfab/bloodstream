@@ -18,6 +18,9 @@ pub const QUAD_UNIFORM_STRIDE_BYTES: u64 = 256u64
 pub const QUAD_UNIFORM_STRIDE_FLOATS: u64 = 64u64
 pub const CONSOLE_RADIUS: f64 = 1.80f64
 pub const LOGS_RADIUS: f64 = 1.72f64
+pub const SPARK_SAMPLE_COUNT: u64 = 24u64
+priv const SPARK_BUF_BYTES: u64 = bm_security_console_app.ENTITY_COUNT * bm_panel_raster.PACKED_SPARKLINE_BYTES
+priv const SPARK_PTS_BUF_BYTES: u64 = bm_security_console_app.ENTITY_COUNT * SPARK_SAMPLE_COUNT * bm_panel_raster.PACKED_SPARKLINE_POINT_BYTES
 
 pub const MSL_POSTFX_HDR_LIB: str = """
 #include <metal_stdlib>
@@ -1857,6 +1860,12 @@ priv struct Panel2Sig {
     pub isolated_mask: u32,
     pub acked_mask: u32,
     pub status_sig: u64,
+}
+
+@derive(Copy, Eq)
+priv struct SparkSig {
+    pub valid: bool,
+    pub status_codes_sig: u64,
     pub spark_sig: u64,
 }
 
@@ -1910,7 +1919,7 @@ priv fn compute_dirty_sigs(
     search_query: str,
     search_focused: bool,
     fps_q: i64,
-) -> (Panel0Sig, Panel1Sig, Panel2Sig, Panel3Sig, Panel4Sig, DockSig) {
+) -> (Panel0Sig, Panel1Sig, Panel2Sig, Panel3Sig, Panel4Sig, DockSig, SparkSig) {
     let iso_mask = 0u32
     let ack_mask = 0u32
     let status_codes_sig = 2166136261u64
@@ -1977,6 +1986,10 @@ priv fn compute_dirty_sigs(
         isolated_mask: iso_mask,
         acked_mask: ack_mask,
         status_sig: st_sig,
+    }
+    let s_spark = SparkSig {
+        valid: true,
+        status_codes_sig: status_codes_sig,
         spark_sig: spark_sig,
     }
     let s3 = Panel3Sig {
@@ -2011,7 +2024,104 @@ priv fn compute_dirty_sigs(
         sel_status: sel_status,
         fps_q: fps_q,
     }
-    (s0, s1, s2, s3, s4, sd)
+    (s0, s1, s2, s3, s4, sd, s_spark)
+}
+
+priv fn spark_pack_premul_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let af = a.to_f32() / 255.0f32
+    let pr = clamp_u8_f32(r.to_f32() * af).to_u32()
+    let pg = clamp_u8_f32(g.to_f32() * af).to_u32()
+    let pb = clamp_u8_f32(b.to_f32() * af).to_u32()
+    pr | (pg << 8u32) | (pb << 16u32) | (a.to_u32() << 24u32)
+}
+
+priv fn spark_pack_clip_axis(lo: i64, hi: i64) -> u32 {
+    let a = if lo < 0i64 { 0u32 } else if lo > 65535i64 { 65535u32 } else { lo.to_u32() }
+    let b = if hi < 0i64 { 0u32 } else if hi > 65535i64 { 65535u32 } else { hi.to_u32() }
+    a | (b << 16u32)
+}
+
+priv fn spark_status_rgb(st: bm_security_console_app.HealthStatus) -> (u8, u8, u8) {
+    match st {
+        .Nominal => (46u8, 194u8, 126u8),
+        .Degraded => (229u8, 165u8, 10u8),
+        .Critical => (255u8, 90u8, 54u8),
+        .Isolated => (110u8, 163u8, 209u8),
+    }
+}
+
+pub fn build_health_sparklines(
+    app: bm_security_console_app.SecurityConsoleApp,
+) -> Result<bm_panel_raster.PackedSparklineBuffers, bm_panel_raster.PanelPrimitiveError> {
+    let sparklines: Vec<bm_panel_raster.UiSparkline> = Vec.with_capacity(bm_security_console_app.ENTITY_COUNT)
+    let all_pts: Vec<bm_panel_raster.SparklinePoint> = Vec.with_capacity(bm_security_console_app.ENTITY_COUNT * SPARK_SAMPLE_COUNT)
+    let lw = PANEL_TEX_W.to_u32()
+    let lh = PANEL_TEX_H.to_u32()
+    for i in 0u32..bm_security_console_app.ENTITY_COUNT.to_u32() {
+        let ent = app.entities[i.to_u64()]
+        let n = ent.spark.len()
+        if n < 2u64 {
+            return .Err(.InvalidSparkline)
+        }
+        let vals: Vec<f64> = Vec.with_capacity(SPARK_SAMPLE_COUNT)
+        let lo = 1.0e9f64
+        let hi = -1.0e9f64
+        for s in 0u64..SPARK_SAMPLE_COUNT {
+            let u = s.to_f64() / (SPARK_SAMPLE_COUNT - 1u64).to_f64()
+            let pos = u * (n - 1u64).to_f64()
+            let i0 = pos.to_u64()
+            let i1 = if i0 + 1u64 < n { i0 + 1u64 } else { n - 1u64 }
+            let frac = pos - i0.to_f64()
+            let v = ent.spark[i0].to_f64() * (1.0f64 - frac) + ent.spark[i1].to_f64() * frac
+            if !std.f64.is_finite(v) {
+                return .Err(.InvalidRecordValue)
+            }
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+            vals.push(v)
+        }
+        let lo_p = lo - 2.0f64
+        let hi_p = hi + 2.0f64
+        let span = if hi_p - lo_p < 4.0f64 { 4.0f64 } else { hi_p - lo_p }
+        let (sx, sy, sw, sh) = health_spark_rect(i)
+        let pad = 4.0f64
+        let inner_w = sw.to_f64() - pad * 2.0f64
+        let inner_h = sh.to_f64() - pad * 2.0f64
+        let baseline_y = (sy + sh - 3i64).to_f32()
+        let ent_pts: Vec<bm_panel_raster.SparklinePoint> = Vec.with_capacity(SPARK_SAMPLE_COUNT)
+        let pt_offset = all_pts.len().to_u32()
+        for s in 0u64..SPARK_SAMPLE_COUNT {
+            let u = s.to_f64() / (SPARK_SAMPLE_COUNT - 1u64).to_f64()
+            let pt = bm_panel_raster.SparklinePoint {
+                x: (sx.to_f64() + pad + u * inner_w).to_f32(),
+                y: (sy.to_f64() + pad + inner_h - ((vals[s] - lo_p) / span) * inner_h).to_f32(),
+            }
+            ent_pts.push(pt)
+            all_pts.push(pt)
+        }
+        let (cr, cg, cb) = spark_status_rgb(ent.status)
+        let stroke_rgba = spark_pack_premul_rgba8(cr, cg, cb, 255u8)
+        let fill_top_rgba = spark_pack_premul_rgba8(cr, cg, cb, 108u8)
+        let fill_bot_rgba = spark_pack_premul_rgba8(cr, cg, cb, 12u8)
+        let clip_x = spark_pack_clip_axis(sx + 2i64, sx + sw - 2i64)
+        let clip_y = spark_pack_clip_axis(sy + 2i64, sy + sh - 2i64)
+        let sp = bm_panel_raster.compile_sparkline(
+            ent_pts,
+            pt_offset,
+            baseline_y,
+            2.0f32,
+            stroke_rgba,
+            fill_top_rgba,
+            fill_bot_rgba,
+            bm_panel_raster.SPARKLINE_FLAG_AREA_FILL | bm_panel_raster.SPARKLINE_FLAG_CLIP,
+            clip_x,
+            clip_y,
+            lw,
+            lh,
+        )?
+        sparklines.push(sp)
+    }
+    bm_panel_raster.pack_sparkline_buffers(sparklines, all_pts, lw, lh)
 }
 
 @derive(Copy)
@@ -2050,6 +2160,9 @@ pub struct ConsoleRenderer {
     pub postfx_up_fs: metal.Function,
     pub postfx_glare_fs: metal.Function,
     pub postfx_split_fs: metal.Function,
+    pub panel_raster_lib: metal.Library,
+    pub spark_vs: metal.Function,
+    pub spark_fs: metal.Function,
     pub pipe_rgba: metal.RenderPipeline,
     pub pipe_bgra: metal.RenderPipeline,
     pub pipe_mrt: metal.RenderPipeline,
@@ -2073,6 +2186,7 @@ pub struct ConsoleRenderer {
     pub postfx_glare_pipe: metal.RenderPipeline,
     pub postfx_split_rgba: metal.RenderPipeline,
     pub postfx_split_bgra: metal.RenderPipeline,
+    pub spark_pipe: metal.RenderPipeline,
     pub depth_state: metal.DepthStencilState,
     pub sampler: metal.Sampler,
     pub ui_sampler: metal.Sampler,
@@ -2083,6 +2197,7 @@ pub struct ConsoleRenderer {
     pub y_tex: metal.Texture,
     pub uv_tex: metal.Texture,
     pub panel_texs: Vec<metal.Texture>,
+    pub health_base_tex: metal.Texture,
     pub proc_cam_tex: metal.Texture,
     pub cam_overlay_tex: metal.Texture,
     pub dock_tex: metal.Texture,
@@ -2094,6 +2209,10 @@ pub struct ConsoleRenderer {
     pub proc_cam_uniform_buf: metal.Buffer,
     pub postfx_uniform_buf: metal.Buffer,
     pub postfx_pass_buf: metal.Buffer,
+    pub spark_frame_buf: metal.Buffer,
+    pub spark_params_buf: metal.Buffer,
+    pub spark_buf: metal.Buffer,
+    pub spark_pts_buf: metal.Buffer,
     pub offscreen_color: metal.Texture,
     pub offscreen_depth: metal.Texture,
     pub hdr_tex: metal.Texture,
@@ -2107,6 +2226,8 @@ pub struct ConsoleRenderer {
     pub width: u64,
     pub height: u64,
     pub panel_raster_count: u64,
+    pub spark_encode_count: u64,
+    pub spark_dirty: bool,
     pub cam_time_s: f32,
     pub last_fps: f64,
     pub last_frame_ms: f64,
@@ -2119,6 +2240,7 @@ pub struct ConsoleRenderer {
     sig_p0: Panel0Sig,
     sig_p1: Panel1Sig,
     sig_p2: Panel2Sig,
+    sig_spark: SparkSig,
     sig_p3: Panel3Sig,
     sig_p4: Panel4Sig,
     sig_dock: DockSig,
@@ -2192,6 +2314,10 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
     let postfx_glare_fs = postfx_lib.new_function("postfx_hdr_fs_anamorphic_glare")?
     let postfx_split_fs = postfx_lib.new_function("postfx_hdr_fs_split_composite")?
 
+    let panel_raster_lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+    let spark_vs = panel_raster_lib.new_function("panel_sparkline_vs")?
+    let spark_fs = panel_raster_lib.new_function("panel_sparkline_fs")?
+
     let mrt_fmts: [metal.TextureFormat; 3] = [.Rgba16Float, .R8Unorm, .Rgba16Float]
     let pipe_rgba = dev.new_render_pipeline(console_vs, console_fs, [.Rgba8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
     let pipe_bgra = dev.new_render_pipeline(console_vs, console_fs, [.Bgra8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
@@ -2216,6 +2342,7 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
     let postfx_glare_pipe = dev.new_render_pipeline(postfx_vs, postfx_glare_fs, [.Rgba16Float], .None, 1u32, .Opaque, false)?
     let postfx_split_rgba = dev.new_render_pipeline(postfx_vs, postfx_split_fs, [.Rgba8Unorm], .None, 1u32, .Opaque, false)?
     let postfx_split_bgra = dev.new_render_pipeline(postfx_vs, postfx_split_fs, [.Bgra8Unorm], .None, 1u32, .Opaque, false)?
+    let spark_pipe = dev.new_render_pipeline(spark_vs, spark_fs, [.Rgba8Unorm], .None, 1u32, .PremultipliedAlpha, false)?
 
     let depth_state = dev.new_depth_stencil_state(.Less, true)?
     let sampler = dev.new_sampler_ex(.Linear, .Linear, .Linear, .ClampToEdge, .ClampToEdge, ANISO_LEVEL)?
@@ -2244,6 +2371,7 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         panel_vbs.push(move vb)
     }
 
+    let health_base_tex = dev.new_texture_2d_ex(PANEL_TEX_W, PANEL_TEX_H, 1u32, 1u32, .Rgba8Unorm, panel_usage, .Shared)?
     let proc_cam_tex = dev.new_texture_2d_ex(PANEL_TEX_W, PANEL_TEX_H, PANEL_MIP_LEVELS, 1u32, .Rgba8Unorm, panel_usage, .Private)?
     let cam_overlay_tex = dev.new_texture_2d_ex(PANEL_TEX_W, PANEL_TEX_H, PANEL_MIP_LEVELS, 1u32, .Rgba8Unorm, panel_usage, .Shared)?
     let dock_tex = dev.new_texture_2d_ex(DOCK_TEX_W, DOCK_TEX_H, 1u32, 1u32, .Rgba8Unorm, panel_usage, .Shared)?
@@ -2265,6 +2393,13 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
     let proc_cam_uniform_buf = dev.new_buffer(QUAD_UNIFORM_STRIDE_BYTES)?
     let postfx_uniform_buf = dev.new_buffer(UNIFORM_STRIDE_BYTES)?
     let postfx_pass_buf = dev.new_buffer(8u64 * UNIFORM_STRIDE_BYTES)?
+    let spark_frame_buf = dev.new_buffer(bm_panel_raster.PACKED_FRAME_BYTES)?
+    spark_frame_buf.write_f32(0u64, [PANEL_TEX_W.to_f32(), PANEL_TEX_H.to_f32(), 1.0f32, 1.0f32])?
+    let spark_params_buf = dev.new_buffer(bm_panel_raster.PANEL_RENDER_PARAMS_BYTES)?
+    let sp_params = bm_panel_raster.pack_panel_render_params(false)
+    spark_params_buf.write(0u64, sp_params.view_of()[0u64..sp_params.len()])?
+    let spark_buf = dev.new_buffer(SPARK_BUF_BYTES)?
+    let spark_pts_buf = dev.new_buffer(SPARK_PTS_BUF_BYTES)?
     let color_usage = metal.TextureUsage { shader_read: true, shader_write: false, render_target: true }
     let depth_usage = metal.TextureUsage { shader_read: false, shader_write: false, render_target: true }
     let offscreen_color = dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Rgba8Unorm, color_usage, .Shared)?
@@ -2312,6 +2447,9 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         postfx_up_fs: move postfx_up_fs,
         postfx_glare_fs: move postfx_glare_fs,
         postfx_split_fs: move postfx_split_fs,
+        panel_raster_lib: move panel_raster_lib,
+        spark_vs: move spark_vs,
+        spark_fs: move spark_fs,
         pipe_rgba: move pipe_rgba,
         pipe_bgra: move pipe_bgra,
         pipe_mrt: move pipe_mrt,
@@ -2335,6 +2473,7 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         postfx_glare_pipe: move postfx_glare_pipe,
         postfx_split_rgba: move postfx_split_rgba,
         postfx_split_bgra: move postfx_split_bgra,
+        spark_pipe: move spark_pipe,
         depth_state: move depth_state,
         sampler: move sampler,
         ui_sampler: move ui_sampler,
@@ -2345,6 +2484,7 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         y_tex: move y_tex,
         uv_tex: move uv_tex,
         panel_texs: move panel_texs,
+        health_base_tex: move health_base_tex,
         proc_cam_tex: move proc_cam_tex,
         cam_overlay_tex: move cam_overlay_tex,
         dock_tex: move dock_tex,
@@ -2356,6 +2496,10 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         proc_cam_uniform_buf: move proc_cam_uniform_buf,
         postfx_uniform_buf: move postfx_uniform_buf,
         postfx_pass_buf: move postfx_pass_buf,
+        spark_frame_buf: move spark_frame_buf,
+        spark_params_buf: move spark_params_buf,
+        spark_buf: move spark_buf,
+        spark_pts_buf: move spark_pts_buf,
         offscreen_color: move offscreen_color,
         offscreen_depth: move offscreen_depth,
         hdr_tex: move hdr_tex,
@@ -2369,6 +2513,8 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         width: width,
         height: height,
         panel_raster_count: 0u64,
+        spark_encode_count: 0u64,
+        spark_dirty: false,
         cam_time_s: 1.4f32,
         last_fps: 60.0f64,
         last_frame_ms: 16.6f64,
@@ -2380,7 +2526,8 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         dock_hover_tab: -1,
         sig_p0: Panel0Sig { valid: false, selected_entity: 0u32, exploded: false, explode_q: 0i64, isolated_mask: 0u32, status_sig: 0u64 },
         sig_p1: Panel1Sig { valid: false, selected_entity: 0u32, isolated_mask: 0u32, acked_mask: 0u32, status_sig: 0u64 },
-        sig_p2: Panel2Sig { valid: false, selected_entity: 0u32, isolated_mask: 0u32, acked_mask: 0u32, status_sig: 0u64, spark_sig: 0u64 },
+        sig_p2: Panel2Sig { valid: false, selected_entity: 0u32, isolated_mask: 0u32, acked_mask: 0u32, status_sig: 0u64 },
+        sig_spark: SparkSig { valid: false, status_codes_sig: 0u64, spark_sig: 0u64 },
         sig_p3: Panel3Sig { valid: false, solo_cam: -1, cam_tally_sig: 0u64 },
         sig_p4: Panel4Sig { valid: false, selected_entity: 0u32, log_count: 0u64, log_sig: 0u64, log_filter: 0u8, log_scoped: false, search_hash: 0u64, search_focused: false },
         sig_dock: DockSig { valid: false, selected_entity: 0u32, active_panel: 0u32, in_primary: false, sel_status: 0u8, fps_q: -1i64 },
@@ -2537,7 +2684,7 @@ pub fn ConsoleRenderer.sync_panel_textures(
     ui: ConsoleUiState,
 ) needs { metal.MetalSys, bs_window_live.WindowLiveSys } fails { metal.Error } {
     let fps_q = (r.last_fps + 0.5f64).to_i64() * 100i64 + (r.last_frame_ms * 10.0f64 + 0.5f64).to_i64()
-    let (s0, s1, s2, s3, s4, sd) = compute_dirty_sigs(app, ui.log_search_query, ui.log_search_focused, fps_q)
+    let (s0, s1, s2, s3, s4, sd, s_spark) = compute_dirty_sigs(app, ui.log_search_query, ui.log_search_focused, fps_q)
     if !r.sig_p0.valid || r.sig_p0 != s0 {
         let data = rasterize_panel_rgba(0u32, app, ui.log_search_query, ui.log_search_focused)
         r.panel_texs[0u64].replace_region(0u64, 0u64, PANEL_TEX_W, PANEL_TEX_H, 0u32, PANEL_TEX_W * 4u64, data.view_of())?
@@ -2554,10 +2701,16 @@ pub fn ConsoleRenderer.sync_panel_textures(
     }
     if !r.sig_p2.valid || r.sig_p2 != s2 {
         let data = rasterize_panel_rgba(2u32, app, ui.log_search_query, ui.log_search_focused)
-        r.panel_texs[2u64].replace_region(0u64, 0u64, PANEL_TEX_W, PANEL_TEX_H, 0u32, PANEL_TEX_W * 4u64, data.view_of())?
+        r.health_base_tex.replace_region(0u64, 0u64, PANEL_TEX_W, PANEL_TEX_H, 0u32, PANEL_TEX_W * 4u64, data.view_of())?
+        r.spark_dirty = true
         r.dirty_mip_mask = r.dirty_mip_mask | 4u32
         r.panel_raster_count = r.panel_raster_count + 1u64
         r.sig_p2 = s2
+    }
+    if !r.sig_spark.valid || r.sig_spark != s_spark {
+        r.spark_dirty = true
+        r.dirty_mip_mask = r.dirty_mip_mask | 4u32
+        r.sig_spark = s_spark
     }
     if !r.sig_p3.valid || r.sig_p3 != s3 {
         let data = rasterize_panel_rgba(3u32, app, ui.log_search_query, ui.log_search_focused)
@@ -2578,6 +2731,99 @@ pub fn ConsoleRenderer.sync_panel_textures(
         r.dock_tex.replace_region(0u64, 0u64, DOCK_TEX_W, DOCK_TEX_H, 0u32, DOCK_TEX_W * 4u64, dock_data.view_of())?
         r.sig_dock = sd
     }
+}
+
+priv fn encode_health_sparklines_pass(
+    mut r: ConsoleRenderer,
+    cb: metal.CommandBuffer,
+    app: bm_security_console_app.SecurityConsoleApp,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if !r.spark_dirty {
+        return
+    }
+    let packed = match build_health_sparklines(app) {
+        .Ok(p) => p,
+        .Err(e) => fail metal.Error { message: "sparkline validation failed: ${bm_panel_raster.PanelPrimitiveError.code(e)}" },
+    }
+    if packed.sparkline_bytes.len() > SPARK_BUF_BYTES || packed.point_bytes.len() > SPARK_PTS_BUF_BYTES {
+        fail metal.Error { message: "sparkline buffer capacity exceeded" }
+    }
+    if packed.sparkline_bytes.len() > 0u64 {
+        r.spark_buf.write(0u64, packed.sparkline_bytes.view_of()[0u64..packed.sparkline_bytes.len()])?
+    }
+    if packed.point_bytes.len() > 0u64 {
+        r.spark_pts_buf.write(0u64, packed.point_bytes.view_of()[0u64..packed.point_bytes.len()])?
+    }
+    let health_tex = r.panel_texs[bm_security_console_app.PANEL_HEALTH.to_u64()]
+    let blit = cb.blit_encoder()?
+    blit.copy_texture(r.health_base_tex, 0u32, 0u64, 0u64, health_tex, 0u32, 0u64, 0u64, PANEL_TEX_W, PANEL_TEX_H)?
+    blit.end()?
+    blit.close()
+
+    if packed.sparkline_count > 0u32 {
+        let enc = cb.render_encoder(
+            [metal.ColorAttachment {
+                texture: health_tex,
+                resolve_texture: .None,
+                load_op: .Load,
+                store_op: .Store,
+                clear_r: 0.0,
+                clear_g: 0.0,
+                clear_b: 0.0,
+                clear_a: 1.0,
+            }],
+            .None,
+        )?
+        enc.set_cull_mode(.None)?
+        enc.set_viewport(0.0, 0.0, PANEL_TEX_W.to_f64(), PANEL_TEX_H.to_f64(), 0.0, 1.0)?
+        enc.set_scissor(0u64, 0u64, PANEL_TEX_W, PANEL_TEX_H)?
+        enc.set_pipeline(r.spark_pipe)?
+        enc.set_vertex_buffer(0u64, r.spark_frame_buf, 0u64)?
+        enc.set_vertex_buffer(6u64, r.spark_buf, 0u64)?
+        enc.set_fragment_buffer(0u64, r.spark_frame_buf, 0u64)?
+        enc.set_fragment_buffer(4u64, r.spark_params_buf, 0u64)?
+        enc.set_fragment_buffer(6u64, r.spark_buf, 0u64)?
+        enc.set_fragment_buffer(7u64, r.spark_pts_buf, 0u64)?
+        enc.draw(.Triangle, 0u64, 6u64, packed.sparkline_count.to_u64())?
+        enc.end()?
+        enc.close()
+    }
+    r.spark_dirty = false
+    r.spark_encode_count = r.spark_encode_count + 1u64
+    r.dirty_mip_mask = r.dirty_mip_mask | 4u32
+}
+
+pub fn ConsoleRenderer.probe_health_sparkline_well(
+    r: ConsoleRenderer,
+    row_idx: u32,
+) -> (u64, u64, bool) needs { metal.MetalSys } fails { metal.Error } {
+    let health_tex = r.panel_texs[bm_security_console_app.PANEL_HEALTH.to_u64()]
+    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(PANEL_TEX_W * PANEL_TEX_H * 4u64)
+    let px: [u8] = raw.slice_mut(0u64, PANEL_TEX_W * PANEL_TEX_H * 4u64)
+    health_tex.read(mut px)?
+    let (sx, sy, sw, sh) = health_spark_rect(row_idx)
+    let well_h = 2166136261u64
+    let lit = 0u64
+    let ex = sx + sw - 2i64
+    let ey = sy + sh - 2i64
+    for y in (sy + 2i64)..ey {
+        for x in (sx + 2i64)..ex {
+            let o = (y.to_u64() * PANEL_TEX_W + x.to_u64()) * 4u64
+            let rr = px[o]
+            let gg = px[o + 1u64]
+            let bb = px[o + 2u64]
+            well_h = mix_sig(well_h, (rr.to_u64() << 16u64) | (gg.to_u64() << 8u64) | bb.to_u64())
+            if rr > 35u8 || gg > 35u8 || bb > 40u8 {
+                lit = lit + 1u64
+            }
+        }
+    }
+    let out_h = 2166136261u64
+    for x in 40u64..120u64 {
+        let o = (40u64 * PANEL_TEX_W + x) * 4u64
+        out_h = mix_sig(out_h, (px[o].to_u64() << 16u64) | (px[o + 1u64].to_u64() << 8u64) | px[o + 2u64].to_u64())
+    }
+    (well_h, out_h, lit >= 24u64)
 }
 
 priv fn encode_dirty_mipmaps_pass(
@@ -3189,6 +3435,7 @@ pub fn ConsoleRenderer.render_offscreen_readback(
     vp: [f64; 16],
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
+    encode_health_sparklines_pass(mut r, cb, app)?
     encode_dirty_mipmaps_pass(mut r, cb)?
     encode_proc_cameras_pass(r, cb, app)?
     encode_console_mrt_pass(r, cb, r.width, r.height, vp, app, false)?
@@ -3208,6 +3455,7 @@ pub fn ConsoleRenderer.render_offscreen_arc_readback(
     vp: [f64; 16],
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
+    encode_health_sparklines_pass(mut r, cb, app)?
     encode_dirty_mipmaps_pass(mut r, cb)?
     encode_proc_cameras_pass(r, cb, app)?
     encode_console_mrt_pass(r, cb, r.width, r.height, vp, app, false)?
@@ -3230,6 +3478,7 @@ pub fn ConsoleRenderer.render_offscreen_morph_readback(
     morph_t: f32,
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
+    encode_health_sparklines_pass(mut r, cb, app)?
     encode_dirty_mipmaps_pass(mut r, cb)?
     encode_proc_cameras_pass(r, cb, app)?
     encode_console_mrt_pass(r, cb, r.width, r.height, vp, app, false)?
@@ -3250,6 +3499,7 @@ pub fn ConsoleRenderer.render_offscreen_primary_readback(
     app: bm_security_console_app.SecurityConsoleApp,
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
+    encode_health_sparklines_pass(mut r, cb, app)?
     encode_dirty_mipmaps_pass(mut r, cb)?
     encode_proc_cameras_pass(r, cb, app)?
     encode_primary_pass(r, cb, r.offscreen_color, r.primary_pipe_rgba, r.width, r.height, app, false)?
@@ -3269,6 +3519,7 @@ pub fn ConsoleRenderer.render_offscreen_frame_readback(
     ui: ConsoleUiState,
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
+    encode_health_sparklines_pass(mut r, cb, app)?
     encode_dirty_mipmaps_pass(mut r, cb)?
     encode_proc_cameras_pass(r, cb, app)?
     if ui.morph_t <= 0.001f32 && app.rig.is_in_primary() {
@@ -3320,6 +3571,7 @@ pub fn ConsoleRenderer.render_to_layer(
         }
     }
     let cb = r.q.new_command_buffer()?
+    encode_health_sparklines_pass(mut r, cb, app)?
     encode_dirty_mipmaps_pass(mut r, cb)?
     encode_proc_cameras_pass(r, cb, app)?
     if ui.morph_t <= 0.001f32 && app.rig.is_in_primary() {
@@ -3355,6 +3607,10 @@ pub fn ConsoleRenderer.close(move r: ConsoleRenderer) needs { metal.MetalSys } {
     r.hdr_tex.close()
     r.offscreen_depth.close()
     r.offscreen_color.close()
+    r.spark_pts_buf.close()
+    r.spark_buf.close()
+    r.spark_params_buf.close()
+    r.spark_frame_buf.close()
     r.postfx_pass_buf.close()
     r.postfx_uniform_buf.close()
     r.proc_cam_uniform_buf.close()
@@ -3383,6 +3639,7 @@ pub fn ConsoleRenderer.close(move r: ConsoleRenderer) needs { metal.MetalSys } {
         if !ok { break }
     }
     r.dock_tex.close()
+    r.health_base_tex.close()
     r.cam_overlay_tex.close()
     r.proc_cam_tex.close()
     r.uv_tex.close()
@@ -3394,6 +3651,7 @@ pub fn ConsoleRenderer.close(move r: ConsoleRenderer) needs { metal.MetalSys } {
     r.ui_sampler.close()
     r.sampler.close()
     r.depth_state.close()
+    r.spark_pipe.close()
     r.postfx_split_bgra.close()
     r.postfx_split_rgba.close()
     r.postfx_glare_pipe.close()
@@ -3418,6 +3676,9 @@ pub fn ConsoleRenderer.close(move r: ConsoleRenderer) needs { metal.MetalSys } {
     r.pipe_bgra.close()
     r.pipe_rgba.close()
     r.postfx_split_fs.close()
+    r.spark_fs.close()
+    r.spark_vs.close()
+    r.panel_raster_lib.close()
     r.postfx_glare_fs.close()
     r.postfx_up_fs.close()
     r.postfx_down_fs.close()
