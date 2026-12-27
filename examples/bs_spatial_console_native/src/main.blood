@@ -1004,6 +1004,8 @@ priv fn run_dump_frames(out_dir: str) -> Result<(), str> needs {
                 .Err(e) => return .Err(bs_spatial_console_live.ConsoleLiveError.label(e)),
             }
         }
+        r.telemetry_state = .Replay
+        r.telemetry_frame_count = stream.delivered
         let wf = w.to_f64()
         let hf = h.to_f64()
 
@@ -1143,31 +1145,83 @@ priv fn close_sse_opt(move sse_opt: Option<bs_spatial_console_live.TelemetrySseC
     }
 }
 
-priv fn poll_sse_opt(
+priv const LIVE_SSE_RECONNECT_TIMEOUT_MS: u64 = 250u64
+
+priv fn step_live_sse_telemetry(
     move sse_opt: Option<bs_spatial_console_live.TelemetrySseClient>,
+    mut recon: bs_spatial_console_live.TelemetryReconnectState,
+    telemetry_url: str,
     mut session: bs_spatial_console_live.ConsoleSession,
-) -> Option<bs_spatial_console_live.TelemetrySseClient> needs { std.sys.Net, std.sys.Stdio } {
+    mut stream: bs_spatial_console_live.TelemetryStreamCursor,
+    dt_ns: u64,
+    tel_accum_ns: u64,
+    live_base_count: u64,
+) -> (Option<bs_spatial_console_live.TelemetrySseClient>, u64, u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cur_live_count = live_base_count
     match move sse_opt {
         .Some(c) => {
             if c.eof {
+                let next_base = live_base_count.wrapping_add(c.events_applied)
                 bs_spatial_console_live.TelemetrySseClient.close(move c)
-                return .None
+                let _retry = bs_spatial_console_live.TelemetryReconnectState.on_disconnect(mut recon)
+                return (.None, 0u64, next_base, next_base)
             }
             match bs_spatial_console_live.TelemetrySseClient.poll_into(mut c, mut session) {
                 .Ok(n) => {
                     if n > 0u64 {
                         silence_internal_synth(mut session.app)
                     }
-                    .Some(move c)
+                    cur_live_count = live_base_count.wrapping_add(c.events_applied)
+                    (.Some(move c), 0u64, live_base_count, cur_live_count)
                 }
                 .Err(e) => {
+                    let next_base = live_base_count.wrapping_add(c.events_applied)
                     std.sys.Stdio.eprintln("telemetry-url stream closed: ${bs_spatial_console_live.ConsoleLiveError.label(e)}")
                     bs_spatial_console_live.TelemetrySseClient.close(move c)
-                    .None
+                    let _retry = bs_spatial_console_live.TelemetryReconnectState.on_disconnect(mut recon)
+                    (.None, 0u64, next_base, next_base)
                 }
             }
         }
-        .None => .None,
+        .None => {
+            if recon.stream_state is .Reconnecting {
+                let clamped_dt = if dt_ns > 250000000u64 { 250000000u64 } else { dt_ns }
+                let total_ns = tel_accum_ns + clamped_dt
+                let elapsed_ms = total_ns / 1000000u64
+                let rem_ns = total_ns % 1000000u64
+                if bs_spatial_console_live.TelemetryReconnectState.tick_should_retry(mut recon, elapsed_ms) {
+                    match bs_spatial_console_live.TelemetrySseClient.connect(telemetry_url, LIVE_SSE_RECONNECT_TIMEOUT_MS) {
+                        .Ok(nc) => {
+                            bs_spatial_console_live.TelemetryReconnectState.on_connected(mut recon)
+                            return (.Some(move nc), 0u64, live_base_count, live_base_count)
+                        }
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("telemetry-url reconnect ${recon.retry_attempt}/${recon.max_retries} failed: ${bs_spatial_console_live.ConsoleLiveError.label(e)}")
+                            let _retry = bs_spatial_console_live.TelemetryReconnectState.on_disconnect(mut recon)
+                            return (.None, 0u64, live_base_count, live_base_count)
+                        }
+                    }
+                }
+                (.None, rem_ns, live_base_count, live_base_count)
+            } else {
+                let next_acc = pace_telemetry_stream(mut session, mut stream, tel_accum_ns, dt_ns)
+                (.None, next_acc, live_base_count, live_base_count)
+            }
+        }
+    }
+}
+
+priv fn sync_telemetry_pill(
+    mut r: ConsoleRenderer,
+    recon: bs_spatial_console_live.TelemetryReconnectState,
+    live_events: u64,
+    replay_events: u64,
+) {
+    r.telemetry_state = recon.stream_state
+    r.telemetry_frame_count = match recon.stream_state {
+        .LiveSse => live_events,
+        .Reconnecting => recon.retry_attempt.to_u64(),
+        .Replay => replay_events,
     }
 }
 
@@ -1178,8 +1232,9 @@ priv fn run_interactive_local(
     mut session: bs_spatial_console_live.ConsoleSession,
     mut stream: bs_spatial_console_live.TelemetryStreamCursor,
     move sse_opt: Option<bs_spatial_console_live.TelemetrySseClient>,
+    telemetry_url: str,
     is_sse: bool,
-) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, metal.MetalSys, bs_window_live.WindowLiveSys } {
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, metal.MetalSys, bs_window_live.WindowLiveSys } {
     silence_internal_synth(mut session.app)
     let (win, layer, r) = match open_window_and_renderer(width, height, session.app) {
         .Ok(tup) => tup,
@@ -1188,7 +1243,14 @@ priv fn run_interactive_local(
             return .Err(msg)
         }
     }
-    r.telemetry_source_tag = if is_sse { "SSE" } else { "RPL" }
+    let recon = if is_sse {
+        bs_spatial_console_live.TelemetryReconnectState.new_live_default()
+    } else {
+        bs_spatial_console_live.TelemetryReconnectState.new_replay()
+    }
+    let live_base_count = 0u64
+    let live_count = 0u64
+    sync_telemetry_pill(mut r, recon, live_count, stream.delivered)
     let ui = ConsoleUiState.new(true)
     let frames = 0u64
     let running = true
@@ -1209,10 +1271,12 @@ priv fn run_interactive_local(
         let (pns, dns, em, dt_s) = update_live_frame_clock(mut r, prev_ns, last_dock_ns, ema_ms, frames)
         let dt_ns = if pns > prev_ns { pns - prev_ns } else { 0u64 }
         if is_sse {
-            sse_opt = poll_sse_opt(move sse_opt, mut session)
+            let (ns, na, nb, nc) = step_live_sse_telemetry(move sse_opt, mut recon, telemetry_url, mut session, mut stream, dt_ns, tel_accum_ns, live_base_count)
+            sse_opt = move ns; tel_accum_ns = na; live_base_count = nb; live_count = nc
         } else {
             tel_accum_ns = pace_telemetry_stream(mut session, mut stream, tel_accum_ns, dt_ns)
         }
+        sync_telemetry_pill(mut r, recon, live_count, stream.delivered)
         prev_ns = pns; last_dock_ns = dns; ema_ms = em
         let evs = drain_and_resize(mut win, layer)
         let (rn, dg, cw, ch, lpx, lpy, dpx, dpy, lnx, lny) = step_app_events(
@@ -1240,6 +1304,7 @@ priv fn run_interactive_rpc(
     move srv: bs_spatial_console_live.ConsoleServer,
     mut stream: bs_spatial_console_live.TelemetryStreamCursor,
     move sse_opt: Option<bs_spatial_console_live.TelemetrySseClient>,
+    telemetry_url: str,
     is_sse: bool,
 ) -> Result<u64, str> needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
@@ -1254,7 +1319,14 @@ priv fn run_interactive_rpc(
             return .Err(msg)
         }
     }
-    r.telemetry_source_tag = if is_sse { "SSE" } else { "RPL" }
+    let recon = if is_sse {
+        bs_spatial_console_live.TelemetryReconnectState.new_live_default()
+    } else {
+        bs_spatial_console_live.TelemetryReconnectState.new_replay()
+    }
+    let live_base_count = 0u64
+    let live_count = 0u64
+    sync_telemetry_pill(mut r, recon, live_count, stream.delivered)
     let ui = ConsoleUiState.new(true)
     let frames = 0u64
     let running = true
@@ -1275,10 +1347,12 @@ priv fn run_interactive_rpc(
         let (pns, dns, em, dt_s) = update_live_frame_clock(mut r, prev_ns, last_dock_ns, ema_ms, frames)
         let dt_ns = if pns > prev_ns { pns - prev_ns } else { 0u64 }
         if is_sse {
-            sse_opt = poll_sse_opt(move sse_opt, mut srv.session)
+            let (ns, na, nb, nc) = step_live_sse_telemetry(move sse_opt, mut recon, telemetry_url, mut srv.session, mut stream, dt_ns, tel_accum_ns, live_base_count)
+            sse_opt = move ns; tel_accum_ns = na; live_base_count = nb; live_count = nc
         } else {
             tel_accum_ns = pace_telemetry_stream(mut srv.session, mut stream, tel_accum_ns, dt_ns)
         }
+        sync_telemetry_pill(mut r, recon, live_count, stream.delivered)
         prev_ns = pns; last_dock_ns = dns; ema_ms = em
         poll_rpc_once(mut srv)
         let evs = drain_and_resize(mut win, layer)
@@ -1363,9 +1437,9 @@ priv fn run_interactive(
         } else {
             std.sys.Stdio.eprintln("spatial-console rpc listening on 127.0.0.1:${bound_port} (token from env)")
         }
-        run_interactive_rpc(width, height, max_frames, move srv, mut stream, move sse_opt, is_sse)
+        run_interactive_rpc(width, height, max_frames, move srv, mut stream, move sse_opt, telemetry_url, is_sse)
     } else {
-        run_interactive_local(width, height, max_frames, mut session, mut stream, move sse_opt, is_sse)
+        run_interactive_local(width, height, max_frames, mut session, mut stream, move sse_opt, telemetry_url, is_sse)
     }
 }
 
