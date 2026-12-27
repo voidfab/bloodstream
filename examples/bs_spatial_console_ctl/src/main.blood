@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT
+namespace bs_spatial_console_ctl
+
+pub struct SelfTestStep {
+    pub name: str,
+    pub ok: bool,
+    pub status: u16,
+    pub detail: str,
+}
+
+pub struct SelfTestReceipt {
+    pub ok: bool,
+    pub auth_rejected: u64,
+    pub redacted: bool,
+    pub receipt_crc32c: str,
+    pub steps: Vec<SelfTestStep>,
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn generate_csprng_token() -> Result<str, str> needs { std.sys.Random } {
+    let rbytes = try {
+        std.sys.Random.bytes(24u64)?
+    } catch {
+        _ => return .Err("failed to generate CSPRNG token"),
+    }
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    for i in 0u64..rbytes.len() {
+        let b = rbytes[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    .Ok(out.into_str_lossy())
+}
+
+priv fn read_token_from_env(var_name: str) -> Result<str, str> needs { std.sys.Env } {
+    let raw = match std.os.env_bytes(var_name) {
+        .Some(b) => b,
+        .None => return .Err("bearer token env var is not set: ${var_name}"),
+    }
+    let tok = try {
+        raw.to_str()?
+    } catch {
+        std.Malformed { .. } => return .Err("bearer token env var is not valid UTF-8: ${var_name}"),
+    }
+    match bs_spatial_console_live.validate_bearer_token(tok, bs_spatial_console_live.DEFAULT_MIN_TOKEN_LEN) {
+        .Ok(()) => .Ok(tok),
+        .Err(e) => .Err("invalid bearer token in ${var_name}: ${bs_spatial_console_live.ConsoleLiveError.label(e)}"),
+    }
+}
+
+priv fn write_stdout_line(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    b.push_str(text)
+    if text.len() == 0u64 || text.byte(text.len() - 1u64) != 10u8 {
+        b.push_byte(10u8)
+    }
+    let _ok = try {
+        std.sys.Stdio.write_out(b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_stderr_safe(msg: str, secret: Option<str>) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(redact_text(msg, secret, .None))
+}
+
+priv fn make_client(port: u16, token: str) -> bs_spatial_console_live.ConsoleClient {
+    let cli = bs_spatial_console_live.ConsoleClient.loopback_with_token(port, token)
+    cli.timeout_ms = DEFAULT_TIMEOUT_MS
+    cli.max_response_bytes = MAX_RESPONSE_BYTES
+    cli
+}
+
+priv fn run_selftest_cmd_step(
+    name: str,
+    cli: bs_spatial_console_live.ConsoleClient,
+    mut srv: bs_spatial_console_live.ConsoleServer,
+    cmd: CtlCommand,
+    id: u64,
+    expect_substr: str,
+    tok: str,
+    wrong_tok: str,
+) -> SelfTestStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let plan = match build_rpc_plan(cmd, id) {
+        .Ok(p) => p,
+        .Err(e) => return SelfTestStep { name: name.clone(), ok: false, status: 0u16, detail: e.message },
+    }
+    match bs_spatial_console_live.ConsoleClient.exchange_http(cli, mut srv, "POST", "/rpc", plan.body_json) {
+        .Ok(resp) => {
+            let clean = has_no_leak(resp.body, .Some(tok.clone())) && !resp.body.contains(wrong_tok)
+            let matched = expect_substr.len() == 0u64 || resp.body.contains(expect_substr)
+            let ok = resp.status_code == 200u16 && resp.body.contains("\"result\":") && matched && clean
+            let detail = if ok {
+                "ok"
+            } else if !clean {
+                "leak_detected"
+            } else if resp.body.contains("invalid_action") {
+                "upstream_invalid_action"
+            } else if !matched {
+                "state_mismatch"
+            } else {
+                "unexpected_response"
+            }
+            SelfTestStep { name: name.clone(), ok: ok, status: resp.status_code, detail: detail }
+        }
+        .Err(e) => SelfTestStep {
+            name: name.clone(),
+            ok: false,
+            status: 0u16,
+            detail: bs_spatial_console_live.ConsoleLiveError.label(e),
+        },
+    }
+}
+
+pub fn run_self_test() -> SelfTestReceipt needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+} {
+    let steps: Vec<SelfTestStep> = Vec.with_capacity(8u64)
+    let tok = match generate_csprng_token() {
+        .Ok(t) => t,
+        .Err(msg) => {
+            steps.push(SelfTestStep { name: "csprng_token", ok: false, status: 0u16, detail: msg })
+            return SelfTestReceipt { ok: false, auth_rejected: 0u64, redacted: true, receipt_crc32c: "00000000", steps: move steps }
+        }
+    }
+    let wrong_tok = match generate_csprng_token() {
+        .Ok(t) => t,
+        .Err(msg) => {
+            steps.push(SelfTestStep { name: "csprng_wrong_token", ok: false, status: 0u16, detail: msg })
+            return SelfTestReceipt { ok: false, auth_rejected: 0u64, redacted: true, receipt_crc32c: "00000000", steps: move steps }
+        }
+    }
+    let session = match bs_spatial_console_live.ConsoleSession.new(77u64, 64u64) {
+        .Ok(s) => s,
+        .Err(e) => {
+            steps.push(SelfTestStep { name: "session_init", ok: false, status: 0u16, detail: bs_spatial_console_live.ConsoleLiveError.label(e) })
+            return SelfTestReceipt { ok: false, auth_rejected: 0u64, redacted: true, receipt_crc32c: "00000000", steps: move steps }
+        }
+    }
+    let srv = match bs_spatial_console_live.ConsoleServer.bind(
+        bs_spatial_console_live.ConsoleServerConfig.loopback_with_token(0u16, tok),
+        move session,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => {
+            steps.push(SelfTestStep { name: "server_bind", ok: false, status: 0u16, detail: bs_spatial_console_live.ConsoleLiveError.label(e) })
+            return SelfTestReceipt { ok: false, auth_rejected: 0u64, redacted: true, receipt_crc32c: "00000000", steps: move steps }
+        }
+    }
+    let port = bs_spatial_console_live.ConsoleServer.local_port(srv)
+    let no_auth_cli = make_client(port, "")
+    let wrong_cli = make_client(port, wrong_tok)
+    let auth_cli = make_client(port, tok)
+    let state_plan = match build_rpc_plan(.State, 1u64) {
+        .Ok(p) => p,
+        .Err(_) => {
+            bs_spatial_console_live.ConsoleServer.close(move srv)
+            steps.push(SelfTestStep { name: "plan_state", ok: false, status: 0u16, detail: "plan_failed" })
+            return SelfTestReceipt { ok: false, auth_rejected: 0u64, redacted: true, receipt_crc32c: "00000000", steps: move steps }
+        }
+    }
+    let unauth_ok = match bs_spatial_console_live.ConsoleClient.exchange_http(no_auth_cli, mut srv, "POST", "/rpc", state_plan.body_json) {
+        .Ok(r) => r.status_code == 401u16 && !r.body.contains(tok),
+        .Err(_) => false,
+    }
+    let wrong_ok = match bs_spatial_console_live.ConsoleClient.exchange_http(wrong_cli, mut srv, "POST", "/rpc", state_plan.body_json) {
+        .Ok(r) => r.status_code == 401u16 && !r.body.contains(tok) && !r.body.contains(wrong_tok),
+        .Err(_) => false,
+    }
+    steps.push(SelfTestStep {
+        name: "auth_fail_closed",
+        ok: unauth_ok && wrong_ok,
+        status: if unauth_ok && wrong_ok { 401u16 } else { 0u16 },
+        detail: if unauth_ok && wrong_ok { "empty_and_wrong_rejected" } else { "auth_check_failed" },
+    })
+    steps.push(run_selftest_cmd_step("primary", auth_cli, mut srv, .Primary { panel: 2u32 }, 2u64, "\"primary_panel\":2", tok, wrong_tok))
+    steps.push(run_selftest_cmd_step("swipe_next", auth_cli, mut srv, .SwipeNext, 3u64, "\"primary_panel\":3", tok, wrong_tok))
+    steps.push(run_selftest_cmd_step("focus_door_b2", auth_cli, mut srv, .Focus { entity: "DOOR-B2" }, 4u64, "\"id\":\"DOOR-B2\"", tok, wrong_tok))
+    steps.push(run_selftest_cmd_step("overview", auth_cli, mut srv, .Overview, 5u64, "\"mode\":\"swivel\"", tok, wrong_tok))
+    let state_step = run_selftest_cmd_step("state", auth_cli, mut srv, .State, 6u64, "\"mode\":\"swivel\"", tok, wrong_tok)
+    steps.push(state_step)
+    let auth_rejected = srv.rejected_auth_count
+    let audit_json = bs_spatial_console_live.render_audit_receipt_json(srv.session, "ctl-selftest.json", true)
+    let redacted = audit_json.contains("\"redacted\":true")
+        && has_no_leak(audit_json, .Some(tok.clone()))
+        && !audit_json.contains(wrong_tok)
+    let crc = bs_io_core.format_hex_u32(bs_io_core.crc32c_str(audit_json))
+    bs_spatial_console_live.ConsoleServer.close(move srv)
+    let all_ok = redacted && auth_rejected == 2u64
+    for i in 0u64..steps.len() {
+        if !steps[i].ok {
+            all_ok = false
+        }
+    }
+    SelfTestReceipt {
+        ok: all_ok,
+        auth_rejected: auth_rejected,
+        redacted: redacted,
+        receipt_crc32c: crc,
+        steps: move steps,
+    }
+}
+
+pub fn render_self_test_json(rec: SelfTestReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("{\"schema\":\"")
+    bs_io_core.json_escape_into(mut out, SELFTEST_SCHEMA)
+    out.push_str("\",\"ok\":")
+    out.push_str(if rec.ok { "true" } else { "false" })
+    out.push_str(",\"auth_rejected\":")
+    out.push_u64(rec.auth_rejected)
+    out.push_str(",\"redacted\":")
+    out.push_str(if rec.redacted { "true" } else { "false" })
+    out.push_str(",\"receipt_crc32c\":\"")
+    bs_io_core.json_escape_into(mut out, rec.receipt_crc32c)
+    out.push_str("\",\"steps\":[")
+    for i in 0u64..rec.steps.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let st = rec.steps[i]
+        out.push_str("{\"name\":\"")
+        bs_io_core.json_escape_into(mut out, st.name)
+        out.push_str("\",\"ok\":")
+        out.push_str(if st.ok { "true" } else { "false" })
+        out.push_str(",\"status\":")
+        out.push_u64(st.status.to_u64())
+        out.push_str(",\"detail\":\"")
+        bs_io_core.json_escape_into(mut out, st.detail)
+        out.push_str("\"}")
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn run_remote_watch(
+    port: u16,
+    token: str,
+    interval_ms: u64,
+    count: u64,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let cli = make_client(port, token)
+    let prev: Option<StateSummary> = .None
+    let changes = 0u64
+    for iter in 0u64..count {
+        let plan = match build_rpc_plan(.State, iter + 1u64) {
+            .Ok(p) => p,
+            .Err(e) => {
+                write_stderr_safe(e.message, .Some(token.clone()))
+                return EXIT_FAIL
+            }
+        }
+        let resp = match bs_spatial_console_live.ConsoleClient.send_http(cli, "POST", "/rpc", plan.body_json) {
+            .Ok(r) => r,
+            .Err(e) => {
+                write_stderr_safe("rpc failed: ${bs_spatial_console_live.ConsoleLiveError.label(e)}", .Some(token.clone()))
+                return EXIT_FAIL
+            }
+        }
+        if resp.status_code != 200u16 {
+            let safe_err = redact_text(resp.body, .Some(token.clone()), .None)
+            write_stderr_safe("rpc rejected (http ${resp.status_code}): ${safe_err}", .Some(token.clone()))
+            return EXIT_FAIL
+        }
+        let clean_body = redact_text(resp.body, .Some(token.clone()), .None)
+        if !has_no_leak(clean_body, .Some(token.clone())) {
+            write_stderr_safe("redaction check failed on response", .Some(token.clone()))
+            return EXIT_FAIL
+        }
+        let curr = summarize_snapshot_json(clean_body)
+        let (changed, line) = render_watch_diff_ndjson(iter, prev, curr)
+        if iter == 0u64 || changed {
+            if iter > 0u64 && changed {
+                changes = changes + 1u64
+            }
+            write_stdout_line(line)
+        }
+        prev = .Some(curr)
+        if iter + 1u64 < count {
+            std.sys.Clock.sleep(std.time.millis(interval_ms.to_i64()))
+        }
+    }
+    write_stdout_line("{\"schema\":\"${WATCH_SCHEMA}\",\"event\":\"done\",\"polls\":${count},\"changes\":${changes}}")
+    EXIT_OK
+}
+
+priv fn run_remote_single(
+    port: u16,
+    token: str,
+    cmd: CtlCommand,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let plan = match build_rpc_plan(cmd, 1u64) {
+        .Ok(p) => p,
+        .Err(e) => {
+            write_stderr_safe(e.message, .Some(token.clone()))
+            return e.code
+        }
+    }
+    let cli = make_client(port, token)
+    let resp = match bs_spatial_console_live.ConsoleClient.send_http(cli, "POST", "/rpc", plan.body_json) {
+        .Ok(r) => r,
+        .Err(e) => {
+            write_stderr_safe("rpc failed: ${bs_spatial_console_live.ConsoleLiveError.label(e)}", .Some(token.clone()))
+            return EXIT_FAIL
+        }
+    }
+    let clean = redact_text(resp.body, .Some(token.clone()), .None)
+    if !has_no_leak(clean, .Some(token.clone())) {
+        write_stderr_safe("redaction check failed on response", .Some(token.clone()))
+        return EXIT_FAIL
+    }
+    if resp.status_code != 200u16 {
+        write_stderr_safe("rpc rejected (http ${resp.status_code}): ${clean}", .Some(token.clone()))
+        return EXIT_FAIL
+    }
+    write_stdout_line(clean)
+    EXIT_OK
+}
+
+pub fn run_cli(
+    args: [str],
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random } {
+    let opts = match parse_args(args) {
+        .Ok(o) => o,
+        .Err(err) => {
+            write_stderr_safe(err.message, .None)
+            write_stderr_safe(usage_text(), .None)
+            return err.code
+        }
+    }
+    match opts.command {
+        .Help => {
+            write_stdout_line(usage_text())
+            EXIT_OK
+        }
+        .SelfTest => {
+            let rec = run_self_test()
+            let json = render_self_test_json(rec)
+            if !has_no_leak(json, .None) {
+                write_stderr_safe("redaction check failed on self-test output", .None)
+                return EXIT_FAIL
+            }
+            write_stdout_line(json)
+            if rec.ok { EXIT_OK } else { EXIT_FAIL }
+        }
+        .Watch { interval_ms, count } => {
+            let tok = match read_token_from_env(opts.token_env) {
+                .Ok(t) => t,
+                .Err(msg) => {
+                    write_stderr_safe(msg, .None)
+                    return EXIT_USAGE
+                }
+            }
+            run_remote_watch(opts.port, tok, interval_ms, count)
+        }
+        other => {
+            let tok = match read_token_from_env(opts.token_env) {
+                .Ok(t) => t,
+                .Err(msg) => {
+                    write_stderr_safe(msg, .None)
+                    return EXIT_USAGE
+                }
+            }
+            run_remote_single(opts.port, tok, other)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
