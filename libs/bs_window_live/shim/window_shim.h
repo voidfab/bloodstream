@@ -82,6 +82,8 @@ int32_t bs_win_set_pointer_lock(uint64_t handle, uint32_t locked);
 
 int32_t bs_win_pointer_locked(uint64_t handle, uint32_t *out_locked);
 
+int32_t bs_win_last_scroll_inverted(uint64_t handle, uint32_t *out_inverted);
+
 int32_t bs_win_vsync_hz(uint64_t handle, double *out_hz);
 
 int32_t bs_win_push_synthetic_event(

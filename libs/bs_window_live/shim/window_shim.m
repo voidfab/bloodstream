@@ -140,6 +140,7 @@ typedef struct {
     bool shown;
     bool focused;
     bool pointer_locked;
+    bool last_scroll_inverted;
     uint32_t gen;
     uint32_t flags;
     uint32_t logical_w;
@@ -164,6 +165,7 @@ static void bs_win_reset_slot_locked(BsWinSlot *s) {
     s->shown = false;
     s->focused = false;
     s->pointer_locked = false;
+    s->last_scroll_inverted = false;
     s->gen = 0u;
     s->flags = 0u;
     s->logical_w = 0u;
@@ -464,6 +466,7 @@ static void bs_win_pump_nsevent_locked(BsWinSlot *s, uint64_t handle, bool *out_
             re.f0 = (double)[ev scrollingDeltaX];
             re.f1 = (double)[ev scrollingDeltaY];
             re.u0 = [ev hasPreciseScrollingDeltas] ? 1u : 0u;
+            re.u1 = [ev isDirectionInvertedFromDevice] ? 1u : 0u;
             bs_win_ring_push(&s->queue, &re);
             break;
         }
@@ -785,6 +788,25 @@ int32_t bs_win_pointer_locked(uint64_t handle, uint32_t *out_locked) {
     return BS_WIN_OK;
 }
 
+int32_t bs_win_last_scroll_inverted(uint64_t handle, uint32_t *out_inverted) {
+    bs_win_clear_error();
+    if (out_inverted == NULL) {
+        bs_win_set_error("out_inverted is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_inverted = 0u;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    *out_inverted = g_slots[idx].last_scroll_inverted ? 1u : 0u;
+    pthread_mutex_unlock(&g_mu);
+    return BS_WIN_OK;
+}
+
 int32_t bs_win_vsync_hz(uint64_t handle, double *out_hz) {
     bs_win_clear_error();
     if (out_hz == NULL) {
@@ -932,6 +954,9 @@ int32_t bs_win_poll_event(
         os_locked = g_os_cursor_locked;
     }
     got = bs_win_ring_pop(&s->queue, &ev);
+    if (got && ev.kind == BS_WIN_EVT_SCROLL) {
+        s->last_scroll_inverted = (ev.u1 != 0u);
+    }
     pthread_mutex_unlock(&g_mu);
 
     if (os_changed) {
@@ -1047,6 +1072,11 @@ int32_t bs_win_set_pointer_lock(uint64_t handle, uint32_t locked) {
 }
 int32_t bs_win_pointer_locked(uint64_t handle, uint32_t *out_locked) {
     (void)handle; if (out_locked != NULL) { *out_locked = 0u; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_last_scroll_inverted(uint64_t handle, uint32_t *out_inverted) {
+    (void)handle; if (out_inverted != NULL) { *out_inverted = 0u; }
     bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
     return BS_WIN_ERR_UNSUPPORTED;
 }
