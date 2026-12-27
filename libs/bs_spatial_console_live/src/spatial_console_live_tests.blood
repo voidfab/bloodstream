@@ -482,3 +482,99 @@ test "07_primary_swipe_and_overview_actions" {
         assert r_bad.status_code == 400u16
     }
 }
+
+test "08_telemetry_sse_cursor_wrap_eviction_and_alerts" {
+    let raw = default_telemetry_sse()
+    let parsed = match parse_telemetry_sse(raw, MAX_TELEMETRY_EVENTS, MAX_SSE_LINE_BYTES) {
+        .Ok(evs) => evs,
+        .Err(_) => { assert false; return }
+    }
+    assert parsed.len() == 12u64
+    assert parsed[0u64].kind == .Telemetry
+    assert parsed[0u64].entity_id == "DOOR-B2"
+
+    // Split across tiny chunks to verify incremental SSE boundary assembly (including CRLF).
+    let crlf_sse = "id: 1\r\nevent: telemetry\r\ndata: {\"entity\":\"DOOR-B2\",\"voltage_v\":24.1,\"current_a\":3.2,\"latency_ms\":9.0,\"temp_c\":48.5,\"load_pct\":72.0}\r\n\r\n: keepalive\r\nid: 2\r\nevent: alert\r\ndata: {\"entity\":\"DOOR-B2\",\"severity\":\"crit\",\"panel\":\"health\",\"code\":3,\"msg\":\"thermal spike\"}\r\n\r\n"
+    let dec = match TelemetrySseDecoder.new(8u64, 256u64) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return }
+    }
+    let off = 0u64
+    while off < crlf_sse.len() {
+        let end = if off + 7u64 < crlf_sse.len() { off + 7u64 } else { crlf_sse.len() }
+        assert TelemetrySseDecoder.feed_chunk(mut dec, str_slice(crlf_sse, off, end)) is .Ok(())
+        off = end
+    }
+    let chunked_evs = match TelemetrySseDecoder.finish(mut dec) {
+        .Ok(evs) => evs,
+        .Err(_) => { assert false; return }
+    }
+    assert chunked_evs.len() == 2u64
+    assert chunked_evs[0u64].seq == 1u64
+    assert chunked_evs[1u64].kind == .Alert
+    assert chunked_evs[1u64].alert_panel == bm_security_console_app.PANEL_HEALTH
+
+    // Fail-closed rejections: oversized line, unknown event, malformed JSON, bad entity, non-monotonic id, event cap.
+    let huge_line = "data: ${repeat_byte_str(97u8, 64u64)}\n\n"
+    assert parse_telemetry_sse(huge_line, 8u64, 32u64) is .Err(.LineTooLong)
+    assert parse_telemetry_sse("event: bogus\ndata: {\"entity\":\"DOOR-B2\"}\n\n", 8u64, 256u64) is .Err(.InvalidTelemetry)
+    assert parse_telemetry_sse("data: {bad\n\n", 8u64, 256u64) is .Err(.MalformedJson)
+    assert parse_telemetry_sse("event: log\ndata: {\"entity\":\"NO-SUCH\",\"severity\":\"warn\",\"msg\":\"x\"}\n\n", 8u64, 256u64) is .Err(.InvalidEntity)
+    assert parse_telemetry_sse("event: telemetry\ndata: {\"entity\":\"DOOR-B2\",\"voltage_v\":9999,\"current_a\":1,\"latency_ms\":1,\"temp_c\":30,\"load_pct\":10}\n\n", 8u64, 256u64) is .Err(.InvalidTelemetry)
+    assert parse_telemetry_sse("id: 5\nevent: log\ndata: {\"entity\":\"DOOR-B2\",\"msg\":\"a\"}\n\nid: 5\nevent: log\ndata: {\"entity\":\"DOOR-B2\",\"msg\":\"b\"}\n\n", 8u64, 256u64) is .Err(.InvalidCursor)
+    assert parse_telemetry_sse("event: log\ndata: {\"entity\":\"DOOR-B2\",\"code\":15,\"msg\":\"bm\"}\n\n", 8u64, 256u64) is .Err(.InvalidTelemetry)
+    assert parse_telemetry_sse(raw, 4u64, MAX_SSE_LINE_BYTES) is .Err(.BatchTooLarge)
+    assert parse_telemetry_sse("bad line without colon\n\n", 8u64, 256u64) is .Err(.InvalidTelemetry)
+    assert parse_telemetry_sse("data: {}\rbad", 8u64, 256u64) is .Err(.InvalidTelemetry)
+
+    // Non-looping cursor EOF check.
+    let once_cur = match TelemetryStreamCursor.from_sse(77u64, crlf_sse, 8u64, 256u64, false) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return }
+    }
+    let s_once = match ConsoleSession.new(77u64, 4u64) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let r1 = match ConsoleSession.advance_telemetry_stream(mut s_once, mut once_cur) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    let r2 = match ConsoleSession.advance_telemetry_stream(mut s_once, mut once_cur) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    let r3 = match ConsoleSession.advance_telemetry_stream(mut s_once, mut once_cur) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    assert r1.advanced && !r1.eof
+    assert r2.advanced && r2.alert_emitted && r2.alert_severity == 3u8
+    assert !r3.advanced && r3.eof
+    assert once_cur.alert_pulses_emitted == 1u64
+
+    // Looping cursor wrap + bounded ConsoleEventRing eviction + sparkline delta + alert pulse propagation.
+    let loop_cur = match TelemetryStreamCursor.embedded(88u64) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return }
+    }
+    let sess = match ConsoleSession.new(88u64, 4u64) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    sess.app.alert_pulse = 0.0f32
+    sess.app.alert_active = false
+    let prev_tail = sess.app.entities[0u64].spark[bm_security_console_app.SPARK_LEN - 1u64]
+    let saw_wrap = false
+    for _i in 0u64..14u64 {
+        let res = match ConsoleSession.advance_telemetry_stream(mut sess, mut loop_cur) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert res.advanced
+        if res.wrapped { saw_wrap = true }
+    }
+    let next_tail = sess.app.entities[0u64].spark[bm_security_console_app.SPARK_LEN - 1u64]
+    assert saw_wrap
+    assert loop_cur.wrapped_count == 1u64
+    assert loop_cur.delivered == 14u64
+    assert loop_cur.alert_pulses_emitted >= 1u64
+    assert sess.events.max_events == 4u64
+    assert ConsoleEventRing.len(sess.events) == 4u64
+    assert sess.events.evicted_count > 0u64
+    assert sess.ingested_telemetry >= 1u64
+    assert sess.ingested_logs >= 1u64
+    assert next_tail != prev_tail
+    assert sess.app.alert_active
+    assert sess.app.alert_pulse > 0.0f32
+
+    // File loader blocks traversal & rejects missing path.
+    provide { std.sys.Host } {
+        assert TelemetryStreamCursor.load_file(99u64, "../escape.sse", 16u64, 256u64, true) is .Err(.Io { .. })
+    }
+}
