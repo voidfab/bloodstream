@@ -115,6 +115,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_vtracer_live` | `[.Fs, .Clock]` | `bm_vtracer`, `bs_io_core` | Pure-Blood bounded Netpbm PPM (`P6`)/PGM (`P5`) reader/writer (`O_NOFOLLOW`, traversal guards, atomic rename) vectorizing raster images to standalone SVG & millimeter-scaled DXF (`LWPOLYLINE`) with path-redacted JSON audit receipts |
 | `libs/bs_hex_geo_live` | `[.Fs, .Clock]` | `bm_hex_grid`, `bs_io_core` | Pure-Blood bounded CSV (`lat,lon,weight`) hexagonal spatial indexing, k-ring queries, parent-resolution rollups, atomic `0600` RFC 7946 GeoJSON `FeatureCollection` export & path/coordinate-redacted JSON audit receipts |
 | `libs/bs_vsh_live` | `[.Fs, .Clock]` | `bm_vsh_sandbox`, `bs_io_core` | Pure-Blood bounded sandboxed virtual-shell script runner (`O_NOFOLLOW`, traversal/fuel/output guards), atomic `0600` CRC32C-verified `BVSH` v1 VFS snapshot persistence & host-path/secret-redacted JSON audit transcripts |
+| `libs/bs_stream_md_live` | `[.Net, .Fs, .Clock]` | `bm_stream_md`, `bs_io_core` | Pure-Blood bounded chunked Markdown file streamer (`O_NOFOLLOW`, traversal guards), atomic `0600` XSS-escaped standalone HTML exporter, live loopback OS TCP/SSE incremental `MdPatch` streamer & path/body-redacted JSON audit receipts |
 
 ## Runnable CLI Examples
 

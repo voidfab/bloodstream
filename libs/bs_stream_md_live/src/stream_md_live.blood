@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: MIT
+namespace bs_stream_md_live
+
+pub const MAX_MD_FILE_BYTES: u64 = 1048576u64
+pub const MAX_HTML_OUTPUT_BYTES: u64 = 8388608u64
+pub const MAX_CHUNK_BYTES: u64 = 65536u64
+pub const MAX_TCP_CHUNKS: u64 = 4096u64
+pub const FILE_MODE_PRIVATE: u32 = 0x180u32
+pub const DEFAULT_TCP_TIMEOUT_MS: u64 = 5000u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_SSE_BUF_BYTES: u64 = 262144u64
+priv const ELOOP_DARWIN: i32 = 62i32
+priv const ELOOP_LINUX: i32 = 40i32
+priv const REDACTED_PATH: str = "[REDACTED_PATH]"
+priv const REDACTED_ENDPOINT: str = "[REDACTED_ENDPOINT]"
+
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_F: u8 = 70u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_F: u8 = 102u8
+
+@derive(Copy, Eq, Show)
+pub enum StreamMdLiveError {
+    Io { err: bs_io_core.IoCoreError },
+    Md { err: bm_stream_md.StreamMdError },
+    InvalidOption,
+    InvalidUtf8,
+    NetworkError,
+    TimedOut,
+    PeerClosed,
+    MalformedFrame,
+    FrameTooLarge,
+    ParityMismatch,
+}
+
+pub fn StreamMdLiveError.label(err: StreamMdLiveError) -> str {
+    match err {
+        .Io { err: e } => bs_io_core.IoCoreError.label(e),
+        .Md { err: e } => bm_stream_md.StreamMdError.label(e),
+        .InvalidOption => "invalid_option",
+        .InvalidUtf8 => "invalid_utf8",
+        .NetworkError => "network_error",
+        .TimedOut => "timed_out",
+        .PeerClosed => "peer_closed",
+        .MalformedFrame => "malformed_frame",
+        .FrameTooLarge => "frame_too_large",
+        .ParityMismatch => "parity_mismatch",
+    }
+}
+
+pub struct StreamMdReceipt {
+    pub transport: str,
+    pub source_path: str,
+    pub source_name: str,
+    pub output_path: str,
+    pub output_name: str,
+    pub input_bytes: u64,
+    pub input_crc32c: u32,
+    pub output_bytes: u64,
+    pub output_crc32c: u32,
+    pub chunk_size: u64,
+    pub chunks_processed: u64,
+    pub patches_emitted: u64,
+    pub block_count: u64,
+    pub citation_count: u64,
+    pub parity_verified: bool,
+    pub blocks_json: str,
+    pub elapsed_us: u64,
+}
+
+pub struct TcpStreamResult {
+    pub blocks: Vec<bm_stream_md.MdBlock>,
+    pub patches: Vec<bm_stream_md.MdPatch>,
+    pub html: str,
+    pub blocks_json: str,
+    pub parity_matches_single_shot: bool,
+    pub chunks_sent: u64,
+    pub chunks_received: u64,
+    pub bytes_transferred: u64,
+    pub receipt: StreamMdReceipt,
+}
+
+priv fn map_sys_io_err(err: std.sys.IoError) -> bs_io_core.IoCoreError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .Exists => .Exists,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == ELOOP_DARWIN || code == ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn is_retryable_net(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn validate_limits(limits: bm_stream_md.StreamMdLimits) -> Result<(), StreamMdLiveError> {
+    if limits.max_blocks == 0u64
+        || limits.max_blocks > bm_stream_md.DEFAULT_MAX_BLOCKS
+        || limits.max_bytes == 0u64
+        || limits.max_bytes > MAX_MD_FILE_BYTES
+    {
+        return .Err(.InvalidOption)
+    }
+    .Ok(())
+}
+
+priv fn reject_target_if_symlink_or_dir(path: str) -> Result<(), StreamMdLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => 0i32,
+            .Symlink => 1i32,
+            .Dir => 2i32,
+            _ => 3i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(.Io { err: map_sys_io_err(e) }),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.Io { err: .SymlinkRejected })
+    }
+    if status == 2i32 {
+        return .Err(.Io { err: .IsDir })
+    }
+    if status == 3i32 {
+        return .Err(.Io { err: .NotRegularFile })
+    }
+    .Ok(())
+}
+
+priv fn write_file_atomic_0600(
+    path: str,
+    data: buf<u8>,
+) -> Result<bs_io_core.WriteReceipt, StreamMdLiveError> needs { std.sys.Fs } {
+    let valid_path = match bs_io_core.validate_safe_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    reject_target_if_symlink_or_dir(valid_path)?
+    let slice = std.buf.view_of(data)
+    let len = slice.len()
+    let crc = bs_io_core.crc32c(slice)
+
+    let af = try {
+        std.sys.AtomicFile.create(valid_path, FILE_MODE_PRIVATE)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    let wr: Result<(), StreamMdLiveError> = try {
+        if len > 0u64 {
+            std.sys.AtomicFile.write_all(af, slice)?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    match wr {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match reject_target_if_symlink_or_dir(valid_path) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    .Ok(bs_io_core.WriteReceipt {
+        output_name: bs_io_core.sanitize_source_name(valid_path),
+        bytes_written: len,
+        crc32c: crc,
+    })
+}
+
+priv fn str_to_buf(s: str) -> buf<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    out.into_buf()
+}
+
+priv fn clone_patch(p: bm_stream_md.MdPatch) -> bm_stream_md.MdPatch {
+    match p {
+        .AppendBlock { index, block } => .AppendBlock {
+            index: index,
+            block: bm_stream_md.MdBlock.duplicate(block),
+        },
+        .UpdateBlock { index, block } => .UpdateBlock {
+            index: index,
+            block: bm_stream_md.MdBlock.duplicate(block),
+        },
+        .CloseBlock { index } => .CloseBlock { index: index },
+    }
+}
+
+pub fn render_standalone_html(title: str, blocks: Vec<bm_stream_md.MdBlock>) -> str {
+    let body = bm_stream_md.render_blocks_html(blocks)
+    let escaped_title = bm_stream_md.escape_html(title)
+    let out = std.bytes.Bytes.with_capacity(body.len() + escaped_title.len() + 160u64)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>")
+    out.push_str(escaped_title)
+    out.push_str("</title></head>\n<body><main>")
+    out.push_str(body)
+    out.push_str("</main></body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+pub fn render_md_file_to_html_atomic(
+    in_md_path: str,
+    out_html_path: str,
+    chunk_size: u64,
+    limits: bm_stream_md.StreamMdLimits,
+) -> Result<StreamMdReceipt, StreamMdLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    if chunk_size == 0u64 || chunk_size > MAX_CHUNK_BYTES {
+        return .Err(.InvalidOption)
+    }
+    validate_limits(limits)?
+
+    let valid_in = match bs_io_core.validate_safe_path(in_md_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let valid_out = match bs_io_core.validate_safe_path(out_html_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    reject_target_if_symlink_or_dir(valid_out)?
+
+    let lst = try {
+        std.sys.Fs.lstat(valid_in)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.Io { err: .SymlinkRejected }),
+        .Dir => return .Err(.Io { err: .IsDir }),
+        _ => return .Err(.Io { err: .NotRegularFile }),
+    }
+
+    let fd = try {
+        std.sys.Fs.open(valid_in, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.Io { err: .IsDir }),
+        _ => return .Err(.Io { err: .NotRegularFile }),
+    }
+    if st.len > limits.max_bytes {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
+
+    let parser = bm_stream_md.StreamMdParser.with_limits(limits)
+    let patched_blocks: Vec<bm_stream_md.MdBlock> = []
+    let scratch = std.bytes.Bytes.with_capacity(chunk_size)
+    let pos = 0u64
+    let input_crc = 0u32
+    let chunks_processed = 0u64
+    let patches_emitted = 0u64
+
+    while true {
+        let rem = limits.max_bytes - pos
+        let want = if rem >= chunk_size { chunk_size } else { rem + 1u64 }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, want, mut scratch)?
+        } catch {
+            e => return .Err(.Io { err: map_sys_io_err(e) }),
+        }
+        if got == 0u64 {
+            break
+        }
+        if pos + got > limits.max_bytes {
+            return .Err(.Io { err: .MaxFileBytesExceeded })
+        }
+        input_crc = bs_io_core.crc32c_update(input_crc, scratch.view_range(0u64, got))
+        let chunk_vec: Vec<u8> = Vec.with_capacity(got)
+        for i in 0u64..got {
+            chunk_vec.push(scratch.byte(i))
+        }
+        let patches = match bm_stream_md.StreamMdParser.try_push_bytes(mut parser, chunk_vec) {
+            .Ok(p) => move p,
+            .Err(e) => return .Err(.Md { err: e }),
+        }
+        patches_emitted += patches.len()
+        bm_stream_md.apply_patches(mut patched_blocks, patches)
+        chunks_processed += 1u64
+        pos += got
+    }
+
+    let fin_patches = match bm_stream_md.StreamMdParser.try_finish(mut parser) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(.Md { err: e }),
+    }
+    patches_emitted += fin_patches.len()
+    bm_stream_md.apply_patches(mut patched_blocks, fin_patches)
+
+    let final_blocks = bm_stream_md.StreamMdParser.blocks(parser)
+    if !bm_stream_md.blocks_eq(patched_blocks, final_blocks) {
+        return .Err(.ParityMismatch)
+    }
+
+    let safe_in_name = bs_io_core.sanitize_source_name(valid_in)
+    let html = render_standalone_html(safe_in_name, final_blocks)
+    if html.len() > MAX_HTML_OUTPUT_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    if pos > 0u64 {
+        match bs_io_core.validate_output_budget(pos, html.len(), MAX_HTML_OUTPUT_BYTES, bs_io_core.DEFAULT_MAX_EXPANSION_RATIO) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(.Io { err: e }),
+        }
+    }
+
+    let wr = write_file_atomic_0600(valid_out, str_to_buf(html))?
+    let citations = bm_stream_md.StreamMdParser.citations(parser)
+    let blocks_json = bm_stream_md.render_blocks_json(final_blocks)
+    let end_ns = bs_io_core.now_ns()
+
+    .Ok(StreamMdReceipt {
+        transport: "file",
+        source_path: valid_in,
+        source_name: safe_in_name,
+        output_path: valid_out,
+        output_name: wr.output_name,
+        input_bytes: pos,
+        input_crc32c: input_crc,
+        output_bytes: wr.bytes_written,
+        output_crc32c: wr.crc32c,
+        chunk_size: chunk_size,
+        chunks_processed: chunks_processed,
+        patches_emitted: patches_emitted,
+        block_count: final_blocks.len(),
+        citation_count: citations.len(),
+        parity_verified: true,
+        blocks_json: blocks_json,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+priv fn hex_nib_lower(v: u8) -> u8 {
+    if v < 10u8 { B_ZERO + v } else { B_LOWER_A + (v - 10u8) }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= B_ZERO && b <= B_NINE {
+        .Some(b - B_ZERO)
+    } else if b >= B_LOWER_A && b <= B_LOWER_F {
+        .Some(10u8 + (b - B_LOWER_A))
+    } else if b >= B_UPPER_A && b <= B_UPPER_F {
+        .Some(10u8 + (b - B_UPPER_A))
+    } else {
+        .None
+    }
+}
+
+priv fn build_sse_header_frame() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n")
+    move out
+}
+
+priv fn build_sse_chunk_frame(seq: u64, chunk: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(48u64 + chunk.len() * 2u64)
+    out.push_str("event: md_chunk\nid: ")
+    out.push_u64(seq)
+    out.push_str("\ndata: ")
+    for i in 0u64..chunk.len() {
+        let b = chunk.byte(i)
+        out.push_byte(hex_nib_lower((b >> 4u8) & 15u8))
+        out.push_byte(hex_nib_lower(b & 15u8))
+    }
+    out.push_str("\n\n")
+    move out
+}
+
+priv fn build_sse_eof_frame() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("event: md_eof\ndata: done\n\n")
+    move out
+}
+
+priv fn decode_hex_bytes(hex: str) -> Result<Vec<u8>, StreamMdLiveError> {
+    if (hex.len() % 2u64) != 0u64 {
+        return .Err(.MalformedFrame)
+    }
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2u64)
+    let i = 0u64
+    while i < hex.len() {
+        let hi = match hex_val(hex.byte(i)) {
+            .Some(v) => v,
+            .None => return .Err(.MalformedFrame),
+        }
+        let lo = match hex_val(hex.byte(i + 1u64)) {
+            .Some(v) => v,
+            .None => return .Err(.MalformedFrame),
+        }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Ok(move out)
+}
+
+priv fn bytes_find_seq(buf: std.bytes.Bytes, start: u64, pat: str) -> Option<u64> {
+    let n = buf.len()
+    let pn = pat.len()
+    if pn == 0u64 || start + pn > n {
+        return .None
+    }
+    let lim = n - pn + 1u64
+    for i in start..lim {
+        let matched = for j in 0u64..pn {
+            if buf.byte(i + j) != pat.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bytes_slice_str(buf: std.bytes.Bytes, start: u64, end_excl: u64) -> Result<str, StreamMdLiveError> {
+    if end_excl <= start {
+        return .Ok("")
+    }
+    let out = std.bytes.Bytes.with_capacity(end_excl - start)
+    for i in start..end_excl {
+        out.push_byte(buf.byte(i))
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn str_slice(s: str, start: u64, end_excl: u64) -> str {
+    if end_excl <= start || start >= s.len() {
+        return ""
+    }
+    let hi = if end_excl <= s.len() { end_excl } else { s.len() }
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv struct ParsedSseEvent {
+    event_name: str,
+    data: str,
+}
+
+priv fn parse_sse_event_block(raw: str) -> Result<ParsedSseEvent, StreamMdLiveError> {
+    let ev = ""
+    let data = ""
+    let has_data = false
+    let n = raw.len()
+    let pos = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && raw.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let end_excl = pos
+        if pos < n && raw.byte(pos) == B_LF {
+            pos += 1u64
+        }
+        if end_excl > start && raw.byte(end_excl - 1u64) == B_CR {
+            end_excl -= 1u64
+        }
+        let line = str_slice(raw, start, end_excl)
+        if str_starts_with(line, "event: ") {
+            ev = str_slice(line, 7u64, line.len())
+        } else if str_starts_with(line, "data: ") {
+            data = str_slice(line, 6u64, line.len())
+            has_data = true
+        } else if str_starts_with(line, "id: ") {
+            // Optional SSE event sequence id.
+        } else if line.len() > 0u64 {
+            return .Err(.MalformedFrame)
+        }
+    }
+    if ev.len() == 0u64 || !has_data {
+        return .Err(.MalformedFrame)
+    }
+    .Ok(ParsedSseEvent { event_name: ev, data: data })
+}
+
+priv fn compact_rx_buf(mut rx_buf: std.bytes.Bytes, mut rx_off: u64) {
+    if rx_off == 0u64 {
+        return
+    }
+    if rx_off >= rx_buf.len() {
+        rx_buf.clear()
+        rx_off = 0u64
+        return
+    }
+    let rem = rx_buf.len() - rx_off
+    let next = std.bytes.Bytes.with_capacity(if rem > 4096u64 { rem } else { 4096u64 })
+    for i in rx_off..rx_buf.len() {
+        next.push_byte(rx_buf.byte(i))
+    }
+    rx_buf = move next
+    rx_off = 0u64
+}
+
+pub fn stream_md_over_loopback_tcp(
+    chunks: [str],
+    limits: bm_stream_md.StreamMdLimits,
+) -> Result<TcpStreamResult, StreamMdLiveError> needs { std.sys.Net, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    validate_limits(limits)?
+    if chunks.len() > MAX_TCP_CHUNKS {
+        return .Err(.InvalidOption)
+    }
+    let max_chunk_seen = 0u64
+    for i in 0u64..chunks.len() {
+        if chunks[i].len() > MAX_CHUNK_BYTES {
+            return .Err(.FrameTooLarge)
+        }
+        if chunks[i].len() > max_chunk_seen {
+            max_chunk_seen = chunks[i].len()
+        }
+    }
+
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 },
+        )?
+    } catch {
+        _ => return .Err(.NetworkError),
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err(.NetworkError)
+        }
+    }
+    let cli_fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err(.NetworkError)
+        }
+    }
+    let srv_fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Net.close_quiet(move cli_fd)
+            return .Err(.NetworkError)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    defer std.sys.Net.close_quiet(move cli_fd)
+    defer std.sys.Net.close_quiet(move srv_fd)
+
+    try {
+        std.sys.Net.set_nonblocking(cli_fd, true)?
+        std.sys.Net.set_nonblocking(srv_fd, true)?
+    } catch {
+        _ => return .Err(.NetworkError),
+    }
+
+    let deadline_ns = start_ns + DEFAULT_TCP_TIMEOUT_MS * NS_PER_MS
+    let cur_frame = build_sse_header_frame()
+    let frame_idx = 0u64
+    let frame_off = 0u64
+    let srv_done = false
+    let chunks_sent = 0u64
+    let bytes_transferred = 0u64
+
+    let rx_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let rx_off = 0u64
+    let rx_tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let headers_parsed = false
+    let eof_seen = false
+
+    let parser = bm_stream_md.StreamMdParser.with_limits(limits)
+    let all_patches: Vec<bm_stream_md.MdPatch> = []
+    let patched_blocks: Vec<bm_stream_md.MdBlock> = []
+    let chunks_received = 0u64
+    let input_bytes = 0u64
+    let input_crc = 0u32
+
+    while !eof_seen {
+        let progressed = false
+
+        if !srv_done {
+            let sres: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.send_from(srv_fd, cur_frame, frame_off)?)
+            } catch {
+                err => .Err(err),
+            }
+            match sres {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        return .Err(.PeerClosed)
+                    }
+                    frame_off += n
+                    bytes_transferred += n
+                    progressed = true
+                    if frame_off >= cur_frame.len() {
+                        frame_idx += 1u64
+                        frame_off = 0u64
+                        if frame_idx <= chunks.len() {
+                            cur_frame = build_sse_chunk_frame(frame_idx, chunks[frame_idx - 1u64])
+                            chunks_sent += 1u64
+                        } else if frame_idx == chunks.len() + 1u64 {
+                            cur_frame = build_sse_eof_frame()
+                        } else {
+                            srv_done = true
+                        }
+                    }
+                }
+                .Err(err) => {
+                    if !is_retryable_net(err) {
+                        return .Err(.NetworkError)
+                    }
+                }
+            }
+        }
+
+        rx_tmp.clear()
+        let rres: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(cli_fd, mut rx_tmp, 4096u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if !eof_seen {
+                        return .Err(.PeerClosed)
+                    }
+                } else {
+                    if (rx_buf.len() - rx_off) + n > MAX_SSE_BUF_BYTES {
+                        return .Err(.FrameTooLarge)
+                    }
+                    for i in 0u64..n {
+                        rx_buf.push_byte(rx_tmp.byte(i))
+                    }
+                    progressed = true
+                }
+            }
+            .Err(err) => {
+                if !is_retryable_net(err) {
+                    return .Err(.NetworkError)
+                }
+            }
+        }
+
+        if !headers_parsed {
+            match bytes_find_seq(rx_buf, rx_off, "\r\n\r\n") {
+                .Some(hdr_end) => {
+                    let hdr = bytes_slice_str(rx_buf, rx_off, hdr_end)?
+                    if !str_contains(hdr, "HTTP/1.1 200 OK") || !str_contains(hdr, "Content-Type: text/event-stream") {
+                        return .Err(.MalformedFrame)
+                    }
+                    rx_off = hdr_end + 4u64
+                    headers_parsed = true
+                    progressed = true
+                }
+                .None => {}
+            }
+        }
+
+        if headers_parsed {
+            while !eof_seen {
+                match bytes_find_seq(rx_buf, rx_off, "\n\n") {
+                    .Some(ev_end) => {
+                        let ev_raw = bytes_slice_str(rx_buf, rx_off, ev_end)?
+                        rx_off = ev_end + 2u64
+                        let ev = parse_sse_event_block(ev_raw)?
+                        if ev.event_name == "md_chunk" {
+                            let decoded = decode_hex_bytes(ev.data)?
+                            let db = std.bytes.Bytes.with_capacity(decoded.len())
+                            for i in 0u64..decoded.len() {
+                                db.push_byte(decoded[i])
+                            }
+                            input_crc = bs_io_core.crc32c_update(input_crc, db.view_of())
+                            input_bytes += decoded.len()
+                            let patches = match bm_stream_md.StreamMdParser.try_push_bytes(mut parser, decoded) {
+                                .Ok(p) => move p,
+                                .Err(e) => return .Err(.Md { err: e }),
+                            }
+                            for i in 0u64..patches.len() {
+                                bm_stream_md.apply_patch(mut patched_blocks, patches[i])
+                                all_patches.push(clone_patch(patches[i]))
+                            }
+                            chunks_received += 1u64
+                            progressed = true
+                        } else if ev.event_name == "md_eof" {
+                            eof_seen = true
+                            progressed = true
+                        } else {
+                            return .Err(.MalformedFrame)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+            if rx_off >= 4096u64 || rx_off >= rx_buf.len() {
+                compact_rx_buf(mut rx_buf, mut rx_off)
+            }
+        }
+
+        if !eof_seen && !progressed {
+            if std.sys.Clock.now() >= deadline_ns {
+                return .Err(.TimedOut)
+            }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+
+    let fin_patches = match bm_stream_md.StreamMdParser.try_finish(mut parser) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(.Md { err: e }),
+    }
+    for i in 0u64..fin_patches.len() {
+        bm_stream_md.apply_patch(mut patched_blocks, fin_patches[i])
+        all_patches.push(clone_patch(fin_patches[i]))
+    }
+
+    let final_blocks = bm_stream_md.StreamMdParser.blocks(parser)
+    if !bm_stream_md.blocks_eq(patched_blocks, final_blocks) {
+        return .Err(.ParityMismatch)
+    }
+
+    // Single-shot parse invariance verification.
+    let concat: Vec<u8> = Vec.with_capacity(input_bytes)
+    for i in 0u64..chunks.len() {
+        let c = chunks[i]
+        for j in 0u64..c.len() {
+            concat.push(c.byte(j))
+        }
+    }
+    let single_parser = bm_stream_md.StreamMdParser.with_limits(limits)
+    let _sp = match bm_stream_md.StreamMdParser.try_push_bytes(mut single_parser, concat) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(.Md { err: e }),
+    }
+    let _sf = match bm_stream_md.StreamMdParser.try_finish(mut single_parser) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(.Md { err: e }),
+    }
+    let single_blocks = bm_stream_md.StreamMdParser.blocks(single_parser)
+    if !bm_stream_md.blocks_eq(final_blocks, single_blocks) {
+        return .Err(.ParityMismatch)
+    }
+
+    let html = render_standalone_html("loopback-tcp-stream", final_blocks)
+    let html_crc = bs_io_core.crc32c_str(html)
+    let blocks_json = bm_stream_md.render_blocks_json(final_blocks)
+    let citations = bm_stream_md.StreamMdParser.citations(parser)
+
+    let ep = std.bytes.Bytes.with_capacity(32u64)
+    ep.push_str("tcp://127.0.0.1:")
+    ep.push_u64(port.to_u64())
+    let endpoint = ep.into_str_lossy()
+    let end_ns = bs_io_core.now_ns()
+
+    let receipt = StreamMdReceipt {
+        transport: "loopback_tcp_sse",
+        source_path: endpoint,
+        source_name: "loopback-tcp-stream",
+        output_path: "",
+        output_name: "",
+        input_bytes: input_bytes,
+        input_crc32c: input_crc,
+        output_bytes: html.len(),
+        output_crc32c: html_crc,
+        chunk_size: max_chunk_seen,
+        chunks_processed: chunks_received,
+        patches_emitted: all_patches.len(),
+        block_count: final_blocks.len(),
+        citation_count: citations.len(),
+        parity_verified: true,
+        blocks_json: blocks_json.clone(),
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    }
+
+    .Ok(TcpStreamResult {
+        blocks: move final_blocks,
+        patches: move all_patches,
+        html: html,
+        blocks_json: blocks_json,
+        parity_matches_single_shot: true,
+        chunks_sent: chunks_sent,
+        chunks_received: chunks_received,
+        bytes_transferred: bytes_transferred,
+        receipt: move receipt,
+    })
+}
+
+pub fn render_stream_md_receipt_json(receipt: StreamMdReceipt, redact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + if redact { 0u64 } else { receipt.blocks_json.len() })
+    out.push_str("{\"redacted\":")
+    out.push_str(if redact { "true" } else { "false" })
+    bs_io_core.json_append_kv_str(mut out, .Next, "transport", receipt.transport)
+
+    let safe_source_name = if receipt.source_name.len() > 0u64 {
+        bs_io_core.sanitize_source_name(receipt.source_name)
+    } else {
+        bs_io_core.sanitize_source_name(receipt.source_path)
+    }
+    let rendered_source_path = if redact {
+        if receipt.transport == "loopback_tcp_sse" {
+            REDACTED_ENDPOINT
+        } else {
+            REDACTED_PATH
+        }
+    } else {
+        receipt.source_path.clone()
+    }
+    let safe_output_name = if receipt.output_name.len() > 0u64 {
+        bs_io_core.sanitize_source_name(receipt.output_name)
+    } else if receipt.output_path.len() > 0u64 {
+        bs_io_core.sanitize_source_name(receipt.output_path)
+    } else {
+        ""
+    }
+    let rendered_output_path = if redact {
+        if receipt.output_path.len() > 0u64 { REDACTED_PATH } else { "" }
+    } else {
+        receipt.output_path.clone()
+    }
+
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_name", safe_source_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_path", rendered_source_path)
+    bs_io_core.json_append_kv_str(mut out, .Next, "output_name", safe_output_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "output_path", rendered_output_path)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "input_bytes", receipt.input_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "input_crc32c", bs_io_core.format_hex_u32(receipt.input_crc32c))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "output_bytes", receipt.output_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "output_crc32c", bs_io_core.format_hex_u32(receipt.output_crc32c))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "chunk_size", receipt.chunk_size)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "chunks_processed", receipt.chunks_processed)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "patches_emitted", receipt.patches_emitted)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "block_count", receipt.block_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "citation_count", receipt.citation_count)
+    out.push_str(",\"parity_verified\":")
+    out.push_str(if receipt.parity_verified { "true" } else { "false" })
+    out.push_str(",\"body_redacted\":")
+    out.push_str(if redact { "true" } else { "false" })
+    if !redact {
+        out.push_str(",\"blocks\":")
+        if receipt.blocks_json.len() > 0u64 {
+            out.push_str(receipt.blocks_json)
+        } else {
+            out.push_str("[]")
+        }
+    }
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", receipt.elapsed_us)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+pub fn write_stream_md_receipt_file(
+    out_path: str,
+    receipt: StreamMdReceipt,
+    redact: bool,
+) -> Result<bs_io_core.WriteReceipt, StreamMdLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let _stamp = bs_io_core.now_ns()
+    let json = render_stream_md_receipt_json(receipt, redact)
+    write_file_atomic_0600(out_path, str_to_buf(json))
+}
