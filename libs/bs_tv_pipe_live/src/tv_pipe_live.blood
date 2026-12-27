@@ -2,11 +2,26 @@
 namespace bs_tv_pipe_live
 
 pub const TV_PIPE_PROTOCOL: str = "bs.tv_pipe.v1"
+pub const AGENT_CONTROL_PROTOCOL: str = "bm.agent_control.v1"
 pub const DEFAULT_MAX_HEADER_BYTES: u64 = 16384u64
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 65536u64
 pub const DEFAULT_MAX_LINE_BYTES: u64 = 8192u64
 pub const DEFAULT_MAX_MEDIA_BYTES: u64 = 67108864u64
 pub const DEFAULT_MAX_FRAME_BYTES: u64 = 33554432u64
+pub const DEFAULT_MAX_WS_FRAME_BYTES: u64 = 65536u64
+pub const DEFAULT_MAX_WS_SESSION_FRAMES: u64 = 256u64
+pub const WS_MAX_CONTROL_BYTES: u64 = 125u64
+pub const WS_CLOSE_NORMAL: u16 = 1000u16
+pub const WS_CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const WS_CLOSE_UNSUPPORTED: u16 = 1003u16
+pub const WS_CLOSE_INVALID_DATA: u16 = 1007u16
+pub const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+pub const WS_OP_CONT: u8 = 0u8
+pub const WS_OP_TEXT: u8 = 1u8
+pub const WS_OP_BINARY: u8 = 2u8
+pub const WS_OP_CLOSE: u8 = 8u8
+pub const WS_OP_PING: u8 = 9u8
+pub const WS_OP_PONG: u8 = 10u8
 pub const DEFAULT_POLL_TIMEOUT_MS: u64 = 3000u64
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 67108864u64
 pub const FILE_MODE_PRIVATE: u32 = 0x180u32
@@ -25,6 +40,11 @@ priv const IO_CHUNK_BYTES: u64 = 16384u64
 priv const MAX_JSON_DEPTH: u64 = 16u64
 priv const MAX_JSON_ITEMS: u64 = 256u64
 priv const MAX_PAGE_HISTORY: u64 = 32u64
+priv const MAX_HIGHLIGHT_MS: u64 = 30000u64
+priv const MAX_WS_LABEL_BYTES: u64 = 128u64
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const WS_KEY_RAW_BYTES: u64 = 16u64
+priv const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 priv const ELOOP_DARWIN: i32 = 62i32
 priv const ELOOP_LINUX: i32 = 40i32
 priv const REDACTED_PATH: str = "[REDACTED_PATH]"
@@ -76,6 +96,7 @@ pub enum TvPipeError {
     MalformedMp4Container,
     MalformedPpmHeader,
     NonLoopbackBindRejected,
+    NonLoopbackOriginRejected,
     InvalidBindAddr,
     InvalidConfig,
     Unauthorized,
@@ -89,6 +110,10 @@ pub enum TvPipeError {
     MediaNotRegistered,
     FrameNotRegistered,
     InvalidRemoteKey,
+    BadWsHandshake,
+    UnmaskedClientFrame,
+    WsFrameTooLarge,
+    WsProtocolError,
     InvalidUtf8,
     NetworkError,
     TimedOut,
@@ -104,6 +129,7 @@ pub fn TvPipeError.label(err: TvPipeError) -> str {
         .MalformedMp4Container => "malformed_mp4_container",
         .MalformedPpmHeader => "malformed_ppm_header",
         .NonLoopbackBindRejected => "non_loopback_bind_rejected",
+        .NonLoopbackOriginRejected => "non_loopback_origin_rejected",
         .InvalidBindAddr => "invalid_bind_addr",
         .InvalidConfig => "invalid_config",
         .Unauthorized => "unauthorized",
@@ -117,6 +143,10 @@ pub fn TvPipeError.label(err: TvPipeError) -> str {
         .MediaNotRegistered => "media_not_registered",
         .FrameNotRegistered => "frame_not_registered",
         .InvalidRemoteKey => "invalid_remote_key",
+        .BadWsHandshake => "bad_ws_handshake",
+        .UnmaskedClientFrame => "unmasked_client_frame",
+        .WsFrameTooLarge => "ws_frame_too_large",
+        .WsProtocolError => "ws_protocol_error",
         .InvalidUtf8 => "invalid_utf8",
         .NetworkError => "network_error",
         .TimedOut => "timed_out",
@@ -340,6 +370,23 @@ priv linear struct TcpConn {
     fd: i32,
 }
 
+pub struct WsFrame {
+    pub fin: bool,
+    pub opcode: u8,
+    pub masked: bool,
+    pub mask_key: [u8; 4],
+    pub payload: Vec<u8>,
+}
+
+pub struct TvPipeWsExchangeResult {
+    pub http_status: u16,
+    pub accept_header: str,
+    pub responses: Vec<str>,
+    pub pong_received: bool,
+    pub close_code: u16,
+    pub raw_http_error: str,
+}
+
 /// Live HTTP/1.1 TV / Cast receiver media + D-pad / JSON-RPC agent control bridge.
 pub linear struct TvPipeServer {
     priv listener_fd: i32,
@@ -356,6 +403,27 @@ pub linear struct TvPipeServer {
     pub range_request_count: u64,
     pub rejected_auth_count: u64,
     pub rejected_payload_count: u64,
+    pub ws_frame_count: u64,
+    pub ws_rejected_origin_count: u64,
+    pub agent_ws_hello_seen: bool,
+    pub agent_ws_client_name: str,
+    pub last_highlight_id: str,
+    pub last_highlight_label: str,
+    pub last_highlight_ms: u64,
+}
+
+priv struct ParsedHttpHeaders {
+    start_line: str,
+    content_length: u64,
+    auth_header: str,
+    range_header: str,
+    host_header: str,
+    has_origin: bool,
+    origin_header: str,
+    upgrade_header: str,
+    connection_header: str,
+    ws_key_header: str,
+    ws_version_header: str,
 }
 
 priv struct ParsedHttpRequest {
@@ -756,6 +824,602 @@ priv fn validate_limits(limits: TvPipeLimits) -> Result<(), TvPipeError> {
         return .Err(.InvalidConfig)
     }
     .Ok(())
+}
+
+priv fn strip_optional_port(authority: str) -> Option<str> {
+    if authority.len() == 0u64 || has_crlf_or_nul(authority) {
+        return .None
+    }
+    for i in 0u64..authority.len() {
+        let b = authority.byte(i)
+        if b == 64u8 || b == B_SLASH || b == B_QUEST || b == 35u8 || is_ascii_ws(b) {
+            return .None
+        }
+    }
+    if authority.byte(0u64) == B_LBRACKET {
+        let close_pos: Option<u64> = for i in 1u64..authority.len() {
+            if authority.byte(i) == B_RBRACKET {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let ci = match close_pos {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let host = str_slice(authority, 0u64, ci + 1u64)
+        if ci + 1u64 < authority.len() {
+            if authority.byte(ci + 1u64) != B_COLON {
+                return .None
+            }
+            let port_str = str_slice(authority, ci + 2u64, authority.len())
+            let p = match parse_u64_strict(port_str) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if p == 0u64 || p > 65535u64 {
+                return .None
+            }
+        }
+        return .Some(host)
+    }
+    let colon_pos: Option<u64> = .None
+    for i in 0u64..authority.len() {
+        if authority.byte(i) == B_COLON {
+            match colon_pos {
+                .None => { colon_pos = .Some(i) }
+                .Some(_) => return .None,
+            }
+        }
+    }
+    match colon_pos {
+        .Some(ci) => {
+            let port_str = str_slice(authority, ci + 1u64, authority.len())
+            let p = match parse_u64_strict(port_str) {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            if p == 0u64 || p > 65535u64 {
+                return .None
+            }
+            .Some(str_slice(authority, 0u64, ci))
+        }
+        .None => .Some(authority.clone()),
+    }
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    if host.len() == 0u64 || has_crlf_or_nul(host) {
+        return false
+    }
+    if str_eq_icase(host, "localhost") || host == "::1" || host == "[::1]" {
+        return true
+    }
+    match parse_ipv4_octets(host) {
+        .Some(octs) => octs[0u64] == 127u8,
+        .None => false,
+    }
+}
+
+pub fn is_loopback_origin(origin: str) -> bool {
+    let trimmed = trim_ascii_ws(origin)
+    if trimmed.len() == 0u64 || str_eq_icase(trimmed, "null") || has_crlf_or_nul(trimmed) {
+        return false
+    }
+    let authority = if str_starts_with_icase(trimmed, "http://") {
+        str_slice(trimmed, 7u64, trimmed.len())
+    } else if str_starts_with_icase(trimmed, "https://") {
+        str_slice(trimmed, 8u64, trimmed.len())
+    } else {
+        return false
+    }
+    match strip_optional_port(authority) {
+        .Some(host) => is_loopback_host(host),
+        .None => false,
+    }
+}
+
+pub fn validate_bm_agent_ws_url(raw_url: str) -> Result<str, TvPipeError> {
+    let trimmed = trim_ascii_ws(raw_url)
+    if trimmed.len() == 0u64 || has_crlf_or_nul(trimmed) {
+        return .Err(.NonLoopbackOriginRejected)
+    }
+    let rest = if str_starts_with_icase(trimmed, "ws://") {
+        str_slice(trimmed, 5u64, trimmed.len())
+    } else if str_starts_with_icase(trimmed, "wss://") {
+        str_slice(trimmed, 6u64, trimmed.len())
+    } else {
+        return .Err(.NonLoopbackOriginRejected)
+    }
+    let auth_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == B_SLASH || b == B_QUEST || b == 35u8 {
+            auth_end = i
+            break
+        }
+        if b == 64u8 || is_ascii_ws(b) {
+            return .Err(.NonLoopbackOriginRejected)
+        }
+    }
+    let authority = str_slice(rest, 0u64, auth_end)
+    let host = match strip_optional_port(authority) {
+        .Some(h) => h,
+        .None => return .Err(.NonLoopbackOriginRejected),
+    }
+    if !is_loopback_host(host) {
+        return .Err(.NonLoopbackOriginRejected)
+    }
+    .Ok(trimmed)
+}
+
+priv fn percent_decode_param(s: str) -> Result<str, TvPipeError> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= s.len() {
+                return .Err(.MalformedHttp)
+            }
+            let hi = match hex_digit_val(s.byte(i + 1u64)) {
+                .Some(v) => v,
+                .None => return .Err(.MalformedHttp),
+            }
+            let lo = match hex_digit_val(s.byte(i + 2u64)) {
+                .Some(v) => v,
+                .None => return .Err(.MalformedHttp),
+            }
+            let dec = (hi << 4u8) | lo
+            if dec == B_NUL || dec == B_CR || dec == B_LF {
+                return .Err(.MalformedHttp)
+            }
+            out.push_byte(dec)
+            i += 3u64
+        } else {
+            if b == B_NUL || b == B_CR || b == B_LF {
+                return .Err(.MalformedHttp)
+            }
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn parse_query_param(src: str, key: str) -> Option<str> {
+    let n = src.len()
+    let pos = 0u64
+    while pos < n {
+        let seg_start = pos
+        while pos < n && src.byte(pos) != B_AMP {
+            pos += 1u64
+        }
+        let seg = str_slice(src, seg_start, pos)
+        let eq_idx: Option<u64> = for i in 0u64..seg.len() {
+            if seg.byte(i) == B_EQ {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        match eq_idx {
+            .Some(ei) => {
+                if str_slice(seg, 0u64, ei) == key {
+                    return .Some(str_slice(seg, ei + 1u64, seg.len()))
+                }
+            }
+            .None => {}
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    .None
+}
+
+priv fn header_has_token_icase(value: str, token: str) -> bool {
+    let n = value.len()
+    let tlen = token.len()
+    let i = 0u64
+    while i <= n {
+        while i < n && (is_ascii_ws(value.byte(i)) || value.byte(i) == B_COMMA) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && value.byte(i) != B_COMMA {
+            i += 1u64
+        }
+        let end = i
+        while end > start && is_ascii_ws(value.byte(end - 1u64)) {
+            end -= 1u64
+        }
+        if end - start == tlen {
+            let eq = for j in 0u64..tlen {
+                if ascii_lower(value.byte(start + j)) != ascii_lower(token.byte(j)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    ((x.to_u64() << n.to_u64()) | (x.to_u64() >> (32u32 - n).to_u64())).to_u32()
+}
+
+pub fn ws_sha1_digest(data: [u8]) -> [u8; 20] {
+    let msg: Vec<u8> = []
+    let orig_len = data.len()
+    for i in 0u64..orig_len {
+        msg.push(data[i])
+    }
+    msg.push(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push(0u8)
+    }
+    let bit_len = orig_len * 8u64
+    for s in 0u64..8u64 {
+        let shift = (7u64 - s) * 8u64
+        msg.push(((bit_len >> shift) & 0xffu64).to_u8())
+    }
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xefcdab89u32
+    let h2: u32 = 0x98badcfeu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xc3d2e1f0u32
+    let w: [u32; 80] = [0u32; 80]
+    let off = 0u64
+    while off < msg.len() {
+        for i in 0u64..16u64 {
+            let b = off + i * 4u64
+            w[i] = ((msg[b].to_u64() << 24u64)
+                | (msg[b + 1u64].to_u64() << 16u64)
+                | (msg[b + 2u64].to_u64() << 8u64)
+                | msg[b + 3u64].to_u64()).to_u32()
+        }
+        for i in 16u64..80u64 {
+            w[i] = rotl32(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for i in 0u64..80u64 {
+            let f: u32 = 0u32
+            let k: u32 = 0u32
+            if i < 20u64 {
+                f = (b & c) | ((b ^ 0xffffffffu32) & d)
+                k = 0x5a827999u32
+            } else if i < 40u64 {
+                f = b ^ c ^ d
+                k = 0x6ed9eba1u32
+            } else if i < 60u64 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8f1bbcdcu32
+            } else {
+                f = b ^ c ^ d
+                k = 0xca62c1d6u32
+            }
+            let tmp = rotl32(a, 5u32).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i])
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        off += 64u64
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let words: [u32; 5] = [h0, h1, h2, h3, h4]
+    for i in 0u64..5u64 {
+        let v = words[i].to_u64()
+        out[i * 4u64] = ((v >> 24u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 1u64] = ((v >> 16u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 2u64] = ((v >> 8u64) & 0xffu64).to_u8()
+        out[i * 4u64 + 3u64] = (v & 0xffu64).to_u8()
+    }
+    out
+}
+
+pub fn ws_base64_encode(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i = 0u64
+    while i < n {
+        let b0 = bytes[i].to_u64()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { bytes[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { bytes[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(B64_TABLE.byte((triple >> 18u64) & 63u64))
+        out.push_byte(B64_TABLE.byte((triple >> 12u64) & 63u64))
+        out.push_byte(if has1 { B64_TABLE.byte((triple >> 6u64) & 63u64) } else { B_EQ })
+        out.push_byte(if has2 { B64_TABLE.byte(triple & 63u64) } else { B_EQ })
+        i += 3u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn b64_val(b: u8) -> Option<u8> {
+    if b >= B_UPPER_A && b <= B_UPPER_Z {
+        .Some(b - B_UPPER_A)
+    } else if b >= B_LOWER_A && b <= B_LOWER_Z {
+        .Some(26u8 + (b - B_LOWER_A))
+    } else if b >= B_ZERO && b <= B_NINE {
+        .Some(52u8 + (b - B_ZERO))
+    } else if b == B_PLUS {
+        .Some(62u8)
+    } else if b == B_SLASH {
+        .Some(63u8)
+    } else {
+        .None
+    }
+}
+
+priv fn is_valid_ws_key(key: str) -> bool {
+    if key.len() != 24u64 || key.byte(22u64) != B_EQ || key.byte(23u64) != B_EQ {
+        return false
+    }
+    for i in 0u64..22u64 {
+        if b64_val(key.byte(i)) is .None {
+            return false
+        }
+    }
+    match b64_val(key.byte(21u64)) {
+        .Some(last) => (last & 0x0fu8) == 0u8,
+        .None => false,
+    }
+}
+
+pub fn ws_compute_accept(client_key: str) -> str {
+    let joined: Vec<u8> = Vec.with_capacity(client_key.len() + WS_GUID.len())
+    for i in 0u64..client_key.len() {
+        joined.push(client_key.byte(i))
+    }
+    for i in 0u64..WS_GUID.len() {
+        joined.push(WS_GUID.byte(i))
+    }
+    let digest = ws_sha1_digest(joined.view_of())
+    let dvec: Vec<u8> = Vec.with_capacity(20u64)
+    for i in 0u64..20u64 {
+        dvec.push(digest[i])
+    }
+    ws_base64_encode(dvec.view_of())
+}
+
+pub fn ws_encode_frame(
+    fin: bool,
+    opcode: u8,
+    masked: bool,
+    mask_key: [u8; 4],
+    payload: [u8],
+    max_frame_bytes: u64,
+) -> Result<Vec<u8>, TvPipeError> {
+    if opcode > 15u8 {
+        return .Err(.WsProtocolError)
+    }
+    let is_ctrl = opcode >= 8u8
+    let plen = payload.len()
+    if is_ctrl && (!fin || plen > WS_MAX_CONTROL_BYTES) {
+        return .Err(.WsProtocolError)
+    }
+    if plen > max_frame_bytes {
+        return .Err(.WsFrameTooLarge)
+    }
+    let out: Vec<u8> = Vec.with_capacity(plen + 14u64)
+    let b0 = (if fin { 0x80u8 } else { 0u8 }) | (opcode & 0x0fu8)
+    let mask_bit = if masked { 0x80u8 } else { 0u8 }
+    out.push(b0)
+    if plen < 126u64 {
+        out.push(mask_bit | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push(mask_bit | 126u8)
+        out.push(((plen >> 8u64) & 0xffu64).to_u8())
+        out.push((plen & 0xffu64).to_u8())
+    } else {
+        out.push(mask_bit | 127u8)
+        for s in 0u64..8u64 {
+            out.push(((plen >> ((7u64 - s) * 8u64)) & 0xffu64).to_u8())
+        }
+    }
+    if masked {
+        for i in 0u64..4u64 {
+            out.push(mask_key[i])
+        }
+        for i in 0u64..plen {
+            out.push(payload[i] ^ mask_key[i & 3u64])
+        }
+    } else {
+        for i in 0u64..plen {
+            out.push(payload[i])
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn ws_encode_server_text(text: str, max_frame_bytes: u64) -> Result<Vec<u8>, TvPipeError> {
+    let v = str_to_vec(text)
+    ws_encode_frame(true, WS_OP_TEXT, false, [0u8; 4], v.view_of(), max_frame_bytes)
+}
+
+priv fn ws_decode_frame_inner(
+    bytes: [u8],
+    max_frame_bytes: u64,
+    require_masked: bool,
+) -> Result<Option<(WsFrame, u64)>, TvPipeError> {
+    let n = bytes.len()
+    if n < 2u64 {
+        return .Ok(.None)
+    }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    // Fail closed on reserved extension bits (RSV1..3).
+    if (b0 & 0x70u8) != 0u8 {
+        return .Err(.WsProtocolError)
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    if require_masked && !masked {
+        return .Err(.UnmaskedClientFrame)
+    }
+    if !require_masked && masked {
+        return .Err(.WsProtocolError)
+    }
+    let len7 = (b1 & 0x7fu8).to_u64()
+    let is_ctrl = opcode >= 8u8
+    if is_ctrl && (!fin || len7 > WS_MAX_CONTROL_BYTES) {
+        return .Err(.WsProtocolError)
+    }
+    let pos = 2u64
+    let plen = len7
+    if len7 == 126u64 {
+        if n < 4u64 {
+            return .Ok(.None)
+        }
+        plen = (bytes[2u64].to_u64() << 8u64) | bytes[3u64].to_u64()
+        if plen < 126u64 {
+            return .Err(.WsProtocolError)
+        }
+        pos = 4u64
+    } else if len7 == 127u64 {
+        if n < 10u64 {
+            return .Ok(.None)
+        }
+        if (bytes[2u64] & 0x80u8) != 0u8 {
+            return .Err(.WsProtocolError)
+        }
+        plen = 0u64
+        for s in 0u64..8u64 {
+            plen = (plen << 8u64) | bytes[2u64 + s].to_u64()
+        }
+        if plen < 65536u64 {
+            return .Err(.WsProtocolError)
+        }
+        pos = 10u64
+    }
+    if is_ctrl && plen > WS_MAX_CONTROL_BYTES {
+        return .Err(.WsProtocolError)
+    }
+    if plen > max_frame_bytes {
+        return .Err(.WsFrameTooLarge)
+    }
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        if n < pos + 4u64 {
+            return .Ok(.None)
+        }
+        for i in 0u64..4u64 {
+            mask_key[i] = bytes[pos + i]
+        }
+        pos += 4u64
+    }
+    if n < pos || (n - pos) < plen {
+        return .Ok(.None)
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    for i in 0u64..plen {
+        let raw = bytes[pos + i]
+        payload.push(if masked { raw ^ mask_key[i & 3u64] } else { raw })
+    }
+    .Ok(.Some((
+        WsFrame {
+            fin: fin,
+            opcode: opcode,
+            masked: masked,
+            mask_key: mask_key,
+            payload: move payload,
+        },
+        pos + plen,
+    )))
+}
+
+pub fn ws_decode_client_frame(
+    bytes: [u8],
+    max_frame_bytes: u64,
+) -> Result<Option<(WsFrame, u64)>, TvPipeError> {
+    ws_decode_frame_inner(bytes, max_frame_bytes, true)
+}
+
+pub fn ws_decode_server_frame(
+    bytes: [u8],
+    max_frame_bytes: u64,
+) -> Result<Option<(WsFrame, u64)>, TvPipeError> {
+    ws_decode_frame_inner(bytes, max_frame_bytes, false)
+}
+
+priv fn ws_is_valid_close_code(code: u16) -> bool {
+    if code >= 3000u16 && code <= 4999u16 {
+        return true
+    }
+    code == 1000u16
+        || code == 1001u16
+        || code == 1002u16
+        || code == 1003u16
+        || code == 1007u16
+        || code == 1008u16
+        || code == 1009u16
+        || code == 1010u16
+        || code == 1011u16
+        || code == 1012u16
+        || code == 1013u16
+        || code == 1014u16
+}
+
+priv fn ws_close_frame_bytes(code: u16, reason: str, masked: bool, mask_key: [u8; 4]) -> Result<Vec<u8>, TvPipeError> {
+    let payload: Vec<u8> = Vec.with_capacity(2u64 + reason.len())
+    payload.push(((code.to_u64() >> 8u64) & 0xffu64).to_u8())
+    payload.push((code.to_u64() & 0xffu64).to_u8())
+    for i in 0u64..reason.len() {
+        payload.push(reason.byte(i))
+    }
+    ws_encode_frame(true, WS_OP_CLOSE, masked, mask_key, payload.view_of(), WS_MAX_CONTROL_BYTES)
+}
+
+priv fn ws_max_frame_limit(server: TvPipeServer) -> u64 {
+    if server.config.limits.max_body_bytes < DEFAULT_MAX_WS_FRAME_BYTES {
+        server.config.limits.max_body_bytes
+    } else {
+        DEFAULT_MAX_WS_FRAME_BYTES
+    }
+}
+
+priv fn consume_vec_prefix(mut buf: Vec<u8>, count: u64) {
+    let n = buf.len()
+    if count >= n {
+        buf.clear()
+        return
+    }
+    let rem: Vec<u8> = Vec.with_capacity(n - count)
+    for i in count..n {
+        rem.push(buf[i])
+    }
+    buf.clear()
+    for i in 0u64..rem.len() {
+        buf.push(rem[i])
+    }
 }
 
 // ============================================================================
@@ -1735,12 +2399,161 @@ priv fn parse_rpc_action(fields: Vec<JsonEntry>) -> Result<bm_agent_control.Agen
     .Err(.MalformedJson)
 }
 
+priv fn find_control_index(reg: bm_agent_control.ControlRegistry, id: str) -> Option<u64> {
+    for i in 0u64..reg.controls.len() {
+        if reg.controls[i].descriptor.id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sanitize_ws_text_field(raw: str, max_len: u64) -> str {
+    let lim = if raw.len() < max_len { raw.len() } else { max_len }
+    let out = std.bytes.Bytes.with_capacity(lim)
+    for i in 0u64..lim {
+        let b = raw.byte(i)
+        if b >= B_SPACE && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn render_agent_methods_json() -> str {
+    "[\"agent.hello\",\"agent.describe\",\"agent.snapshot\",\"agent.dispatch\",\"agent.run_macro\",\"agent.audit_log\",\"agent.tv_highlight\",\"tv.remote\",\"tv.state\"]"
+}
+
 priv fn dispatch_rpc_method(
     mut server: TvPipeServer,
     id_raw: str,
     method: str,
     params_raw: str,
 ) -> (u16, str) {
+    if method == "agent.hello" {
+        let client_name = "agent_ws"
+        let trimmed = trim_ascii_ws(params_raw)
+        if trimmed.len() > 0u64 && trimmed != "{}" {
+            let fields = match parse_json_object(trimmed) {
+                .Ok(f) => move f,
+                .Err(e) => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, TvPipeError.label(e))),
+            }
+            match json_obj_get(fields, "protocol") {
+                .Some(v) => match parse_json_str_val(v) {
+                    .Ok(p) => {
+                        if p != AGENT_CONTROL_PROTOCOL {
+                            return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, "unsupported_protocol"))
+                        }
+                    }
+                    .Err(e) => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, TvPipeError.label(e))),
+                }
+                .None => {}
+            }
+            match json_obj_get(fields, "client") {
+                .Some(v) => match parse_json_str_val(v) {
+                    .Ok(c) => {
+                        let clean = sanitize_ws_text_field(c, MAX_WS_LABEL_BYTES)
+                        if clean.len() > 0u64 {
+                            client_name = clean
+                        }
+                    }
+                    .Err(e) => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, TvPipeError.label(e))),
+                }
+                .None => {}
+            }
+        }
+        server.agent_ws_hello_seen = true
+        server.agent_ws_client_name = client_name.clone()
+        let out = std.bytes.Bytes.with_capacity(384u64)
+        out.push_str("{\"ok\":true")
+        bs_io_core.json_append_kv_str(mut out, .Next, "protocol", AGENT_CONTROL_PROTOCOL)
+        bs_io_core.json_append_kv_str(mut out, .Next, "transport", "rfc6455_ws")
+        bs_io_core.json_append_kv_str(mut out, .Next, "ws_path", "/ws")
+        out.push_str(",\"loopback_only\":true")
+        bs_io_core.json_append_kv_str(mut out, .Next, "client", client_name)
+        bs_io_core.json_append_kv_u64(mut out, .Next, "control_count", server.registry.controls.len())
+        bs_io_core.json_append_kv_str(mut out, .Next, "focused_id", current_focused_id(server))
+        bs_io_core.json_append_kv_str(mut out, .Next, "active_page", server.registry.active_page)
+        out.push_str(",\"playing\":")
+        push_json_bool(mut out, server.stream.playing)
+        out.push_str(",\"methods\":")
+        out.push_str(render_agent_methods_json())
+        out.push_byte(B_RBRACE)
+        return (200u16, build_rpc_ok(id_raw, out.into_str_lossy()))
+    }
+    if method == "agent.describe" {
+        let snap = bm_agent_control.snapshot_control_tree_json(server.registry)
+        let out = std.bytes.Bytes.with_capacity(512u64 + snap.len())
+        out.push_byte(B_LBRACE)
+        bs_io_core.json_append_kv_str(mut out, .First, "protocol", AGENT_CONTROL_PROTOCOL)
+        bs_io_core.json_append_kv_str(mut out, .Next, "tv_pipe_protocol", TV_PIPE_PROTOCOL)
+        out.push_str(",\"loopback_only\":true,\"auth_enabled\":")
+        push_json_bool(mut out, server.config.bearer_token.len() > 0u64)
+        bs_io_core.json_append_kv_u64(mut out, .Next, "max_ws_frame_bytes", ws_max_frame_limit(server))
+        out.push_str(",\"hello_seen\":")
+        push_json_bool(mut out, server.agent_ws_hello_seen)
+        bs_io_core.json_append_kv_str(mut out, .Next, "focused_id", current_focused_id(server))
+        bs_io_core.json_append_kv_str(mut out, .Next, "active_page", server.registry.active_page)
+        out.push_str(",\"methods\":")
+        out.push_str(render_agent_methods_json())
+        out.push_str(",\"stream\":")
+        out.push_str(render_stream_meta_json(server.stream))
+        out.push_str(",\"last_highlight\":{")
+        bs_io_core.json_append_kv_str(mut out, .First, "id", server.last_highlight_id)
+        bs_io_core.json_append_kv_str(mut out, .Next, "label", server.last_highlight_label)
+        bs_io_core.json_append_kv_u64(mut out, .Next, "duration_ms", server.last_highlight_ms)
+        out.push_str("},\"control_tree\":")
+        out.push_str(snap)
+        out.push_byte(B_RBRACE)
+        return (200u16, build_rpc_ok(id_raw, out.into_str_lossy()))
+    }
+    if method == "agent.tv_highlight" {
+        let fields = match parse_json_object(params_raw) {
+            .Ok(f) => move f,
+            .Err(e) => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, TvPipeError.label(e))),
+        }
+        let target_id = match json_obj_get(fields, "id") {
+            .Some(v) => match parse_json_str_val(v) {
+                .Ok(s) => s,
+                .Err(e) => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, TvPipeError.label(e))),
+            }
+            .None => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, "missing_id")),
+        }
+        let cidx = match find_control_index(server.registry, target_id) {
+            .Some(i) => i,
+            .None => return (200u16, build_rpc_err(id_raw, JSONRPC_ACTION_REJECTED, "control_not_found")),
+        }
+        let label = match json_obj_get(fields, "label") {
+            .Some(v) => match parse_json_str_val(v) {
+                .Ok(s) => sanitize_ws_text_field(s, MAX_WS_LABEL_BYTES),
+                .Err(e) => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, TvPipeError.label(e))),
+            }
+            .None => server.registry.controls[cidx].descriptor.label.clone(),
+        }
+        let dur_ms = match json_obj_get(fields, "duration_ms") {
+            .Some(v) => match parse_json_u64_val(v) {
+                .Ok(ms) => if ms > MAX_HIGHLIGHT_MS { MAX_HIGHLIGHT_MS } else { ms },
+                .Err(e) => return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, TvPipeError.label(e))),
+            }
+            .None => 1500u64,
+        }
+        let _outcome = bm_agent_control.dispatch_action(mut server.registry, .Focus { id: target_id.clone() })
+        sync_focused_index_from_registry(mut server)
+        server.last_highlight_id = target_id.clone()
+        server.last_highlight_label = label.clone()
+        server.last_highlight_ms = dur_ms
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"ok\":true")
+        bs_io_core.json_append_kv_str(mut out, .Next, "protocol", AGENT_CONTROL_PROTOCOL)
+        out.push_str(",\"highlighted\":true")
+        bs_io_core.json_append_kv_str(mut out, .Next, "id", target_id)
+        bs_io_core.json_append_kv_str(mut out, .Next, "label", label)
+        bs_io_core.json_append_kv_u64(mut out, .Next, "duration_ms", dur_ms)
+        bs_io_core.json_append_kv_str(mut out, .Next, "focused_id", current_focused_id(server))
+        bs_io_core.json_append_kv_str(mut out, .Next, "active_page", server.registry.active_page)
+        out.push_byte(B_RBRACE)
+        return (200u16, build_rpc_ok(id_raw, out.into_str_lossy()))
+    }
     if method == "agent.snapshot" {
         return (200u16, build_rpc_ok(id_raw, bm_agent_control.snapshot_control_tree_json(server.registry)))
     }
@@ -1847,7 +2660,7 @@ priv fn dispatch_rpc_method(
         return (200u16, build_rpc_ok(id_raw, render_state_json(server)))
     }
     if method == "tools/list" {
-        let tools_json = "{\"tools\":[{\"name\":\"agent.snapshot\"},{\"name\":\"agent.dispatch\"},{\"name\":\"agent.run_macro\"},{\"name\":\"agent.audit_log\"},{\"name\":\"tv.remote\"},{\"name\":\"tv.state\"}]}"
+        let tools_json = "{\"tools\":[{\"name\":\"agent.hello\"},{\"name\":\"agent.describe\"},{\"name\":\"agent.snapshot\"},{\"name\":\"agent.dispatch\"},{\"name\":\"agent.run_macro\"},{\"name\":\"agent.audit_log\"},{\"name\":\"agent.tv_highlight\"},{\"name\":\"tv.remote\"},{\"name\":\"tv.state\"}]}"
         return (200u16, build_rpc_ok(id_raw, tools_json))
     }
     if method == "tools/call" {
@@ -1912,7 +2725,9 @@ priv fn handle_jsonrpc_body(mut server: TvPipeServer, body: str) -> (u16, str) {
 // ============================================================================
 
 priv fn http_reason(code: u16) -> str {
-    if code == 200u16 {
+    if code == 101u16 {
+        "Switching Protocols"
+    } else if code == 200u16 {
         "OK"
     } else if code == 206u16 {
         "Partial Content"
@@ -2724,7 +3539,7 @@ priv fn parse_http_headers(
     buf: Vec<u8>,
     hdr_end: u64,
     limits: TvPipeLimits,
-) -> Result<(str, u64, str, str), TvPipeError> {
+) -> Result<ParsedHttpHeaders, TvPipeError> {
     let head_str = vec_slice_str(buf, 0u64, hdr_end - 4u64)?
     let start_line = ""
     let has_start = false
@@ -2732,6 +3547,13 @@ priv fn parse_http_headers(
     let seen_cl = false
     let auth_header = ""
     let range_header = ""
+    let host_header = ""
+    let has_origin = false
+    let origin_header = ""
+    let upgrade_header = ""
+    let connection_header = ""
+    let ws_key_header = ""
+    let ws_version_header = ""
     let pos = 0u64
     let n = head_str.len()
     while pos <= n {
@@ -2784,6 +3606,19 @@ priv fn parse_http_headers(
                 auth_header = hval
             } else if str_eq_icase(hname, "range") {
                 range_header = hval
+            } else if str_eq_icase(hname, "host") {
+                host_header = hval
+            } else if str_eq_icase(hname, "origin") {
+                has_origin = true
+                origin_header = hval
+            } else if str_eq_icase(hname, "upgrade") {
+                upgrade_header = hval
+            } else if str_eq_icase(hname, "connection") {
+                connection_header = hval
+            } else if str_eq_icase(hname, "sec-websocket-key") {
+                ws_key_header = hval
+            } else if str_eq_icase(hname, "sec-websocket-version") {
+                ws_version_header = hval
             }
         }
         if pos >= n {
@@ -2794,7 +3629,19 @@ priv fn parse_http_headers(
     if !has_start || start_line.len() == 0u64 {
         return .Err(.MalformedHttp)
     }
-    .Ok((start_line, content_length, auth_header, range_header))
+    .Ok(ParsedHttpHeaders {
+        start_line: start_line,
+        content_length: content_length,
+        auth_header: auth_header,
+        range_header: range_header,
+        host_header: host_header,
+        has_origin: has_origin,
+        origin_header: origin_header,
+        upgrade_header: upgrade_header,
+        connection_header: connection_header,
+        ws_key_header: ws_key_header,
+        ws_version_header: ws_version_header,
+    })
 }
 
 priv fn parse_request_start_line(line: str) -> Result<(str, str, str), TvPipeError> {
@@ -2843,89 +3690,325 @@ priv fn parse_request_start_line(line: str) -> Result<(str, str, str), TvPipeErr
     .Ok((method, path, query))
 }
 
+priv fn is_ws_upgrade_request(path: str, query: str, hdrs: ParsedHttpHeaders) -> bool {
+    let wants_upgrade = header_has_token_icase(hdrs.upgrade_header, "websocket")
+    if !wants_upgrade {
+        return false
+    }
+    path == "/ws" || path == "/agent-ws" || (path == "/" && (parse_query_param(query, "bm_agent_ws") is .Some(_) || wants_upgrade))
+}
+
+priv fn validate_ws_token(server: TvPipeServer, auth_header: str, query: str) -> bool {
+    if server.config.bearer_token.len() == 0u64 {
+        return true
+    }
+    if auth_header.len() > 0u64 {
+        return check_bearer_auth(server, auth_header)
+    }
+    match parse_query_param(query, "token") {
+        .Some(raw_tok) => match percent_decode_param(raw_tok) {
+            .Ok(tok) => constant_time_token_eq(server.config.bearer_token, tok),
+            .Err(_) => false,
+        }
+        .None => false,
+    }
+}
+
+priv fn validate_ws_upgrade(
+    mut server: TvPipeServer,
+    method: str,
+    path: str,
+    query: str,
+    hdrs: ParsedHttpHeaders,
+) -> Result<str, (u16, str)> {
+    if method != "GET" {
+        return .Err((405u16, "method_not_allowed"))
+    }
+    if !is_loopback_host(server.bind_host) {
+        server.ws_rejected_origin_count += 1u64
+        return .Err((403u16, "non_loopback_bind_rejected"))
+    }
+    if hdrs.host_header.len() > 0u64 {
+        match strip_optional_port(hdrs.host_header) {
+            .Some(h) => {
+                if !is_loopback_host(h) {
+                    server.ws_rejected_origin_count += 1u64
+                    return .Err((403u16, "non_loopback_origin_rejected"))
+                }
+            }
+            .None => {
+                server.ws_rejected_origin_count += 1u64
+                return .Err((403u16, "non_loopback_origin_rejected"))
+            }
+        }
+    }
+    if hdrs.has_origin && !is_loopback_origin(hdrs.origin_header) {
+        server.ws_rejected_origin_count += 1u64
+        return .Err((403u16, "non_loopback_origin_rejected"))
+    }
+    match parse_query_param(query, "bm_agent_ws") {
+        .Some(raw_ws) => {
+            let decoded = match percent_decode_param(raw_ws) {
+                .Ok(d) => d,
+                .Err(_) => {
+                    server.ws_rejected_origin_count += 1u64
+                    return .Err((403u16, "non_loopback_origin_rejected"))
+                }
+            }
+            match validate_bm_agent_ws_url(decoded) {
+                .Ok(_) => {}
+                .Err(_) => {
+                    server.ws_rejected_origin_count += 1u64
+                    return .Err((403u16, "non_loopback_origin_rejected"))
+                }
+            }
+        }
+        .None => {}
+    }
+    if !validate_ws_token(server, hdrs.auth_header, query) {
+        server.rejected_auth_count += 1u64
+        return .Err((401u16, "unauthorized"))
+    }
+    if hdrs.content_length > 0u64
+        || !header_has_token_icase(hdrs.upgrade_header, "websocket")
+        || !header_has_token_icase(hdrs.connection_header, "upgrade")
+        || hdrs.ws_version_header != "13"
+        || !is_valid_ws_key(hdrs.ws_key_header)
+        || (path != "/ws" && path != "/agent-ws" && path != "/")
+    {
+        return .Err((400u16, "bad_ws_handshake"))
+    }
+    .Ok(ws_compute_accept(hdrs.ws_key_header))
+}
+
+priv fn build_ws_101_wire(accept: str) -> Vec<u8> {
+    let head = std.bytes.Bytes.with_capacity(192u64)
+    head.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    head.push_str(accept)
+    head.push_str("\r\n\r\n")
+    str_to_vec(head.into_str_lossy())
+}
+
+priv fn unwrap_bytes_or_empty(res: Result<Vec<u8>, TvPipeError>) -> Vec<u8> {
+    match res {
+        .Ok(v) => {
+            let out: Vec<u8> = Vec.with_capacity(v.len())
+            for i in 0u64..v.len() {
+                out.push(v[i])
+            }
+            move out
+        }
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn ws_process_single_client_frame(
+    mut server: TvPipeServer,
+    frame: WsFrame,
+) -> (bool, Vec<u8>) {
+    let max_ws = ws_max_frame_limit(server)
+    server.ws_frame_count += 1u64
+    if !frame.fin {
+        let close_w = unwrap_bytes_or_empty(
+            ws_close_frame_bytes(WS_CLOSE_PROTOCOL_ERROR, "fragmentation_unsupported", false, [0u8; 4]),
+        )
+        return (true, move close_w)
+    }
+    if frame.opcode == WS_OP_PING {
+        let pong = unwrap_bytes_or_empty(
+            ws_encode_frame(true, WS_OP_PONG, false, [0u8; 4], frame.payload.view_of(), WS_MAX_CONTROL_BYTES),
+        )
+        return (false, move pong)
+    }
+    if frame.opcode == WS_OP_PONG {
+        return (false, Vec.new<u8>())
+    }
+    if frame.opcode == WS_OP_CLOSE {
+        let code = WS_CLOSE_NORMAL
+        if frame.payload.len() == 1u64 {
+            code = WS_CLOSE_PROTOCOL_ERROR
+        } else if frame.payload.len() >= 2u64 {
+            let wire_code = ((frame.payload[0u64].to_u64() << 8u64) | frame.payload[1u64].to_u64()).to_u16()
+            code = if ws_is_valid_close_code(wire_code) { wire_code } else { WS_CLOSE_PROTOCOL_ERROR }
+        }
+        let close_w = unwrap_bytes_or_empty(ws_close_frame_bytes(code, "", false, [0u8; 4]))
+        return (true, move close_w)
+    }
+    if frame.opcode != WS_OP_TEXT {
+        let close_w = unwrap_bytes_or_empty(
+            ws_close_frame_bytes(WS_CLOSE_UNSUPPORTED, "text_only", false, [0u8; 4]),
+        )
+        return (true, move close_w)
+    }
+    let text = match vec_slice_str(frame.payload, 0u64, frame.payload.len()) {
+        .Ok(s) => s,
+        .Err(_) => {
+            let close_w = unwrap_bytes_or_empty(
+                ws_close_frame_bytes(WS_CLOSE_INVALID_DATA, "invalid_utf8", false, [0u8; 4]),
+            )
+            return (true, move close_w)
+        }
+    }
+    let (_status, reply_json) = handle_jsonrpc_body(mut server, text)
+    match ws_encode_server_text(reply_json, max_ws) {
+        .Ok(w) => (false, move w),
+        .Err(_) => {
+            let close_w = unwrap_bytes_or_empty(
+                ws_close_frame_bytes(WS_CLOSE_MESSAGE_TOO_BIG, "reply_too_large", false, [0u8; 4]),
+            )
+            (true, move close_w)
+        }
+    }
+}
+
+priv fn serve_ws_frames_on_conn(
+    mut server: TvPipeServer,
+    conn: TcpConn,
+    mut rx_buf: Vec<u8>,
+) -> Result<(), TvPipeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let timeout = server.config.limits.poll_timeout_ms
+    let deadline = deadline_from_ms(timeout)
+    let max_ws = ws_max_frame_limit(server)
+    let frames_seen = 0u64
+    while frames_seen < DEFAULT_MAX_WS_SESSION_FRAMES {
+        match ws_decode_client_frame(rx_buf.view_of(), max_ws) {
+            .Ok(.Some((frame, consumed))) => {
+                consume_vec_prefix(mut rx_buf, consumed)
+                frames_seen += 1u64
+                let (should_close, reply_wire) = ws_process_single_client_frame(mut server, frame)
+                if reply_wire.len() > 0u64 {
+                    tcp_write_all(conn, reply_wire.view_of(), timeout)?
+                }
+                if should_close {
+                    return .Ok(())
+                }
+            }
+            .Ok(.None) => {
+                if rx_buf.len() > max_ws + 16u64 {
+                    let cw = unwrap_bytes_or_empty(
+                        ws_close_frame_bytes(WS_CLOSE_MESSAGE_TOO_BIG, "frame_too_large", false, [0u8; 4]),
+                    )
+                    let _ = tcp_write_all(conn, cw.view_of(), timeout)
+                    return .Err(.WsFrameTooLarge)
+                }
+                let got = recv_more(conn, mut rx_buf, IO_CHUNK_BYTES, deadline)?
+                if got == 0u64 {
+                    return .Ok(())
+                }
+            }
+            .Err(e) => {
+                let code = if e == .WsFrameTooLarge { WS_CLOSE_MESSAGE_TOO_BIG } else { WS_CLOSE_PROTOCOL_ERROR }
+                let cw = unwrap_bytes_or_empty(ws_close_frame_bytes(code, TvPipeError.label(e), false, [0u8; 4]))
+                let _ = tcp_write_all(conn, cw.view_of(), timeout)
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_http_request_head(
+    conn: TcpConn,
+    mut buf: Vec<u8>,
+    limits: TvPipeLimits,
+    deadline: u64,
+) -> Result<(u64, ParsedHttpHeaders, str, str, str), TvPipeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let first_n = recv_more(conn, mut buf, IO_CHUNK_BYTES, deadline)?
+    if first_n == 0u64 || buf.len() == 0u64 {
+        return .Err(.PeerClosed)
+    }
+    loop {
+        match find_header_end(buf) {
+            .None => {
+                if buf.len() > limits.max_header_bytes {
+                    return .Err(.HeaderTooLarge)
+                }
+            }
+            .Some(he) => {
+                if he > limits.max_header_bytes {
+                    return .Err(.HeaderTooLarge)
+                }
+                let hdrs = parse_http_headers(buf, he, limits)?
+                let (method, path, query) = parse_request_start_line(hdrs.start_line)?
+                return .Ok((he, move hdrs, method, path, query))
+            }
+        }
+        let got = recv_more(conn, mut buf, IO_CHUNK_BYTES, deadline)?
+        if got == 0u64 {
+            return .Err(.MalformedHttp)
+        }
+    }
+}
+
 priv fn read_and_dispatch_conn(
     mut server: TvPipeServer,
     conn: TcpConn,
 ) -> Result<(u16, Vec<u8>), TvPipeError> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let deadline = deadline_from_ms(server.config.limits.poll_timeout_ms)
     let limits = server.config.limits
-    let buf: Vec<u8> = Vec.with_capacity(1024u64)
     server.request_count += 1u64
 
-    let first_n = recv_more(conn, mut buf, IO_CHUNK_BYTES, deadline)?
-    if first_n == 0u64 || buf.len() == 0u64 {
-        return .Err(.PeerClosed)
-    }
-
-    let req_res: Result<ParsedHttpRequest, TvPipeError> = loop {
-        match find_header_end(buf) {
-            .None => {
-                if buf.len() > limits.max_header_bytes {
-                    break .Err(.HeaderTooLarge)
-                }
-            }
-            .Some(he) => {
-                if he > limits.max_header_bytes {
-                    break .Err(.HeaderTooLarge)
-                }
-                let (start_line, cl, auth_hdr, range_hdr) = match parse_http_headers(buf, he, limits) {
-                    .Ok(t) => t,
-                    .Err(e) => break .Err(e),
-                }
-                let (method, path, query) = match parse_request_start_line(start_line) {
-                    .Ok(p) => p,
-                    .Err(e) => break .Err(e),
-                }
-                while buf.len() - he < cl {
-                    if buf.len() > limits.max_header_bytes + limits.max_body_bytes + 64u64 {
-                        break
-                    }
-                    let got = match recv_more(conn, mut buf, IO_CHUNK_BYTES, deadline) {
-                        .Ok(n) => n,
-                        .Err(_) => break,
-                    }
-                    if got == 0u64 {
-                        break
-                    }
-                }
-                if buf.len() - he < cl {
-                    break .Err(.MalformedHttp)
-                }
-                let body = match vec_slice_str(buf, he, he + cl) {
-                    .Ok(s) => s,
-                    .Err(e) => break .Err(e),
-                }
-                break .Ok(ParsedHttpRequest {
-                    method: method,
-                    path: path,
-                    query: query,
-                    auth_header: auth_hdr,
-                    range_header: range_hdr,
-                    body: body,
-                })
-            }
-        }
-        let got = match recv_more(conn, mut buf, IO_CHUNK_BYTES, deadline) {
-            .Ok(n) => n,
-            .Err(e) => break .Err(e),
-        }
-        if got == 0u64 {
-            break .Err(.MalformedHttp)
-        }
-    }
-
-    let (status_code, wire) = match req_res {
-        .Ok(req) => dispatch_http_request(mut server, req),
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    let (he, hdrs, method, path, query) = match read_http_request_head(conn, mut buf, limits, deadline) {
+        .Ok(t) => t,
+        .Err(.PeerClosed) => return .Err(.PeerClosed),
         .Err(.BodyTooLarge) => {
             server.rejected_payload_count += 1u64
-            (413u16, build_http_error_wire(413u16, "payload_too_large"))
+            return .Ok((413u16, build_http_error_wire(413u16, "payload_too_large")))
         }
         .Err(.HeaderTooLarge) => {
             server.rejected_payload_count += 1u64
-            (413u16, build_http_error_wire(413u16, "header_too_large"))
+            return .Ok((413u16, build_http_error_wire(413u16, "header_too_large")))
         }
-        .Err(e) => (400u16, build_http_error_wire(400u16, TvPipeError.label(e))),
+        .Err(e) => return .Ok((400u16, build_http_error_wire(400u16, TvPipeError.label(e)))),
     }
+
+    match parse_query_param(query, "bm_agent_ws") {
+        .Some(raw_ws) => {
+            let decoded = match percent_decode_param(raw_ws) {
+                .Ok(d) => d,
+                .Err(_) => {
+                    server.ws_rejected_origin_count += 1u64
+                    return .Ok((403u16, build_http_error_wire(403u16, "non_loopback_origin_rejected")))
+                }
+            }
+            if validate_bm_agent_ws_url(decoded) is .Err(_) {
+                server.ws_rejected_origin_count += 1u64
+                return .Ok((403u16, build_http_error_wire(403u16, "non_loopback_origin_rejected")))
+            }
+        }
+        .None => {}
+    }
+
+    let cl = hdrs.content_length
+    while buf.len() - he < cl {
+        if buf.len() > limits.max_header_bytes + limits.max_body_bytes + 64u64 {
+            break
+        }
+        let got = match recv_more(conn, mut buf, IO_CHUNK_BYTES, deadline) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if got == 0u64 {
+            break
+        }
+    }
+    if buf.len() - he < cl {
+        return .Ok((400u16, build_http_error_wire(400u16, "malformed_http")))
+    }
+    let body = match vec_slice_str(buf, he, he + cl) {
+        .Ok(s) => s,
+        .Err(e) => return .Ok((400u16, build_http_error_wire(400u16, TvPipeError.label(e)))),
+    }
+    let req = ParsedHttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        auth_header: hdrs.auth_header.clone(),
+        range_header: hdrs.range_header.clone(),
+        body: body,
+    }
+    let (status_code, wire) = dispatch_http_request(mut server, req)
     .Ok((status_code, move wire))
 }
 
@@ -3000,12 +4083,28 @@ pub fn TvPipeServer.bind(
         range_request_count: 0u64,
         rejected_auth_count: 0u64,
         rejected_payload_count: 0u64,
+        ws_frame_count: 0u64,
+        ws_rejected_origin_count: 0u64,
+        agent_ws_hello_seen: false,
+        agent_ws_client_name: "",
+        last_highlight_id: "",
+        last_highlight_label: "",
+        last_highlight_ms: 0u64,
     })
 }
 
 /// Returns the bound local TCP port.
 pub fn TvPipeServer.local_port(server: TvPipeServer) -> u16 {
     server.port
+}
+
+/// Returns the loopback RFC 6455 WebSocket agent-bridge URL (`ws://127.0.0.1:<port>/ws`).
+pub fn TvPipeServer.agent_ws_url(server: TvPipeServer) -> str {
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    out.push_str("ws://127.0.0.1:")
+    out.push_u64(server.port.to_u64())
+    out.push_str("/ws")
+    out.into_str_lossy()
 }
 
 /// Closes the listening socket and consumes `server`.
@@ -3025,6 +4124,13 @@ pub fn TvPipeServer.close(move server: TvPipeServer) needs { std.sys.Net } {
         range_request_count: _,
         rejected_auth_count: _,
         rejected_payload_count: _,
+        ws_frame_count: _,
+        ws_rejected_origin_count: _,
+        agent_ws_hello_seen: _,
+        agent_ws_client_name: _,
+        last_highlight_id: _,
+        last_highlight_label: _,
+        last_highlight_ms: _,
     } = move server
     close_raw_fd(raw)
 }
@@ -3111,20 +4217,139 @@ pub fn TvPipeServer.update_live_frame_ppm(
     .Ok(())
 }
 
-/// Accepts one live TCP connection, serves the HTTP/1.1 request, and closes the connection.
+/// Accepts one live TCP connection, serves either an HTTP/1.1 request or an
+/// RFC 6455 WebSocket `?bm_agent_ws=` session, and closes the connection.
 pub fn TvPipeServer.serve_once(
     mut server: TvPipeServer,
 ) -> Result<u16, TvPipeError> needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let conn = accept_one_poll(server.listener_fd, server.config.limits.poll_timeout_ms)?
-    let dispatched = read_and_dispatch_conn(mut server, conn)
-    let (status_code, wire) = match dispatched {
-        .Ok(pair) => move pair,
-        .Err(e) => {
+    let deadline = deadline_from_ms(server.config.limits.poll_timeout_ms)
+    let limits = server.config.limits
+    server.request_count += 1u64
+
+    let buf: Vec<u8> = Vec.with_capacity(1024u64)
+    let (he, hdrs, method, path, query) = match read_http_request_head(conn, mut buf, limits, deadline) {
+        .Ok(t) => t,
+        .Err(.PeerClosed) => {
             close_tcp_conn(move conn)
-            return .Err(e)
+            return .Err(.PeerClosed)
+        }
+        .Err(.BodyTooLarge) => {
+            server.rejected_payload_count += 1u64
+            let wire = build_http_error_wire(413u16, "payload_too_large")
+            let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
+            close_tcp_conn(move conn)
+            wres?
+            return .Ok(413u16)
+        }
+        .Err(.HeaderTooLarge) => {
+            server.rejected_payload_count += 1u64
+            let wire = build_http_error_wire(413u16, "header_too_large")
+            let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
+            close_tcp_conn(move conn)
+            wres?
+            return .Ok(413u16)
+        }
+        .Err(e) => {
+            let wire = build_http_error_wire(400u16, TvPipeError.label(e))
+            let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
+            close_tcp_conn(move conn)
+            wres?
+            return .Ok(400u16)
         }
     }
-    let wres = tcp_write_all(conn, wire.view_of(), server.config.limits.poll_timeout_ms)
+
+    if is_ws_upgrade_request(path, query, hdrs) {
+        match validate_ws_upgrade(mut server, method, path, query, hdrs) {
+            .Ok(accept) => {
+                let wire101 = build_ws_101_wire(accept)
+                let wres = tcp_write_all(conn, wire101.view_of(), limits.poll_timeout_ms)
+                match wres {
+                    .Ok(()) => {}
+                    .Err(e) => {
+                        close_tcp_conn(move conn)
+                        return .Err(e)
+                    }
+                }
+                let leftover: Vec<u8> = Vec.with_capacity(buf.len() - he)
+                for i in he..buf.len() {
+                    leftover.push(buf[i])
+                }
+                let sres = serve_ws_frames_on_conn(mut server, conn, mut leftover)
+                close_tcp_conn(move conn)
+                sres?
+                return .Ok(101u16)
+            }
+            .Err((code, label)) => {
+                let wire = build_http_error_wire(code, label)
+                let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
+                close_tcp_conn(move conn)
+                wres?
+                return .Ok(code)
+            }
+        }
+    }
+
+    match parse_query_param(query, "bm_agent_ws") {
+        .Some(raw_ws) => {
+            let bad = match percent_decode_param(raw_ws) {
+                .Ok(d) => validate_bm_agent_ws_url(d) is .Err(_),
+                .Err(_) => true,
+            }
+            if bad {
+                server.ws_rejected_origin_count += 1u64
+                let wire = build_http_error_wire(403u16, "non_loopback_origin_rejected")
+                let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
+                close_tcp_conn(move conn)
+                wres?
+                return .Ok(403u16)
+            }
+        }
+        .None => {}
+    }
+
+    let cl = hdrs.content_length
+    while buf.len() - he < cl {
+        if buf.len() > limits.max_header_bytes + limits.max_body_bytes + 64u64 {
+            break
+        }
+        let got = match recv_more(conn, mut buf, IO_CHUNK_BYTES, deadline) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if got == 0u64 {
+            break
+        }
+    }
+    if buf.len() - he < cl {
+        let wire = build_http_error_wire(400u16, "malformed_http")
+        let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
+        close_tcp_conn(move conn)
+        wres?
+        return .Ok(400u16)
+    }
+    let body = match vec_slice_str(buf, he, he + cl) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let wire = build_http_error_wire(400u16, TvPipeError.label(e))
+            let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
+            close_tcp_conn(move conn)
+            wres?
+            return .Ok(400u16)
+        }
+    }
+    let (status_code, wire) = dispatch_http_request(
+        mut server,
+        ParsedHttpRequest {
+            method: method.clone(),
+            path: path.clone(),
+            query: query.clone(),
+            auth_header: hdrs.auth_header.clone(),
+            range_header: hdrs.range_header.clone(),
+            body: body,
+        },
+    )
+    let wres = tcp_write_all(conn, wire.view_of(), limits.poll_timeout_ms)
     close_tcp_conn(move conn)
     wres?
     .Ok(status_code)
@@ -3528,6 +4753,376 @@ pub fn tv_pipe_get_state(
             content_type: "",
             body: "",
         },
+    )
+}
+
+priv fn build_ws_client_upgrade(
+    target: str,
+    host_header: str,
+    origin: str,
+    bearer_token: str,
+    client_key: str,
+) -> Result<str, TvPipeError> {
+    if has_crlf_or_nul(target)
+        || has_crlf_or_nul(host_header)
+        || has_crlf_or_nul(origin)
+        || has_crlf_or_nul(bearer_token)
+        || has_crlf_or_nul(client_key)
+    {
+        return .Err(.BadWsHandshake)
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("GET ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host_header)
+    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
+    out.push_str(client_key)
+    out.push_str("\r\n")
+    if origin.len() > 0u64 {
+        out.push_str("Origin: ")
+        out.push_str(origin)
+        out.push_str("\r\n")
+    }
+    if bearer_token.len() > 0u64 {
+        out.push_str("Authorization: Bearer ")
+        out.push_str(bearer_token)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    .Ok(out.into_str_lossy())
+}
+
+priv fn parse_ws_upgrade_status_and_accept(head_str: str) -> Result<(u16, str), TvPipeError> {
+    let status_code = 0u16
+    let accept = ""
+    let first = true
+    let pos = 0u64
+    let n = head_str.len()
+    while pos <= n {
+        let ls = pos
+        while pos < n && head_str.byte(pos) != B_LF {
+            pos += 1u64
+        }
+        let le = pos
+        if le > ls && head_str.byte(le - 1u64) == B_CR {
+            le -= 1u64
+        }
+        let line = str_slice(head_str, ls, le)
+        if first {
+            let sp1: Option<u64> = for i in 0u64..line.len() {
+                if line.byte(i) == B_SPACE {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            let i1 = match sp1 {
+                .Some(i) => i,
+                .None => return .Err(.MalformedHttp),
+            }
+            let code_end = i1 + 1u64
+            while code_end < line.len() && is_ascii_digit(line.byte(code_end)) {
+                code_end += 1u64
+            }
+            let code_u64 = match parse_u64_strict(str_slice(line, i1 + 1u64, code_end)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.MalformedHttp),
+            }
+            if code_u64 > 599u64 {
+                return .Err(.MalformedHttp)
+            }
+            status_code = code_u64.to_u16()
+            first = false
+        } else if line.len() > 0u64 {
+            let cidx: Option<u64> = for k in 0u64..line.len() {
+                if line.byte(k) == B_COLON {
+                    break .Some(k)
+                }
+            } else {
+                .None
+            }
+            match cidx {
+                .Some(ci) => {
+                    let hname = trim_ascii_ws(str_slice(line, 0u64, ci))
+                    let hval = trim_ascii_ws(str_slice(line, ci + 1u64, line.len()))
+                    if str_eq_icase(hname, "sec-websocket-accept") {
+                        accept = hval
+                    }
+                }
+                .None => {}
+            }
+        }
+        if pos >= n {
+            break
+        }
+        pos += 1u64
+    }
+    .Ok((status_code, accept))
+}
+
+priv fn ws_exchange_one_frame(
+    mut server: TvPipeServer,
+    cli: TcpConn,
+    srv: TcpConn,
+    mut srv_rx: Vec<u8>,
+    mut cli_rx: Vec<u8>,
+    client_wire: [u8],
+    timeout: u64,
+    deadline: u64,
+) -> Result<(bool, WsFrame), TvPipeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let max_ws = ws_max_frame_limit(server)
+    tcp_write_all(cli, client_wire, timeout)?
+    let cli_frame = loop {
+        match ws_decode_client_frame(srv_rx.view_of(), max_ws)? {
+            .Some((f, consumed)) => {
+                consume_vec_prefix(mut srv_rx, consumed)
+                break f
+            }
+            .None => {
+                let got = recv_more(srv, mut srv_rx, IO_CHUNK_BYTES, deadline)?
+                if got == 0u64 {
+                    return .Err(.PeerClosed)
+                }
+            }
+        }
+    }
+    let (should_close, reply_wire) = ws_process_single_client_frame(mut server, cli_frame)
+    tcp_write_all(srv, reply_wire.view_of(), timeout)?
+    let srv_frame = loop {
+        match ws_decode_server_frame(cli_rx.view_of(), max_ws)? {
+            .Some((f, consumed)) => {
+                consume_vec_prefix(mut cli_rx, consumed)
+                break f
+            }
+            .None => {
+                let got = recv_more(cli, mut cli_rx, IO_CHUNK_BYTES, deadline)?
+                if got == 0u64 {
+                    return .Err(.PeerClosed)
+                }
+            }
+        }
+    }
+    .Ok((should_close, move srv_frame))
+}
+
+/// Performs a live loopback RFC 6455 WebSocket upgrade and masked JSON-RPC frame exchange.
+pub fn tv_pipe_ws_exchange_with_host(
+    mut server: TvPipeServer,
+    target: str,
+    host_header: str,
+    origin: str,
+    bearer_token: str,
+    client_key: str,
+    text_messages: [str],
+    send_ping: bool,
+) -> Result<TvPipeWsExchangeResult, TvPipeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req_str = build_ws_client_upgrade(target, host_header, origin, bearer_token, client_key)?
+    let timeout = server.config.limits.poll_timeout_ms
+    let deadline = deadline_from_ms(timeout)
+    let cli = tcp_connect_loopback(server.port, timeout)?
+    match tcp_write_all(cli, str_to_vec(req_str).view_of(), timeout) {
+        .Ok(()) => {}
+        .Err(e) => {
+            close_tcp_conn(move cli)
+            return .Err(e)
+        }
+    }
+    let srv = match accept_one_poll(server.listener_fd, timeout) {
+        .Ok(c) => c,
+        .Err(e) => {
+            close_tcp_conn(move cli)
+            return .Err(e)
+        }
+    }
+    server.request_count += 1u64
+    let srv_buf: Vec<u8> = Vec.with_capacity(1024u64)
+    let (he, hdrs, method, path, query) = match read_http_request_head(srv, mut srv_buf, server.config.limits, deadline) {
+        .Ok(t) => t,
+        .Err(e) => {
+            close_tcp_conn(move srv)
+            close_tcp_conn(move cli)
+            return .Err(e)
+        }
+    }
+    let accept_val = match validate_ws_upgrade(mut server, method, path, query, hdrs) {
+        .Ok(acc) => acc,
+        .Err((code, label)) => {
+            let err_wire = build_http_error_wire(code, label)
+            let raw_err = pump_loopback_response(
+                move srv,
+                cli,
+                err_wire.view_of(),
+                DEFAULT_MAX_RESPONSE_BYTES,
+                timeout,
+            )
+            close_tcp_conn(move cli)
+            let parsed = parse_client_http_response(raw_err?)?
+            return .Ok(TvPipeWsExchangeResult {
+                http_status: parsed.status_code,
+                accept_header: "",
+                responses: Vec.new<str>(),
+                pong_received: false,
+                close_code: 0u16,
+                raw_http_error: TvPipeHttpResponse.body_str(parsed),
+            })
+        }
+    }
+    let wire101 = build_ws_101_wire(accept_val)
+    if tcp_write_all(srv, wire101.view_of(), timeout) is .Err(e) {
+        close_tcp_conn(move srv)
+        close_tcp_conn(move cli)
+        return .Err(e)
+    }
+    let cli_rx: Vec<u8> = Vec.with_capacity(512u64)
+    let cli_he = loop {
+        match find_header_end(cli_rx) {
+            .Some(i) => break i,
+            .None => {
+                let got = match recv_more(cli, mut cli_rx, IO_CHUNK_BYTES, deadline) {
+                    .Ok(n) => n,
+                    .Err(e) => {
+                        close_tcp_conn(move srv)
+                        close_tcp_conn(move cli)
+                        return .Err(e)
+                    }
+                }
+                if got == 0u64 {
+                    close_tcp_conn(move srv)
+                    close_tcp_conn(move cli)
+                    return .Err(.PeerClosed)
+                }
+            }
+        }
+    }
+    let resp_head = match vec_slice_str(cli_rx, 0u64, cli_he - 4u64) {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_tcp_conn(move srv)
+            close_tcp_conn(move cli)
+            return .Err(e)
+        }
+    }
+    consume_vec_prefix(mut cli_rx, cli_he)
+    let (http_status, accept_hdr) = match parse_ws_upgrade_status_and_accept(resp_head) {
+        .Ok(p) => p,
+        .Err(e) => {
+            close_tcp_conn(move srv)
+            close_tcp_conn(move cli)
+            return .Err(e)
+        }
+    }
+    let srv_rx: Vec<u8> = Vec.with_capacity(srv_buf.len() - he)
+    for i in he..srv_buf.len() {
+        srv_rx.push(srv_buf[i])
+    }
+    let mask_key: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let max_ws = ws_max_frame_limit(server)
+    let pong_ok = false
+    if send_ping {
+        let ping_payload = str_to_vec("ping")
+        let ping_wire = match ws_encode_frame(true, WS_OP_PING, true, mask_key, ping_payload.view_of(), WS_MAX_CONTROL_BYTES) {
+            .Ok(w) => move w,
+            .Err(e) => {
+                close_tcp_conn(move srv)
+                close_tcp_conn(move cli)
+                return .Err(e)
+            }
+        }
+        match ws_exchange_one_frame(mut server, cli, srv, mut srv_rx, mut cli_rx, ping_wire.view_of(), timeout, deadline) {
+            .Ok((_, pf)) => {
+                pong_ok = pf.opcode == WS_OP_PONG && pf.payload.len() == 4u64
+            }
+            .Err(e) => {
+                close_tcp_conn(move srv)
+                close_tcp_conn(move cli)
+                return .Err(e)
+            }
+        }
+    }
+    let responses: Vec<str> = Vec.with_capacity(text_messages.len())
+    for i in 0u64..text_messages.len() {
+        let msg_bytes = str_to_vec(text_messages[i])
+        let txt_wire = match ws_encode_frame(true, WS_OP_TEXT, true, mask_key, msg_bytes.view_of(), max_ws) {
+            .Ok(w) => move w,
+            .Err(e) => {
+                close_tcp_conn(move srv)
+                close_tcp_conn(move cli)
+                return .Err(e)
+            }
+        }
+        match ws_exchange_one_frame(mut server, cli, srv, mut srv_rx, mut cli_rx, txt_wire.view_of(), timeout, deadline) {
+            .Ok((_, rf)) => {
+                if rf.opcode == WS_OP_TEXT {
+                    let s = match vec_slice_str(rf.payload, 0u64, rf.payload.len()) {
+                        .Ok(t) => t,
+                        .Err(e) => {
+                            close_tcp_conn(move srv)
+                            close_tcp_conn(move cli)
+                            return .Err(e)
+                        }
+                    }
+                    responses.push(s)
+                }
+            }
+            .Err(e) => {
+                close_tcp_conn(move srv)
+                close_tcp_conn(move cli)
+                return .Err(e)
+            }
+        }
+    }
+    let close_code = 0u16
+    let close_wire = match ws_close_frame_bytes(WS_CLOSE_NORMAL, "", true, mask_key) {
+        .Ok(w) => move w,
+        .Err(e) => {
+            close_tcp_conn(move srv)
+            close_tcp_conn(move cli)
+            return .Err(e)
+        }
+    }
+    match ws_exchange_one_frame(mut server, cli, srv, mut srv_rx, mut cli_rx, close_wire.view_of(), timeout, deadline) {
+        .Ok((_, cf)) => {
+            if cf.opcode == WS_OP_CLOSE && cf.payload.len() >= 2u64 {
+                close_code = ((cf.payload[0u64].to_u64() << 8u64) | cf.payload[1u64].to_u64()).to_u16()
+            }
+        }
+        .Err(e) => {
+            close_tcp_conn(move srv)
+            close_tcp_conn(move cli)
+            return .Err(e)
+        }
+    }
+    close_tcp_conn(move srv)
+    close_tcp_conn(move cli)
+    .Ok(TvPipeWsExchangeResult {
+        http_status: http_status,
+        accept_header: accept_hdr,
+        responses: move responses,
+        pong_received: pong_ok,
+        close_code: close_code,
+        raw_http_error: "",
+    })
+}
+
+pub fn tv_pipe_ws_exchange(
+    mut server: TvPipeServer,
+    target: str,
+    origin: str,
+    bearer_token: str,
+    client_key: str,
+    text_messages: [str],
+    send_ping: bool,
+) -> Result<TvPipeWsExchangeResult, TvPipeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    tv_pipe_ws_exchange_with_host(
+        mut server,
+        target,
+        "127.0.0.1:${server.port}",
+        origin,
+        bearer_token,
+        client_key,
+        text_messages,
+        send_ping,
     )
 }
 
