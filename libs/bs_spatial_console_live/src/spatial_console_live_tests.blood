@@ -578,3 +578,176 @@ test "08_telemetry_sse_cursor_wrap_eviction_and_alerts" {
         assert TelemetryStreamCursor.load_file(99u64, "../escape.sse", 16u64, 256u64, true) is .Err(.Io { .. })
     }
 }
+
+priv fn hex_u64_bare(v: u64) -> str {
+    let raw = bs_io_core.format_hex_u64(v)
+    str_slice(raw, 2u64, raw.len())
+}
+
+priv fn bind_loopback_test_listener() -> Result<(i32, u16), ConsoleLiveError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+    } catch {
+        _ => return .Err(.NetworkError),
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err(.NetworkError)
+        }
+    }
+    let nb_ok: Result<(), ConsoleLiveError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .Ok(())
+    } catch {
+        _ => .Err(.NetworkError),
+    }
+    match nb_ok {
+        .Ok(()) => .Ok((std.os.into_raw(move listener), port)),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e)
+        }
+    }
+}
+
+priv fn send_sse_test_response(listener_fd: i32, raw_resp: str) -> Result<(), ConsoleLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = accept_one_poll(listener_fd, 2000u64)?
+    let deadline = deadline_from_ms(2000u64)
+    let req_buf: Vec<u8> = Vec.with_capacity(512u64)
+    let _ = recv_more(conn, mut req_buf, 1024u64, deadline)
+    let wres = tcp_write_all(conn, str_to_vec(raw_resp), 2000u64)
+    TcpConn.close(move conn)
+    wres
+}
+
+priv fn poll_sse_until_err_or_eof(
+    mut client: TelemetrySseClient,
+    mut session: ConsoleSession,
+) -> Result<u64, ConsoleLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = 0u64
+    let deadline = deadline_from_ms(2000u64)
+    while !client.eof {
+        match TelemetrySseClient.poll_into(mut client, mut session) {
+            .Ok(n) => {
+                total += n
+                if client.eof {
+                    break
+                }
+                let rem = remaining_ms(deadline)?
+                if !poll_fd_ready(client.conn_fd, false, rem)? {
+                    return .Err(.TimedOut)
+                }
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(total)
+}
+
+test "09_loopback_sse_url_allowlist_and_live_stream" {
+    assert parse_telemetry_url("http://127.0.0.1:8080/events") is .Ok(_)
+    assert parse_telemetry_url("http://localhost:9001/stream?v=1") is .Ok(_)
+    assert parse_telemetry_url("http://LOCALHOST:9001") is .Ok(_)
+    match parse_telemetry_url("http://localhost:9001") {
+        .Ok(u) => { assert u.port == 9001u16 && u.path == "/" }
+        .Err(_) => { assert false }
+    }
+    assert parse_telemetry_url("https://127.0.0.1:8080/events") is .Err(_)
+    assert parse_telemetry_url("file:///tmp/events.sse") is .Err(_)
+    assert parse_telemetry_url("http://example.com:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://192.168.1.5:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://0.0.0.0:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.2:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://[::1]:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1.evil.com:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1@evil.com:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://user:pass@127.0.0.1:8080/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1:0/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1:65536/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1:abc/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1/events") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1:8080/events\r\nX: 1") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1:8080/events#frag") is .Err(_)
+    assert parse_telemetry_url("http://127.0.0.1:8080/a\\b") is .Err(_)
+
+    provide { std.sys.Host } {
+        let (lfd, port) = match bind_loopback_test_listener() {
+            .Ok(t) => t,
+            .Err(_) => { assert false; return }
+        }
+        defer close_raw_fd(lfd)
+        let url = "http://127.0.0.1:${port}/events"
+
+        // Reject HTTP 302 redirect.
+        let c_redir = match TelemetrySseClient.connect(url, 2000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert send_sse_test_response(lfd, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nContent-Type: text/event-stream\r\n\r\n") is .Ok(())
+        let s_r = match ConsoleSession.new(10u64, 8u64) { .Ok(s) => s, .Err(_) => { TelemetrySseClient.close(move c_redir); assert false; return } }
+        assert poll_sse_until_err_or_eof(mut c_redir, mut s_r) is .Err(.MalformedHttp)
+        TelemetrySseClient.close(move c_redir)
+
+        // Reject wrong Content-Type.
+        let c_ct = match TelemetrySseClient.connect(url, 2000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert send_sse_test_response(lfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n") is .Ok(())
+        assert poll_sse_until_err_or_eof(mut c_ct, mut s_r) is .Err(.InvalidTelemetry)
+        TelemetrySseClient.close(move c_ct)
+
+        // Reject oversized headers.
+        let c_hdr = match TelemetrySseClient.connect(url, 2000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let huge_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Pad: ${repeat_byte_str(65u8, MAX_SSE_HEADER_BYTES + 32u64)}\r\n\r\n"
+        assert send_sse_test_response(lfd, huge_hdr) is .Ok(())
+        assert poll_sse_until_err_or_eof(mut c_hdr, mut s_r) is .Err(.HeaderTooLarge)
+        TelemetrySseClient.close(move c_hdr)
+
+        // Reject oversized chunk header.
+        let c_ch = match TelemetrySseClient.connect(url, 2000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert send_sse_test_response(lfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5000\r\n") is .Ok(())
+        assert poll_sse_until_err_or_eof(mut c_ch, mut s_r) is .Err(.PayloadTooLarge)
+        TelemetrySseClient.close(move c_ch)
+
+        // Reject oversized SSE event line.
+        let c_ev = match TelemetrySseClient.connect(url, 2000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let huge_ev = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ${repeat_byte_str(97u8, MAX_SSE_LINE_BYTES + 16u64)}\n\n"
+        assert send_sse_test_response(lfd, huge_ev) is .Ok(())
+        assert poll_sse_until_err_or_eof(mut c_ev, mut s_r) is .Err(.LineTooLong)
+        TelemetrySseClient.close(move c_ev)
+
+        // Live chunked HTTP SSE stream feeds ConsoleSession with bounded ring.
+        let ev1 = "id: 1\nevent: telemetry\ndata: {\"entity\":\"DOOR-B2\",\"voltage_v\":23.5,\"current_a\":4.2,\"latency_ms\":19.0,\"temp_c\":58.0,\"load_pct\":92.0}\n\n"
+        let ev2 = "id: 2\nevent: alert\ndata: {\"entity\":\"DOOR-B2\",\"severity\":\"crit\",\"panel\":\"health\",\"code\":3,\"msg\":\"live thermal fault\"}\n\n"
+        let chunk_resp = std.bytes.Bytes.new()
+        chunk_resp.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n")
+        chunk_resp.push_str(hex_u64_bare(ev1.len()))
+        chunk_resp.push_str("\r\n")
+        chunk_resp.push_str(ev1)
+        chunk_resp.push_str("\r\n")
+        chunk_resp.push_str(hex_u64_bare(ev2.len()))
+        chunk_resp.push_str("\r\n")
+        chunk_resp.push_str(ev2)
+        chunk_resp.push_str("\r\n0\r\n\r\n")
+
+        let c_ok = match TelemetrySseClient.connect(url, 2000u64) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert send_sse_test_response(lfd, chunk_resp.into_str_lossy()) is .Ok(())
+        let s_live = match ConsoleSession.new(11u64, 4u64) { .Ok(s) => s, .Err(_) => { TelemetrySseClient.close(move c_ok); assert false; return } }
+        s_live.app.alert_pulse = 0.0f32
+        s_live.app.alert_active = false
+        let applied = match poll_sse_until_err_or_eof(mut c_ok, mut s_live) {
+            .Ok(n) => n,
+            .Err(_) => { TelemetrySseClient.close(move c_ok); assert false; return }
+        }
+        assert c_ok.eof
+        assert applied == 2u64
+        assert c_ok.events_applied == 2u64
+        assert c_ok.alerts_emitted >= 1u64
+        assert c_ok.last_seq == 2u64
+        assert s_live.ingested_telemetry == 1u64
+        assert s_live.ingested_logs == 1u64
+        assert s_live.app.entities[0u64].load_pct == 92.0f32
+        assert s_live.app.alert_active
+        assert s_live.app.alert_pulse > 0.0f32
+        TelemetrySseClient.close(move c_ok)
+    }
+}
