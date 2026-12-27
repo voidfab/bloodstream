@@ -19,9 +19,377 @@ pub const QUAD_UNIFORM_STRIDE_FLOATS: u64 = 64u64
 pub const CONSOLE_RADIUS: f64 = 1.80f64
 pub const LOGS_RADIUS: f64 = 1.72f64
 
+pub const MSL_POSTFX_HDR_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// Mirrors bloodmagic bm_postfx.MSL_POSTFX_LIB Layer 8 HDR pipeline (prefilter,
+// dual-Kawase down/up, oriented anamorphic glare, split sRGB-UI/AgX composite).
+struct PostFxHdrUniforms {
+    float4 u0; // time_s, width, height, dpr
+    float4 u1; // p0, p1, p2, study_id
+    float4 u2; // bloom_strength, bloom_threshold, ca_strength, exposure
+    float4 u3; // grain_strength, crt_mask, agx_enabled, agx_look (+10 src.a, +20 bloom_mask_tex.r, +40 receiver_mask)
+};
+
+struct PostFxHdrPassParams {
+    float2 texel;
+    float radius;
+    float weight;
+    float4 extra; // x = glare_angle_rad
+};
+
+struct PostFxHdrVsOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+static inline float postfx_luma(float3 c) {
+    return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+}
+
+static inline float postfx_agx_poly(float x) {
+    float t = clamp(x, 0.0f, 1.0f);
+    float t2 = t * t;
+    float t4 = t2 * t2;
+    return clamp(
+        15.5f * t4 * t2 - 40.14f * t4 * t + 31.96f * t4 - 6.868f * t2 * t + 0.4298f * t2 + 0.1191f * t - 0.00232f,
+        0.0f,
+        1.0f
+    );
+}
+
+static inline float3 postfx_hdr_safe(float3 c) {
+    float3 v = max(c, float3(0.0f));
+    v.x = isfinite(v.x) ? v.x : 0.0f;
+    v.y = isfinite(v.y) ? v.y : 0.0f;
+    v.z = isfinite(v.z) ? v.z : 0.0f;
+    return clamp(v, float3(0.0f), float3(64.0f));
+}
+
+static inline int postfx_hdr_flags(float raw_look) {
+    return int(floor((max(raw_look, 0.0f) + 0.5f) * 0.1f));
+}
+
+static inline float3 postfx_hdr_soft_threshold(float3 c, float thresh) {
+    float br = max(c.x, max(c.y, c.z));
+    float knee = max(thresh * 0.45f, 0.001f);
+    float soft = clamp(br - thresh + knee, 0.0f, 2.0f * knee);
+    soft = (soft * soft) / (4.0f * knee + 0.00001f);
+    float contrib = max(soft, br - thresh) / max(br, 0.00001f);
+    return c * max(contrib, 0.0f);
+}
+
+static inline float3 postfx_hdr_agx_tonemap(float3 color) {
+    float3x3 agx_mat = float3x3(
+        float3(0.842479062253094f, 0.0423282422610123f, 0.0423756549057051f),
+        float3(0.0784335999999992f, 0.878468636469772f, 0.0784336f),
+        float3(0.0792237451477643f, 0.0791661274605434f, 0.879142973793104f)
+    );
+    float3x3 agx_mat_inv = float3x3(
+        float3(1.19687900512017f, -0.0528968517574562f, -0.0529716355144438f),
+        float3(-0.0980208811401368f, 1.15190312990417f, -0.0980434501171241f),
+        float3(-0.0990297440797205f, -0.0989611768448433f, 1.15107367264116f)
+    );
+    float3 val = agx_mat * max(color, float3(0.0f));
+    val = clamp(log2(max(val, float3(1e-10f))), float3(-12.47393f), float3(4.026069f));
+    val = (val - float3(-12.47393f)) / (4.026069f - (-12.47393f));
+    val = float3(postfx_agx_poly(val.x), postfx_agx_poly(val.y), postfx_agx_poly(val.z));
+    val = agx_mat_inv * val;
+    return clamp(pow(max(val, float3(0.0f)), float3(2.2f)), float3(0.0f), float3(1.0f));
+}
+
+static inline float3 postfx_hdr_apply_agx_look(float3 c, float look_code) {
+    if (look_code > 1.5f) {
+        float3 p = clamp(c, float3(0.0f), float3(1.0f));
+        float3 gld = float3(pow(p.x, 1.25f) * 1.04f, pow(p.y, 1.32f), pow(p.z, 1.48f) * 0.90f);
+        float lw = postfx_luma(gld);
+        return clamp(float3(lw) + (gld - float3(lw)) * 1.28f, float3(0.0f), float3(1.0f));
+    }
+    if (look_code > 0.5f) {
+        float3 p = pow(clamp(c, float3(0.0f), float3(1.0f)), float3(1.35f));
+        float lw = postfx_luma(p);
+        return clamp(float3(lw) + (p - float3(lw)) * 1.40f, float3(0.0f), float3(1.0f));
+    }
+    return c;
+}
+
+static inline float postfx_hdr_ign(float2 p) {
+    return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));
+}
+
+static inline float3 postfx_hdr_linear_to_srgb(float3 c) {
+    float3 v = max(c, float3(0.0f));
+    float3 lo = v * 12.92f;
+    float3 hi = 1.055f * pow(v, float3(1.0f / 2.4f)) - 0.055f;
+    return select(hi, lo, v <= float3(0.0031308f));
+}
+
+static inline float3 postfx_hdr_split_ui_composite(
+    float3 scene_col,
+    float3 bloom_col,
+    float bloom_str,
+    float recv_m,
+    float exposure,
+    bool agx_on,
+    float agx_look,
+    float3 ui_linear_rgb,
+    float ui_alpha,
+    float ui_bloom_mask
+) {
+    float3 hdr = (scene_col + bloom_col * (bloom_str * recv_m)) * exposure;
+    float3 room = agx_on
+        ? postfx_hdr_apply_agx_look(postfx_hdr_agx_tonemap(hdr), agx_look)
+        : clamp(hdr, float3(0.0f), float3(1.0f));
+    float a = clamp(ui_alpha, 0.0f, 1.0f);
+    float m = clamp(ui_bloom_mask, 0.0f, 1.0f);
+    float3 ui = clamp(postfx_hdr_safe(ui_linear_rgb) + bloom_col * (bloom_str * m * 0.35f), float3(0.0f), float3(1.0f));
+    return clamp(mix(room, ui, a), float3(0.0f), float3(1.0f));
+}
+
+vertex PostFxHdrVsOut postfx_hdr_vs_quad(uint vid [[vertex_id]]) {
+    PostFxHdrVsOut out;
+    float x = float((vid << 1u) & 2u);
+    float y = float(vid & 2u);
+    out.uv = float2(x, 1.0f - y);
+    out.pos = float4(x * 2.0f - 1.0f, y * 2.0f - 1.0f, 0.0f, 1.0f);
+    return out;
+}
+
+fragment float4 postfx_hdr_fs_prefilter(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    texture2d<float> bloom_mask_tex [[texture(2)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrUniforms& post_u [[buffer(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float2 t = pass_p.texel * 0.5f;
+    int flags = postfx_hdr_flags(post_u.u3.w);
+    int mask_mode = ((flags & 2) != 0) ? 2 : (((flags & 1) != 0) ? 1 : 0);
+    float2 uv0 = in.uv + float2(-t.x, -t.y);
+    float2 uv1 = in.uv + float2( t.x, -t.y);
+    float2 uv2 = in.uv + float2(-t.x,  t.y);
+    float2 uv3 = in.uv + float2( t.x,  t.y);
+    float4 r0 = src_tex.sample(u_sampler, uv0);
+    float4 r1 = src_tex.sample(u_sampler, uv1);
+    float4 r2 = src_tex.sample(u_sampler, uv2);
+    float4 r3 = src_tex.sample(u_sampler, uv3);
+    float m0 = 1.0f, m1 = 1.0f, m2 = 1.0f, m3 = 1.0f;
+    if (mask_mode == 2) {
+        m0 = clamp(bloom_mask_tex.sample(u_sampler, uv0, level(0.0f)).r, 0.0f, 1.0f);
+        m1 = clamp(bloom_mask_tex.sample(u_sampler, uv1, level(0.0f)).r, 0.0f, 1.0f);
+        m2 = clamp(bloom_mask_tex.sample(u_sampler, uv2, level(0.0f)).r, 0.0f, 1.0f);
+        m3 = clamp(bloom_mask_tex.sample(u_sampler, uv3, level(0.0f)).r, 0.0f, 1.0f);
+    } else if (mask_mode == 1) {
+        m0 = clamp(r0.a, 0.0f, 1.0f);
+        m1 = clamp(r1.a, 0.0f, 1.0f);
+        m2 = clamp(r2.a, 0.0f, 1.0f);
+        m3 = clamp(r3.a, 0.0f, 1.0f);
+    }
+    float3 s0 = postfx_hdr_safe(r0.rgb) * m0;
+    float3 s1 = postfx_hdr_safe(r1.rgb) * m1;
+    float3 s2 = postfx_hdr_safe(r2.rgb) * m2;
+    float3 s3 = postfx_hdr_safe(r3.rgb) * m3;
+    float3 avg;
+    if (mask_mode == 2) {
+        avg = (s0 + s1 + s2 + s3) * 0.25f;
+    } else {
+        float w0 = 1.0f / (1.0f + postfx_luma(s0));
+        float w1 = 1.0f / (1.0f + postfx_luma(s1));
+        float w2 = 1.0f / (1.0f + postfx_luma(s2));
+        float w3 = 1.0f / (1.0f + postfx_luma(s3));
+        avg = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / (w0 + w1 + w2 + w3);
+    }
+    return float4(postfx_hdr_soft_threshold(avg, post_u.u2.y), 1.0f);
+}
+
+fragment float4 postfx_hdr_fs_kawase_down(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float x = pass_p.texel.x;
+    float y = pass_p.texel.y;
+    float2 uv = in.uv;
+    float3 a = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-2.0f * x,  2.0f * y)).rgb);
+    float3 b = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 0.0f,      2.0f * y)).rgb);
+    float3 c = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 2.0f * x,  2.0f * y)).rgb);
+    float3 d = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-2.0f * x,  0.0f)).rgb);
+    float3 e = postfx_hdr_safe(src_tex.sample(u_sampler, uv).rgb);
+    float3 f = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 2.0f * x,  0.0f)).rgb);
+    float3 g = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-2.0f * x, -2.0f * y)).rgb);
+    float3 h = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 0.0f,     -2.0f * y)).rgb);
+    float3 i = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 2.0f * x, -2.0f * y)).rgb);
+    float3 j = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-x,  y)).rgb);
+    float3 k = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( x,  y)).rgb);
+    float3 l = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-x, -y)).rgb);
+    float3 m = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( x, -y)).rgb);
+    float3 out = e * 0.125f
+               + (a + c + g + i) * 0.03125f
+               + (b + d + f + h) * 0.0625f
+               + (j + k + l + m) * 0.125f;
+    return float4(out, 1.0f);
+}
+
+fragment float4 postfx_hdr_fs_kawase_up(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float x = pass_p.texel.x * pass_p.radius;
+    float y = pass_p.texel.y * pass_p.radius;
+    float2 uv = in.uv;
+    float3 a = src_tex.sample(u_sampler, uv + float2(-x,  y)).rgb;
+    float3 b = src_tex.sample(u_sampler, uv + float2( 0.0f, y)).rgb;
+    float3 c = src_tex.sample(u_sampler, uv + float2( x,  y)).rgb;
+    float3 d = src_tex.sample(u_sampler, uv + float2(-x,  0.0f)).rgb;
+    float3 e = src_tex.sample(u_sampler, uv).rgb;
+    float3 f = src_tex.sample(u_sampler, uv + float2( x,  0.0f)).rgb;
+    float3 g = src_tex.sample(u_sampler, uv + float2(-x, -y)).rgb;
+    float3 h = src_tex.sample(u_sampler, uv + float2( 0.0f, -y)).rgb;
+    float3 i = src_tex.sample(u_sampler, uv + float2( x, -y)).rgb;
+    float3 out = (e * 4.0f + (b + d + f + h) * 2.0f + (a + c + g + i)) * (1.0f / 16.0f);
+    return float4(out * pass_p.weight, 1.0f);
+}
+
+fragment float4 postfx_hdr_fs_anamorphic_glare(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float r = max(pass_p.radius, 0.5f);
+    float tx = pass_p.texel.x * r;
+    float ty = pass_p.texel.y * r;
+    float ang = pass_p.extra.x;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float2 dir_h = float2(ca * tx, sa * ty);
+    float2 dir_v = float2(-sa * tx, ca * ty);
+    float3 h_acc = postfx_hdr_safe(src_tex.sample(u_sampler, in.uv).rgb) * 0.18f;
+    float h_w = 0.18f;
+    for (int i = 1; i <= 7; i = i + 1) {
+        float fi = float(i);
+        float2 off = dir_h * (fi * 2.25f);
+        float w = exp(-fi * 0.42f);
+        h_acc += (postfx_hdr_safe(src_tex.sample(u_sampler, in.uv + off).rgb)
+                + postfx_hdr_safe(src_tex.sample(u_sampler, in.uv - off).rgb)) * w;
+        h_w += 2.0f * w;
+    }
+    float3 v_acc = float3(0.0f);
+    float v_w = 0.0f;
+    for (int j = 1; j <= 4; j = j + 1) {
+        float fj = float(j);
+        float2 off = dir_v * (fj * 2.0f);
+        float w = exp(-fj * 0.72f);
+        v_acc += (postfx_hdr_safe(src_tex.sample(u_sampler, in.uv + off).rgb)
+                + postfx_hdr_safe(src_tex.sample(u_sampler, in.uv - off).rgb)) * w;
+        v_w += 2.0f * w;
+    }
+    float3 streak = (h_acc / h_w) + (v_acc / max(v_w, 1e-4f)) * 0.22f;
+    return float4(streak * max(pass_p.weight, 0.0f), 0.0f);
+}
+
+fragment float4 postfx_hdr_fs_split_composite(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    texture2d<float> bloom_tex [[texture(1)]],
+    texture2d<float> bloom_mask_tex [[texture(2)]],
+    texture2d<float> ui_tex [[texture(3)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrUniforms& post_u [[buffer(0)]]
+) {
+    float2 uv = in.uv;
+    float time_s = post_u.u0.x;
+    float bloom_str = post_u.u2.x;
+    float ca_str = post_u.u2.z;
+    float exposure = post_u.u2.w;
+    float grain_str = post_u.u3.x;
+    float crt_mask = post_u.u3.y;
+    bool agx_on = post_u.u3.z > 0.5f;
+    float raw_look = post_u.u3.w;
+    int flags = postfx_hdr_flags(raw_look);
+    float agx_look = (raw_look >= 9.5f) ? (raw_look - float(flags) * 10.0f) : raw_look;
+    bool recv_mask_on = (flags & 4) != 0;
+
+    float2 ctr = uv - float2(0.5f);
+    float r2 = dot(ctr, ctr);
+    float2 ca_off = ctr * (ca_str * (0.35f + 2.2f * r2));
+    float scene_r = postfx_hdr_safe(src_tex.sample(u_sampler, uv + ca_off).rgb).r;
+    float4 scene_g_sample = src_tex.sample(u_sampler, uv);
+    float scene_g = postfx_hdr_safe(scene_g_sample.rgb).g;
+    float scene_b = postfx_hdr_safe(src_tex.sample(u_sampler, uv - ca_off).rgb).b;
+    float3 scene_col = float3(scene_r, scene_g, scene_b);
+
+    float3 bloom_col = postfx_hdr_safe(bloom_tex.sample(u_sampler, uv).rgb);
+    float mask_val = clamp(bloom_mask_tex.sample(u_sampler, uv, level(0.0f)).r, 0.0f, 1.0f);
+    // Keep emit mask (bloom_mask_tex.r) distinct from receiver mask (src_tex.a) so gunmetal desk & floor receive bloom.
+    float recv_m = recv_mask_on ? clamp(scene_g_sample.a, 0.0f, 1.0f) : 1.0f;
+    float4 ui_sample = ui_tex.sample(u_sampler, uv);
+    float ui_a = clamp(ui_sample.a, 0.0f, 1.0f);
+    float3 mapped = postfx_hdr_split_ui_composite(
+        scene_col,
+        bloom_col,
+        bloom_str,
+        recv_m,
+        exposure,
+        agx_on,
+        agx_look,
+        ui_sample.rgb,
+        ui_a,
+        mask_val
+    );
+    float room_fx_w = 1.0f - ui_a * (1.0f - mask_val);
+    float out_luma = postfx_luma(mapped);
+
+    if (crt_mask > 0.001f && room_fx_w > 0.0f) {
+        float2 p = in.pos.xy;
+        float mx = sin(p.x * 2.0943951f) * 0.5f + 0.5f;
+        float my = sin(p.y * 1.5707963f) * 0.5f + 0.5f;
+        float mask_mod = 1.0f - (crt_mask * room_fx_w) * (0.65f * (1.0f - mx) + 0.35f * (1.0f - my)) * (1.0f - smoothstep(0.42f, 0.90f, out_luma));
+        mapped *= mask_mod;
+    }
+    if (grain_str > 0.0005f && room_fx_w > 0.0f) {
+        float frame_off = fract(time_s * 17.31f) * 47.0f;
+        float grain_mask = smoothstep(0.015f, 0.14f, out_luma);
+        float g = (postfx_hdr_ign(in.pos.xy + float2(frame_off, frame_off * 0.7f)) - 0.5f) * grain_str * grain_mask * room_fx_w;
+        mapped = clamp(mapped + float3(g), float3(0.0f), float3(1.0f));
+    }
+    float d0 = postfx_hdr_ign(in.pos.xy);
+    float d1 = postfx_hdr_ign(in.pos.xy + float2(17.13f, 31.47f));
+    float tri = (d0 - d1) * (0.5f / 255.0f) * room_fx_w;
+    return float4(clamp(postfx_hdr_linear_to_srgb(mapped) + float3(tri), float3(0.0f), float3(1.0f)), 1.0f);
+}
+"""
+
 pub const MSL_CONSOLE_LIB: str = """
 #include <metal_stdlib>
 using namespace metal;
+
+struct ConsoleMrtOut {
+    float4 hdr [[color(0)]];
+    float4 mask [[color(1)]];
+    float4 ui [[color(2)]];
+};
+
+static inline float3 srgb_to_linear3(float3 c) {
+    float3 v = clamp(c, float3(0.0f), float3(1.0f));
+    float3 lo = v / 12.92f;
+    float3 hi = pow((v + 0.055f) / 1.055f, float3(2.4f));
+    return select(hi, lo, v <= float3(0.04045f));
+}
+
+// Strict selective bloom trigger for critical #ff5a36 / active #ff713d alert chrome only.
+static inline float detect_alert_emit(float3 srgb_c) {
+    float warm_hi = smoothstep(0.84f, 0.96f, srgb_c.r);
+    float g_band = (1.0f - smoothstep(0.49f, 0.58f, srgb_c.g)) * smoothstep(0.22f, 0.30f, srgb_c.g);
+    float b_band = (1.0f - smoothstep(0.29f, 0.38f, srgb_c.b));
+    float chroma = smoothstep(0.50f, 0.66f, srgb_c.r - srgb_c.b);
+    return warm_hi * g_band * b_band * chroma;
+}
 
 struct ConsoleVertex {
     packed_float3 pos;
@@ -446,9 +814,9 @@ fragment float4 console_panel_fs(
     float3 gunmetal = float3(0.094f, 0.125f, 0.157f);
     float3 steel_hi = float3(0.24f, 0.30f, 0.37f);
     float3 amber = float3(1.0f, 0.443f, 0.239f);
-    float edge_fw = max(fwidth(min_edge), 0.0020f);
-    float bezel_w = max(0.020f, edge_fw * 2.5f);
-    float rim_w = max(0.011f, edge_fw * 1.85f);
+    float edge_fw = max(fwidth(min_edge), 0.0022f);
+    float bezel_w = max(0.022f, edge_fw * 3.0f);
+    float rim_w = max(0.013f, edge_fw * 2.2f);
     float bezel_mask = 1.0f - smoothstep(bezel_w - edge_fw, bezel_w + edge_fw, min_edge);
     if (bezel_mask > 0.001f) {
         float inner_chamfer = saturate(1.0f - abs(min_edge - (bezel_w - 0.003f)) / max(0.0035f, edge_fw));
@@ -674,6 +1042,228 @@ fragment float4 dock_quad_fs(
         }
     }
     return c;
+}
+
+fragment ConsoleMrtOut console_panel_mrt_fs(
+    ConsoleVaryings in [[stage_in]],
+    texture2d<float, access::sample> panel_tex [[texture(0)]],
+    texture2d<float, access::sample> cam_tex [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    constant PanelUniforms& u [[buffer(0)]]
+) {
+    float4 p_samp = panel_tex.sample(samp, in.uv);
+    float2 duv_dx = dfdx(in.uv);
+    float2 duv_dy = dfdy(in.uv);
+    float glare = clamp(u.params.x, 0.0f, 1.0f);
+    float selected = clamp(u.params.z, 0.0f, 1.0f);
+    float is_cam = u.params.w;
+
+    float3 hdr_col = float3(0.0f);
+    float recv_mask = 0.0f;
+    float emit_mask = 0.0f;
+    float3 ui_lin = float3(0.0f);
+    float ui_alpha = 1.0f;
+
+    if (is_cam > 0.5f) {
+        float3 wall = sample_camera_wall(in.uv, duv_dx, duv_dy, cam_tex, samp);
+        float3 wall_lin = srgb_to_linear3(wall);
+        float w_luma = dot(wall, float3(0.2126f, 0.7152f, 0.0722f));
+        float w_peak = max(wall.r, max(wall.g, wall.b));
+        float warm_crest = saturate((wall.r - wall.b - 0.34f) * 2.4f) * smoothstep(0.60f, 0.90f, w_peak);
+        float hot_crest = smoothstep(0.75f, 0.96f, w_luma) * smoothstep(0.84f, 0.99f, w_peak);
+        float cam_crest = saturate(max(warm_crest * 0.74f, hot_crest * 0.56f));
+        wall_lin *= (1.0f + cam_crest * 1.55f);
+
+        float3 p_lin = srgb_to_linear3(p_samp.rgb);
+        float alert_p = detect_alert_emit(p_samp.rgb) * p_samp.a;
+        p_lin = apply_reticle(p_lin, in.uv, u.hover.xy, u.hover.z, u.hover.w);
+        wall_lin = apply_reticle(wall_lin, in.uv, u.hover.xy, u.hover.z, u.hover.w);
+        hdr_col = mix(wall_lin, p_lin * (1.0f + alert_p * 1.8f), p_samp.a);
+        ui_lin = p_lin;
+        ui_alpha = p_samp.a;
+        emit_mask = saturate(max(cam_crest * (1.0f - p_samp.a), alert_p * 0.85f));
+        recv_mask = saturate(1.0f - p_samp.a * (1.0f - alert_p));
+    } else {
+        float3 p_srgb = mix(p_samp.rgb, p_samp.rgb * (0.86f + 0.18f * u.tint.rgb), 0.08f);
+        p_srgb = apply_reticle(p_srgb, in.uv, u.hover.xy, u.hover.z, u.hover.w);
+        float alert_p = detect_alert_emit(p_samp.rgb);
+        float3 p_lin = srgb_to_linear3(p_srgb);
+        hdr_col = p_lin * (1.0f + alert_p * 1.6f);
+        ui_lin = p_lin;
+        ui_alpha = 1.0f;
+        emit_mask = alert_p * 0.72f;
+        recv_mask = alert_p;
+    }
+
+    float2 edge_d = min(in.uv, 1.0f - in.uv);
+    float min_edge = min(edge_d.x * 1.45f, edge_d.y);
+    float3 gunmetal_lin = srgb_to_linear3(float3(0.094f, 0.125f, 0.157f));
+    float3 steel_lin = srgb_to_linear3(float3(0.24f, 0.30f, 0.37f));
+    float3 amber_lin = srgb_to_linear3(float3(1.0f, 0.443f, 0.239f));
+    float edge_fw = max(fwidth(min_edge), 0.0022f);
+    float bezel_w = max(0.022f, edge_fw * 3.0f);
+    float rim_w = max(0.013f, edge_fw * 2.2f);
+    float bezel_mask = 1.0f - smoothstep(bezel_w - edge_fw, bezel_w + edge_fw, min_edge);
+    if (bezel_mask > 0.001f) {
+        float inner_chamfer = saturate(1.0f - abs(min_edge - (bezel_w - 0.003f)) / max(0.0035f, edge_fw));
+        float outer_lip = 1.0f - smoothstep(rim_w - edge_fw, rim_w + edge_fw, min_edge);
+        float3 bezel = mix(gunmetal_lin * 1.35f, steel_lin * 1.55f, inner_chamfer * (selected > 0.5f ? 0.48f : 0.78f));
+        float rim_sel = outer_lip * selected;
+        bezel = mix(bezel, amber_lin * 3.1f, rim_sel * 0.98f);
+        if (selected <= 0.5f && u.hover.z > 0.5f) {
+            bezel = mix(bezel, steel_lin * 1.55f, outer_lip * 0.65f);
+        }
+        hdr_col = mix(hdr_col, bezel, bezel_mask * 0.98f);
+        emit_mask = mix(emit_mask, rim_sel, bezel_mask);
+        recv_mask = mix(recv_mask, 1.0f, bezel_mask);
+        ui_alpha *= (1.0f - bezel_mask);
+    }
+
+    float diag = saturate(1.0f - abs((in.uv.x * 0.75f + in.uv.y * 0.55f) - 0.42f) * 3.2f);
+    float sheen = diag * glare * 0.045f * (1.0f - ui_alpha * 0.7f);
+    hdr_col += float3(0.11f, 0.14f, 0.18f) * sheen;
+
+    ConsoleMrtOut out;
+    out.hdr = float4(hdr_col, recv_mask);
+    out.mask = float4(emit_mask, 0.0f, 0.0f, 1.0f);
+    out.ui = float4(ui_lin, ui_alpha);
+    return out;
+}
+
+fragment ConsoleMrtOut pedestal_mrt_fs(
+    ConsoleVaryings in [[stage_in]],
+    constant PanelUniforms& u [[buffer(0)]]
+) {
+    float yaw = in.uv.x;
+    float band = in.uv.y;
+    float active_yaw = u.params.x;
+    float alert_p = saturate(u.params.y);
+    float3 n = normalize(in.normal);
+    float3 ldir = normalize(float3(0.10f, 0.88f, 0.46f));
+    float ndl = saturate(dot(n, ldir));
+    float brush = 0.94f + 0.06f * sin(yaw * 190.0f + band * 14.0f);
+    float3 gun_dark = srgb_to_linear3(float3(0.082f, 0.104f, 0.130f)) * brush * 1.45f;
+    float3 gun_mid = srgb_to_linear3(float3(0.165f, 0.205f, 0.255f)) * brush * 1.55f;
+    float3 steel_edge = srgb_to_linear3(float3(0.32f, 0.39f, 0.48f)) * 1.35f;
+    float3 amber = srgb_to_linear3(float3(1.0f, 0.443f, 0.239f));
+    float3 cyan = srgb_to_linear3(float3(0.28f, 0.78f, 0.96f));
+    float3 green = srgb_to_linear3(float3(0.24f, 0.90f, 0.56f));
+    float3 violet = srgb_to_linear3(float3(0.76f, 0.44f, 0.98f));
+    float3 crit = srgb_to_linear3(float3(1.0f, 0.35f, 0.21f));
+    float yaw_dist = abs(yaw - active_yaw);
+    float active_glow = exp(-yaw_dist * yaw_dist * 6.5f);
+
+    float3 col;
+    float emit_mask = 0.0f;
+    if (band < 0.30f) {
+        float deck_t = saturate(band / 0.30f);
+        float w_bp = exp(-pow((yaw - 0.0f) * 3.0f, 2.0f));
+        float w_sch = exp(-pow((yaw - 0.68f) * 3.5f, 2.0f));
+        float w_hlt = exp(-pow((yaw + 0.68f) * 3.5f, 2.0f));
+        float w_log = exp(-pow((yaw - 1.28f) * 3.8f, 2.0f));
+        col = mix(gun_dark, gun_mid, 0.35f + 0.45f * ndl);
+        // Subtle colored bounce light from the 5 overhead monitors onto anodized gunmetal deck top.
+        col += (cyan * w_bp * 0.065f + green * w_sch * 0.048f + violet * w_hlt * 0.048f + amber * w_log * 0.055f) * (0.45f + 0.55f * deck_t);
+        col += crit * (w_bp * 0.045f * (0.45f + 0.55f * alert_p));
+        col += amber * (0.14f * active_glow * (1.0f - deck_t * 0.40f));
+        float seam = saturate(1.0f - abs(fract((yaw + 1.06f) * 2.22f) - 0.5f) / 0.025f);
+        col *= (1.0f - seam * 0.24f);
+    } else if (band < 0.46f) {
+        float bv = 1.0f - abs((band - 0.37f) / 0.09f);
+        col = mix(gun_mid, steel_edge, saturate(bv) * 0.65f) * (0.72f + 0.28f * ndl);
+        col += amber * (0.06f * active_glow);
+    } else if (band < 0.60f) {
+        col = mix(gun_dark, gun_mid, 0.42f + 0.35f * ndl);
+        float ridge = saturate(1.0f - abs(band - 0.475f) / 0.015f);
+        col = mix(col, steel_edge, ridge * 0.50f);
+        col += amber * (0.08f * active_glow * (band - 0.46f) / 0.14f);
+    } else if (band < 0.72f) {
+        float strip = saturate(1.0f - abs(band - 0.655f) / 0.042f);
+        col = gun_dark * 0.55f + amber * strip * (0.65f + 2.55f * active_glow);
+        emit_mask = saturate(strip * (0.35f + 0.65f * active_glow));
+    } else {
+        float sk = saturate((band - 0.72f) / 0.28f);
+        col = mix(gun_mid * 0.72f, gun_dark * 0.58f, sk) * (0.68f + 0.32f * ndl);
+        col += amber * (1.0f - sk) * (0.24f * active_glow + 0.05f);
+    }
+    ConsoleMrtOut out;
+    out.hdr = float4(col, 1.0f);
+    out.mask = float4(emit_mask, 0.0f, 0.0f, 1.0f);
+    out.ui = float4(0.0f);
+    return out;
+}
+
+fragment ConsoleMrtOut desk_grid_mrt_fs(
+    ConsoleVaryings in [[stage_in]],
+    constant PanelUniforms& u [[buffer(0)]]
+) {
+    float2 centered = (in.uv - float2(0.5f, 0.5f)) * 2.0f;
+    float dist = length(centered);
+    float2 grid_uv = in.uv * 24.0f;
+    float2 gv = abs(fract(grid_uv - 0.5f) - 0.5f) / max(fwidth(grid_uv), float2(1e-3f));
+    float line = 1.0f - saturate(min(gv.x, gv.y));
+    float falloff = saturate(1.0f - dist * 1.04f);
+    float active_yaw = u.params.x;
+    float alert_p = saturate(u.params.y);
+    float floor_yaw = atan2(centered.x, max(0.35f - centered.y, 0.15f));
+    float yaw_glow = exp(-pow((floor_yaw - active_yaw) * 2.1f, 2.0f));
+    float glow = exp(-dist * dist * 2.6f);
+    float3 base = float3(0.0022f, 0.0028f, 0.0038f);
+    float3 steel = srgb_to_linear3(float3(0.16f, 0.21f, 0.28f)) * 1.15f;
+    float3 cyan = srgb_to_linear3(float3(0.28f, 0.78f, 0.96f));
+    float3 amber = srgb_to_linear3(float3(1.0f, 0.443f, 0.239f));
+    float3 col = base
+        + steel * (line * 0.58f * falloff)
+        + cyan * (glow * falloff * 0.014f + line * falloff * 0.010f)
+        + amber * (line * 0.095f * falloff * yaw_glow + glow * (0.022f + 0.032f * yaw_glow) * (0.65f + 0.35f * alert_p));
+    ConsoleMrtOut out;
+    out.hdr = float4(col, 1.0f);
+    out.mask = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    out.ui = float4(0.0f);
+    return out;
+}
+
+fragment ConsoleMrtOut morph_quad_mrt_fs(
+    QuadVaryings in [[stage_in]],
+    texture2d<float, access::sample> panel_tex [[texture(0)]],
+    texture2d<float, access::sample> cam_tex [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    constant QuadUniforms& u [[buffer(0)]]
+) {
+    float alpha = clamp(u.params.y, 0.0f, 1.0f);
+    float4 p_samp = panel_tex.sample(samp, in.uv);
+    float2 duv_dx = dfdx(in.uv);
+    float2 duv_dy = dfdy(in.uv);
+    ConsoleMrtOut out;
+    if (u.params.w > 0.5f) {
+        float3 scrim = srgb_to_linear3(float3(0.018f, 0.023f, 0.030f));
+        out.hdr = float4(scrim * alpha, alpha);
+        out.mask = float4(0.0f, 0.0f, 0.0f, alpha);
+        out.ui = float4(scrim * alpha, alpha);
+        return out;
+    }
+    float3 base_srgb;
+    float alert_p = detect_alert_emit(p_samp.rgb);
+    if (u.params.x > 0.5f) {
+        float3 wall = sample_camera_wall(in.uv, duv_dx, duv_dy, cam_tex, samp);
+        base_srgb = mix(wall, p_samp.rgb, p_samp.a);
+        alert_p *= p_samp.a;
+    } else {
+        base_srgb = p_samp.rgb;
+    }
+    float3 base_lin = srgb_to_linear3(base_srgb);
+    float3 amber_lin = srgb_to_linear3(float3(1.0f, 0.443f, 0.239f));
+    float2 edge_d = min(in.uv, 1.0f - in.uv);
+    float min_edge = min(edge_d.x * 1.45f, edge_d.y);
+    float edge_fw = max(fwidth(min_edge), 0.0018f);
+    float rim = 1.0f - smoothstep(0.0060f - edge_fw, 0.0060f + edge_fw, min_edge);
+    float3 hdr_col = mix(base_lin * (1.0f + alert_p * 1.5f), amber_lin * 2.95f, rim * 0.96f);
+    float3 ui_col = mix(base_lin, amber_lin, rim * 0.96f);
+    float emit_m = saturate(mix(alert_p * 0.72f, 0.96f, rim));
+    out.hdr = float4(hdr_col * alpha, alpha);
+    out.mask = float4(emit_m * alpha, 0.0f, 0.0f, alpha);
+    out.ui = float4(ui_col * alpha, alpha);
+    return out;
 }
 """
 
@@ -1378,28 +1968,49 @@ pub struct ConsoleRenderer {
     pub console_lib: metal.Library,
     pub console_vs: metal.Function,
     pub console_fs: metal.Function,
+    pub console_mrt_fs: metal.Function,
     pub desk_vs: metal.Function,
     pub desk_fs: metal.Function,
+    pub desk_mrt_fs: metal.Function,
     pub pedestal_vs: metal.Function,
     pub pedestal_fs: metal.Function,
+    pub pedestal_mrt_fs: metal.Function,
     pub quad_vs: metal.Function,
     pub primary_fs: metal.Function,
     pub morph_fs: metal.Function,
+    pub morph_mrt_fs: metal.Function,
     pub dock_fs: metal.Function,
     pub proc_cam_fs: metal.Function,
+    pub postfx_lib: metal.Library,
+    pub postfx_vs: metal.Function,
+    pub postfx_pre_fs: metal.Function,
+    pub postfx_down_fs: metal.Function,
+    pub postfx_up_fs: metal.Function,
+    pub postfx_glare_fs: metal.Function,
+    pub postfx_split_fs: metal.Function,
     pub pipe_rgba: metal.RenderPipeline,
     pub pipe_bgra: metal.RenderPipeline,
+    pub pipe_mrt: metal.RenderPipeline,
     pub desk_pipe_rgba: metal.RenderPipeline,
     pub desk_pipe_bgra: metal.RenderPipeline,
+    pub desk_pipe_mrt: metal.RenderPipeline,
     pub pedestal_pipe_rgba: metal.RenderPipeline,
     pub pedestal_pipe_bgra: metal.RenderPipeline,
+    pub pedestal_pipe_mrt: metal.RenderPipeline,
     pub primary_pipe_rgba: metal.RenderPipeline,
     pub primary_pipe_bgra: metal.RenderPipeline,
     pub morph_pipe_rgba: metal.RenderPipeline,
     pub morph_pipe_bgra: metal.RenderPipeline,
+    pub morph_pipe_mrt: metal.RenderPipeline,
     pub dock_pipe_rgba: metal.RenderPipeline,
     pub dock_pipe_bgra: metal.RenderPipeline,
     pub proc_cam_pipe: metal.RenderPipeline,
+    pub postfx_pre_pipe: metal.RenderPipeline,
+    pub postfx_down_pipe: metal.RenderPipeline,
+    pub postfx_up_pipe: metal.RenderPipeline,
+    pub postfx_glare_pipe: metal.RenderPipeline,
+    pub postfx_split_rgba: metal.RenderPipeline,
+    pub postfx_split_bgra: metal.RenderPipeline,
     pub depth_state: metal.DepthStencilState,
     pub sampler: metal.Sampler,
     pub ui_sampler: metal.Sampler,
@@ -1419,8 +2030,18 @@ pub struct ConsoleRenderer {
     pub uniform_buf: metal.Buffer,
     pub quad_uniform_buf: metal.Buffer,
     pub proc_cam_uniform_buf: metal.Buffer,
+    pub postfx_uniform_buf: metal.Buffer,
+    pub postfx_pass_buf: metal.Buffer,
     pub offscreen_color: metal.Texture,
     pub offscreen_depth: metal.Texture,
+    pub hdr_tex: metal.Texture,
+    pub bloom_mask_tex: metal.Texture,
+    pub ui_tex: metal.Texture,
+    pub bloom_pre: metal.Texture,
+    pub bloom_d1: metal.Texture,
+    pub bloom_d2: metal.Texture,
+    pub bloom_d3: metal.Texture,
+    pub bloom_acc: metal.Texture,
     pub width: u64,
     pub height: u64,
     pub panel_raster_count: u64,
@@ -1437,35 +2058,97 @@ pub struct ConsoleRenderer {
     last_dock_fps_q: i64,
 }
 
+priv fn dim_div(d: u64, div: u64) -> u64 {
+    let v = d / div
+    if v < 1u64 { 1u64 } else { v }
+}
+
+priv fn write_postfx_pass_slot(buf: metal.Buffer, slot: u64, tx: f32, ty: f32, radius: f32, weight: f32, angle: f32) needs { metal.MetalSys } fails { metal.Error } {
+    let vals: Vec<f32> = Vec.with_capacity(8u64)
+    vals.push(tx); vals.push(ty); vals.push(radius); vals.push(weight)
+    vals.push(angle); vals.push(0.0f32); vals.push(0.0f32); vals.push(0.0f32)
+    buf.write_f32(slot * UNIFORM_STRIDE_FLOATS, vals)?
+}
+
+priv fn sync_postfx_uniforms(r: ConsoleRenderer, w: u64, h: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let vals: Vec<f32> = Vec.with_capacity(16u64)
+    vals.push(r.cam_time_s); vals.push(w.to_f32()); vals.push(h.to_f32()); vals.push(1.0f32)
+    vals.push(0.0f32); vals.push(0.0f32); vals.push(0.0f32); vals.push(0.0f32)
+    // bloom_strength=0.42, bloom_threshold=0.20, ca_strength=0.0, exposure=1.55
+    vals.push(0.42f32); vals.push(0.20f32); vals.push(0.0f32); vals.push(1.55f32)
+    // grain_strength=0.010 (room only), crt_mask=0.0, agx_enabled=1.0, agx_look=61.0 (Punchy + MRT bloom_mask + receiver_mask)
+    vals.push(0.010f32); vals.push(0.0f32); vals.push(1.0f32); vals.push(61.0f32)
+    r.postfx_uniform_buf.write_f32(0u64, vals)?
+    let w2 = dim_div(w, 2u64)
+    let h2 = dim_div(h, 2u64)
+    let w4 = dim_div(w, 4u64)
+    let h4 = dim_div(h, 4u64)
+    let w8 = dim_div(w, 8u64)
+    let h8 = dim_div(h, 8u64)
+    let w16 = dim_div(w, 16u64)
+    let h16 = dim_div(h, 16u64)
+    write_postfx_pass_slot(r.postfx_pass_buf, 0u64, 1.0f32 / w.to_f32(), 1.0f32 / h.to_f32(), 1.0f32, 1.0f32, 0.0f32)?
+    write_postfx_pass_slot(r.postfx_pass_buf, 1u64, 1.0f32 / w2.to_f32(), 1.0f32 / h2.to_f32(), 1.0f32, 1.0f32, 0.0f32)?
+    write_postfx_pass_slot(r.postfx_pass_buf, 2u64, 1.0f32 / w4.to_f32(), 1.0f32 / h4.to_f32(), 1.0f32, 1.0f32, 0.0f32)?
+    write_postfx_pass_slot(r.postfx_pass_buf, 3u64, 1.0f32 / w8.to_f32(), 1.0f32 / h8.to_f32(), 1.0f32, 1.0f32, 0.0f32)?
+    write_postfx_pass_slot(r.postfx_pass_buf, 4u64, 1.0f32 / w4.to_f32(), 1.0f32 / h4.to_f32(), 1.0f32, 0.22f32, 0.07f32)?
+    write_postfx_pass_slot(r.postfx_pass_buf, 5u64, 1.0f32 / w16.to_f32(), 1.0f32 / h16.to_f32(), 1.5f32, 0.60f32, 0.0f32)?
+    write_postfx_pass_slot(r.postfx_pass_buf, 6u64, 1.0f32 / w8.to_f32(), 1.0f32 / h8.to_f32(), 1.4f32, 0.54f32, 0.0f32)?
+    write_postfx_pass_slot(r.postfx_pass_buf, 7u64, 1.0f32 / w4.to_f32(), 1.0f32 / h4.to_f32(), 1.35f32, 0.46f32, 0.0f32)?
+}
+
 pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { metal.MetalSys } fails { metal.Error } {
     let dev = metal.Device.system_default()?
     let q = dev.new_queue()?
     let console_lib = dev.new_library(MSL_CONSOLE_LIB)?
     let console_vs = console_lib.new_function("console_panel_vs")?
     let console_fs = console_lib.new_function("console_panel_fs")?
+    let console_mrt_fs = console_lib.new_function("console_panel_mrt_fs")?
     let desk_vs = console_lib.new_function("desk_grid_vs")?
     let desk_fs = console_lib.new_function("desk_grid_fs")?
+    let desk_mrt_fs = console_lib.new_function("desk_grid_mrt_fs")?
     let pedestal_vs = console_lib.new_function("pedestal_vs")?
     let pedestal_fs = console_lib.new_function("pedestal_fs")?
+    let pedestal_mrt_fs = console_lib.new_function("pedestal_mrt_fs")?
     let quad_vs = console_lib.new_function("quad_vs")?
     let primary_fs = console_lib.new_function("primary_quad_fs")?
     let morph_fs = console_lib.new_function("morph_quad_fs")?
+    let morph_mrt_fs = console_lib.new_function("morph_quad_mrt_fs")?
     let dock_fs = console_lib.new_function("dock_quad_fs")?
     let proc_cam_fs = console_lib.new_function("proc_cam_fs")?
 
+    let postfx_lib = dev.new_library(MSL_POSTFX_HDR_LIB)?
+    let postfx_vs = postfx_lib.new_function("postfx_hdr_vs_quad")?
+    let postfx_pre_fs = postfx_lib.new_function("postfx_hdr_fs_prefilter")?
+    let postfx_down_fs = postfx_lib.new_function("postfx_hdr_fs_kawase_down")?
+    let postfx_up_fs = postfx_lib.new_function("postfx_hdr_fs_kawase_up")?
+    let postfx_glare_fs = postfx_lib.new_function("postfx_hdr_fs_anamorphic_glare")?
+    let postfx_split_fs = postfx_lib.new_function("postfx_hdr_fs_split_composite")?
+
+    let mrt_fmts: [metal.TextureFormat; 3] = [.Rgba16Float, .R8Unorm, .Rgba16Float]
     let pipe_rgba = dev.new_render_pipeline(console_vs, console_fs, [.Rgba8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
     let pipe_bgra = dev.new_render_pipeline(console_vs, console_fs, [.Bgra8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
+    let pipe_mrt = dev.new_render_pipeline(console_vs, console_mrt_fs, mrt_fmts, .Some(.Depth32Float), 1u32, .Opaque, false)?
     let desk_pipe_rgba = dev.new_render_pipeline(desk_vs, desk_fs, [.Rgba8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
     let desk_pipe_bgra = dev.new_render_pipeline(desk_vs, desk_fs, [.Bgra8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
+    let desk_pipe_mrt = dev.new_render_pipeline(desk_vs, desk_mrt_fs, mrt_fmts, .Some(.Depth32Float), 1u32, .Opaque, false)?
     let pedestal_pipe_rgba = dev.new_render_pipeline(pedestal_vs, pedestal_fs, [.Rgba8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
     let pedestal_pipe_bgra = dev.new_render_pipeline(pedestal_vs, pedestal_fs, [.Bgra8Unorm], .Some(.Depth32Float), 1u32, .Opaque, false)?
+    let pedestal_pipe_mrt = dev.new_render_pipeline(pedestal_vs, pedestal_mrt_fs, mrt_fmts, .Some(.Depth32Float), 1u32, .Opaque, false)?
     let primary_pipe_rgba = dev.new_render_pipeline(quad_vs, primary_fs, [.Rgba8Unorm], .None, 1u32, .Opaque, false)?
     let primary_pipe_bgra = dev.new_render_pipeline(quad_vs, primary_fs, [.Bgra8Unorm], .None, 1u32, .Opaque, false)?
     let morph_pipe_rgba = dev.new_render_pipeline(quad_vs, morph_fs, [.Rgba8Unorm], .None, 1u32, .PremultipliedAlpha, false)?
     let morph_pipe_bgra = dev.new_render_pipeline(quad_vs, morph_fs, [.Bgra8Unorm], .None, 1u32, .PremultipliedAlpha, false)?
+    let morph_pipe_mrt = dev.new_render_pipeline(quad_vs, morph_mrt_fs, mrt_fmts, .None, 1u32, .PremultipliedAlpha, false)?
     let dock_pipe_rgba = dev.new_render_pipeline(quad_vs, dock_fs, [.Rgba8Unorm], .None, 1u32, .Alpha, false)?
     let dock_pipe_bgra = dev.new_render_pipeline(quad_vs, dock_fs, [.Bgra8Unorm], .None, 1u32, .Alpha, false)?
     let proc_cam_pipe = dev.new_render_pipeline(quad_vs, proc_cam_fs, [.Rgba8Unorm], .None, 1u32, .Opaque, false)?
+    let postfx_pre_pipe = dev.new_render_pipeline(postfx_vs, postfx_pre_fs, [.Rgba16Float], .None, 1u32, .Opaque, false)?
+    let postfx_down_pipe = dev.new_render_pipeline(postfx_vs, postfx_down_fs, [.Rgba16Float], .None, 1u32, .Opaque, false)?
+    let postfx_up_pipe = dev.new_render_pipeline(postfx_vs, postfx_up_fs, [.Rgba16Float], .None, 1u32, .Additive, false)?
+    let postfx_glare_pipe = dev.new_render_pipeline(postfx_vs, postfx_glare_fs, [.Rgba16Float], .None, 1u32, .Opaque, false)?
+    let postfx_split_rgba = dev.new_render_pipeline(postfx_vs, postfx_split_fs, [.Rgba8Unorm], .None, 1u32, .Opaque, false)?
+    let postfx_split_bgra = dev.new_render_pipeline(postfx_vs, postfx_split_fs, [.Bgra8Unorm], .None, 1u32, .Opaque, false)?
 
     let depth_state = dev.new_depth_stencil_state(.Less, true)?
     let sampler = dev.new_sampler_ex(.Linear, .Linear, .Linear, .ClampToEdge, .ClampToEdge, ANISO_LEVEL)?
@@ -1513,10 +2196,28 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
     for _i in 4u64..QUAD_UNIFORM_STRIDE_FLOATS { fullscreen_q.push(0.0f32) }
     quad_uniform_buf.write_f32(3u64 * QUAD_UNIFORM_STRIDE_FLOATS, fullscreen_q)?
     let proc_cam_uniform_buf = dev.new_buffer(QUAD_UNIFORM_STRIDE_BYTES)?
+    let postfx_uniform_buf = dev.new_buffer(UNIFORM_STRIDE_BYTES)?
+    let postfx_pass_buf = dev.new_buffer(8u64 * UNIFORM_STRIDE_BYTES)?
     let color_usage = metal.TextureUsage { shader_read: true, shader_write: false, render_target: true }
     let depth_usage = metal.TextureUsage { shader_read: false, shader_write: false, render_target: true }
     let offscreen_color = dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Rgba8Unorm, color_usage, .Shared)?
     let offscreen_depth = dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Depth32Float, depth_usage, .Private)?
+    let hdr_tex = dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Rgba16Float, color_usage, .Shared)?
+    let bloom_mask_tex = dev.new_texture_2d_ex(width, height, 1u32, 1u32, .R8Unorm, color_usage, .Shared)?
+    let ui_tex = dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let w2 = dim_div(width, 2u64)
+    let h2 = dim_div(height, 2u64)
+    let w4 = dim_div(width, 4u64)
+    let h4 = dim_div(height, 4u64)
+    let w8 = dim_div(width, 8u64)
+    let h8 = dim_div(height, 8u64)
+    let w16 = dim_div(width, 16u64)
+    let h16 = dim_div(height, 16u64)
+    let bloom_pre = dev.new_texture_2d_ex(w2, h2, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let bloom_d1 = dev.new_texture_2d_ex(w4, h4, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let bloom_d2 = dev.new_texture_2d_ex(w8, h8, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let bloom_d3 = dev.new_texture_2d_ex(w16, h16, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let bloom_acc = dev.new_texture_2d_ex(w2, h2, 1u32, 1u32, .Rgba16Float, color_usage, .Shared)?
 
     ConsoleRenderer {
         dev: move dev,
@@ -1524,28 +2225,49 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         console_lib: move console_lib,
         console_vs: move console_vs,
         console_fs: move console_fs,
+        console_mrt_fs: move console_mrt_fs,
         desk_vs: move desk_vs,
         desk_fs: move desk_fs,
+        desk_mrt_fs: move desk_mrt_fs,
         pedestal_vs: move pedestal_vs,
         pedestal_fs: move pedestal_fs,
+        pedestal_mrt_fs: move pedestal_mrt_fs,
         quad_vs: move quad_vs,
         primary_fs: move primary_fs,
         morph_fs: move morph_fs,
+        morph_mrt_fs: move morph_mrt_fs,
         dock_fs: move dock_fs,
         proc_cam_fs: move proc_cam_fs,
+        postfx_lib: move postfx_lib,
+        postfx_vs: move postfx_vs,
+        postfx_pre_fs: move postfx_pre_fs,
+        postfx_down_fs: move postfx_down_fs,
+        postfx_up_fs: move postfx_up_fs,
+        postfx_glare_fs: move postfx_glare_fs,
+        postfx_split_fs: move postfx_split_fs,
         pipe_rgba: move pipe_rgba,
         pipe_bgra: move pipe_bgra,
+        pipe_mrt: move pipe_mrt,
         desk_pipe_rgba: move desk_pipe_rgba,
         desk_pipe_bgra: move desk_pipe_bgra,
+        desk_pipe_mrt: move desk_pipe_mrt,
         pedestal_pipe_rgba: move pedestal_pipe_rgba,
         pedestal_pipe_bgra: move pedestal_pipe_bgra,
+        pedestal_pipe_mrt: move pedestal_pipe_mrt,
         primary_pipe_rgba: move primary_pipe_rgba,
         primary_pipe_bgra: move primary_pipe_bgra,
         morph_pipe_rgba: move morph_pipe_rgba,
         morph_pipe_bgra: move morph_pipe_bgra,
+        morph_pipe_mrt: move morph_pipe_mrt,
         dock_pipe_rgba: move dock_pipe_rgba,
         dock_pipe_bgra: move dock_pipe_bgra,
         proc_cam_pipe: move proc_cam_pipe,
+        postfx_pre_pipe: move postfx_pre_pipe,
+        postfx_down_pipe: move postfx_down_pipe,
+        postfx_up_pipe: move postfx_up_pipe,
+        postfx_glare_pipe: move postfx_glare_pipe,
+        postfx_split_rgba: move postfx_split_rgba,
+        postfx_split_bgra: move postfx_split_bgra,
         depth_state: move depth_state,
         sampler: move sampler,
         ui_sampler: move ui_sampler,
@@ -1565,8 +2287,18 @@ pub fn ConsoleRenderer.new(width: u64, height: u64) -> ConsoleRenderer needs { m
         uniform_buf: move uniform_buf,
         quad_uniform_buf: move quad_uniform_buf,
         proc_cam_uniform_buf: move proc_cam_uniform_buf,
+        postfx_uniform_buf: move postfx_uniform_buf,
+        postfx_pass_buf: move postfx_pass_buf,
         offscreen_color: move offscreen_color,
         offscreen_depth: move offscreen_depth,
+        hdr_tex: move hdr_tex,
+        bloom_mask_tex: move bloom_mask_tex,
+        ui_tex: move ui_tex,
+        bloom_pre: move bloom_pre,
+        bloom_d1: move bloom_d1,
+        bloom_d2: move bloom_d2,
+        bloom_d3: move bloom_d3,
+        bloom_acc: move bloom_acc,
         width: width,
         height: height,
         panel_raster_count: 0u64,
@@ -1608,11 +2340,45 @@ pub fn ConsoleRenderer.resize_depth(mut r: ConsoleRenderer, width: u64, height: 
     if r.width == width && r.height == height {
         return
     }
+    let color_usage = metal.TextureUsage { shader_read: true, shader_write: false, render_target: true }
     let depth_usage = metal.TextureUsage { shader_read: false, shader_write: false, render_target: true }
+    let w2 = dim_div(width, 2u64)
+    let h2 = dim_div(height, 2u64)
+    let w4 = dim_div(width, 4u64)
+    let h4 = dim_div(height, 4u64)
+    let w8 = dim_div(width, 8u64)
+    let h8 = dim_div(height, 8u64)
+    let w16 = dim_div(width, 16u64)
+    let h16 = dim_div(height, 16u64)
     let new_depth = r.dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Depth32Float, depth_usage, .Private)?
-    let old = r.offscreen_depth
+    let new_hdr = r.dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Rgba16Float, color_usage, .Shared)?
+    let new_mask = r.dev.new_texture_2d_ex(width, height, 1u32, 1u32, .R8Unorm, color_usage, .Shared)?
+    let new_ui = r.dev.new_texture_2d_ex(width, height, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let new_pre = r.dev.new_texture_2d_ex(w2, h2, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let new_d1 = r.dev.new_texture_2d_ex(w4, h4, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let new_d2 = r.dev.new_texture_2d_ex(w8, h8, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let new_d3 = r.dev.new_texture_2d_ex(w16, h16, 1u32, 1u32, .Rgba16Float, color_usage, .Private)?
+    let new_acc = r.dev.new_texture_2d_ex(w2, h2, 1u32, 1u32, .Rgba16Float, color_usage, .Shared)?
+    let old_depth = r.offscreen_depth
+    let old_hdr = r.hdr_tex
+    let old_mask = r.bloom_mask_tex
+    let old_ui = r.ui_tex
+    let old_pre = r.bloom_pre
+    let old_d1 = r.bloom_d1
+    let old_d2 = r.bloom_d2
+    let old_d3 = r.bloom_d3
+    let old_acc = r.bloom_acc
     r.offscreen_depth = move new_depth
-    old.close()
+    r.hdr_tex = move new_hdr
+    r.bloom_mask_tex = move new_mask
+    r.ui_tex = move new_ui
+    r.bloom_pre = move new_pre
+    r.bloom_d1 = move new_d1
+    r.bloom_d2 = move new_d2
+    r.bloom_d3 = move new_d3
+    r.bloom_acc = move new_acc
+    old_acc.close(); old_d3.close(); old_d2.close(); old_d1.close(); old_pre.close()
+    old_ui.close(); old_mask.close(); old_hdr.close(); old_depth.close()
     r.width = width
     r.height = height
 }
@@ -2029,6 +2795,299 @@ priv fn encode_dock_pass(
     enc.close()
 }
 
+priv fn encode_console_mrt_pass(
+    r: ConsoleRenderer,
+    cb: metal.CommandBuffer,
+    w: u64,
+    h: u64,
+    vp: [f64; 16],
+    app: bm_security_console_app.SecurityConsoleApp,
+    use_hover: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let pick: Option<(u32, f32, f32)> = if use_hover && r.hover_active && h > 0u64 {
+        pick_arc_panel_uv(app, r.hover_ndc_x, r.hover_ndc_y, w.to_f64() / h.to_f64())
+    } else {
+        .None
+    }
+    for pid in 0u32..bm_security_console_app.PANEL_COUNT.to_u32() {
+        let (hu, hv, hon) = match pick {
+            .Some((hp, u, v)) => if hp == pid { (u, v, true) } else { (0.0f32, 0.0f32, false) },
+            .None => (0.0f32, 0.0f32, false),
+        }
+        let udata = pack_panel_uniforms(vp, pid, app, hu, hv, hon)
+        r.uniform_buf.write_f32(pid.to_u64() * UNIFORM_STRIDE_FLOATS, udata)?
+    }
+    let ped_u = pack_pedestal_uniforms(vp, app)
+    r.uniform_buf.write_f32(bm_security_console_app.PANEL_COUNT * UNIFORM_STRIDE_FLOATS, ped_u)?
+    r.uniform_buf.write_f32((bm_security_console_app.PANEL_COUNT + 1u64) * UNIFORM_STRIDE_FLOATS, ped_u)?
+
+    let enc = cb.render_encoder(
+        [
+            metal.ColorAttachment {
+                texture: r.hdr_tex,
+                resolve_texture: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_r: 0.0022,
+                clear_g: 0.0028,
+                clear_b: 0.0038,
+                clear_a: 1.0,
+            },
+            metal.ColorAttachment {
+                texture: r.bloom_mask_tex,
+                resolve_texture: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_r: 0.0,
+                clear_g: 0.0,
+                clear_b: 0.0,
+                clear_a: 0.0,
+            },
+            metal.ColorAttachment {
+                texture: r.ui_tex,
+                resolve_texture: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_r: 0.0,
+                clear_g: 0.0,
+                clear_b: 0.0,
+                clear_a: 0.0,
+            },
+        ],
+        .Some(metal.DepthAttachment {
+            texture: r.offscreen_depth,
+            load_op: .Clear,
+            store_op: .DontCare,
+            clear_depth: 1.0,
+        }),
+    )?
+    enc.set_depth_stencil_state(r.depth_state)?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, w.to_f64(), h.to_f64(), 0.0, 1.0)?
+
+    let desk_off = bm_security_console_app.PANEL_COUNT * UNIFORM_STRIDE_BYTES
+    enc.set_pipeline(r.desk_pipe_mrt)?
+    enc.set_vertex_buffer(0u64, r.desk_vb, 0u64)?
+    enc.set_vertex_buffer(1u64, r.uniform_buf, desk_off)?
+    enc.set_fragment_buffer(0u64, r.uniform_buf, desk_off)?
+    enc.draw(.Triangle, 0u64, 6u64, 1u64)?
+
+    let ped_off = (bm_security_console_app.PANEL_COUNT + 1u64) * UNIFORM_STRIDE_BYTES
+    enc.set_pipeline(r.pedestal_pipe_mrt)?
+    enc.set_vertex_buffer(0u64, r.pedestal_vb, 0u64)?
+    enc.set_vertex_buffer(1u64, r.uniform_buf, ped_off)?
+    enc.set_fragment_buffer(0u64, r.uniform_buf, ped_off)?
+    enc.draw(.Triangle, 0u64, PEDESTAL_VERTS, 1u64)?
+
+    enc.set_pipeline(r.pipe_mrt)?
+    enc.set_fragment_sampler(0u64, r.sampler)?
+    for pid in 0u32..bm_security_console_app.PANEL_COUNT.to_u32() {
+        let off = pid.to_u64() * UNIFORM_STRIDE_BYTES
+        enc.set_vertex_buffer(0u64, r.panel_vbs[pid.to_u64()], 0u64)?
+        enc.set_vertex_buffer(1u64, r.uniform_buf, off)?
+        enc.set_fragment_buffer(0u64, r.uniform_buf, off)?
+        enc.set_fragment_texture(0u64, panel_surface_tex(r, pid))?
+        enc.set_fragment_texture(1u64, r.proc_cam_tex)?
+        enc.draw(.Triangle, 0u64, PANEL_VERTS, 1u64)?
+    }
+    enc.end()?
+    enc.close()
+}
+
+priv fn encode_morph_overlay_mrt_pass(
+    r: ConsoleRenderer,
+    cb: metal.CommandBuffer,
+    w: u64,
+    h: u64,
+    vp: [f64; 16],
+    app: bm_security_console_app.SecurityConsoleApp,
+    morph_panel: u32,
+    morph_t: f32,
+) needs { metal.MetalSys } fails { metal.Error } {
+    let e = morph_eased(morph_t)
+    let scrim_alpha = (1.0f32 - e) * 0.62f32
+    let (sx, sy, sw, sh) = panel_ndc_bounds(vp, morph_panel)
+    let rx = -1.0f32 + (sx - (-1.0f32)) * e
+    let ry = 1.0f32 + (sy - 1.0f32) * e
+    let rw = 2.0f32 + (sw - 2.0f32) * e
+    let rh = 2.0f32 + (sh - 2.0f32) * e
+    let panel_alpha = if e <= 0.72f32 { 1.0f32 } else { 1.0f32 - (e - 0.72f32) / 0.28f32 }
+    let u_scrim = pack_morph_uniforms(-1.0f32, 1.0f32, 2.0f32, 2.0f32, false, scrim_alpha, true, app)
+    let u_panel = pack_morph_uniforms(rx, ry, rw, rh, morph_panel == bm_security_console_app.PANEL_CAMERAS, panel_alpha, false, app)
+    r.quad_uniform_buf.write_f32(4u64 * QUAD_UNIFORM_STRIDE_FLOATS, u_scrim)?
+    r.quad_uniform_buf.write_f32(5u64 * QUAD_UNIFORM_STRIDE_FLOATS, u_panel)?
+    let enc = cb.render_encoder(
+        [
+            metal.ColorAttachment { texture: r.hdr_tex, resolve_texture: .None, load_op: .Load, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 },
+            metal.ColorAttachment { texture: r.bloom_mask_tex, resolve_texture: .None, load_op: .Load, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 },
+            metal.ColorAttachment { texture: r.ui_tex, resolve_texture: .None, load_op: .Load, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 },
+        ],
+        .None,
+    )?
+    enc.set_pipeline(r.morph_pipe_mrt)?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, w.to_f64(), h.to_f64(), 0.0, 1.0)?
+    enc.set_fragment_sampler(0u64, r.ui_sampler)?
+    enc.set_vertex_buffer(0u64, r.quad_uniform_buf, 4u64 * QUAD_UNIFORM_STRIDE_BYTES)?
+    enc.set_fragment_buffer(0u64, r.quad_uniform_buf, 4u64 * QUAD_UNIFORM_STRIDE_BYTES)?
+    enc.set_fragment_texture(0u64, panel_surface_tex(r, morph_panel))?
+    enc.set_fragment_texture(1u64, r.proc_cam_tex)?
+    enc.draw(.Triangle, 0u64, 6u64, 1u64)?
+    enc.set_vertex_buffer(0u64, r.quad_uniform_buf, 5u64 * QUAD_UNIFORM_STRIDE_BYTES)?
+    enc.set_fragment_buffer(0u64, r.quad_uniform_buf, 5u64 * QUAD_UNIFORM_STRIDE_BYTES)?
+    enc.set_fragment_texture(0u64, panel_surface_tex(r, morph_panel))?
+    enc.set_fragment_texture(1u64, r.proc_cam_tex)?
+    enc.draw(.Triangle, 0u64, 6u64, 1u64)?
+    enc.end()?
+    enc.close()
+}
+
+priv fn encode_layer8_postfx_pass(
+    r: ConsoleRenderer,
+    cb: metal.CommandBuffer,
+    target: metal.Texture,
+    split_pipe: metal.RenderPipeline,
+    w: u64,
+    h: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    sync_postfx_uniforms(r, w, h)?
+    let w2 = dim_div(w, 2u64)
+    let h2 = dim_div(h, 2u64)
+    let w4 = dim_div(w, 4u64)
+    let h4 = dim_div(h, 4u64)
+    let w8 = dim_div(w, 8u64)
+    let h8 = dim_div(h, 8u64)
+    let w16 = dim_div(w, 16u64)
+    let h16 = dim_div(h, 16u64)
+
+    let ep = cb.render_encoder([metal.ColorAttachment { texture: r.bloom_pre, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+    ep.set_pipeline(r.postfx_pre_pipe)?
+    ep.set_cull_mode(.None)?
+    ep.set_viewport(0.0, 0.0, w2.to_f64(), h2.to_f64(), 0.0, 1.0)?
+    ep.set_fragment_texture(0u64, r.hdr_tex)?
+    ep.set_fragment_texture(2u64, r.bloom_mask_tex)?
+    ep.set_fragment_sampler(0u64, r.ui_sampler)?
+    ep.set_fragment_buffer(0u64, r.postfx_uniform_buf, 0u64)?
+    ep.set_fragment_buffer(1u64, r.postfx_pass_buf, 0u64)?
+    ep.draw(.Triangle, 0u64, 3u64, 1u64)?
+    ep.end()?; ep.close()
+
+    let ed1 = cb.render_encoder([metal.ColorAttachment { texture: r.bloom_d1, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+    ed1.set_pipeline(r.postfx_down_pipe)?
+    ed1.set_cull_mode(.None)?
+    ed1.set_viewport(0.0, 0.0, w4.to_f64(), h4.to_f64(), 0.0, 1.0)?
+    ed1.set_fragment_texture(0u64, r.bloom_pre)?
+    ed1.set_fragment_sampler(0u64, r.ui_sampler)?
+    ed1.set_fragment_buffer(1u64, r.postfx_pass_buf, 1u64 * UNIFORM_STRIDE_BYTES)?
+    ed1.draw(.Triangle, 0u64, 3u64, 1u64)?
+    ed1.end()?; ed1.close()
+
+    let ed2 = cb.render_encoder([metal.ColorAttachment { texture: r.bloom_d2, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+    ed2.set_pipeline(r.postfx_down_pipe)?
+    ed2.set_cull_mode(.None)?
+    ed2.set_viewport(0.0, 0.0, w8.to_f64(), h8.to_f64(), 0.0, 1.0)?
+    ed2.set_fragment_texture(0u64, r.bloom_d1)?
+    ed2.set_fragment_sampler(0u64, r.ui_sampler)?
+    ed2.set_fragment_buffer(1u64, r.postfx_pass_buf, 2u64 * UNIFORM_STRIDE_BYTES)?
+    ed2.draw(.Triangle, 0u64, 3u64, 1u64)?
+    ed2.end()?; ed2.close()
+
+    let ed3 = cb.render_encoder([metal.ColorAttachment { texture: r.bloom_d3, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+    ed3.set_pipeline(r.postfx_down_pipe)?
+    ed3.set_cull_mode(.None)?
+    ed3.set_viewport(0.0, 0.0, w16.to_f64(), h16.to_f64(), 0.0, 1.0)?
+    ed3.set_fragment_texture(0u64, r.bloom_d2)?
+    ed3.set_fragment_sampler(0u64, r.ui_sampler)?
+    ed3.set_fragment_buffer(1u64, r.postfx_pass_buf, 3u64 * UNIFORM_STRIDE_BYTES)?
+    ed3.draw(.Triangle, 0u64, 3u64, 1u64)?
+    ed3.end()?; ed3.close()
+
+    let eu1 = cb.render_encoder([metal.ColorAttachment { texture: r.bloom_d2, resolve_texture: .None, load_op: .Load, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+    eu1.set_pipeline(r.postfx_up_pipe)?
+    eu1.set_cull_mode(.None)?
+    eu1.set_viewport(0.0, 0.0, w8.to_f64(), h8.to_f64(), 0.0, 1.0)?
+    eu1.set_fragment_texture(0u64, r.bloom_d3)?
+    eu1.set_fragment_sampler(0u64, r.ui_sampler)?
+    eu1.set_fragment_buffer(1u64, r.postfx_pass_buf, 5u64 * UNIFORM_STRIDE_BYTES)?
+    eu1.draw(.Triangle, 0u64, 3u64, 1u64)?
+    eu1.end()?; eu1.close()
+
+    let eu2 = cb.render_encoder([metal.ColorAttachment { texture: r.bloom_d1, resolve_texture: .None, load_op: .Load, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+    eu2.set_pipeline(r.postfx_up_pipe)?
+    eu2.set_cull_mode(.None)?
+    eu2.set_viewport(0.0, 0.0, w4.to_f64(), h4.to_f64(), 0.0, 1.0)?
+    eu2.set_fragment_texture(0u64, r.bloom_d2)?
+    eu2.set_fragment_sampler(0u64, r.ui_sampler)?
+    eu2.set_fragment_buffer(1u64, r.postfx_pass_buf, 6u64 * UNIFORM_STRIDE_BYTES)?
+    eu2.draw(.Triangle, 0u64, 3u64, 1u64)?
+    eu2.end()?; eu2.close()
+
+    let eg = cb.render_encoder([metal.ColorAttachment { texture: r.bloom_acc, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 }], .None)?
+    eg.set_pipeline(r.postfx_glare_pipe)?
+    eg.set_cull_mode(.None)?
+    eg.set_viewport(0.0, 0.0, w2.to_f64(), h2.to_f64(), 0.0, 1.0)?
+    eg.set_fragment_texture(0u64, r.bloom_d1)?
+    eg.set_fragment_sampler(0u64, r.ui_sampler)?
+    eg.set_fragment_buffer(1u64, r.postfx_pass_buf, 4u64 * UNIFORM_STRIDE_BYTES)?
+    eg.draw(.Triangle, 0u64, 3u64, 1u64)?
+    eg.set_pipeline(r.postfx_up_pipe)?
+    eg.set_fragment_texture(0u64, r.bloom_d1)?
+    eg.set_fragment_sampler(0u64, r.ui_sampler)?
+    eg.set_fragment_buffer(1u64, r.postfx_pass_buf, 7u64 * UNIFORM_STRIDE_BYTES)?
+    eg.draw(.Triangle, 0u64, 3u64, 1u64)?
+    eg.end()?; eg.close()
+
+    let ec = cb.render_encoder([metal.ColorAttachment { texture: target, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.020, clear_g: 0.024, clear_b: 0.028, clear_a: 1.0 }], .None)?
+    ec.set_pipeline(split_pipe)?
+    ec.set_cull_mode(.None)?
+    ec.set_viewport(0.0, 0.0, w.to_f64(), h.to_f64(), 0.0, 1.0)?
+    ec.set_fragment_texture(0u64, r.hdr_tex)?
+    ec.set_fragment_texture(1u64, r.bloom_acc)?
+    ec.set_fragment_texture(2u64, r.bloom_mask_tex)?
+    ec.set_fragment_texture(3u64, r.ui_tex)?
+    ec.set_fragment_sampler(0u64, r.ui_sampler)?
+    ec.set_fragment_buffer(0u64, r.postfx_uniform_buf, 0u64)?
+    ec.draw(.Triangle, 0u64, 3u64, 1u64)?
+    ec.end()?; ec.close()
+}
+
+pub fn ConsoleRenderer.probe_layer8_bloom(r: ConsoleRenderer) -> bool needs { metal.MetalSys } fails { metal.Error } {
+    let w = r.width
+    let h = r.height
+    let mask_raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(w * h)
+    let mask_px: [u8] = mask_raw.slice_mut(0u64, w * h)
+    r.bloom_mask_tex.read(mut mask_px)?
+    let emit_count = 0u64
+    let zero_count = 0u64
+    for i in 0u64..(w * h) {
+        if mask_px[i] >= 128u8 {
+            emit_count = emit_count + 1u64
+        } else if mask_px[i] == 0u8 {
+            zero_count = zero_count + 1u64
+        }
+    }
+    let w2 = dim_div(w, 2u64)
+    let h2 = dim_div(h, 2u64)
+    let b_raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(w2 * h2 * 8u64)
+    let b_px: [u8] = b_raw.slice_mut(0u64, w2 * h2 * 8u64)
+    r.bloom_acc.read(mut b_px)?
+    let hot_bloom_count = 0u64
+    for i in 0u64..(w2 * h2) {
+        let o = i * 8u64
+        let hr = b_px[o].to_u16() | (b_px[o + 1u64].to_u16() << 8u16)
+        if hr >= 0x2000u16 && (hr & 0x8000u16) == 0u16 && (hr & 0x7c00u16) != 0x7c00u16 {
+            hot_bloom_count = hot_bloom_count + 1u64
+        }
+    }
+    // Check that readable non-alert center of Schematic/Health panel keeps bloom_mask strictly 0.
+    let vp = overview_view_proj(w.to_f64() / h.to_f64())
+    let ui_zero_ok = match project_world_to_pixel(vp, panel_world_center(bm_security_console_app.PANEL_HEALTH), w, h) {
+        .Some((px, py)) => mask_px[py * w + px] == 0u8,
+        .None => false,
+    }
+    emit_count >= 16u64 && zero_count > (w * h) / 2u64 && hot_bloom_count >= 8u64 && ui_zero_ok
+}
+
 pub fn ConsoleRenderer.render_offscreen_readback(
     r: ConsoleRenderer,
     app: bm_security_console_app.SecurityConsoleApp,
@@ -2036,7 +3095,8 @@ pub fn ConsoleRenderer.render_offscreen_readback(
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
     encode_proc_cameras_pass(r, cb, app)?
-    encode_console_pass(r, cb, r.offscreen_color, r.offscreen_depth, r.pipe_rgba, r.desk_pipe_rgba, r.pedestal_pipe_rgba, r.width, r.height, vp, app, false)?
+    encode_console_mrt_pass(r, cb, r.width, r.height, vp, app, false)?
+    encode_layer8_postfx_pass(r, cb, r.offscreen_color, r.postfx_split_rgba, r.width, r.height)?
     cb.commit()?
     cb.wait()?
     cb.close()
@@ -2053,7 +3113,8 @@ pub fn ConsoleRenderer.render_offscreen_arc_readback(
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
     encode_proc_cameras_pass(r, cb, app)?
-    encode_console_pass(r, cb, r.offscreen_color, r.offscreen_depth, r.pipe_rgba, r.desk_pipe_rgba, r.pedestal_pipe_rgba, r.width, r.height, vp, app, false)?
+    encode_console_mrt_pass(r, cb, r.width, r.height, vp, app, false)?
+    encode_layer8_postfx_pass(r, cb, r.offscreen_color, r.postfx_split_rgba, r.width, r.height)?
     encode_dock_pass(r, cb, r.offscreen_color, r.dock_pipe_rgba, r.width, r.height, app, false)?
     cb.commit()?
     cb.wait()?
@@ -2073,8 +3134,9 @@ pub fn ConsoleRenderer.render_offscreen_morph_readback(
 ) -> std.bytes.Bytes needs { metal.MetalSys } fails { metal.Error } {
     let cb = r.q.new_command_buffer()?
     encode_proc_cameras_pass(r, cb, app)?
-    encode_console_pass(r, cb, r.offscreen_color, r.offscreen_depth, r.pipe_rgba, r.desk_pipe_rgba, r.pedestal_pipe_rgba, r.width, r.height, vp, app, false)?
-    encode_morph_overlay_pass(r, cb, r.offscreen_color, r.morph_pipe_rgba, r.width, r.height, vp, app, morph_panel, morph_t)?
+    encode_console_mrt_pass(r, cb, r.width, r.height, vp, app, false)?
+    encode_morph_overlay_mrt_pass(r, cb, r.width, r.height, vp, app, morph_panel, morph_t)?
+    encode_layer8_postfx_pass(r, cb, r.offscreen_color, r.postfx_split_rgba, r.width, r.height)?
     encode_dock_pass(r, cb, r.offscreen_color, r.dock_pipe_rgba, r.width, r.height, app, false)?
     cb.commit()?
     cb.wait()?
@@ -2119,12 +3181,14 @@ pub fn ConsoleRenderer.render_to_layer(
         encode_primary_pass(r, cb, tex, r.primary_pipe_bgra, w, h, app, true)?
     } else if ui.morph_t >= 0.999f32 && !app.rig.is_in_primary() {
         let vp = app_view_proj(app, w.to_f64() / h.to_f64())
-        encode_console_pass(r, cb, tex, r.offscreen_depth, r.pipe_bgra, r.desk_pipe_bgra, r.pedestal_pipe_bgra, w, h, vp, app, true)?
+        encode_console_mrt_pass(r, cb, w, h, vp, app, true)?
+        encode_layer8_postfx_pass(r, cb, tex, r.postfx_split_bgra, w, h)?
     } else {
         let aspect = w.to_f64() / h.to_f64()
         let vp = if app.rig.is_in_primary() { overview_view_proj(aspect) } else { app_view_proj(app, aspect) }
-        encode_console_pass(r, cb, tex, r.offscreen_depth, r.pipe_bgra, r.desk_pipe_bgra, r.pedestal_pipe_bgra, w, h, vp, app, false)?
-        encode_morph_overlay_pass(r, cb, tex, r.morph_pipe_bgra, w, h, vp, app, ui.morph_panel, ui.morph_t)?
+        encode_console_mrt_pass(r, cb, w, h, vp, app, false)?
+        encode_morph_overlay_mrt_pass(r, cb, w, h, vp, app, ui.morph_panel, ui.morph_t)?
+        encode_layer8_postfx_pass(r, cb, tex, r.postfx_split_bgra, w, h)?
     }
     encode_dock_pass(r, cb, tex, r.dock_pipe_bgra, w, h, app, true)?
     cb.present_drawable(dr)?
@@ -2136,8 +3200,18 @@ pub fn ConsoleRenderer.render_to_layer(
 }
 
 pub fn ConsoleRenderer.close(move r: ConsoleRenderer) needs { metal.MetalSys } {
+    r.bloom_acc.close()
+    r.bloom_d3.close()
+    r.bloom_d2.close()
+    r.bloom_d1.close()
+    r.bloom_pre.close()
+    r.ui_tex.close()
+    r.bloom_mask_tex.close()
+    r.hdr_tex.close()
     r.offscreen_depth.close()
     r.offscreen_color.close()
+    r.postfx_pass_buf.close()
+    r.postfx_uniform_buf.close()
     r.proc_cam_uniform_buf.close()
     r.quad_uniform_buf.close()
     r.uniform_buf.close()
@@ -2175,28 +3249,49 @@ pub fn ConsoleRenderer.close(move r: ConsoleRenderer) needs { metal.MetalSys } {
     r.ui_sampler.close()
     r.sampler.close()
     r.depth_state.close()
+    r.postfx_split_bgra.close()
+    r.postfx_split_rgba.close()
+    r.postfx_glare_pipe.close()
+    r.postfx_up_pipe.close()
+    r.postfx_down_pipe.close()
+    r.postfx_pre_pipe.close()
     r.proc_cam_pipe.close()
     r.dock_pipe_bgra.close()
     r.dock_pipe_rgba.close()
+    r.morph_pipe_mrt.close()
     r.morph_pipe_bgra.close()
     r.morph_pipe_rgba.close()
     r.primary_pipe_bgra.close()
     r.primary_pipe_rgba.close()
+    r.pedestal_pipe_mrt.close()
     r.pedestal_pipe_bgra.close()
     r.pedestal_pipe_rgba.close()
+    r.desk_pipe_mrt.close()
     r.desk_pipe_bgra.close()
     r.desk_pipe_rgba.close()
+    r.pipe_mrt.close()
     r.pipe_bgra.close()
     r.pipe_rgba.close()
+    r.postfx_split_fs.close()
+    r.postfx_glare_fs.close()
+    r.postfx_up_fs.close()
+    r.postfx_down_fs.close()
+    r.postfx_pre_fs.close()
+    r.postfx_vs.close()
+    r.postfx_lib.close()
     r.proc_cam_fs.close()
     r.dock_fs.close()
+    r.morph_mrt_fs.close()
     r.morph_fs.close()
     r.primary_fs.close()
     r.quad_vs.close()
+    r.pedestal_mrt_fs.close()
     r.pedestal_fs.close()
     r.pedestal_vs.close()
+    r.desk_mrt_fs.close()
     r.desk_fs.close()
     r.desk_vs.close()
+    r.console_mrt_fs.close()
     r.console_fs.close()
     r.console_vs.close()
     r.console_lib.close()
