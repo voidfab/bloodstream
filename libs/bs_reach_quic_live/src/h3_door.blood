@@ -5,6 +5,45 @@ namespace bs_reach_quic_live
 
 pub const H3_DOOR_PATH: str = "/reach/1"
 pub const H3_DOOR_DOMAIN: str = "reach-h3-door:1"
+pub const H3_DOOR_MAX_AUTH_BYTES: u64 = AUTH_PAYLOAD_LEN
+
+pub enum H3DoorDataOutcome {
+    Ignored,
+    NeedMore,
+    TooLarge { is_door_path: bool },
+    Ready { path: str, body: std.bytes.Bytes },
+}
+
+/// Buffers request body chunks for H3 door admission up to `H3_DOOR_MAX_AUTH_BYTES` before appending,
+/// and consumes `req_paths[skey]` once auth evaluation is ready or rejected so trailing `DATA` frames
+/// on an already-handled stream cannot re-enter auth.
+pub fn h3_door_ingest_data(
+    mut req_paths: Map<u64, str>,
+    mut req_bodies: Map<u64, std.bytes.Bytes>,
+    skey: u64,
+    data: [u8],
+    fin: bool,
+) -> H3DoorDataOutcome {
+    if !req_paths.contains(skey) {
+        let _ = req_bodies.remove(skey)
+        return .Ignored
+    }
+    let buf = match req_bodies.remove(skey) {
+        .Some(b) => b,
+        .None => std.bytes.Bytes.new(),
+    }
+    if buf.len() > H3_DOOR_MAX_AUTH_BYTES || data.len() > H3_DOOR_MAX_AUTH_BYTES - buf.len() {
+        let path = match req_paths.remove(skey) { .Some(p) => p, .None => "" }
+        return .TooLarge { is_door_path: str_eq(path, H3_DOOR_PATH) }
+    }
+    buf.push_bytes(data)
+    if !fin && buf.len() < H3_DOOR_MAX_AUTH_BYTES {
+        req_bodies.insert(skey, move buf)
+        return .NeedMore
+    }
+    let path = match req_paths.remove(skey) { .Some(p) => p, .None => "" }
+    .Ready { path, body: move buf }
+}
 
 @derive(Copy, Eq)
 pub struct H3DoorReport {
@@ -104,7 +143,9 @@ pub fn run_live_h3_door_suite() -> H3DoorReport needs { quic.Native, std.sys.Net
     let alpn_h3_ok = false
     let wrong_path_404_ok = false
     let forged_auth_403_ok = false
+    let oversized_413_ok = false
     let ed25519_admit_200_ok = false
+    let trailing_no_spurious_resp_ok = true
     let h3_datagram_echo_ok = false
 
     scope {
@@ -133,65 +174,83 @@ pub fn run_live_h3_door_suite() -> H3DoorReport needs { quic.Native, std.sys.Net
                             match move ev {
                                 .Headers { conn_id, stream_id, headers, fin } => {
                                     let skey = (conn_id << 24u64) ^ stream_id.raw()
+                                    let _ = req_paths.remove(skey)
+                                    let _ = req_bodies.remove(skey)
                                     let path = find_header_val(headers.view_of(), ":path")
-                                    req_paths.insert(skey, path.clone())
                                     if fin {
                                         let status = if str_eq(path, H3_DOOR_PATH) { 403u16 } else { 404u16 }
                                         let body = bytes_from_str(if status == 404u16 { "not_found" } else { "forbidden" })
                                         if (try s.send_response(conn_id, stream_id, http.h3.Response.new(status, move body))) is .Err(_) {
                                             errs += 1u64
                                         }
+                                    } else {
+                                        req_paths.insert(skey, path.clone())
                                     }
                                 },
                                 .Data { conn_id, stream_id, data, fin } => {
                                     let skey = (conn_id << 24u64) ^ stream_id.raw()
-                                    let buf = match req_bodies.remove(skey) {
-                                        .Some(b) => b,
-                                        .None => std.bytes.Bytes.new(),
-                                    }
-                                    buf.push_bytes(data.view_of())
-                                    let ready = fin || buf.len() >= 96u64
-                                    if !ready {
-                                        req_bodies.insert(skey, move buf)
-                                    } else {
-                                        let path = match try req_paths.get(skey) { .Ok(p) => p, .Err(_) => "" }
-                                        if !str_eq(path, H3_DOOR_PATH) {
-                                            let body = bytes_from_str("not_found")
-                                            if (try s.send_response(conn_id, stream_id, http.h3.Response.new(404u16, move body))) is .Err(_) {
+                                    match move h3_door_ingest_data(mut req_paths, mut req_bodies, skey, data.view_of(), fin) {
+                                        .Ignored => {},
+                                        .NeedMore => {},
+                                        .TooLarge { is_door_path } => {
+                                            let status = if is_door_path { 413u16 } else { 404u16 }
+                                            let body = bytes_from_str(if is_door_path { "payload_too_large" } else { "not_found" })
+                                            if (try s.send_response(conn_id, stream_id, http.h3.Response.new(status, move body))) is .Err(_) {
                                                 errs += 1u64
                                             }
-                                        } else {
-                                            match verify_h3_door_auth(path, buf.view_of()) {
-                                                .Ok(pk) => {
-                                                    if arr32_eq(pk, paired_pub) {
-                                                        admitted_conns.insert(conn_id, true)
-                                                        if !fin {
-                                                            let h200: Vec<http.h3.Header> = [http.h3.Header.new(":status", "200")]
-                                                            if (try s.send_headers(conn_id, stream_id, h200, false)) is .Err(_) {
-                                                                errs += 1u64
+                                        },
+                                        .Ready { path, body: buf } => {
+                                            if !str_eq(path, H3_DOOR_PATH) {
+                                                let body = bytes_from_str("not_found")
+                                                if (try s.send_response(conn_id, stream_id, http.h3.Response.new(404u16, move body))) is .Err(_) {
+                                                    errs += 1u64
+                                                }
+                                            } else {
+                                                match verify_h3_door_auth(path, buf.view_of()) {
+                                                    .Ok(pk) => {
+                                                        if arr32_eq(pk, paired_pub) {
+                                                            admitted_conns.insert(conn_id, true)
+                                                            if !fin {
+                                                                let h200: Vec<http.h3.Header> = [http.h3.Header.new(":status", "200")]
+                                                                if (try s.send_headers(conn_id, stream_id, h200, false)) is .Err(_) {
+                                                                    errs += 1u64
+                                                                }
+                                                            } else {
+                                                                let ok_body = bytes_from_str("admitted")
+                                                                if (try s.send_response(conn_id, stream_id, http.h3.Response.new(200u16, move ok_body))) is .Err(_) {
+                                                                    errs += 1u64
+                                                                }
                                                             }
                                                         } else {
-                                                            let ok_body = bytes_from_str("admitted")
-                                                            if (try s.send_response(conn_id, stream_id, http.h3.Response.new(200u16, move ok_body))) is .Err(_) {
+                                                            let no_body = bytes_from_str("unpaired")
+                                                            if (try s.send_response(conn_id, stream_id, http.h3.Response.new(403u16, move no_body))) is .Err(_) {
                                                                 errs += 1u64
                                                             }
                                                         }
-                                                    } else {
-                                                        let no_body = bytes_from_str("unpaired")
-                                                        if (try s.send_response(conn_id, stream_id, http.h3.Response.new(403u16, move no_body))) is .Err(_) {
+                                                    },
+                                                    .Err(_) => {
+                                                        let bad_body = bytes_from_str("bad_sig")
+                                                        if (try s.send_response(conn_id, stream_id, http.h3.Response.new(403u16, move bad_body))) is .Err(_) {
                                                             errs += 1u64
                                                         }
-                                                    }
-                                                },
-                                                .Err(_) => {
-                                                    let bad_body = bytes_from_str("bad_sig")
-                                                    if (try s.send_response(conn_id, stream_id, http.h3.Response.new(403u16, move bad_body))) is .Err(_) {
-                                                        errs += 1u64
-                                                    }
-                                                },
+                                                    },
+                                                }
                                             }
-                                        }
+                                        },
                                     }
+                                },
+                                .Finished { conn_id, stream_id } => {
+                                    let skey = (conn_id << 24u64) ^ stream_id.raw()
+                                    let _ = req_paths.remove(skey)
+                                    let _ = req_bodies.remove(skey)
+                                },
+                                .StreamReset { conn_id, stream_id, error_code: _ } => {
+                                    let skey = (conn_id << 24u64) ^ stream_id.raw()
+                                    let _ = req_paths.remove(skey)
+                                    let _ = req_bodies.remove(skey)
+                                },
+                                .PeerClosed { conn_id, is_application: _, code: _ } => {
+                                    let _ = admitted_conns.remove(conn_id)
                                 },
                                 .Datagram { conn_id, stream_id, data } => {
                                     let is_ok = match try admitted_conns.get(conn_id) { .Ok(v) => v, .Err(_) => false }
@@ -234,6 +293,13 @@ pub fn run_live_h3_door_suite() -> H3DoorReport needs { quic.Native, std.sys.Net
                         .Ok(r403) => { forged_auth_403_ok = r403.status == 403u16 },
                         .Err(_) => {},
                     }
+                    // 2b. POST /reach/1 with oversized body (> 96 bytes) -> 413 Payload Too Large
+                    let oversized = std.bytes.Bytes.with_capacity(H3_DOOR_MAX_AUTH_BYTES + 32u64)
+                    for _ in 0u64..(H3_DOOR_MAX_AUTH_BYTES + 32u64) { oversized.push_byte(0x41u8) }
+                    match try c.request(http.h3.Request.post("localhost", H3_DOOR_PATH, move oversized), 3000u64) {
+                        .Ok(r413) => { oversized_413_ok = r413.status == 413u16 },
+                        .Err(_) => {},
+                    }
                     // 3. Open RFC 9220 Extended CONNECT (:protocol=webtransport, fin=false) on /reach/1
                     //    with valid paired Ed25519 token -> 200 OK + RFC 9297 HTTP/3 Datagram echo
                     let valid_tok = sign_h3_door_auth(paired_seed, H3_DOOR_PATH)
@@ -264,12 +330,20 @@ pub fn run_live_h3_door_suite() -> H3DoorReport needs { quic.Native, std.sys.Net
                                     if (try c.drive_once(5u64)) is .Err(_) { break }
                                 }
                                 if ed25519_admit_200_ok {
+                                    let trailing = std.bytes.Bytes.with_capacity(H3_DOOR_MAX_AUTH_BYTES + 32u64)
+                                    for _ in 0u64..(H3_DOOR_MAX_AUTH_BYTES + 32u64) { trailing.push_byte(0x58u8) }
+                                    let _ = (try c.send_data(sid, trailing.view_of(), false)) is .Ok(())
                                     let dg = bytes_from_str("reach-h3-rfc9297-dgram")
                                     if (try c.send_datagram(sid, dg.view_of())) is .Ok(()) {
                                         let _ = (try c.flush()) is .Ok(())
-                                        for _ in 0u64..200u64 {
+                                        for round in 0u64..200u64 {
                                             while c.next_event() is .Some(cev) {
                                                 match move cev {
+                                                    .Headers { stream_id: hsid, headers: _, fin: _ } => {
+                                                        if hsid.raw() == sid.raw() {
+                                                            trailing_no_spurious_resp_ok = false
+                                                        }
+                                                    },
                                                     .Datagram { stream_id: _, data } => {
                                                         if data.view_of().eq(dg.view_of()) {
                                                             h3_datagram_echo_ok = true
@@ -278,7 +352,8 @@ pub fn run_live_h3_door_suite() -> H3DoorReport needs { quic.Native, std.sys.Net
                                                     _ => {},
                                                 }
                                             }
-                                            if h3_datagram_echo_ok { break }
+                                            if !trailing_no_spurious_resp_ok { break }
+                                            if h3_datagram_echo_ok && round >= 10u64 { break }
                                             if (try c.drive_once(5u64)) is .Err(_) { break }
                                         }
                                     }
@@ -296,7 +371,7 @@ pub fn run_live_h3_door_suite() -> H3DoorReport needs { quic.Native, std.sys.Net
         let _ = srv_task.join_ok()
     }
 
-    let ok = alpn_h3_ok && wrong_path_404_ok && forged_auth_403_ok && ed25519_admit_200_ok && h3_datagram_echo_ok
+    let ok = alpn_h3_ok && wrong_path_404_ok && forged_auth_403_ok && oversized_413_ok && ed25519_admit_200_ok && trailing_no_spurious_resp_ok && h3_datagram_echo_ok
     H3DoorReport {
         ok: ok,
         alpn_h3_ok: alpn_h3_ok,
