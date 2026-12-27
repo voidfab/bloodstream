@@ -162,6 +162,7 @@ static BsWinSlot g_slots[BS_WIN_MAX_HANDLES];
 static uint32_t g_next_gen = 1u;
 static bool g_atexit_registered = false;
 static bool g_os_cursor_locked = false;
+static bool g_app_launched = false;
 
 static void bs_win_reset_slot_locked(BsWinSlot *s) {
     s->used = false;
@@ -248,25 +249,31 @@ static bool bs_win_lookup_locked(uint64_t handle, uint32_t *out_slot) {
     return true;
 }
 
-static void bs_win_sync_layer_locked(BsWinSlot *s) {
-    if (s->headless || s->window == nil || s->view == nil) {
-        return;
-    }
-    NSRect content = [s->view bounds];
-    double lw = content.size.width > 1.0 ? (double)content.size.width : (double)s->logical_w;
-    double lh = content.size.height > 1.0 ? (double)content.size.height : (double)s->logical_h;
-    s->logical_w = (uint32_t)llround(lw);
-    s->logical_h = (uint32_t)llround(lh);
-    bool high_dpi = (s->flags & BS_WIN_FLAG_HIGH_DPI) != 0u;
-    double backing = high_dpi ? (double)[s->window backingScaleFactor] : 1.0;
+static void bs_win_apply_layer_metrics(
+    NSWindow *win,
+    BsWinMetalView *view,
+    CAMetalLayer *layer,
+    uint32_t flags,
+    uint32_t fallback_w,
+    uint32_t fallback_h,
+    uint32_t *out_lw,
+    uint32_t *out_lh,
+    double *out_scale) {
+    NSRect content = [view bounds];
+    double lw = content.size.width > 1.0 ? (double)content.size.width : (double)fallback_w;
+    double lh = content.size.height > 1.0 ? (double)content.size.height : (double)fallback_h;
+    bool high_dpi = (flags & BS_WIN_FLAG_HIGH_DPI) != 0u;
+    double backing = high_dpi ? (double)[win backingScaleFactor] : 1.0;
     if (!isfinite(backing) || backing <= 0.0) {
         backing = 1.0;
     }
-    s->scale = backing;
-    if (s->layer != nil) {
-        s->layer.contentsScale = backing;
-        s->layer.drawableSize = CGSizeMake(lw * backing, lh * backing);
+    if (layer != nil && lw > 0.0 && lh > 0.0) {
+        layer.contentsScale = backing;
+        layer.drawableSize = CGSizeMake(lw * backing, lh * backing);
     }
+    if (out_lw != NULL) { *out_lw = (uint32_t)llround(lw); }
+    if (out_lh != NULL) { *out_lh = (uint32_t)llround(lh); }
+    if (out_scale != NULL) { *out_scale = backing; }
 }
 
 static void bs_win_push_delegate_event(uint64_t handle, const BsWinRawEvent *ev, bool unlock_on_ev) {
@@ -310,13 +317,29 @@ static void bs_win_push_delegate_event(uint64_t handle, const BsWinRawEvent *ev,
     uint32_t w = (uint32_t)(bounds.size.width > 0.0 ? llround(bounds.size.width) : 0);
     uint32_t h = (uint32_t)(bounds.size.height > 0.0 ? llround(bounds.size.height) : 0);
     double scale = 1.0;
+    bool ok = false;
+    bool headless = false;
+    BsWinMetalView *view = nil;
+    CAMetalLayer *layer = nil;
+    uint32_t flags = 0u;
+    uint32_t fallback_w = 0u;
+    uint32_t fallback_h = 0u;
     pthread_mutex_lock(&g_mu);
     uint32_t idx = 0u;
     if (bs_win_lookup_locked(self.handle, &idx)) {
-        bs_win_sync_layer_locked(&g_slots[idx]);
+        ok = true;
+        headless = g_slots[idx].headless;
+        view = g_slots[idx].view;
+        layer = g_slots[idx].layer;
+        flags = g_slots[idx].flags;
+        fallback_w = g_slots[idx].logical_w;
+        fallback_h = g_slots[idx].logical_h;
         scale = g_slots[idx].scale;
     }
     pthread_mutex_unlock(&g_mu);
+    if (ok && !headless && view != nil) {
+        bs_win_apply_layer_metrics(win, view, layer, flags, fallback_w, fallback_h, NULL, NULL, &scale);
+    }
     BsWinRawEvent ev = {0};
     ev.kind = BS_WIN_EVT_RESIZE;
     ev.u0 = w;
@@ -395,130 +418,232 @@ static NSString *bs_win_validate_title(const uint8_t *title, size_t title_len) {
     return s;
 }
 
-static void bs_win_pump_nsevent_locked(BsWinSlot *s, uint64_t handle, bool *out_unlock_os) {
-    if (s->headless || s->window == nil || ![NSThread isMainThread]) {
+static void bs_win_flush_batch(
+    uint64_t handle,
+    const BsWinRawEvent *batch,
+    size_t count,
+    bool release_lock,
+    bool saw_scroll,
+    bool last_scroll_inverted) {
+    if (count == 0u && !release_lock && !saw_scroll) {
         return;
     }
-    if (NSApp == nil) {
+    bool os_changed = false;
+    bool os_locked = false;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (bs_win_lookup_locked(handle, &idx)) {
+        BsWinSlot *s = &g_slots[idx];
+        for (size_t i = 0u; i < count; i++) {
+            bs_win_ring_push(&s->queue, &batch[i]);
+        }
+        if (release_lock && s->pointer_locked) {
+            s->pointer_locked = false;
+            os_changed = bs_win_sync_os_cursor_locked();
+            os_locked = g_os_cursor_locked;
+        }
+        if (saw_scroll) {
+            s->last_scroll_inverted = last_scroll_inverted;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (os_changed) {
+        bs_win_apply_os_cursor(os_locked);
+    }
+}
+
+static bool bs_win_snapshot_pump_state(
+    uint64_t handle,
+    bool *out_headless,
+    bool *out_shown,
+    NSWindow *__strong *out_window,
+    BsWinMetalView *__strong *out_view,
+    uint32_t *out_logical_h,
+    bool *out_pointer_locked) {
+    bool found = false;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (bs_win_lookup_locked(handle, &idx)) {
+        BsWinSlot *s = &g_slots[idx];
+        found = true;
+        *out_headless = s->headless;
+        *out_shown = s->shown;
+        *out_window = s->window;
+        *out_view = s->view;
+        *out_logical_h = s->logical_h;
+        *out_pointer_locked = s->pointer_locked;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return found;
+}
+
+static void bs_win_pump_nsevent(uint64_t handle) {
+    if (![NSThread isMainThread]) {
         return;
     }
-    for (uint32_t n = 0u; n < BS_WIN_MAX_PUMP; n++) {
-        NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                         untilDate:[NSDate distantPast]
-                                            inMode:NSDefaultRunLoopMode
-                                           dequeue:YES];
-        if (ev == nil) {
-            break;
-        }
-        NSEventType t = ev.type;
-        if (ev.window != nil && ev.window != s->window) {
-            if (s->shown) {
-                [NSApp sendEvent:ev];
+    bool headless = true;
+    bool shown = false;
+    NSWindow *win = nil;
+    BsWinMetalView *view = nil;
+    uint32_t logical_h = 0u;
+    bool pointer_locked = false;
+    if (!bs_win_snapshot_pump_state(handle, &headless, &shown, &win, &view, &logical_h, &pointer_locked)) {
+        return;
+    }
+    if (headless || win == nil || NSApp == nil) {
+        return;
+    }
+    @autoreleasepool {
+        BsWinRawEvent batch[BS_WIN_MAX_PUMP * 2u];
+        size_t batch_len = 0u;
+        bool release_lock = false;
+        bool saw_scroll = false;
+        bool last_scroll_inverted = false;
+        for (uint32_t n = 0u; n < BS_WIN_MAX_PUMP; n++) {
+            NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                             untilDate:[NSDate distantPast]
+                                                inMode:NSDefaultRunLoopMode
+                                               dequeue:YES];
+            if (ev == nil) {
+                break;
             }
-            continue;
-        }
-        switch (t) {
-        case NSEventTypeMouseMoved:
-        case NSEventTypeLeftMouseDragged:
-        case NSEventTypeRightMouseDragged:
-        case NSEventTypeOtherMouseDragged: {
-            NSPoint loc = [ev locationInWindow];
-            double h = (double)s->logical_h;
-            BsWinRawEvent re = {0};
-            re.kind = BS_WIN_EVT_POINTER_MOVE;
-            re.f0 = (double)loc.x;
-            re.f1 = h - (double)loc.y;
-            re.f2 = (double)[ev deltaX];
-            re.f3 = (double)[ev deltaY];
-            re.u0 = s->pointer_locked ? 1u : 0u;
-            bs_win_ring_push(&s->queue, &re);
-            break;
-        }
-        case NSEventTypeLeftMouseDown:
-        case NSEventTypeLeftMouseUp: {
-            BsWinRawEvent re = {0};
-            re.kind = BS_WIN_EVT_POINTER_BUTTON;
-            re.u0 = 0u;
-            re.u1 = (t == NSEventTypeLeftMouseDown) ? 1u : 0u;
-            re.u2 = bs_win_map_mods([ev modifierFlags]);
-            bs_win_ring_push(&s->queue, &re);
-            break;
-        }
-        case NSEventTypeRightMouseDown:
-        case NSEventTypeRightMouseUp: {
-            BsWinRawEvent re = {0};
-            re.kind = BS_WIN_EVT_POINTER_BUTTON;
-            re.u0 = 1u;
-            re.u1 = (t == NSEventTypeRightMouseDown) ? 1u : 0u;
-            re.u2 = bs_win_map_mods([ev modifierFlags]);
-            bs_win_ring_push(&s->queue, &re);
-            break;
-        }
-        case NSEventTypeOtherMouseDown:
-        case NSEventTypeOtherMouseUp: {
-            BsWinRawEvent re = {0};
-            re.kind = BS_WIN_EVT_POINTER_BUTTON;
-            re.u0 = (uint32_t)[ev buttonNumber];
-            re.u1 = (t == NSEventTypeOtherMouseDown) ? 1u : 0u;
-            re.u2 = bs_win_map_mods([ev modifierFlags]);
-            bs_win_ring_push(&s->queue, &re);
-            break;
-        }
-        case NSEventTypeScrollWheel: {
-            BsWinRawEvent re = {0};
-            re.kind = BS_WIN_EVT_SCROLL;
-            re.f0 = (double)[ev scrollingDeltaX];
-            re.f1 = (double)[ev scrollingDeltaY];
-            re.u0 = [ev hasPreciseScrollingDeltas] ? 1u : 0u;
-            re.u1 = [ev isDirectionInvertedFromDevice] ? 1u : 0u;
-            bs_win_ring_push(&s->queue, &re);
-            break;
-        }
-        case NSEventTypeKeyDown:
-        case NSEventTypeKeyUp: {
-            uint32_t kc = (uint32_t)[ev keyCode];
-            bool pressed = (t == NSEventTypeKeyDown);
-            if (pressed && kc == BS_WIN_KEY_ESCAPE && s->pointer_locked) {
-                s->pointer_locked = false;
-                *out_unlock_os = true;
+            NSEventType t = ev.type;
+            if (ev.window != nil && ev.window != win) {
+                bs_win_flush_batch(handle, batch, batch_len, release_lock, saw_scroll, last_scroll_inverted);
+                batch_len = 0u; release_lock = false; saw_scroll = false;
+                if (shown) {
+                    [NSApp sendEvent:ev];
+                }
+                (void)bs_win_snapshot_pump_state(handle, &headless, &shown, &win, &view, &logical_h, &pointer_locked);
+                continue;
             }
-            BsWinRawEvent re = {0};
-            re.kind = BS_WIN_EVT_KEY;
-            re.u0 = kc;
-            re.u1 = pressed ? 1u : 0u;
-            re.u2 = [ev isARepeat] ? 1u : 0u;
-            re.u3 = bs_win_map_mods([ev modifierFlags]);
-            bs_win_ring_push(&s->queue, &re);
-            if (pressed) {
-                NSString *chars = [ev characters];
-                if (chars != nil && chars.length > 0u) {
-                    unichar ch0 = [chars characterAtIndex:0u];
-                    bool is_fn_key = (ch0 >= 0xF700u && ch0 <= 0xF8FFu);
-                    if (!is_fn_key && ch0 >= 0x20u && ch0 != 0x7Fu) {
-                        const char *utf8 = [chars UTF8String];
-                        if (utf8 != NULL) {
-                            BsWinRawEvent te = {0};
-                            te.kind = BS_WIN_EVT_TEXT_INPUT;
-                            size_t slen = strlen(utf8);
-                            size_t copy_n = bs_win_clamp_utf8_len((const uint8_t *)utf8, slen);
-                            if (copy_n > 0u) {
-                                memcpy(te.text, utf8, copy_n);
-                                te.text_len = copy_n;
-                                bs_win_ring_push(&s->queue, &te);
+            bool is_mouse_move = (t == NSEventTypeMouseMoved ||
+                t == NSEventTypeLeftMouseDragged ||
+                t == NSEventTypeRightMouseDragged ||
+                t == NSEventTypeOtherMouseDragged);
+            bool is_mouse_btn = (t == NSEventTypeLeftMouseDown ||
+                t == NSEventTypeLeftMouseUp ||
+                t == NSEventTypeRightMouseDown ||
+                t == NSEventTypeRightMouseUp ||
+                t == NSEventTypeOtherMouseDown ||
+                t == NSEventTypeOtherMouseUp);
+            if (is_mouse_move || is_mouse_btn) {
+                NSPoint loc = [ev locationInWindow];
+                NSPoint vp = (view != nil) ? [view convertPoint:loc fromView:nil] : loc;
+                bool inside_view = (view == nil) || NSPointInRect(vp, [view bounds]);
+                if (!inside_view && !(pointer_locked && is_mouse_move)) {
+                    bs_win_flush_batch(handle, batch, batch_len, release_lock, saw_scroll, last_scroll_inverted);
+                    batch_len = 0u; release_lock = false; saw_scroll = false;
+                    if (shown) {
+                        [NSApp sendEvent:ev];
+                    }
+                    (void)bs_win_snapshot_pump_state(handle, &headless, &shown, &win, &view, &logical_h, &pointer_locked);
+                    continue;
+                }
+                if (is_mouse_move) {
+                    BsWinRawEvent re = {0};
+                    re.kind = BS_WIN_EVT_POINTER_MOVE;
+                    re.f0 = (double)vp.x;
+                    re.f1 = (double)logical_h - (double)vp.y;
+                    re.f2 = (double)[ev deltaX];
+                    re.f3 = (double)[ev deltaY];
+                    re.u0 = pointer_locked ? 1u : 0u;
+                    batch[batch_len++] = re;
+                    continue;
+                }
+            }
+            switch (t) {
+            case NSEventTypeLeftMouseDown:
+            case NSEventTypeLeftMouseUp: {
+                BsWinRawEvent re = {0};
+                re.kind = BS_WIN_EVT_POINTER_BUTTON;
+                re.u0 = 0u;
+                re.u1 = (t == NSEventTypeLeftMouseDown) ? 1u : 0u;
+                re.u2 = bs_win_map_mods([ev modifierFlags]);
+                batch[batch_len++] = re;
+                break;
+            }
+            case NSEventTypeRightMouseDown:
+            case NSEventTypeRightMouseUp: {
+                BsWinRawEvent re = {0};
+                re.kind = BS_WIN_EVT_POINTER_BUTTON;
+                re.u0 = 1u;
+                re.u1 = (t == NSEventTypeRightMouseDown) ? 1u : 0u;
+                re.u2 = bs_win_map_mods([ev modifierFlags]);
+                batch[batch_len++] = re;
+                break;
+            }
+            case NSEventTypeOtherMouseDown:
+            case NSEventTypeOtherMouseUp: {
+                BsWinRawEvent re = {0};
+                re.kind = BS_WIN_EVT_POINTER_BUTTON;
+                re.u0 = (uint32_t)[ev buttonNumber];
+                re.u1 = (t == NSEventTypeOtherMouseDown) ? 1u : 0u;
+                re.u2 = bs_win_map_mods([ev modifierFlags]);
+                batch[batch_len++] = re;
+                break;
+            }
+            case NSEventTypeScrollWheel: {
+                BsWinRawEvent re = {0};
+                re.kind = BS_WIN_EVT_SCROLL;
+                re.f0 = (double)[ev scrollingDeltaX];
+                re.f1 = (double)[ev scrollingDeltaY];
+                re.u0 = [ev hasPreciseScrollingDeltas] ? 1u : 0u;
+                re.u1 = [ev isDirectionInvertedFromDevice] ? 1u : 0u;
+                saw_scroll = true;
+                last_scroll_inverted = (re.u1 != 0u);
+                batch[batch_len++] = re;
+                break;
+            }
+            case NSEventTypeKeyDown:
+            case NSEventTypeKeyUp: {
+                uint32_t kc = (uint32_t)[ev keyCode];
+                bool pressed = (t == NSEventTypeKeyDown);
+                if (pressed && kc == BS_WIN_KEY_ESCAPE && pointer_locked) {
+                    pointer_locked = false;
+                    release_lock = true;
+                }
+                BsWinRawEvent re = {0};
+                re.kind = BS_WIN_EVT_KEY;
+                re.u0 = kc;
+                re.u1 = pressed ? 1u : 0u;
+                re.u2 = [ev isARepeat] ? 1u : 0u;
+                re.u3 = bs_win_map_mods([ev modifierFlags]);
+                batch[batch_len++] = re;
+                if (pressed) {
+                    NSString *chars = [ev characters];
+                    if (chars != nil && chars.length > 0u) {
+                        unichar ch0 = [chars characterAtIndex:0u];
+                        bool is_fn_key = (ch0 >= 0xF700u && ch0 <= 0xF8FFu);
+                        if (!is_fn_key && ch0 >= 0x20u && ch0 != 0x7Fu) {
+                            const char *utf8 = [chars UTF8String];
+                            if (utf8 != NULL) {
+                                BsWinRawEvent te = {0};
+                                te.kind = BS_WIN_EVT_TEXT_INPUT;
+                                size_t slen = strlen(utf8);
+                                size_t copy_n = bs_win_clamp_utf8_len((const uint8_t *)utf8, slen);
+                                if (copy_n > 0u) {
+                                    memcpy(te.text, utf8, copy_n);
+                                    te.text_len = copy_n;
+                                    batch[batch_len++] = te;
+                                }
                             }
                         }
                     }
                 }
+                break;
             }
-            break;
-        }
-        default:
-            if (s->shown) {
-                [NSApp sendEvent:ev];
+            default:
+                bs_win_flush_batch(handle, batch, batch_len, release_lock, saw_scroll, last_scroll_inverted);
+                batch_len = 0u; release_lock = false; saw_scroll = false;
+                if (shown) {
+                    [NSApp sendEvent:ev];
+                }
+                (void)bs_win_snapshot_pump_state(handle, &headless, &shown, &win, &view, &logical_h, &pointer_locked);
+                break;
             }
-            break;
         }
-        (void)handle;
+        bs_win_flush_batch(handle, batch, batch_len, release_lock, saw_scroll, last_scroll_inverted);
     }
 }
 
@@ -638,6 +763,9 @@ int32_t bs_win_create(
             layer.contentsScale = backing;
             layer.drawableSize = CGSizeMake((CGFloat)width * backing, (CGFloat)height * backing);
             layer.displaySyncEnabled = ((flags & BS_WIN_FLAG_VSYNC) != 0u);
+            layer.presentsWithTransaction = NO;
+            layer.maximumDrawableCount = 3;
+            layer.allowsNextDrawableTimeout = YES;
             win.contentView = view;
 
             BsWinDelegate *del = [[BsWinDelegate alloc] init];
@@ -670,6 +798,7 @@ int32_t bs_win_show(uint64_t handle) {
     bs_win_clear_error();
     NSWindow *win = nil;
     bool headless = false;
+    bool need_launch = false;
     pthread_mutex_lock(&g_mu);
     uint32_t idx = 0u;
     if (!bs_win_lookup_locked(handle, &idx)) {
@@ -680,6 +809,10 @@ int32_t bs_win_show(uint64_t handle) {
     headless = g_slots[idx].headless;
     win = g_slots[idx].window;
     g_slots[idx].shown = true;
+    if (!headless && !g_app_launched) {
+        g_app_launched = true;
+        need_launch = true;
+    }
     pthread_mutex_unlock(&g_mu);
 
     if (headless) {
@@ -691,7 +824,11 @@ int32_t bs_win_show(uint64_t handle) {
     }
     @autoreleasepool {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (need_launch) {
+            [NSApp finishLaunching];
+        }
         [win makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
     }
     return BS_WIN_OK;
 }
@@ -729,6 +866,14 @@ int32_t bs_win_drawable_size(
     *out_w = 0u;
     *out_h = 0u;
     *out_scale = 1.0;
+    bool headless = true;
+    uint32_t flags = 0u;
+    uint32_t lw = 0u;
+    uint32_t lh = 0u;
+    double scale = 1.0;
+    NSWindow *win = nil;
+    BsWinMetalView *view = nil;
+    CAMetalLayer *layer = nil;
     pthread_mutex_lock(&g_mu);
     uint32_t idx = 0u;
     if (!bs_win_lookup_locked(handle, &idx)) {
@@ -737,16 +882,31 @@ int32_t bs_win_drawable_size(
         return BS_WIN_ERR_STATE;
     }
     BsWinSlot *s = &g_slots[idx];
-    if (!s->headless && [NSThread isMainThread]) {
-        bs_win_sync_layer_locked(s);
+    headless = s->headless;
+    flags = s->flags;
+    lw = s->logical_w;
+    lh = s->logical_h;
+    scale = s->scale;
+    win = s->window;
+    view = s->view;
+    layer = s->layer;
+    pthread_mutex_unlock(&g_mu);
+
+    if (!headless && [NSThread isMainThread] && win != nil && view != nil) {
+        bs_win_apply_layer_metrics(win, view, layer, flags, lw, lh, &lw, &lh, &scale);
+        pthread_mutex_lock(&g_mu);
+        if (bs_win_lookup_locked(handle, &idx)) {
+            g_slots[idx].logical_w = lw;
+            g_slots[idx].logical_h = lh;
+            g_slots[idx].scale = scale;
+        }
+        pthread_mutex_unlock(&g_mu);
     }
-    double scale = s->scale;
-    uint32_t pw = (uint32_t)llround((double)s->logical_w * scale);
-    uint32_t ph = (uint32_t)llround((double)s->logical_h * scale);
+    uint32_t pw = (uint32_t)llround((double)lw * scale);
+    uint32_t ph = (uint32_t)llround((double)lh * scale);
     *out_w = pw;
     *out_h = ph;
     *out_scale = scale;
-    pthread_mutex_unlock(&g_mu);
     return BS_WIN_OK;
 }
 
@@ -938,11 +1098,10 @@ int32_t bs_win_poll_event(
     *out_f3 = 0.0;
     *out_text_len = 0u;
 
-    bool os_changed = false;
-    bool os_locked = false;
+    bs_win_pump_nsevent(handle);
+
     BsWinRawEvent ev = {0};
     bool got = false;
-
     pthread_mutex_lock(&g_mu);
     uint32_t idx = 0u;
     if (!bs_win_lookup_locked(handle, &idx)) {
@@ -951,21 +1110,11 @@ int32_t bs_win_poll_event(
         return BS_WIN_ERR_STATE;
     }
     BsWinSlot *s = &g_slots[idx];
-    bool unlock_os = false;
-    bs_win_pump_nsevent_locked(s, handle, &unlock_os);
-    if (unlock_os) {
-        os_changed = bs_win_sync_os_cursor_locked();
-        os_locked = g_os_cursor_locked;
-    }
     got = bs_win_ring_pop(&s->queue, &ev);
     if (got && ev.kind == BS_WIN_EVT_SCROLL) {
         s->last_scroll_inverted = (ev.u1 != 0u);
     }
     pthread_mutex_unlock(&g_mu);
-
-    if (os_changed) {
-        bs_win_apply_os_cursor(os_locked);
-    }
 
     if (!got) {
         return BS_WIN_OK;
