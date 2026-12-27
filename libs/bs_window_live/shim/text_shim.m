@@ -1,0 +1,462 @@
+#include "text_shim.h"
+#include "window_shim.h"
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__APPLE__)
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <pthread.h>
+
+#define BS_TEXT_MAX_BYTES 1024u
+#define BS_TEXT_MAX_DIM 4096u
+#define BS_TEXT_MAX_BOX_W 4096
+#define BS_TEXT_MAX_BOX_H 512
+#define BS_TEXT_FONT_CACHE_CAP 64u
+#define BS_PNG_MAX_DIM 16384u
+#define BS_PNG_MAX_PATH_BYTES 4096u
+
+typedef struct {
+    bool used;
+    uint32_t key_bits;
+    uint32_t half_pt;
+    CTFontRef font;
+} BsFontEntry;
+
+static pthread_mutex_t g_font_mu = PTHREAD_MUTEX_INITIALIZER;
+static BsFontEntry g_font_cache[BS_TEXT_FONT_CACHE_CAP];
+static uint32_t g_font_next = 0u;
+
+static CTFontRef bs_create_system_ctfont(double font_size, uint32_t style_flags) {
+    bool mono = (style_flags & BS_TEXT_STYLE_MONO) != 0u;
+    NSFontWeight weight = NSFontWeightRegular;
+    if ((style_flags & BS_TEXT_STYLE_BOLD) != 0u) {
+        weight = NSFontWeightBold;
+    } else if ((style_flags & BS_TEXT_STYLE_SEMIBOLD) != 0u) {
+        weight = NSFontWeightSemibold;
+    } else if ((style_flags & BS_TEXT_STYLE_MEDIUM) != 0u) {
+        weight = NSFontWeightMedium;
+    }
+    NSFont *ns_font = mono
+        ? [NSFont monospacedSystemFontOfSize:(CGFloat)font_size weight:weight]
+        : [NSFont systemFontOfSize:(CGFloat)font_size weight:weight];
+    if (ns_font != nil) {
+        return (CTFontRef)CFRetain((__bridge CFTypeRef)ns_font);
+    }
+    CFStringRef fallback = mono
+        ? (((style_flags & (BS_TEXT_STYLE_BOLD | BS_TEXT_STYLE_SEMIBOLD)) != 0u)
+            ? CFSTR("Menlo-Bold")
+            : CFSTR("Menlo-Regular"))
+        : CFSTR("HelveticaNeue");
+    return CTFontCreateWithName(fallback, (CGFloat)font_size, NULL);
+}
+
+static CTFontRef bs_retain_cached_font(double font_size, uint32_t style_flags) {
+    uint32_t key_bits = style_flags & (BS_TEXT_STYLE_BOLD | BS_TEXT_STYLE_MONO | BS_TEXT_STYLE_SEMIBOLD | BS_TEXT_STYLE_MEDIUM);
+    uint32_t half_pt = (uint32_t)llround(font_size * 2.0);
+    pthread_mutex_lock(&g_font_mu);
+    for (uint32_t i = 0u; i < BS_TEXT_FONT_CACHE_CAP; i++) {
+        if (g_font_cache[i].used &&
+            g_font_cache[i].key_bits == key_bits &&
+            g_font_cache[i].half_pt == half_pt &&
+            g_font_cache[i].font != NULL) {
+            CTFontRef f = (CTFontRef)CFRetain(g_font_cache[i].font);
+            pthread_mutex_unlock(&g_font_mu);
+            return f;
+        }
+    }
+    pthread_mutex_unlock(&g_font_mu);
+
+    CTFontRef created = bs_create_system_ctfont((double)half_pt * 0.5, key_bits);
+    if (created == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_font_mu);
+    uint32_t slot = g_font_next % BS_TEXT_FONT_CACHE_CAP;
+    g_font_next++;
+    if (g_font_cache[slot].used && g_font_cache[slot].font != NULL) {
+        CFRelease(g_font_cache[slot].font);
+    }
+    g_font_cache[slot].used = true;
+    g_font_cache[slot].key_bits = key_bits;
+    g_font_cache[slot].half_pt = half_pt;
+    g_font_cache[slot].font = (CTFontRef)CFRetain(created);
+    pthread_mutex_unlock(&g_font_mu);
+    return created;
+}
+
+static CTLineRef bs_make_line(
+    const uint8_t *text,
+    size_t text_len,
+    CTFontRef font,
+    CGColorRef fg_color,
+    double *out_advance,
+    double *out_ascent,
+    double *out_descent) {
+    NSString *ns_str = [[NSString alloc] initWithBytes:text
+                                                length:(NSUInteger)text_len
+                                              encoding:NSUTF8StringEncoding];
+    if (ns_str == nil) {
+        ns_str = [[NSString alloc] initWithBytes:text
+                                          length:(NSUInteger)text_len
+                                        encoding:NSISOLatin1StringEncoding];
+    }
+    if (ns_str == nil) {
+        return NULL;
+    }
+    NSDictionary *attrs = @{
+        (__bridge id)kCTFontAttributeName: (__bridge id)font,
+        (__bridge id)kCTForegroundColorAttributeName: (__bridge id)fg_color,
+    };
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:ns_str attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr);
+    if (line == NULL) {
+        return NULL;
+    }
+    CGFloat ascent = 0.0;
+    CGFloat descent = 0.0;
+    CGFloat leading = 0.0;
+    double adv = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+    if (out_advance != NULL) *out_advance = adv;
+    if (out_ascent != NULL) *out_ascent = (double)ascent;
+    if (out_descent != NULL) *out_descent = (double)descent;
+    return line;
+}
+
+static uint8_t bs_clamp_u8(double v) {
+    if (v <= 0.0) return 0u;
+    if (v >= 255.0) return 255u;
+    return (uint8_t)(v + 0.5);
+}
+
+int32_t bs_win_measure_text_rgba(
+    const uint8_t *text,
+    size_t text_len,
+    double font_size,
+    uint32_t style_flags,
+    double *out_advance,
+    double *out_height) {
+    if (out_advance == NULL || out_height == NULL) {
+        bs_win_shim_set_error("measure_text output pointer is null");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_advance = 0.0;
+    *out_height = 0.0;
+    if (!isfinite(font_size) || font_size < 4.0 || font_size > 256.0) {
+        bs_win_shim_set_error("text font_size out of range (4..=256)");
+        return BS_WIN_ERR_RANGE;
+    }
+    if (text_len > BS_TEXT_MAX_BYTES) {
+        bs_win_shim_set_error("text length exceeds max 1024 bytes");
+        return BS_WIN_ERR_RANGE;
+    }
+    if (text_len == 0u || text == NULL) {
+        return BS_WIN_OK;
+    }
+    @autoreleasepool {
+        CTFontRef font = bs_retain_cached_font(font_size, style_flags);
+        if (font == NULL) {
+            bs_win_shim_set_error("failed to create CoreText font");
+            return BS_WIN_ERR_OS;
+        }
+        CGColorRef white = CGColorCreateGenericGray(1.0, 1.0);
+        double adv = 0.0, asc = 0.0, desc = 0.0;
+        CTLineRef line = bs_make_line(text, text_len, font, white, &adv, &asc, &desc);
+        CGColorRelease(white);
+        CFRelease(font);
+        if (line == NULL) {
+            bs_win_shim_set_error("failed to create CTLine");
+            return BS_WIN_ERR_OS;
+        }
+        CFRelease(line);
+        *out_advance = adv;
+        *out_height = asc + desc;
+    }
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_draw_text_rgba(
+    uint8_t *rgba,
+    size_t rgba_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    const uint8_t *text,
+    size_t text_len,
+    double x,
+    double y,
+    double font_size,
+    uint32_t style_flags,
+    uint32_t color_rgba,
+    double *out_advance) {
+    if (out_advance != NULL) *out_advance = 0.0;
+    if (rgba == NULL || width == 0u || height == 0u ||
+        width > BS_TEXT_MAX_DIM || height > BS_TEXT_MAX_DIM) {
+        bs_win_shim_set_error("invalid RGBA buffer dimensions for text draw");
+        return BS_WIN_ERR_INVALID;
+    }
+    if ((uint64_t)stride < (uint64_t)width * 4u ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)rgba_len) {
+        bs_win_shim_set_error("RGBA buffer stride or length too small");
+        return BS_WIN_ERR_RANGE;
+    }
+    if (!isfinite(x) || !isfinite(y) || !isfinite(font_size) ||
+        font_size < 4.0 || font_size > 256.0) {
+        bs_win_shim_set_error("text coordinates or font_size out of range");
+        return BS_WIN_ERR_RANGE;
+    }
+    if (text_len > BS_TEXT_MAX_BYTES) {
+        bs_win_shim_set_error("text length exceeds max 1024 bytes");
+        return BS_WIN_ERR_RANGE;
+    }
+    if (text_len == 0u || text == NULL) {
+        return BS_WIN_OK;
+    }
+
+    @autoreleasepool {
+        CTFontRef font = bs_retain_cached_font(font_size, style_flags);
+        if (font == NULL) {
+            bs_win_shim_set_error("failed to create CoreText font");
+            return BS_WIN_ERR_OS;
+        }
+        CGColorRef white = CGColorCreateGenericGray(1.0, 1.0);
+        double adv = 0.0, asc = 0.0, desc = 0.0;
+        CTLineRef line = bs_make_line(text, text_len, font, white, &adv, &asc, &desc);
+        CGColorRelease(white);
+        CFRelease(font);
+        if (line == NULL) {
+            bs_win_shim_set_error("failed to create CTLine");
+            return BS_WIN_ERR_OS;
+        }
+        if (out_advance != NULL) *out_advance = adv;
+
+        CGRect img_bounds = CTLineGetImageBounds(line, NULL);
+        int pad = (int)ceil(font_size * 0.22) + 3;
+        double min_x = fmin(0.0, (double)img_bounds.origin.x);
+        double max_x = fmax(adv, (double)CGRectGetMaxX(img_bounds));
+        double min_y = fmin(-desc, (double)img_bounds.origin.y);
+        double max_y = fmax(asc, (double)CGRectGetMaxY(img_bounds));
+        int bw = (int)ceil(max_x - min_x) + pad * 2;
+        int bh = (int)ceil(max_y - min_y) + pad * 2;
+        if (bw <= 0 || bh <= 0) {
+            CFRelease(line);
+            return BS_WIN_OK;
+        }
+        if (bw > BS_TEXT_MAX_BOX_W) bw = BS_TEXT_MAX_BOX_W;
+        if (bh > BS_TEXT_MAX_BOX_H) bh = BS_TEXT_MAX_BOX_H;
+
+        size_t mask_bytes = (size_t)bw * (size_t)bh;
+        uint8_t *mask = (uint8_t *)calloc(mask_bytes, 1u);
+        if (mask == NULL) {
+            CFRelease(line);
+            bs_win_shim_set_error("failed to allocate CoreText mask buffer");
+            return BS_WIN_ERR_OS;
+        }
+
+        CGColorSpaceRef gray_cs = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(
+            mask, (size_t)bw, (size_t)bh, 8u, (size_t)bw, gray_cs,
+            (CGBitmapInfo)kCGImageAlphaNone);
+        CGColorSpaceRelease(gray_cs);
+        if (ctx == NULL) {
+            free(mask);
+            CFRelease(line);
+            bs_win_shim_set_error("failed to create CoreGraphics grayscale context");
+            return BS_WIN_ERR_OS;
+        }
+
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetAllowsFontSmoothing(ctx, false);
+        CGContextSetShouldSmoothFonts(ctx, false);
+        CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+        CGContextSetShouldSubpixelPositionFonts(ctx, true);
+        CGContextSetTextDrawingMode(ctx, kCGTextFill);
+
+        double origin_in_mask_x = (double)pad - min_x;
+        double origin_in_mask_y = (double)pad - min_y;
+        CGContextSetTextPosition(ctx, (CGFloat)origin_in_mask_x, (CGFloat)origin_in_mask_y);
+        CTLineDraw(line, ctx);
+        CGContextRelease(ctx);
+        CFRelease(line);
+
+        uint32_t align = style_flags & BS_TEXT_ALIGN_MASK;
+        double dst_origin_x = x;
+        if (align == BS_TEXT_ALIGN_CENTER) {
+            dst_origin_x = x - adv * 0.5;
+        } else if (align == BS_TEXT_ALIGN_RIGHT) {
+            dst_origin_x = x - adv;
+        }
+        double dst_baseline_y = ((style_flags & BS_TEXT_VALIGN_MIDDLE) != 0u)
+            ? (y + (asc - desc) * 0.5)
+            : (y + asc);
+        int64_t base_dst_x = (int64_t)llround(dst_origin_x - origin_in_mask_x);
+        int64_t base_dst_y = (int64_t)llround(dst_baseline_y - ((double)bh - origin_in_mask_y));
+
+        double sr_c = (double)((color_rgba >> 24) & 0xFFu);
+        double sg_c = (double)((color_rgba >> 16) & 0xFFu);
+        double sb_c = (double)((color_rgba >> 8) & 0xFFu);
+        double sa_c = (double)(color_rgba & 0xFFu) / 255.0;
+
+        int64_t w_i = (int64_t)width;
+        int64_t h_i = (int64_t)height;
+        for (int my = 0; my < bh; my++) {
+            int64_t dy = base_dst_y + (int64_t)my;
+            if (dy < 0 || dy >= h_i) continue;
+            uint8_t *dst_row = rgba + (size_t)dy * (size_t)stride;
+            const uint8_t *mask_row = mask + (size_t)my * (size_t)bw;
+            for (int mx = 0; mx < bw; mx++) {
+                uint8_t cov_u8 = mask_row[mx];
+                if (cov_u8 == 0u) continue;
+                int64_t dx = base_dst_x + (int64_t)mx;
+                if (dx < 0 || dx >= w_i) continue;
+                double sa = sa_c * ((double)cov_u8 / 255.0);
+                if (sa <= 0.0005) continue;
+                uint8_t *p = dst_row + (size_t)dx * 4u;
+                if (sa >= 0.9995) {
+                    p[0] = (uint8_t)((color_rgba >> 24) & 0xFFu);
+                    p[1] = (uint8_t)((color_rgba >> 16) & 0xFFu);
+                    p[2] = (uint8_t)((color_rgba >> 8) & 0xFFu);
+                    p[3] = 255u;
+                } else {
+                    double inv_sa = 1.0 - sa;
+                    double da = (double)p[3] / 255.0;
+                    double out_a = sa + da * inv_sa;
+                    if (out_a <= 0.0005) continue;
+                    double w_dst = da * inv_sa;
+                    p[0] = bs_clamp_u8((sr_c * sa + (double)p[0] * w_dst) / out_a);
+                    p[1] = bs_clamp_u8((sg_c * sa + (double)p[1] * w_dst) / out_a);
+                    p[2] = bs_clamp_u8((sb_c * sa + (double)p[2] * w_dst) / out_a);
+                    p[3] = bs_clamp_u8(out_a * 255.0);
+                }
+            }
+        }
+        free(mask);
+    }
+    return BS_WIN_OK;
+}
+
+int32_t bs_write_png_rgba(
+    const uint8_t *path,
+    size_t path_len,
+    const uint8_t *rgba,
+    size_t rgba_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride) {
+    if (path == NULL || path_len == 0u || path_len > BS_PNG_MAX_PATH_BYTES) {
+        bs_win_shim_set_error("PNG path length out of bounds (1..=4096)");
+        return BS_WIN_ERR_INVALID;
+    }
+    for (size_t i = 0u; i < path_len; i++) {
+        if (path[i] == 0u) {
+            bs_win_shim_set_error("PNG path contains NUL byte");
+            return BS_WIN_ERR_INVALID;
+        }
+    }
+    if (rgba == NULL || width == 0u || height == 0u ||
+        width > BS_PNG_MAX_DIM || height > BS_PNG_MAX_DIM) {
+        bs_win_shim_set_error("invalid PNG dimensions");
+        return BS_WIN_ERR_RANGE;
+    }
+    if ((uint64_t)stride < (uint64_t)width * 4u ||
+        (uint64_t)stride * (uint64_t)height > (uint64_t)rgba_len) {
+        bs_win_shim_set_error("PNG pixel buffer stride or length too small");
+        return BS_WIN_ERR_RANGE;
+    }
+
+    @autoreleasepool {
+        NSString *ns_path = [[NSString alloc] initWithBytes:path
+                                                     length:(NSUInteger)path_len
+                                                   encoding:NSUTF8StringEncoding];
+        if (ns_path == nil || ns_path.length == 0u) {
+            bs_win_shim_set_error("PNG path is not valid UTF-8");
+            return BS_WIN_ERR_INVALID;
+        }
+        size_t total = (size_t)stride * (size_t)height;
+        CFDataRef cf_data = CFDataCreate(NULL, rgba, (CFIndex)total);
+        if (cf_data == NULL) {
+            bs_win_shim_set_error("failed to copy RGBA data for PNG");
+            return BS_WIN_ERR_OS;
+        }
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(cf_data);
+        CFRelease(cf_data);
+        if (provider == NULL) {
+            bs_win_shim_set_error("failed to create CGDataProvider");
+            return BS_WIN_ERR_OS;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (cs == NULL) {
+            cs = CGColorSpaceCreateDeviceRGB();
+        }
+        CGBitmapInfo info = (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaLast);
+        CGImageRef img = CGImageCreate(
+            (size_t)width, (size_t)height, 8u, 32u, (size_t)stride,
+            cs, info, provider, NULL, false, kCGRenderingIntentDefault);
+        CGColorSpaceRelease(cs);
+        CGDataProviderRelease(provider);
+        if (img == NULL) {
+            bs_win_shim_set_error("failed to create CGImage for PNG");
+            return BS_WIN_ERR_OS;
+        }
+        NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:NO];
+        CFStringRef png_uti = (__bridge CFStringRef)UTTypePNG.identifier;
+        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, png_uti, 1u, NULL);
+        if (dest == NULL) {
+            CGImageRelease(img);
+            bs_win_shim_set_error("failed to create CGImageDestination for PNG");
+            return BS_WIN_ERR_OS;
+        }
+        CGImageDestinationAddImage(dest, img, NULL);
+        bool ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        CGImageRelease(img);
+        if (!ok) {
+            bs_win_shim_set_error("CGImageDestinationFinalize failed writing PNG");
+            return BS_WIN_ERR_OS;
+        }
+    }
+    return BS_WIN_OK;
+}
+
+#else
+
+int32_t bs_win_measure_text_rgba(
+    const uint8_t *text, size_t text_len, double font_size, uint32_t style_flags,
+    double *out_advance, double *out_height) {
+    (void)text; (void)text_len; (void)font_size; (void)style_flags;
+    if (out_advance != NULL) *out_advance = 0.0;
+    if (out_height != NULL) *out_height = 0.0;
+    bs_win_shim_set_error("CoreText rasterization is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+
+int32_t bs_win_draw_text_rgba(
+    uint8_t *rgba, size_t rgba_len, uint32_t width, uint32_t height, uint32_t stride,
+    const uint8_t *text, size_t text_len, double x, double y, double font_size,
+    uint32_t style_flags, uint32_t color_rgba, double *out_advance) {
+    (void)rgba; (void)rgba_len; (void)width; (void)height; (void)stride;
+    (void)text; (void)text_len; (void)x; (void)y; (void)font_size;
+    (void)style_flags; (void)color_rgba;
+    if (out_advance != NULL) *out_advance = 0.0;
+    bs_win_shim_set_error("CoreText rasterization is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+
+int32_t bs_write_png_rgba(
+    const uint8_t *path, size_t path_len, const uint8_t *rgba, size_t rgba_len,
+    uint32_t width, uint32_t height, uint32_t stride) {
+    (void)path; (void)path_len; (void)rgba; (void)rgba_len;
+    (void)width; (void)height; (void)stride;
+    bs_win_shim_set_error("CoreGraphics PNG writing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+
+#endif

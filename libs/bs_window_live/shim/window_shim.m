@@ -49,6 +49,10 @@ uint64_t bs_win_last_error(uint8_t *buf, size_t len) {
     return (uint64_t)g_last_error_len;
 }
 
+void bs_win_shim_set_error(const char *msg) {
+    bs_win_set_error("%s", msg != NULL ? msg : "shim error");
+}
+
 typedef struct {
     uint32_t kind;
     uint32_t u0;
