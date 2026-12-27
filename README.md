@@ -117,6 +117,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_vsh_live` | `[.Fs, .Clock]` | `bm_vsh_sandbox`, `bs_io_core` | Pure-Blood bounded sandboxed virtual-shell script runner (`O_NOFOLLOW`, traversal/fuel/output guards), atomic `0600` CRC32C-verified `BVSH` v1 VFS snapshot persistence & host-path/secret-redacted JSON audit transcripts |
 | `libs/bs_stream_md_live` | `[.Net, .Fs, .Clock]` | `bm_stream_md`, `bs_io_core` | Pure-Blood bounded chunked Markdown file streamer (`O_NOFOLLOW`, traversal guards), atomic `0600` XSS-escaped standalone HTML exporter, live loopback OS TCP/SSE incremental `MdPatch` streamer & path/body-redacted JSON audit receipts |
 | `libs/bs_patina_pbr_live` | `[.Fs, .Clock]` | `bm_patina_pbr`, `bs_io_core` | Pure-Blood on-disk procedural PBR texture bakery & manifest verifier (`O_NOFOLLOW`, traversal guards, atomic writes) synthesizing tileable `albedo.ppm`, `normal.ppm`, `roughness.pgm`, `metallic.pgm`, `ao.pgm` & CRC32C/FNV-1a verified `material.json` with redacted JSON audit receipts |
+| `libs/bs_ui_cues_live` | `[.Fs, .Clock]` | `bm_ui_cues`, `bs_io_core` | Pure-Blood on-disk procedural UI audio cue soundpack bakery & manifest verifier (`O_NOFOLLOW`, traversal guards, atomic writes) synthesizing up to 15 PCM16 RIFF/WAVE `.wav` cues & CRC32C/FNV-1a verified `soundpack.json` with redacted JSON audit receipts |
 
 ## Runnable CLI Examples
 
