@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MIT
+namespace bs_vsh_live
+
+priv fn make_test_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/tmp/bs_vsh_live_test_")
+    out.push_str(tag)
+    out.push_str("_")
+    out.push_u64(std.sys.Clock.now())
+    let dir = out.into_str_lossy()
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        _ => { assert false }
+    }
+    dir
+}
+
+priv fn remove_dir_quiet_t(dir: str) needs { std.sys.Fs } {
+    let _msg = try {
+        std.sys.Fs.remove_tree(dir)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => match kind {
+            .NotFound => "",
+            _ => kind.message(),
+        },
+    }
+}
+
+priv fn join_path_t(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 2u64)
+    out.push_str(dir)
+    out.push_str("/")
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn write_text_t(path: str, content: str) needs { std.sys.Fs, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(content.len())
+    out.push_str(content)
+    let _r = match bs_io_core.write_file_atomic(path, out.into_buf()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            bs_io_core.WriteReceipt { output_name: "", bytes_written: 0u64, crc32c: 0u32 }
+        }
+    }
+}
+
+priv fn write_bytes_t(path: str, data: buf<u8>) needs { std.sys.Fs, std.sys.Clock } {
+    let _r = match bs_io_core.write_file_atomic(path, data) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            bs_io_core.WriteReceipt { output_name: "", bytes_written: 0u64, crc32c: 0u32 }
+        }
+    }
+}
+
+priv fn read_bytes_t(path: str) -> buf<u8> needs { std.sys.Fs } {
+    match bs_io_core.read_regular_file_safe(path, MAX_SNAPSHOT_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            std.bytes.Bytes.new().into_buf()
+        }
+    }
+}
+
+priv fn str_contains_t(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0u64..lim {
+        let ok = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+test "01_script_file_pipeline_execution_and_vfs_mutations" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("01_pipeline")
+        defer remove_dir_quiet_t(dir)
+
+        let script_path = join_path_t(dir, "pipeline.vsh")
+        let script = "mkdir -p /proj/logs\ncd /proj\necho 'delta\nalpha\nalpine\nbeta' > /proj/logs/items.txt\ncat /proj/logs/items.txt | grep al | sort | tr a-z A-Z > /proj/filtered.txt\ncat /proj/filtered.txt | wc -l\ncat /proj/filtered.txt\n"
+        write_text_t(script_path, script)
+
+        let sh = bm_vsh_sandbox.VshSession.new()
+        let rec = match run_vsh_script_file(script_path, mut sh, bm_vsh_sandbox.VshLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        assert rec.exit_code == 0i32
+        assert rec.script_name == "pipeline.vsh"
+        assert rec.script_bytes == script.len()
+        assert rec.script_crc32c == bs_io_core.crc32c_str(script)
+        assert rec.stdout == "2\nALPHA\nALPINE\n"
+        assert rec.stderr == ""
+        assert rec.steps_used > 0u64
+        assert rec.cwd == "/proj"
+        assert rec.vfs_file_count == 2u64
+        assert rec.vfs_entry_count == 4u64
+        assert bm_vsh_sandbox.VshSession.cwd(sh) == "/proj"
+        assert bm_vsh_sandbox.VirtualFs.read_file(sh.fs, "/proj/filtered.txt") == .Ok("ALPHA\nALPINE\n")
+    }
+}
+
+test "02_vfs_snapshot_cold_start_roundtrip_and_0600_mode" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("02_snapshot_rt")
+        defer remove_dir_quiet_t(dir)
+
+        let script_path = join_path_t(dir, "build_tree.vsh")
+        let snap_path = join_path_t(dir, "state.bvsh")
+        write_text_t(
+            script_path,
+            "mkdir -p /workspace/src /workspace/empty_dir\ncd /workspace/src\necho 'line1\nline2' > main.txt\necho 'cfg=1' > /workspace/config.ini\n",
+        )
+
+        let vfs_lim = bm_vsh_sandbox.VfsLimits {
+            max_files: 64u64,
+            max_file_bytes: 4096u64,
+            max_total_bytes: 32768u64,
+            max_path_bytes: 256u64,
+        }
+        let sh = bm_vsh_sandbox.VshSession.with_limits(vfs_lim, bm_vsh_sandbox.VshLimits.default())
+        let _rec = match run_vsh_script_file(script_path, mut sh, bm_vsh_sandbox.VshLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        let wr = match save_vfs_snapshot_file(sh, snap_path) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert wr.output_name == "state.bvsh"
+        assert wr.bytes_written > SNAP_HEADER_BYTES + SNAP_FOOTER_BYTES
+        assert wr.crc32c != 0u32
+
+        // Verify atomic snapshot file mode is 0600.
+        let st_res: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.lstat(snap_path)?) } catch { _ => .Err(()) }
+        let st = match st_res {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert (st.mode & 0x1ffu16) == 0x180u16
+
+        // Cold-start reload into a fresh session.
+        let reloaded = match load_vfs_snapshot_file(snap_path) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert bm_vsh_sandbox.VshSession.cwd(reloaded) == "/workspace/src"
+        assert bm_vsh_sandbox.VirtualFs.limits(reloaded.fs) == vfs_lim
+        assert bm_vsh_sandbox.VirtualFs.is_dir(reloaded.fs, "/workspace/empty_dir")
+        assert bm_vsh_sandbox.VirtualFs.read_file(reloaded.fs, "/workspace/src/main.txt") == .Ok("line1\nline2\n")
+        assert bm_vsh_sandbox.VirtualFs.read_file(reloaded.fs, "/workspace/config.ini") == .Ok("cfg=1\n")
+        assert bm_vsh_sandbox.VirtualFs.entry_count(reloaded.fs) == bm_vsh_sandbox.VirtualFs.entry_count(sh.fs)
+        assert bm_vsh_sandbox.VirtualFs.total_bytes(reloaded.fs) == bm_vsh_sandbox.VirtualFs.total_bytes(sh.fs)
+
+        // Determinism: re-encoding reloaded session produces byte-identical snapshot.
+        let snap_path_2 = join_path_t(dir, "state2.bvsh")
+        let wr2 = match save_vfs_snapshot_file(reloaded, snap_path_2) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert wr2.bytes_written == wr.bytes_written
+        assert wr2.crc32c == wr.crc32c
+
+        // Execute relative script inside reloaded session to confirm cwd works.
+        let verify_script = join_path_t(dir, "verify.vsh")
+        write_text_t(verify_script, "pwd; wc -l < main.txt")
+        let rec2 = match run_vsh_script_file(verify_script, mut reloaded, bm_vsh_sandbox.VshLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert rec2.exit_code == 0i32
+        assert rec2.stdout == "/workspace/src\n2\n"
+    }
+}
+
+test "03_vfs_snapshot_tamper_truncation_magic_and_trailing_rejected" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("03_snap_tamper")
+        defer remove_dir_quiet_t(dir)
+
+        let sh = bm_vsh_sandbox.VshSession.new()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut sh.fs, "/data").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut sh.fs, "/data/report.txt", "verified-payload").is_ok()
+
+        let good_path = join_path_t(dir, "good.bvsh")
+        let _wr = match save_vfs_snapshot_file(sh, good_path) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let raw = read_bytes_t(good_path)
+        let view = std.buf.view_of(raw)
+
+        // 1. Single-bit flip in payload rejected with ChecksumMismatch.
+        let flipped = std.bytes.Bytes.with_capacity(view.len())
+        flipped.push_bytes(view)
+        let mid = view.len() - 8u64
+        let bad_b = view[mid] ^ 0x01u8
+        let flipped_buf = std.bytes.Bytes.with_capacity(view.len())
+        for i in 0u64..view.len() {
+            flipped_buf.push_byte(if i == mid { bad_b } else { view[i] })
+        }
+        let flip_path = join_path_t(dir, "flipped.bvsh")
+        write_bytes_t(flip_path, flipped_buf.into_buf())
+        assert match load_vfs_snapshot_file(flip_path) {
+            .Err(.ChecksumMismatch) => true,
+            _ => false,
+        }
+
+        // 2. Truncated snapshot rejected.
+        let trunc = std.bytes.Bytes.with_capacity(16u64)
+        for i in 0u64..16u64 {
+            trunc.push_byte(view[i])
+        }
+        let trunc_path = join_path_t(dir, "trunc.bvsh")
+        write_bytes_t(trunc_path, trunc.into_buf())
+        assert match load_vfs_snapshot_file(trunc_path) {
+            .Err(.TruncatedSnapshot) => true,
+            _ => false,
+        }
+
+        // 3. Bad magic rejected.
+        let bad_magic = std.bytes.Bytes.with_capacity(view.len())
+        bad_magic.push_str("XXXX")
+        for i in 4u64..view.len() {
+            bad_magic.push_byte(view[i])
+        }
+        let magic_path = join_path_t(dir, "magic.bvsh")
+        write_bytes_t(magic_path, bad_magic.into_buf())
+        assert match load_vfs_snapshot_file(magic_path) {
+            .Err(.InvalidSnapshotMagic) => true,
+            _ => false,
+        }
+
+        // 4. Trailing byte with recomputed CRC rejected with TrailingSnapshotBytes.
+        let payload_len = view.len() - SNAP_FOOTER_BYTES
+        let trailing = std.bytes.Bytes.with_capacity(view.len() + 1u64)
+        for i in 0u64..payload_len {
+            trailing.push_byte(view[i])
+        }
+        trailing.push_byte(0xAAu8)
+        let new_crc = bs_io_core.crc32c(trailing.view_range(0u64, payload_len + 1u64))
+        push_u32_le(mut trailing, new_crc)
+        let trail_path = join_path_t(dir, "trailing.bvsh")
+        write_bytes_t(trail_path, trailing.into_buf())
+        assert match load_vfs_snapshot_file(trail_path) {
+            .Err(.TrailingSnapshotBytes) => true,
+            _ => false,
+        }
+    }
+}
+
+test "04_fuel_exhaustion_and_output_budget_fail_closed_preserving_session" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("04_budgets")
+        defer remove_dir_quiet_t(dir)
+
+        let sh = bm_vsh_sandbox.VshSession.new()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut sh.fs, "/keep.txt", "intact").is_ok()
+
+        let heavy_script = join_path_t(dir, "heavy.vsh")
+        write_text_t(
+            heavy_script,
+            "echo mutated > /keep.txt; echo 1; echo 2; echo 3; echo 4; echo 5; echo 6; echo 7",
+        )
+
+        let tiny_fuel = bm_vsh_sandbox.VshLimits {
+            max_steps: 10u64,
+            max_output_bytes: 1024u64,
+            max_script_bytes: 4096u64,
+            max_env_vars: 32u64,
+        }
+        assert match run_vsh_script_file(heavy_script, mut sh, tiny_fuel) {
+            .Err(.Vsh { err: .FuelExhausted }) => true,
+            _ => false,
+        }
+        // Fail-closed: caller session VFS remains untouched.
+        assert bm_vsh_sandbox.VirtualFs.read_file(sh.fs, "/keep.txt") == .Ok("intact")
+
+        // Output budget exceeded fails closed.
+        let loud_script = join_path_t(dir, "loud.vsh")
+        write_text_t(loud_script, "echo overwrite > /keep.txt; echo 0123456789abcdef0123456789")
+        let tiny_out = bm_vsh_sandbox.VshLimits {
+            max_steps: 4096u64,
+            max_output_bytes: 12u64,
+            max_script_bytes: 4096u64,
+            max_env_vars: 32u64,
+        }
+        assert match run_vsh_script_file(loud_script, mut sh, tiny_out) {
+            .Err(.Vsh { err: .OutputLimitExceeded }) => true,
+            _ => false,
+        }
+        assert bm_vsh_sandbox.VirtualFs.read_file(sh.fs, "/keep.txt") == .Ok("intact")
+
+        // Script file size cap enforced before execution.
+        let tiny_script_cap = bm_vsh_sandbox.VshLimits {
+            max_steps: 4096u64,
+            max_output_bytes: 1024u64,
+            max_script_bytes: 8u64,
+            max_env_vars: 32u64,
+        }
+        assert match run_vsh_script_file(loud_script, mut sh, tiny_script_cap) {
+            .Err(.Io { err: .MaxFileBytesExceeded }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "05_path_traversal_and_symlink_guards_on_scripts_and_snapshots" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("05_sec_guards")
+        defer remove_dir_quiet_t(dir)
+
+        let real_script = join_path_t(dir, "real.vsh")
+        let link_script = join_path_t(dir, "link.vsh")
+        let real_snap = join_path_t(dir, "real.bvsh")
+        let link_snap = join_path_t(dir, "link.bvsh")
+
+        write_text_t(real_script, "echo ok\n")
+        write_text_t(real_snap, "sentinel-bytes")
+        try {
+            std.sys.Fs.symlink(real_script, link_script)?
+            std.sys.Fs.symlink(real_snap, link_snap)?
+        } catch {
+            _ => { assert false }
+        }
+
+        let sh = bm_vsh_sandbox.VshSession.new()
+        let lim = bm_vsh_sandbox.VshLimits.default()
+
+        // Path traversal rejected on script read, snapshot save, and snapshot load.
+        assert match run_vsh_script_file("../etc/passwd", mut sh, lim) {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match save_vfs_snapshot_file(sh, "/tmp/../evil.bvsh") {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match load_vfs_snapshot_file("../escape.bvsh") {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+
+        // Symlink rejected on script read (`O_NOFOLLOW`), snapshot save, and snapshot load.
+        assert match run_vsh_script_file(link_script, mut sh, lim) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        assert match save_vfs_snapshot_file(sh, link_snap) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        assert match load_vfs_snapshot_file(link_snap) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+
+        // Symlink target must remain untouched.
+        let kept = read_bytes_t(real_snap)
+        let kept_str = match bytes_slice_to_utf8(std.buf.view_of(kept), 0u64, std.buf.view_of(kept).len()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert kept_str == "sentinel-bytes"
+    }
+}
+
+test "06_redacted_transcript_blocks_secrets_and_host_paths" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("06_redact")
+        defer remove_dir_quiet_t(dir)
+
+        let script_path = join_path_t(dir, "audit_job.vsh")
+        let transcript_path = join_path_t(dir, "transcript.json")
+        let script = "export SERVICE_MODE=staging\nexport API_TOKEN=tok_live_987654\nexport CLIENT_SECRET=sec_ultra_xyz\nexport SIGNING_KEY=key_priv_5511\nexport DB_PASS=hunter2_pass\necho \"mode=$$SERVICE_MODE token=$$API_TOKEN\"\necho \"leak: CLIENT_SECRET=$$CLIENT_SECRET host=/private/var/tenant_9/dump.log\"\nenv\n"
+        write_text_t(script_path, script)
+
+        let sh = bm_vsh_sandbox.VshSession.new()
+        let rec = match run_vsh_script_file(script_path, mut sh, bm_vsh_sandbox.VshLimits.default()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+
+        // Redacted JSON transcript must scrub all host paths and sensitive values.
+        let redacted_json = render_vsh_transcript_json(rec, true)
+        assert str_contains_t(redacted_json, "\"redacted\":true")
+        assert str_contains_t(redacted_json, "\"script_name\":\"audit_job.vsh\"")
+        assert str_contains_t(redacted_json, "\"script_path\":\"[REDACTED_PATH]\"")
+        assert str_contains_t(redacted_json, "\"SERVICE_MODE\":\"staging\"")
+        assert str_contains_t(redacted_json, "\"API_TOKEN\":\"[REDACTED]\"")
+        assert str_contains_t(redacted_json, "\"CLIENT_SECRET\":\"[REDACTED]\"")
+        assert str_contains_t(redacted_json, "\"SIGNING_KEY\":\"[REDACTED]\"")
+        assert str_contains_t(redacted_json, "\"DB_PASS\":\"[REDACTED]\"")
+        assert str_contains_t(redacted_json, "[REDACTED_PATH]")
+
+        assert !str_contains_t(redacted_json, "tok_live_987654")
+        assert !str_contains_t(redacted_json, "sec_ultra_xyz")
+        assert !str_contains_t(redacted_json, "key_priv_5511")
+        assert !str_contains_t(redacted_json, "hunter2_pass")
+        assert !str_contains_t(redacted_json, "/tmp/")
+        assert !str_contains_t(redacted_json, dir)
+        assert !str_contains_t(redacted_json, "/private/var/")
+        assert !str_contains_t(redacted_json, "tenant_9")
+
+        // Unredacted mode preserves raw values when explicitly requested (`redact: false`).
+        let raw_json = render_vsh_transcript_json(rec, false)
+        assert str_contains_t(raw_json, "\"redacted\":false")
+        assert str_contains_t(raw_json, "tok_live_987654")
+        assert str_contains_t(raw_json, dir)
+
+        // Atomic 0600 transcript write round-trip.
+        let wr = match write_vsh_transcript_file(transcript_path, rec, true) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert wr.output_name == "transcript.json"
+        let st_res: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.lstat(transcript_path)?) } catch { _ => .Err(()) }
+        let st = match st_res {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert (st.mode & 0x1ffu16) == 0x180u16
+        assert VshLiveError.label(.ChecksumMismatch) == "checksum_mismatch"
+        assert VshLiveError.label(.Vsh { err: .FuelExhausted }) == "fuel_exhausted"
+    }
+}
