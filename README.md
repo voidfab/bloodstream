@@ -118,6 +118,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `libs/bs_stream_md_live` | `[.Net, .Fs, .Clock]` | `bm_stream_md`, `bs_io_core` | Pure-Blood bounded chunked Markdown file streamer (`O_NOFOLLOW`, traversal guards), atomic `0600` XSS-escaped standalone HTML exporter, live loopback OS TCP/SSE incremental `MdPatch` streamer & path/body-redacted JSON audit receipts |
 | `libs/bs_patina_pbr_live` | `[.Fs, .Clock]` | `bm_patina_pbr`, `bs_io_core` | Pure-Blood on-disk procedural PBR texture bakery & manifest verifier (`O_NOFOLLOW`, traversal guards, atomic writes) synthesizing tileable `albedo.ppm`, `normal.ppm`, `roughness.pgm`, `metallic.pgm`, `ao.pgm` & CRC32C/FNV-1a verified `material.json` with redacted JSON audit receipts |
 | `libs/bs_ui_cues_live` | `[.Fs, .Clock]` | `bm_ui_cues`, `bs_io_core` | Pure-Blood on-disk procedural UI audio cue soundpack bakery & manifest verifier (`O_NOFOLLOW`, traversal guards, atomic writes) synthesizing up to 15 PCM16 RIFF/WAVE `.wav` cues & CRC32C/FNV-1a verified `soundpack.json` with redacted JSON audit receipts |
+| `libs/bs_code_video_live` | `[.Fs, .Process, .Clock]` | `bm_code_video`, `bs_io_core` | Pure-Blood fail-closed code-video bundle renderer, verifier & direct-argv `ffmpeg` H.264/AAC `+faststart` MP4 muxer (`O_NOFOLLOW`, traversal/option-injection guards, PPM `P6`/WAV/`ftyp` checks, CRC32C/FNV-1a manifests & path-redacted JSON receipts) |
 
 ## Runnable CLI Examples
 
