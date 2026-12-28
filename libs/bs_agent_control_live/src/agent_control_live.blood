@@ -74,6 +74,7 @@ pub enum AgentControlLiveError {
     Io { err: bs_io_core.IoCoreError },
     Control { err: bm_agent_control.AgentControlError },
     ExtControl { err: bm_agent_control.ExtControlError },
+    V2Control { err: bm_agent_control.V2ControlError },
     NonLoopbackBindRejected,
     InvalidBindAddr,
     InvalidConfig,
@@ -99,6 +100,7 @@ pub fn AgentControlLiveError.label(err: AgentControlLiveError) -> str {
         .Io { err: e } => bs_io_core.IoCoreError.label(e),
         .Control { err: e } => bm_agent_control.AgentControlError.code(e),
         .ExtControl { err: e } => bm_agent_control.ExtControlError.code(e),
+        .V2Control { err: e } => bm_agent_control.V2ControlError.code(e),
         .NonLoopbackBindRejected => "non_loopback_bind_rejected",
         .InvalidBindAddr => "invalid_bind_addr",
         .InvalidConfig => "invalid_config",
@@ -261,6 +263,7 @@ pub linear struct AgentControlServer {
     pub port: u16,
     pub bind_host: str,
     pub registry: bm_agent_control.ControlRegistry,
+    pub v2_state: bm_agent_control.V2ControlState,
     pub config: AgentServerConfig,
     pub poses: Vec<PoseCheckpoint>,
     pub tv_mode: TvModeState,
@@ -1765,6 +1768,170 @@ pub fn render_macro_replay_receipt_json(
     out.into_str_lossy()
 }
 
+/// Validates and registers a v2 control descriptor on `server.v2_state`.
+pub fn AgentControlServer.register_v2_control(
+    mut server: AgentControlServer,
+    desc: bm_agent_control.V2ControlDescriptor,
+) -> Result<(), AgentControlLiveError> {
+    match bm_agent_control.V2ControlState.register(mut server.v2_state, desc) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.V2Control { err: e }),
+    }
+}
+
+/// Decodes, registers, and re-encodes a canonical JSON v2 control descriptor on `server.v2_state`.
+pub fn AgentControlServer.register_v2_descriptor_json(
+    mut server: AgentControlServer,
+    descriptor_json: str,
+) -> Result<str, AgentControlLiveError> {
+    let desc = match bm_agent_control.decode_v2_descriptor_json(descriptor_json) {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(.V2Control { err: e }),
+    }
+    let canonical = match bm_agent_control.encode_v2_descriptor_json(desc) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.V2Control { err: e }),
+    }
+    match bm_agent_control.V2ControlState.register(mut server.v2_state, desc) {
+        .Ok(()) => .Ok(canonical),
+        .Err(e) => .Err(.V2Control { err: e }),
+    }
+}
+
+priv fn make_v2_failure(step_index: u64, err: bm_agent_control.V2ControlError) -> bm_agent_control.V2BatchFailure {
+    bm_agent_control.V2BatchFailure {
+        step_index: step_index,
+        error: err,
+        error_code: bm_agent_control.V2ControlError.code(err),
+    }
+}
+
+priv fn parse_v2_batch_params(
+    params_raw: str,
+) -> Result<Vec<bm_agent_control.V2ControlAction>, bm_agent_control.V2BatchFailure> {
+    if params_raw.len() > bm_agent_control.MAX_V2_JSON_LEN {
+        return .Err(make_v2_failure(0u64, .PayloadTooLarge))
+    }
+    let cur = JsonCursor { src: params_raw.clone(), pos: 0u64 }
+    json_skip_ws(mut cur)
+    if cur.pos >= cur.src.len() || cur.src.byte(cur.pos) != B_LBRACE {
+        return .Err(make_v2_failure(0u64, .MalformedJson))
+    }
+    cur.pos += 1u64
+    let seen_actions = false
+    let actions_raw = ""
+    json_skip_ws(mut cur)
+    if cur.pos >= cur.src.len() {
+        return .Err(make_v2_failure(0u64, .MalformedJson))
+    }
+    if cur.src.byte(cur.pos) == B_RBRACE {
+        return .Err(make_v2_failure(0u64, .MissingField))
+    }
+    loop {
+        let key = match json_read_string(mut cur) {
+            .Ok(k) => k,
+            .Err(_) => return .Err(make_v2_failure(0u64, .MalformedJson)),
+        }
+        json_skip_ws(mut cur)
+        if cur.pos >= cur.src.len() || cur.src.byte(cur.pos) != B_COLON {
+            return .Err(make_v2_failure(0u64, .MalformedJson))
+        }
+        cur.pos += 1u64
+        if key != "actions" {
+            return .Err(make_v2_failure(0u64, .UnknownField))
+        }
+        if seen_actions {
+            return .Err(make_v2_failure(0u64, .DuplicateField))
+        }
+        let (vstart, vend) = match json_skip_value_with_limit(mut cur, 1u64, 4096u64) {
+            .Ok(pair) => pair,
+            .Err(_) => return .Err(make_v2_failure(0u64, .MalformedJson)),
+        }
+        actions_raw = str_slice(cur.src, vstart, vend)
+        seen_actions = true
+        json_skip_ws(mut cur)
+        if cur.pos >= cur.src.len() {
+            return .Err(make_v2_failure(0u64, .MalformedJson))
+        }
+        let sep = cur.src.byte(cur.pos)
+        if sep == B_COMMA {
+            cur.pos += 1u64
+            continue
+        }
+        if sep == B_RBRACE {
+            cur.pos += 1u64
+            break
+        }
+        return .Err(make_v2_failure(0u64, .MalformedJson))
+    }
+    json_skip_ws(mut cur)
+    if cur.pos != cur.src.len() {
+        return .Err(make_v2_failure(0u64, .MalformedJson))
+    }
+    if !seen_actions {
+        return .Err(make_v2_failure(0u64, .MissingField))
+    }
+    let arr_res = parse_json_array_with_limit(
+        actions_raw,
+        bm_agent_control.MAX_V2_BATCH_STEPS,
+        .V2Control { err: .TooManySteps },
+    )
+    let arr = match arr_res {
+        .Ok(items) => clone_str_vec(items),
+        .Err(.V2Control { err: .TooManySteps }) => return .Err(make_v2_failure(bm_agent_control.MAX_V2_BATCH_STEPS, .TooManySteps)),
+        .Err(_) => return .Err(make_v2_failure(0u64, .MalformedJson)),
+    }
+    let actions: Vec<bm_agent_control.V2ControlAction> = Vec.with_capacity(arr.len())
+    for i in 0u64..arr.len() {
+        let act = match bm_agent_control.decode_v2_action_json(arr[i]) {
+            .Ok(a) => move a,
+            .Err(e) => return .Err(make_v2_failure(i, e)),
+        }
+        actions.push(move act)
+    }
+    .Ok(move actions)
+}
+
+/// Renders a strictly redacted, deterministic JSON receipt for `agent.v2_batch` with CRC32C.
+pub fn render_v2_batch_receipt_json(
+    report: bm_agent_control.V2BatchReport,
+    snapshot_json: str,
+) -> str {
+    let payload_crc = bs_io_core.crc32c_str(snapshot_json)
+    let out = std.bytes.Bytes.with_capacity(snapshot_json.len() + 256u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "protocol", bm_agent_control.V2_PROTOCOL_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "kind", "v2_batch_receipt")
+    out.push_str(",\"redacted\":true")
+    bs_io_core.json_append_kv_str(mut out, .Next, "endpoint", REDACTED_ENDPOINT)
+    bs_io_core.json_append_kv_str(mut out, .Next, "host_path", REDACTED_PATH)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "step_count", report.step_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "preset_steps", report.preset_steps)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "scrub_steps", report.scrub_steps)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "modal_steps", report.modal_steps)
+    bs_io_core.json_append_kv_str(mut out, .Next, "digest", report.digest_hex)
+    bs_io_core.json_append_kv_str(mut out, .Next, "state_digest", report.state_digest_hex)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "revision", report.revision)
+    bs_io_core.json_append_kv_str(mut out, .Next, "payload_crc32c", bs_io_core.format_hex_u32(payload_crc))
+    out.push_str(",\"snapshot\":")
+    out.push_str(snapshot_json)
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}
+
+priv fn execute_v2_batch_from_params(
+    mut server: AgentControlServer,
+    params_raw: str,
+) -> Result<str, bm_agent_control.V2BatchFailure> {
+    let actions = parse_v2_batch_params(params_raw)?
+    let report = bm_agent_control.apply_v2_batch_atomic(mut server.v2_state, actions.view_of())?
+    let snap = match bm_agent_control.V2ControlState.snapshot_json(server.v2_state) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(make_v2_failure(0u64, e)),
+    }
+    .Ok(render_v2_batch_receipt_json(report, snap))
+}
+
 priv fn execute_macro_replay_from_params(
     mut server: AgentControlServer,
     params_raw: str,
@@ -1906,6 +2073,21 @@ priv fn dispatch_rpc_method(
         }
         return (200u16, build_rpc_ok(id_raw, receipt_json))
     }
+    if method == "agent.v2_batch" {
+        let receipt_json = match execute_v2_batch_from_params(mut server, params_raw) {
+            .Ok(r) => r,
+            .Err(f) => {
+                let data = std.bytes.Bytes.with_capacity(64u64)
+                data.push_str("{\"step_index\":")
+                data.push_u64(f.step_index)
+                data.push_str(",\"error_code\":")
+                push_json_str(mut data, f.error_code)
+                data.push_byte(B_RBRACE)
+                return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, f.error_code, data.into_str_lossy()))
+            }
+        }
+        return (200u16, build_rpc_ok(id_raw, receipt_json))
+    }
     if method == "agent.tv_mode" {
         if params_raw.len() > 0u64 && trim_ascii_ws(params_raw) != "null" {
             let fields = match parse_json_object(params_raw) {
@@ -2034,7 +2216,7 @@ priv fn dispatch_rpc_method(
         return (400u16, build_rpc_err(id_raw, JSONRPC_INVALID_PARAMS, "invalid_pose_op", ""))
     }
     if method == "tools/list" {
-        let tools_json = "{\"tools\":[{\"name\":\"agent.snapshot\"},{\"name\":\"agent.dispatch\"},{\"name\":\"agent.run_macro\"},{\"name\":\"agent.macro_replay\"},{\"name\":\"agent.audit_log\"},{\"name\":\"agent.tv_mode\"},{\"name\":\"agent.pose_capture\"}]}"
+        let tools_json = "{\"tools\":[{\"name\":\"agent.snapshot\"},{\"name\":\"agent.dispatch\"},{\"name\":\"agent.run_macro\"},{\"name\":\"agent.macro_replay\"},{\"name\":\"agent.v2_batch\"},{\"name\":\"agent.audit_log\"},{\"name\":\"agent.tv_mode\"},{\"name\":\"agent.pose_capture\"}]}"
         return (200u16, build_rpc_ok(id_raw, tools_json))
     }
     if method == "tools/call" {
@@ -2794,6 +2976,7 @@ pub fn AgentControlServer.bind(
         port: bound_port,
         bind_host: config.bind_host.clone(),
         registry: move registry,
+        v2_state: bm_agent_control.V2ControlState.new(),
         config: AgentServerConfig {
             bind_host: config.bind_host.clone(),
             port: config.port,
@@ -2820,6 +3003,7 @@ pub fn AgentControlServer.close(move server: AgentControlServer) needs { std.sys
         port: _,
         bind_host: _,
         registry: _,
+        v2_state: _,
         config: _,
         poses: _,
         tv_mode: _,
@@ -3373,6 +3557,39 @@ pub fn AgentControlClient.macro_replay(
     }
     out.push_str("]}")
     AgentControlClient.exchange_rpc(mut client, mut server, "agent.macro_replay", out.into_str_lossy())
+}
+
+pub fn AgentControlClient.v2_batch(
+    mut client: AgentControlClient,
+    mut server: AgentControlServer,
+    actions_json: [str],
+) -> Result<RpcResponse, AgentControlLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"actions\":[")
+    for i in 0u64..actions_json.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_str(actions_json[i])
+    }
+    out.push_str("]}")
+    AgentControlClient.exchange_rpc(mut client, mut server, "agent.v2_batch", out.into_str_lossy())
+}
+
+pub fn AgentControlClient.v2_batch_typed(
+    mut client: AgentControlClient,
+    mut server: AgentControlServer,
+    actions: [bm_agent_control.V2ControlAction],
+) -> Result<RpcResponse, AgentControlLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let encoded: Vec<str> = Vec.with_capacity(actions.len())
+    for i in 0u64..actions.len() {
+        let s = match bm_agent_control.encode_v2_action_json(actions[i]) {
+            .Ok(j) => j,
+            .Err(e) => return .Err(.V2Control { err: e }),
+        }
+        encoded.push(s)
+    }
+    AgentControlClient.v2_batch(mut client, mut server, encoded.view_of())
 }
 
 pub fn AgentControlClient.audit_log(
