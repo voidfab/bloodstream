@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: MIT
+namespace bs_hex_geo_live
+
+pub const HEX_AUDIT_MANIFEST_SCHEMA: str = "bs.hex_geo.audit_pack.v1"
+pub const HEX_AUDIT_FILE: str = "hex_audit.json"
+pub const HEX_AUDIT_MANIFEST_FILE: str = "hex_audit_manifest.json"
+pub const MAX_HEX_AUDIT_JSON_BYTES: u64 = 524288u64
+pub const MAX_HEX_AUDIT_MANIFEST_BYTES: u64 = 65536u64
+
+priv const HA_REDACTED_PATH: str = "[REDACTED_PATH]"
+
+@derive(Copy, Eq, Show)
+pub enum HexAuditLiveError {
+    Io { err: bs_io_core.IoCoreError },
+    Audit { err: bm_hex_grid.HexAuditError },
+    InvalidUtf8,
+    MalformedManifest,
+    MalformedAuditJson,
+    ManifestPathRedirection,
+    ChecksumMismatch,
+    DigestMismatch,
+    SizeMismatch,
+    ReceiptPathLeak,
+    InvalidOption,
+}
+
+pub fn HexAuditLiveError.label(err: HexAuditLiveError) -> str {
+    match err {
+        .Io { err: e } => bs_io_core.IoCoreError.label(e),
+        .Audit { err: e } => bm_hex_grid.HexAuditError.label(e),
+        .InvalidUtf8 => "invalid_utf8",
+        .MalformedManifest => "malformed_manifest",
+        .MalformedAuditJson => "malformed_audit_json",
+        .ManifestPathRedirection => "manifest_path_redirection",
+        .ChecksumMismatch => "checksum_mismatch",
+        .DigestMismatch => "digest_mismatch",
+        .SizeMismatch => "size_mismatch",
+        .ReceiptPathLeak => "receipt_path_leak",
+        .InvalidOption => "invalid_option",
+    }
+}
+
+pub struct HexAuditReceipt {
+    pub paths_redacted: bool,
+    pub coords_redacted: bool,
+    pub schema: str,
+    pub audit_schema: str,
+    pub label: str,
+    pub out_dir_name: str,
+    pub audit_file: str,
+    pub manifest_file: str,
+    pub resolution: u8,
+    pub target_k: u32,
+    pub route_cell_count: u64,
+    pub covered_disk_cells: u64,
+    pub covered_perimeter_cells: u64,
+    pub winding: bm_hex_grid.RingWinding,
+    pub feature_count: u64,
+    pub vertex_count: u64,
+    pub audit_digest_fnv1a: str,
+    pub audit_bytes: u64,
+    pub audit_crc32c: u32,
+    pub audit_fnv1a64: u64,
+    pub manifest_bytes: u64,
+    pub manifest_crc32c: u32,
+    pub elapsed_us: u64,
+}
+
+priv fn ha_map_hg_err(err: HexGeoError) -> HexAuditLiveError {
+    match err {
+        .Io { err: e } => .Io { err: e },
+        .InvalidUtf8 => .InvalidUtf8,
+        .ReceiptPathLeak => .ReceiptPathLeak,
+        .ChecksumMismatch => .ChecksumMismatch,
+        .DigestMismatch => .DigestMismatch,
+        .SizeMismatch => .SizeMismatch,
+        .MalformedReceipt => .MalformedManifest,
+        _ => .InvalidOption,
+    }
+}
+
+priv fn ha_join_path(dir: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 2u64)
+    out.push_str(dir)
+    out.push_byte(47u8)
+    out.push_str(name)
+    out.into_str_lossy()
+}
+
+priv fn ha_sanitize_label(label: str) -> str {
+    if has_host_path_h(label) {
+        return HA_REDACTED_PATH
+    }
+    let out = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if b >= B_SPACE && b != B_DEL {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ha_validate_label_input(label: str) -> Result<(), HexAuditLiveError> {
+    if label.len() == 0u64 {
+        return .Err(.Audit { err: .EmptyLabel })
+    }
+    if label.len() > bm_hex_grid.MAX_GEOJSON_LABEL_BYTES {
+        return .Err(.Audit { err: .LimitExceeded })
+    }
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.Audit { err: .InvalidLabelControl })
+        }
+    }
+    if has_host_path_h(label) {
+        return .Err(.ReceiptPathLeak)
+    }
+    .Ok(())
+}
+
+priv fn ha_check_dir_not_symlink(dir_path: str, must_exist: bool) -> Result<(), HexAuditLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(dir_path)?
+        match st.kind {
+            .Dir => 0i32,
+            .Symlink => 1i32,
+            _ => 2i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => if must_exist { return .Err(.Io { err: .NotFound }) } else { 0i32 },
+            _ => return .Err(.Io { err: map_sys_io_err(e) }),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.Io { err: .SymlinkRejected })
+    }
+    if status == 2i32 {
+        return .Err(.Io { err: .NotDir })
+    }
+    .Ok(())
+}
+
+priv fn ha_validate_hex16_lower(s: str) -> bool {
+    if s.len() != 16u64 {
+        return false
+    }
+    for i in 0u64..16u64 {
+        let b = s.byte(i)
+        let ok = (b >= B_ZERO && b <= B_NINE) || (b >= B_LOWER_A && b <= B_LOWER_F)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ha_skip_json_value(mut c: JsonCursor, depth: u64, err: HexAuditLiveError) -> Result<(), HexAuditLiveError> {
+    if depth > 16u64 {
+        return .Err(err)
+    }
+    jc_skip_ws(mut c)
+    if c.pos >= c.text.len() {
+        return .Err(err)
+    }
+    let b = c.text.byte(c.pos)
+    if b == B_QUOTE {
+        let _s = match jc_parse_str(mut c, .MalformedGeoJson) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(err),
+        }
+        return .Ok(())
+    }
+    if b == B_LBRACE {
+        c.pos += 1u64
+        jc_skip_ws(mut c)
+        if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACE {
+            c.pos += 1u64
+            return .Ok(())
+        }
+        let first = true
+        while true {
+            if !first {
+                match jc_expect_byte(mut c, B_COMMA, .MalformedGeoJson) {
+                    .Ok(()) => {},
+                    .Err(_) => return .Err(err),
+                }
+            }
+            first = false
+            let _k = match jc_parse_str(mut c, .MalformedGeoJson) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(err),
+            }
+            match jc_expect_byte(mut c, B_COLON, .MalformedGeoJson) {
+                .Ok(()) => {},
+                .Err(_) => return .Err(err),
+            }
+            ha_skip_json_value(mut c, depth + 1u64, err)?
+            jc_skip_ws(mut c)
+            if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACE {
+                c.pos += 1u64
+                return .Ok(())
+            }
+        }
+    }
+    if b == B_LBRACKET {
+        c.pos += 1u64
+        jc_skip_ws(mut c)
+        if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACKET {
+            c.pos += 1u64
+            return .Ok(())
+        }
+        let first = true
+        while true {
+            if !first {
+                match jc_expect_byte(mut c, B_COMMA, .MalformedGeoJson) {
+                    .Ok(()) => {},
+                    .Err(_) => return .Err(err),
+                }
+            }
+            first = false
+            ha_skip_json_value(mut c, depth + 1u64, err)?
+            jc_skip_ws(mut c)
+            if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACKET {
+                c.pos += 1u64
+                return .Ok(())
+            }
+        }
+    }
+    if b == 116u8 || b == 102u8 {
+        let _bl = match jc_parse_bool(mut c, .MalformedGeoJson) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(err),
+        }
+        return .Ok(())
+    }
+    if b == 110u8 {
+        if c.pos + 4u64 <= c.text.len()
+            && c.text.byte(c.pos + 1u64) == 117u8
+            && c.text.byte(c.pos + 2u64) == 108u8
+            && c.text.byte(c.pos + 3u64) == 108u8
+        {
+            c.pos += 4u64
+            return .Ok(())
+        }
+        return .Err(err)
+    }
+    let _f = match jc_parse_f64(mut c, .MalformedGeoJson) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(err),
+    }
+    .Ok(())
+}
+
+priv fn ha_extract_audit_summary(audit_json: str) -> Result<(str, str), HexAuditLiveError> {
+    if has_host_path_h(audit_json) {
+        return .Err(.ReceiptPathLeak)
+    }
+    let e = HexAuditLiveError.MalformedAuditJson
+    let c = JsonCursor { text: audit_json.clone(), pos: 0u64 }
+    match jc_expect_byte(mut c, B_LBRACE, .MalformedGeoJson) {
+        .Ok(()) => {},
+        .Err(_) => return .Err(e),
+    }
+    let schema = ""
+    let digest = ""
+    let seen_schema = false
+    let seen_digest = false
+    let first = true
+    while true {
+        if !first {
+            jc_skip_ws(mut c)
+            if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACE {
+                c.pos += 1u64
+                break
+            }
+            match jc_expect_byte(mut c, B_COMMA, .MalformedGeoJson) {
+                .Ok(()) => {},
+                .Err(_) => return .Err(e),
+            }
+        }
+        first = false
+        let key = match jc_parse_str(mut c, .MalformedGeoJson) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(e),
+        }
+        match jc_expect_byte(mut c, B_COLON, .MalformedGeoJson) {
+            .Ok(()) => {},
+            .Err(_) => return .Err(e),
+        }
+        if key == "schema" {
+            if seen_schema { return .Err(e) }
+            schema = match jc_parse_str(mut c, .MalformedGeoJson) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(e),
+            }
+            seen_schema = true
+        } else if key == "digest_fnv1a" {
+            if seen_digest { return .Err(e) }
+            digest = match jc_parse_str(mut c, .MalformedGeoJson) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(e),
+            }
+            seen_digest = true
+        } else {
+            ha_skip_json_value(mut c, 0u64, e)?
+        }
+    }
+    jc_skip_ws(mut c)
+    if c.pos != c.text.len() || !seen_schema || !seen_digest {
+        return .Err(e)
+    }
+    if schema != bm_hex_grid.HEX_AUDIT_SCHEMA_VERSION || !ha_validate_hex16_lower(digest) {
+        return .Err(e)
+    }
+    .Ok((schema, digest))
+}
+
+priv fn ha_read_utf8_safe(path: str, max_bytes: u64) -> Result<str, HexAuditLiveError> needs { std.sys.Fs } {
+    let raw = match bs_io_core.read_regular_file_safe(path, max_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let slice = std.buf.view_of(raw)
+    let out = std.bytes.Bytes.with_capacity(slice.len())
+    out.push_bytes(slice)
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+/// Renders a deterministic, path- and coordinate-redacted manifest JSON for a v2 hex audit pack.
+pub fn render_hex_audit_manifest_json(receipt: HexAuditReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"paths_redacted\":true,\"coords_redacted\":true")
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir", HA_REDACTED_PATH)
+    bs_io_core.json_append_kv_str(mut out, .Next, "schema", HEX_AUDIT_MANIFEST_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_schema", bm_hex_grid.HEX_AUDIT_SCHEMA_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "label", ha_sanitize_label(receipt.label))
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir_name", bs_io_core.sanitize_source_name(receipt.out_dir_name))
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_file", bs_io_core.sanitize_source_name(receipt.audit_file))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "resolution", receipt.resolution.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "target_k", receipt.target_k.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "route_cell_count", receipt.route_cell_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "covered_disk_cells", receipt.covered_disk_cells)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "covered_perimeter_cells", receipt.covered_perimeter_cells)
+    bs_io_core.json_append_kv_str(mut out, .Next, "winding", bm_hex_grid.RingWinding.label(receipt.winding))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "feature_count", receipt.feature_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "vertex_count", receipt.vertex_count)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_digest_fnv1a", receipt.audit_digest_fnv1a)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "audit_bytes", receipt.audit_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_crc32c", bs_io_core.format_hex_u32(receipt.audit_crc32c))
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_fnv1a64", bs_io_core.format_hex_u64(receipt.audit_fnv1a64))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", receipt.elapsed_us)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+priv fn ha_expect_byte(mut c: JsonCursor, want: u8) -> Result<(), HexAuditLiveError> {
+    match jc_expect_byte(mut c, want, .MalformedReceipt) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_parse_key(mut c: JsonCursor, sep: bool, want: str) -> Result<(), HexAuditLiveError> {
+    match jc_parse_key(mut c, sep, want, .MalformedReceipt) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_parse_str(mut c: JsonCursor) -> Result<str, HexAuditLiveError> {
+    match jc_parse_str(mut c, .MalformedReceipt) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_parse_bool(mut c: JsonCursor) -> Result<bool, HexAuditLiveError> {
+    match jc_parse_bool(mut c, .MalformedReceipt) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_parse_u64(mut c: JsonCursor) -> Result<u64, HexAuditLiveError> {
+    match jc_parse_u64(mut c, .MalformedReceipt) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_parse_hex_fixed(s: str, digits: u64) -> Result<u64, HexAuditLiveError> {
+    match parse_hex_fixed_u64(s, true, digits, .MalformedReceipt) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_parse_winding(s: str) -> Result<bm_hex_grid.RingWinding, HexAuditLiveError> {
+    match parse_winding_label(s, .MalformedReceipt) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_reject_target(path: str) -> Result<(), HexAuditLiveError> needs { std.sys.Fs } {
+    match reject_target_if_symlink_or_dir(path) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_write_0600(path: str, data: buf<u8>) -> Result<bs_io_core.WriteReceipt, HexAuditLiveError> needs { std.sys.Fs } {
+    match write_file_atomic_0600(path, data) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(ha_map_hg_err(e)),
+    }
+}
+
+priv fn ha_parse_manifest_json(
+    text: str,
+    manifest_bytes: u64,
+    manifest_crc32c: u32,
+) -> Result<HexAuditReceipt, HexAuditLiveError> {
+    if has_host_path_h(text) {
+        return .Err(.ReceiptPathLeak)
+    }
+    let c = JsonCursor { text: text.clone(), pos: 0u64 }
+    ha_expect_byte(mut c, B_LBRACE)?
+    ha_parse_key(mut c, false, "paths_redacted")?
+    let paths_red = ha_parse_bool(mut c)?
+    ha_parse_key(mut c, true, "coords_redacted")?
+    let coords_red = ha_parse_bool(mut c)?
+    ha_parse_key(mut c, true, "out_dir")?
+    let out_dir = ha_parse_str(mut c)?
+    ha_parse_key(mut c, true, "schema")?
+    let schema = ha_parse_str(mut c)?
+    ha_parse_key(mut c, true, "audit_schema")?
+    let audit_schema = ha_parse_str(mut c)?
+    ha_parse_key(mut c, true, "label")?
+    let label = ha_parse_str(mut c)?
+    ha_parse_key(mut c, true, "out_dir_name")?
+    let out_dir_name = ha_parse_str(mut c)?
+    ha_parse_key(mut c, true, "audit_file")?
+    let audit_file = ha_parse_str(mut c)?
+    ha_parse_key(mut c, true, "resolution")?
+    let res_u64 = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "target_k")?
+    let target_k_u64 = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "route_cell_count")?
+    let route_cell_count = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "covered_disk_cells")?
+    let covered_disk_cells = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "covered_perimeter_cells")?
+    let covered_perimeter_cells = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "winding")?
+    let winding = ha_parse_winding(ha_parse_str(mut c)?)?
+    ha_parse_key(mut c, true, "feature_count")?
+    let feature_count = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "vertex_count")?
+    let vertex_count = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "audit_digest_fnv1a")?
+    let audit_digest = ha_parse_str(mut c)?
+    ha_parse_key(mut c, true, "audit_bytes")?
+    let audit_bytes = ha_parse_u64(mut c)?
+    ha_parse_key(mut c, true, "audit_crc32c")?
+    let audit_crc = ha_parse_hex_fixed(ha_parse_str(mut c)?, 8u64)?
+    ha_parse_key(mut c, true, "audit_fnv1a64")?
+    let audit_fnv = ha_parse_hex_fixed(ha_parse_str(mut c)?, 16u64)?
+    ha_parse_key(mut c, true, "elapsed_us")?
+    let elapsed_us = ha_parse_u64(mut c)?
+    ha_expect_byte(mut c, B_RBRACE)?
+    jc_skip_ws(mut c)
+    if c.pos != c.text.len() || !paths_red || !coords_red || out_dir != HA_REDACTED_PATH {
+        return .Err(.MalformedManifest)
+    }
+    if audit_file != HEX_AUDIT_FILE
+        || bs_io_core.sanitize_source_name(audit_file) != audit_file
+        || bs_io_core.sanitize_source_name(out_dir_name) != out_dir_name
+    {
+        return .Err(.ManifestPathRedirection)
+    }
+    if schema != HEX_AUDIT_MANIFEST_SCHEMA
+        || audit_schema != bm_hex_grid.HEX_AUDIT_SCHEMA_VERSION
+        || res_u64 > bm_hex_grid.MAX_RESOLUTION.to_u64()
+        || target_k_u64 > bm_hex_grid.MAX_DISK_K.to_u64()
+        || !ha_validate_hex16_lower(audit_digest)
+    {
+        return .Err(.MalformedManifest)
+    }
+    .Ok(HexAuditReceipt {
+        paths_redacted: true,
+        coords_redacted: true,
+        schema: schema,
+        audit_schema: audit_schema,
+        label: label,
+        out_dir_name: out_dir_name,
+        audit_file: audit_file,
+        manifest_file: HEX_AUDIT_MANIFEST_FILE,
+        resolution: res_u64.to_u8(),
+        target_k: target_k_u64.to_u32(),
+        route_cell_count: route_cell_count,
+        covered_disk_cells: covered_disk_cells,
+        covered_perimeter_cells: covered_perimeter_cells,
+        winding: winding,
+        feature_count: feature_count,
+        vertex_count: vertex_count,
+        audit_digest_fnv1a: audit_digest,
+        audit_bytes: audit_bytes,
+        audit_crc32c: audit_crc.to_u32(),
+        audit_fnv1a64: audit_fnv,
+        manifest_bytes: manifest_bytes,
+        manifest_crc32c: manifest_crc32c,
+        elapsed_us: elapsed_us,
+    })
+}
+
+/// Runs `bm_hex_grid` v2 route coverage, collection bounds, and JSON audit rendering, then atomically writes `0600` `hex_audit.json` + redacted `hex_audit_manifest.json`.
+pub fn export_hex_audit_pack_atomic(
+    out_dir: str,
+    label: str,
+    route: [bm_hex_grid.HexCell],
+    origin: bm_hex_grid.HexCell,
+    target_k: u32,
+    collection: bm_hex_grid.HexGeoCollection,
+) -> Result<HexAuditReceipt, HexAuditLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_dir = match bs_io_core.validate_safe_path(out_dir) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    ha_check_dir_not_symlink(valid_dir, false)?
+    ha_validate_label_input(label)?
+    ha_validate_label_input(collection.label)?
+    for i in 0u64..collection.features.len() {
+        ha_validate_label_input(collection.features[i].label)?
+    }
+
+    let route_audit = match bm_hex_grid.audit_hex_route_coverage(route, origin, target_k) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Audit { err: e }),
+    }
+    let bounds_audit = match bm_hex_grid.audit_hex_collection_bounds(collection) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Audit { err: e }),
+    }
+    let res = route_audit.resolution
+    let tk = route_audit.target_k
+    let route_cells = route_audit.cell_count
+    let cov_disk = route_audit.covered_disk_cells
+    let cov_perim = route_audit.covered_perimeter_cells
+    let winding = bounds_audit.winding
+    let feat_count = bounds_audit.feature_count
+    let vert_count = bounds_audit.vertex_count
+
+    let audit_json = match bm_hex_grid.render_hex_audit_json(label, route_audit, bounds_audit) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Audit { err: e }),
+    }
+    if audit_json.len() > MAX_HEX_AUDIT_JSON_BYTES {
+        return .Err(.InvalidOption)
+    }
+    let (audit_schema, audit_digest) = ha_extract_audit_summary(audit_json)?
+    let audit_fnv = bs_io_core.fnv1a64_str(audit_json)
+
+    match bs_io_core.ensure_dir_safe(valid_dir) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let audit_path = ha_join_path(valid_dir, HEX_AUDIT_FILE)
+    let manifest_path = ha_join_path(valid_dir, HEX_AUDIT_MANIFEST_FILE)
+    ha_reject_target(audit_path)?
+    ha_reject_target(manifest_path)?
+
+    let audit_wr = ha_write_0600(audit_path, str_to_buf(audit_json))?
+    let end_ns = bs_io_core.now_ns()
+    let rec = HexAuditReceipt {
+        paths_redacted: true,
+        coords_redacted: true,
+        schema: HEX_AUDIT_MANIFEST_SCHEMA,
+        audit_schema: audit_schema,
+        label: label.clone(),
+        out_dir_name: bs_io_core.sanitize_source_name(valid_dir),
+        audit_file: HEX_AUDIT_FILE,
+        manifest_file: HEX_AUDIT_MANIFEST_FILE,
+        resolution: res,
+        target_k: tk,
+        route_cell_count: route_cells,
+        covered_disk_cells: cov_disk,
+        covered_perimeter_cells: cov_perim,
+        winding: winding,
+        feature_count: feat_count,
+        vertex_count: vert_count,
+        audit_digest_fnv1a: audit_digest,
+        audit_bytes: audit_wr.bytes_written,
+        audit_crc32c: audit_wr.crc32c,
+        audit_fnv1a64: audit_fnv,
+        manifest_bytes: 0u64,
+        manifest_crc32c: 0u32,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    }
+    let manifest_json = render_hex_audit_manifest_json(rec)
+    if manifest_json.len() > MAX_HEX_AUDIT_MANIFEST_BYTES {
+        return .Err(.InvalidOption)
+    }
+    let man_wr = ha_write_0600(manifest_path, str_to_buf(manifest_json))?
+    rec.manifest_bytes = man_wr.bytes_written
+    rec.manifest_crc32c = man_wr.crc32c
+    .Ok(rec)
+}
+
+/// Safely reads (`O_NOFOLLOW`, bounded) and verifies a v2 hex audit pack against its redacted manifest, CRC32C, FNV-1a-64, and inner `digest_fnv1a`.
+pub fn verify_hex_audit_pack(pack_dir: str) -> Result<HexAuditReceipt, HexAuditLiveError> needs { std.sys.Fs } {
+    let valid_dir = match bs_io_core.validate_safe_path(pack_dir) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    ha_check_dir_not_symlink(valid_dir, true)?
+    let manifest_path = ha_join_path(valid_dir, HEX_AUDIT_MANIFEST_FILE)
+    let audit_path = ha_join_path(valid_dir, HEX_AUDIT_FILE)
+    ha_reject_target(manifest_path)?
+    ha_reject_target(audit_path)?
+
+    let man_text = ha_read_utf8_safe(manifest_path, MAX_HEX_AUDIT_MANIFEST_BYTES)?
+    let man_crc = bs_io_core.crc32c_str(man_text)
+    let rec = ha_parse_manifest_json(man_text, man_text.len(), man_crc)?
+
+    let audit_text = ha_read_utf8_safe(audit_path, MAX_HEX_AUDIT_JSON_BYTES)?
+    if audit_text.len() != rec.audit_bytes {
+        return .Err(.SizeMismatch)
+    }
+    if bs_io_core.crc32c_str(audit_text) != rec.audit_crc32c {
+        return .Err(.ChecksumMismatch)
+    }
+    if bs_io_core.fnv1a64_str(audit_text) != rec.audit_fnv1a64 {
+        return .Err(.DigestMismatch)
+    }
+    let (_schema, inner_digest) = ha_extract_audit_summary(audit_text)?
+    if inner_digest != rec.audit_digest_fnv1a {
+        return .Err(.DigestMismatch)
+    }
+    .Ok(rec)
+}

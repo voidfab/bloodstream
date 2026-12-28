@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: MIT
+namespace bs_vtracer_live
+
+pub const VECTOR_AUDIT_MANIFEST_SCHEMA: str = "bs.vtracer.audit_pack.v1"
+pub const VECTOR_AUDIT_FILE: str = "vector_audit.json"
+pub const VECTOR_AUDIT_MANIFEST_FILE: str = "vector_audit_manifest.json"
+pub const MAX_VECTOR_AUDIT_JSON_BYTES: u64 = 524288u64
+pub const MAX_VECTOR_AUDIT_MANIFEST_BYTES: u64 = 65536u64
+
+priv const VA_REDACTED_PATH: str = "[REDACTED_PATH]"
+
+@derive(Copy, Eq, Show)
+pub enum VectorAuditLiveError {
+    Io { err: bs_io_core.IoCoreError },
+    Audit { err: bm_vtracer.VtracerError },
+    InvalidUtf8,
+    MalformedManifest,
+    MalformedAuditJson,
+    ManifestPathRedirection,
+    HostPathRejected,
+    InjectionRejected,
+    ChecksumMismatch,
+    DigestMismatch,
+    SizeMismatch,
+    InvalidOption,
+}
+
+pub fn VectorAuditLiveError.label(err: VectorAuditLiveError) -> str {
+    match err {
+        .Io { err: e } => bs_io_core.IoCoreError.label(e),
+        .Audit { err: e } => bm_vtracer.VtracerError.label(e),
+        .InvalidUtf8 => "invalid_utf8",
+        .MalformedManifest => "malformed_manifest",
+        .MalformedAuditJson => "malformed_audit_json",
+        .ManifestPathRedirection => "manifest_path_redirection",
+        .HostPathRejected => "host_path_rejected",
+        .InjectionRejected => "injection_rejected",
+        .ChecksumMismatch => "checksum_mismatch",
+        .DigestMismatch => "digest_mismatch",
+        .SizeMismatch => "size_mismatch",
+        .InvalidOption => "invalid_option",
+    }
+}
+
+pub struct VectorAuditPackOptions {
+    pub format: bm_vtracer.VectorFormat,
+    pub width: u64,
+    pub height: u64,
+    pub margin: f64,
+    pub y_axis: bm_vtracer.DxfYAxis,
+    pub require_sorted_input: bool,
+    pub limits: bm_vtracer.VectorBudgetLimits,
+}
+
+pub fn VectorAuditPackOptions.default_svg(width: u64, height: u64, margin: f64) -> VectorAuditPackOptions {
+    VectorAuditPackOptions {
+        format: .Svg,
+        width: width,
+        height: height,
+        margin: margin,
+        y_axis: .ImageYDown,
+        require_sorted_input: true,
+        limits: bm_vtracer.VectorBudgetLimits.default(),
+    }
+}
+
+pub struct VectorAuditReceipt {
+    pub paths_redacted: bool,
+    pub schema: str,
+    pub audit_schema: str,
+    pub label: str,
+    pub out_dir_name: str,
+    pub audit_file: str,
+    pub manifest_file: str,
+    pub format: bm_vtracer.VectorFormat,
+    pub layer_count: u64,
+    pub total_contours: u64,
+    pub total_vertices: u64,
+    pub total_segments: u64,
+    pub total_est_bytes: u64,
+    pub input_order_canonical: bool,
+    pub audit_digest_fnv1a: str,
+    pub audit_bytes: u64,
+    pub audit_crc32c: u32,
+    pub audit_fnv1a64: u64,
+    pub manifest_bytes: u64,
+    pub manifest_crc32c: u32,
+    pub elapsed_us: u64,
+}
+
+priv fn va_map_vt_err(err: VtracerLiveError) -> VectorAuditLiveError {
+    match err {
+        .Io { err: e } => .Io { err: e },
+        .Trace { err: e } => .Audit { err: e },
+        .HostPathRejected => .HostPathRejected,
+        .ChecksumMismatch => .ChecksumMismatch,
+        .DigestMismatch => .DigestMismatch,
+        .SizeMismatch => .SizeMismatch,
+        .MalformedManifest => .MalformedManifest,
+        _ => .InvalidOption,
+    }
+}
+
+priv fn va_has_script_ci(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if match_ci_at_vt(s, i, "<script") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn va_validate_text(s: str) -> Result<(), VectorAuditLiveError> {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < B_SPACE || b == B_DEL_VT {
+            return .Err(.InjectionRejected)
+        }
+    }
+    if va_has_script_ci(s) {
+        return .Err(.InjectionRejected)
+    }
+    if has_host_path_vt(s) {
+        return .Err(.HostPathRejected)
+    }
+    .Ok(())
+}
+
+priv fn va_sanitize_label(label: str) -> str {
+    if has_host_path_vt(label) {
+        return VA_REDACTED_PATH
+    }
+    let out = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if b >= B_SPACE && b != B_DEL_VT {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn va_check_dir_not_symlink(dir_path: str, must_exist: bool) -> Result<(), VectorAuditLiveError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(dir_path)?
+        match st.kind {
+            .Dir => 0i32,
+            .Symlink => 1i32,
+            _ => 2i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => if must_exist { return .Err(.Io { err: .NotFound }) } else { 0i32 },
+            _ => return .Err(.Io { err: map_sys_io_err_vt(e) }),
+        },
+    }
+    if status == 1i32 {
+        return .Err(.Io { err: .SymlinkRejected })
+    }
+    if status == 2i32 {
+        return .Err(.Io { err: .NotDir })
+    }
+    .Ok(())
+}
+
+priv fn va_validate_hex16_lower(s: str) -> bool {
+    if s.len() != 16u64 {
+        return false
+    }
+    for i in 0u64..16u64 {
+        let b = s.byte(i)
+        let ok = (b >= B_ZERO && b <= B_NINE) || (b >= B_LOWER_A_VT && b <= B_LOWER_F_VT)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn va_parse_format(s: str) -> Result<bm_vtracer.VectorFormat, VectorAuditLiveError> {
+    if s == "svg" {
+        .Ok(.Svg)
+    } else if s == "dxf" {
+        .Ok(.Dxf)
+    } else {
+        .Err(.MalformedManifest)
+    }
+}
+
+priv fn va_clone_layers(src: [bm_vtracer.VectorAuditLayer]) -> Vec<bm_vtracer.VectorAuditLayer> {
+    let out: Vec<bm_vtracer.VectorAuditLayer> = Vec.with_capacity<bm_vtracer.VectorAuditLayer>(src.len())
+    for i in 0u64..src.len() {
+        let l = src[i]
+        out.push(bm_vtracer.VectorAuditLayer {
+            name: l.name.clone(),
+            label: l.label.clone(),
+            z_index: l.z_index,
+            contours: clone_contours_vt(l.contours),
+        })
+    }
+    move out
+}
+
+priv fn va_parse_f64_skip(mut c: VtJsonCursor) -> Result<(), VectorAuditLiveError> {
+    vt_jc_skip_ws(mut c)
+    let start = c.pos
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if (b >= B_ZERO && b <= B_NINE) || b == B_MINUS_VT || b == 43u8 || b == 46u8 || b == 101u8 || b == 69u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if c.pos == start {
+        return .Err(.MalformedAuditJson)
+    }
+    .Ok(())
+}
+
+priv fn va_skip_json_value(mut c: VtJsonCursor, depth: u64) -> Result<(), VectorAuditLiveError> {
+    if depth > 16u64 {
+        return .Err(.MalformedAuditJson)
+    }
+    vt_jc_skip_ws(mut c)
+    if c.pos >= c.text.len() {
+        return .Err(.MalformedAuditJson)
+    }
+    let b = c.text.byte(c.pos)
+    if b == B_QUOTE_VT {
+        let _s = match vt_jc_parse_str(mut c) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(.MalformedAuditJson),
+        }
+        return .Ok(())
+    }
+    if b == B_LBRACE_VT {
+        c.pos += 1u64
+        vt_jc_skip_ws(mut c)
+        if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACE_VT {
+            c.pos += 1u64
+            return .Ok(())
+        }
+        let first = true
+        while true {
+            if !first {
+                match vt_jc_expect_byte(mut c, B_COMMA_VT) {
+                    .Ok(()) => {},
+                    .Err(_) => return .Err(.MalformedAuditJson),
+                }
+            }
+            first = false
+            let _k = match vt_jc_parse_str(mut c) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.MalformedAuditJson),
+            }
+            match vt_jc_expect_byte(mut c, B_COLON_VT) {
+                .Ok(()) => {},
+                .Err(_) => return .Err(.MalformedAuditJson),
+            }
+            va_skip_json_value(mut c, depth + 1u64)?
+            vt_jc_skip_ws(mut c)
+            if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACE_VT {
+                c.pos += 1u64
+                return .Ok(())
+            }
+        }
+    }
+    if b == 91u8 {
+        c.pos += 1u64
+        vt_jc_skip_ws(mut c)
+        if c.pos < c.text.len() && c.text.byte(c.pos) == 93u8 {
+            c.pos += 1u64
+            return .Ok(())
+        }
+        let first = true
+        while true {
+            if !first {
+                match vt_jc_expect_byte(mut c, B_COMMA_VT) {
+                    .Ok(()) => {},
+                    .Err(_) => return .Err(.MalformedAuditJson),
+                }
+            }
+            first = false
+            va_skip_json_value(mut c, depth + 1u64)?
+            vt_jc_skip_ws(mut c)
+            if c.pos < c.text.len() && c.text.byte(c.pos) == 93u8 {
+                c.pos += 1u64
+                return .Ok(())
+            }
+        }
+    }
+    if b == 116u8 || b == 102u8 {
+        let _bl = match vt_jc_parse_bool(mut c) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(.MalformedAuditJson),
+        }
+        return .Ok(())
+    }
+    if b == 110u8 {
+        if c.pos + 4u64 <= c.text.len()
+            && c.text.byte(c.pos + 1u64) == 117u8
+            && c.text.byte(c.pos + 2u64) == 108u8
+            && c.text.byte(c.pos + 3u64) == 108u8
+        {
+            c.pos += 4u64
+            return .Ok(())
+        }
+        return .Err(.MalformedAuditJson)
+    }
+    va_parse_f64_skip(mut c)
+}
+
+priv fn va_extract_audit_summary(audit_json: str) -> Result<(str, str), VectorAuditLiveError> {
+    if has_host_path_vt(audit_json) {
+        return .Err(.HostPathRejected)
+    }
+    let c = VtJsonCursor { text: audit_json.clone(), pos: 0u64 }
+    match vt_jc_expect_byte(mut c, B_LBRACE_VT) {
+        .Ok(()) => {},
+        .Err(_) => return .Err(.MalformedAuditJson),
+    }
+    let schema = ""
+    let digest = ""
+    let seen_schema = false
+    let seen_digest = false
+    let first = true
+    while true {
+        if !first {
+            vt_jc_skip_ws(mut c)
+            if c.pos < c.text.len() && c.text.byte(c.pos) == B_RBRACE_VT {
+                c.pos += 1u64
+                break
+            }
+            match vt_jc_expect_byte(mut c, B_COMMA_VT) {
+                .Ok(()) => {},
+                .Err(_) => return .Err(.MalformedAuditJson),
+            }
+        }
+        first = false
+        let key = match vt_jc_parse_str(mut c) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(.MalformedAuditJson),
+        }
+        match vt_jc_expect_byte(mut c, B_COLON_VT) {
+            .Ok(()) => {},
+            .Err(_) => return .Err(.MalformedAuditJson),
+        }
+        if key == "schema" {
+            if seen_schema { return .Err(.MalformedAuditJson) }
+            schema = match vt_jc_parse_str(mut c) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.MalformedAuditJson),
+            }
+            seen_schema = true
+        } else if key == "digest_fnv1a" {
+            if seen_digest { return .Err(.MalformedAuditJson) }
+            digest = match vt_jc_parse_str(mut c) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.MalformedAuditJson),
+            }
+            seen_digest = true
+        } else {
+            va_skip_json_value(mut c, 0u64)?
+        }
+    }
+    vt_jc_skip_ws(mut c)
+    if c.pos != c.text.len() || !seen_schema || !seen_digest {
+        return .Err(.MalformedAuditJson)
+    }
+    if schema != bm_vtracer.VECTOR_AUDIT_SCHEMA_VERSION || !va_validate_hex16_lower(digest) {
+        return .Err(.MalformedAuditJson)
+    }
+    .Ok((schema, digest))
+}
+
+/// Renders a deterministic, path-redacted manifest JSON for a v2 vector audit pack.
+pub fn render_vector_audit_manifest_json(receipt: VectorAuditReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"paths_redacted\":true")
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir", VA_REDACTED_PATH)
+    bs_io_core.json_append_kv_str(mut out, .Next, "schema", VECTOR_AUDIT_MANIFEST_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_schema", bm_vtracer.VECTOR_AUDIT_SCHEMA_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "label", va_sanitize_label(receipt.label))
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir_name", bs_io_core.sanitize_source_name(receipt.out_dir_name))
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_file", bs_io_core.sanitize_source_name(receipt.audit_file))
+    bs_io_core.json_append_kv_str(mut out, .Next, "format", bm_vtracer.VectorFormat.label(receipt.format))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "layer_count", receipt.layer_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_contours", receipt.total_contours)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_vertices", receipt.total_vertices)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_segments", receipt.total_segments)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_est_bytes", receipt.total_est_bytes)
+    out.push_str(",\"input_order_canonical\":")
+    out.push_str(if receipt.input_order_canonical { "true" } else { "false" })
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_digest_fnv1a", receipt.audit_digest_fnv1a)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "audit_bytes", receipt.audit_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_crc32c", bs_io_core.format_hex_u32(receipt.audit_crc32c))
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_fnv1a64", bs_io_core.format_hex_u64(receipt.audit_fnv1a64))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", receipt.elapsed_us)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+priv fn va_expect_byte(mut c: VtJsonCursor, want: u8) -> Result<(), VectorAuditLiveError> {
+    match vt_jc_expect_byte(mut c, want) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_parse_key(mut c: VtJsonCursor, sep: bool, want: str) -> Result<(), VectorAuditLiveError> {
+    match vt_jc_parse_key(mut c, sep, want) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_parse_str(mut c: VtJsonCursor) -> Result<str, VectorAuditLiveError> {
+    match vt_jc_parse_str(mut c) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_parse_bool(mut c: VtJsonCursor) -> Result<bool, VectorAuditLiveError> {
+    match vt_jc_parse_bool(mut c) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_parse_u64(mut c: VtJsonCursor) -> Result<u64, VectorAuditLiveError> {
+    match vt_jc_parse_u64(mut c) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_parse_hex_0x(s: str, digits: u64) -> Result<u64, VectorAuditLiveError> {
+    match vt_parse_hex_0x(s, digits) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_reject_target(path: str) -> Result<(), VectorAuditLiveError> needs { std.sys.Fs } {
+    match reject_target_symlink_or_dir_vt(path) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_write_0600(path: str, data: buf<u8>) -> Result<bs_io_core.WriteReceipt, VectorAuditLiveError> needs { std.sys.Fs } {
+    match write_file_atomic_0600_vt(path, data) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(va_map_vt_err(e)),
+    }
+}
+
+priv fn va_parse_manifest_json(
+    text: str,
+    manifest_bytes: u64,
+    manifest_crc32c: u32,
+) -> Result<VectorAuditReceipt, VectorAuditLiveError> {
+    if has_host_path_vt(text) {
+        return .Err(.HostPathRejected)
+    }
+    let c = VtJsonCursor { text: text.clone(), pos: 0u64 }
+    va_expect_byte(mut c, B_LBRACE_VT)?
+    va_parse_key(mut c, false, "paths_redacted")?
+    let paths_red = va_parse_bool(mut c)?
+    va_parse_key(mut c, true, "out_dir")?
+    let out_dir = va_parse_str(mut c)?
+    va_parse_key(mut c, true, "schema")?
+    let schema = va_parse_str(mut c)?
+    va_parse_key(mut c, true, "audit_schema")?
+    let audit_schema = va_parse_str(mut c)?
+    va_parse_key(mut c, true, "label")?
+    let label = va_parse_str(mut c)?
+    va_parse_key(mut c, true, "out_dir_name")?
+    let out_dir_name = va_parse_str(mut c)?
+    va_parse_key(mut c, true, "audit_file")?
+    let audit_file = va_parse_str(mut c)?
+    va_parse_key(mut c, true, "format")?
+    let format = va_parse_format(va_parse_str(mut c)?)?
+    va_parse_key(mut c, true, "layer_count")?
+    let layer_count = va_parse_u64(mut c)?
+    va_parse_key(mut c, true, "total_contours")?
+    let total_contours = va_parse_u64(mut c)?
+    va_parse_key(mut c, true, "total_vertices")?
+    let total_vertices = va_parse_u64(mut c)?
+    va_parse_key(mut c, true, "total_segments")?
+    let total_segments = va_parse_u64(mut c)?
+    va_parse_key(mut c, true, "total_est_bytes")?
+    let total_est_bytes = va_parse_u64(mut c)?
+    va_parse_key(mut c, true, "input_order_canonical")?
+    let input_sorted = va_parse_bool(mut c)?
+    va_parse_key(mut c, true, "audit_digest_fnv1a")?
+    let audit_digest = va_parse_str(mut c)?
+    va_parse_key(mut c, true, "audit_bytes")?
+    let audit_bytes = va_parse_u64(mut c)?
+    va_parse_key(mut c, true, "audit_crc32c")?
+    let audit_crc = va_parse_hex_0x(va_parse_str(mut c)?, 8u64)?
+    va_parse_key(mut c, true, "audit_fnv1a64")?
+    let audit_fnv = va_parse_hex_0x(va_parse_str(mut c)?, 16u64)?
+    va_parse_key(mut c, true, "elapsed_us")?
+    let elapsed_us = va_parse_u64(mut c)?
+    va_expect_byte(mut c, B_RBRACE_VT)?
+    vt_jc_skip_ws(mut c)
+    if c.pos != c.text.len() || !paths_red || out_dir != VA_REDACTED_PATH {
+        return .Err(.MalformedManifest)
+    }
+    if audit_file != VECTOR_AUDIT_FILE
+        || bs_io_core.sanitize_source_name(audit_file) != audit_file
+        || bs_io_core.sanitize_source_name(out_dir_name) != out_dir_name
+    {
+        return .Err(.ManifestPathRedirection)
+    }
+    if schema != VECTOR_AUDIT_MANIFEST_SCHEMA
+        || audit_schema != bm_vtracer.VECTOR_AUDIT_SCHEMA_VERSION
+        || !va_validate_hex16_lower(audit_digest)
+    {
+        return .Err(.MalformedManifest)
+    }
+    .Ok(VectorAuditReceipt {
+        paths_redacted: true,
+        schema: schema,
+        audit_schema: audit_schema,
+        label: label,
+        out_dir_name: out_dir_name,
+        audit_file: audit_file,
+        manifest_file: VECTOR_AUDIT_MANIFEST_FILE,
+        format: format,
+        layer_count: layer_count,
+        total_contours: total_contours,
+        total_vertices: total_vertices,
+        total_segments: total_segments,
+        total_est_bytes: total_est_bytes,
+        input_order_canonical: input_sorted,
+        audit_digest_fnv1a: audit_digest,
+        audit_bytes: audit_bytes,
+        audit_crc32c: audit_crc.to_u32(),
+        audit_fnv1a64: audit_fnv,
+        manifest_bytes: manifest_bytes,
+        manifest_crc32c: manifest_crc32c,
+        elapsed_us: elapsed_us,
+    })
+}
+
+/// Runs `bm_vtracer` v2 layer budget, bounds, and JSON audit rendering, then atomically writes `0600` `vector_audit.json` + redacted `vector_audit_manifest.json`.
+pub fn export_vector_audit_pack_atomic(
+    out_dir: str,
+    label: str,
+    layers: [bm_vtracer.VectorAuditLayer],
+    opts: VectorAuditPackOptions,
+) -> Result<VectorAuditReceipt, VectorAuditLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_dir = match bs_io_core.validate_safe_path(out_dir) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    va_check_dir_not_symlink(valid_dir, false)?
+    va_validate_text(label)?
+    for i in 0u64..layers.len() {
+        va_validate_text(layers[i].name)?
+        va_validate_text(layers[i].label)?
+    }
+
+    let budget_layers = va_clone_layers(layers)
+    let bounds_layers = va_clone_layers(layers)
+    let budget = match bm_vtracer.audit_vector_layer_budgets(opts.format, budget_layers, opts.limits) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Audit { err: e }),
+    }
+    let bounds = match bm_vtracer.audit_vector_bounds(
+        opts.format,
+        opts.width,
+        opts.height,
+        opts.margin,
+        opts.y_axis,
+        bounds_layers,
+        opts.require_sorted_input,
+    ) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Audit { err: e }),
+    }
+
+    let fmt = budget.format
+    let layer_count = budget.layer_count
+    let total_contours = budget.total_contours
+    let total_vertices = budget.total_vertices
+    let total_segments = budget.total_segments
+    let total_est_bytes = budget.total_est_bytes
+    let input_sorted = bounds.input_order_canonical
+
+    let audit_json = match bm_vtracer.render_vector_audit_json(label, budget, bounds) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Audit { err: e }),
+    }
+    if audit_json.len() > MAX_VECTOR_AUDIT_JSON_BYTES {
+        return .Err(.InvalidOption)
+    }
+    let (audit_schema, audit_digest) = va_extract_audit_summary(audit_json)?
+    let audit_fnv = bs_io_core.fnv1a64_str(audit_json)
+
+    match bs_io_core.ensure_dir_safe(valid_dir) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let audit_path = join_path_vt(valid_dir, VECTOR_AUDIT_FILE)
+    let manifest_path = join_path_vt(valid_dir, VECTOR_AUDIT_MANIFEST_FILE)
+    va_reject_target(audit_path)?
+    va_reject_target(manifest_path)?
+
+    let audit_wr = va_write_0600(audit_path, str_to_buf(audit_json))?
+    let end_ns = bs_io_core.now_ns()
+    let rec = VectorAuditReceipt {
+        paths_redacted: true,
+        schema: VECTOR_AUDIT_MANIFEST_SCHEMA,
+        audit_schema: audit_schema,
+        label: label.clone(),
+        out_dir_name: bs_io_core.sanitize_source_name(valid_dir),
+        audit_file: VECTOR_AUDIT_FILE,
+        manifest_file: VECTOR_AUDIT_MANIFEST_FILE,
+        format: fmt,
+        layer_count: layer_count,
+        total_contours: total_contours,
+        total_vertices: total_vertices,
+        total_segments: total_segments,
+        total_est_bytes: total_est_bytes,
+        input_order_canonical: input_sorted,
+        audit_digest_fnv1a: audit_digest,
+        audit_bytes: audit_wr.bytes_written,
+        audit_crc32c: audit_wr.crc32c,
+        audit_fnv1a64: audit_fnv,
+        manifest_bytes: 0u64,
+        manifest_crc32c: 0u32,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    }
+    let manifest_json = render_vector_audit_manifest_json(rec)
+    if manifest_json.len() > MAX_VECTOR_AUDIT_MANIFEST_BYTES {
+        return .Err(.InvalidOption)
+    }
+    let man_wr = va_write_0600(manifest_path, str_to_buf(manifest_json))?
+    rec.manifest_bytes = man_wr.bytes_written
+    rec.manifest_crc32c = man_wr.crc32c
+    .Ok(rec)
+}
+
+/// Safely reads (`O_NOFOLLOW`, bounded) and verifies a v2 vector audit pack against its redacted manifest, CRC32C, FNV-1a-64, and inner `digest_fnv1a`.
+pub fn verify_vector_audit_pack(pack_dir: str) -> Result<VectorAuditReceipt, VectorAuditLiveError> needs { std.sys.Fs } {
+    let valid_dir = match bs_io_core.validate_safe_path(pack_dir) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    va_check_dir_not_symlink(valid_dir, true)?
+    let manifest_path = join_path_vt(valid_dir, VECTOR_AUDIT_MANIFEST_FILE)
+    let audit_path = join_path_vt(valid_dir, VECTOR_AUDIT_FILE)
+    va_reject_target(manifest_path)?
+    va_reject_target(audit_path)?
+
+    let man_text = match read_utf8_safe_vt(manifest_path, MAX_VECTOR_AUDIT_MANIFEST_BYTES) {
+        .Ok(s) => s,
+        .Err(.Trace { err: .InvalidUtf8 }) => return .Err(.InvalidUtf8),
+        .Err(e) => return .Err(va_map_vt_err(e)),
+    }
+    let man_crc = bs_io_core.crc32c_str(man_text)
+    let rec = va_parse_manifest_json(man_text, man_text.len(), man_crc)?
+
+    let audit_text = match read_utf8_safe_vt(audit_path, MAX_VECTOR_AUDIT_JSON_BYTES) {
+        .Ok(s) => s,
+        .Err(.Trace { err: .InvalidUtf8 }) => return .Err(.InvalidUtf8),
+        .Err(e) => return .Err(va_map_vt_err(e)),
+    }
+    if audit_text.len() != rec.audit_bytes {
+        return .Err(.SizeMismatch)
+    }
+    if bs_io_core.crc32c_str(audit_text) != rec.audit_crc32c {
+        return .Err(.ChecksumMismatch)
+    }
+    if bs_io_core.fnv1a64_str(audit_text) != rec.audit_fnv1a64 {
+        return .Err(.DigestMismatch)
+    }
+    let (_schema, inner_digest) = va_extract_audit_summary(audit_text)?
+    if inner_digest != rec.audit_digest_fnv1a {
+        return .Err(.DigestMismatch)
+    }
+    .Ok(rec)
+}
