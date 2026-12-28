@@ -42,6 +42,8 @@ priv const MAX_U64: u64 = 0xffffffffffffffffu64
 priv const POLL_TOKEN: u64 = 1u64
 priv const TCP_BACKLOG: i32 = 64i32
 priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const MAX_REQ_FRAME_BYTES: u64 = 256u64
+priv const MAX_CHUNKS_PER_RESPONSE: u64 = bm_reach_blobs.MAX_RANGE_COUNT.to_u64()
 
 priv const B_NUL: u8 = 0u8
 priv const B_LF: u8 = 10u8
@@ -159,6 +161,7 @@ pub fn AssetPackManifest.clone_manifest(m: AssetPackManifest) -> AssetPackManife
 
 /// Validates both the inner `bm_reach_blobs.BlobManifest` and `content_sha256`.
 pub fn AssetPackManifest.validate(m: AssetPackManifest) -> Result<(), BlobLiveError> {
+    let _ = validate_pack_name(m.blob_manifest.pack_name)?
     match m.blob_manifest.validate() {
         .Ok(_) => {},
         .Err(e) => return .Err(.CoreError(e.kind)),
@@ -180,6 +183,9 @@ pub fn AssetPackManifest.encode(m: AssetPackManifest) -> Result<Vec<u8>, BlobLiv
     let inner = match m.blob_manifest.encode() {
         .Ok(b) => b,
         .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    if inner.len() == 0u64 || inner.len() > MAX_MANIFEST_FILE_BYTES {
+        return .Err(.FileTooLarge)
     }
     let out: Vec<u8> = Vec.with_capacity(4u64 + 1u64 + 32u64 + 4u64 + inner.len())
     push_magic_vec(mut out, ASSET_MANIFEST_MAGIC)
@@ -291,6 +297,7 @@ pub struct BlobServer {
 pub struct TcpPendingCall {
     fd: i32,
     closed: bool,
+    expected_chunks: u32,
 }
 
 /// Live loopback TCP + UDP blob client enforcing loopback-only targets and bounded framing.
@@ -334,7 +341,7 @@ pub fn validate_store_root(path: str) -> Result<str, BlobLiveError> {
     }
     for i in 0u64..n {
         let b = path.byte(i)
-        if b == B_NUL || b == B_LF || b == B_CR || b == B_BSLASH {
+        if b < B_SPACE || b == B_DEL || b == B_BSLASH {
             return .Err(.InvalidPathByte)
         }
     }
@@ -599,7 +606,8 @@ priv fn read_regular_file_safe(
     if st.len > max_file_bytes {
         return .Err(.FileTooLarge)
     }
-    let out: Vec<u8> = Vec.with_capacity(st.len)
+    let init_cap = if st.len < IO_CHUNK_BYTES { st.len } else { IO_CHUNK_BYTES }
+    let out: Vec<u8> = Vec.with_capacity(init_cap)
     let pos = 0u64
     let rem = st.len
     let scratch = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
@@ -747,7 +755,8 @@ priv fn cache_insert_lru(
     }
     while store.cache.len() > 0u64
         && (store.cache.len() >= store.max_cache_entries
-            || store.cache_bytes + data.len() > store.max_cache_bytes)
+            || store.cache_bytes > store.max_cache_bytes
+            || data.len() > store.max_cache_bytes - store.cache_bytes)
     {
         let victim = 0u64
         let oldest = store.cache[0u64].last_access_seq
@@ -761,7 +770,8 @@ priv fn cache_insert_lru(
         store.cache_evictions += 1u64
     }
     if store.cache.len() < store.max_cache_entries
-        && store.cache_bytes + data.len() <= store.max_cache_bytes
+        && store.cache_bytes <= store.max_cache_bytes
+        && data.len() <= store.max_cache_bytes - store.cache_bytes
     {
         let owned = copy_slice_to_vec(data)
         let sz = owned.len()
@@ -829,7 +839,7 @@ pub fn DiskBlobStore.open(
                     blob_count += 1u64
                 },
                 .Symlink => return .Err(.SymlinkRejected),
-                _ => {},
+                _ => return .Err(.NotRegularFile),
             }
         }
     }
@@ -887,15 +897,14 @@ pub fn DiskBlobStore.open_default(root_dir: str) -> Result<DiskBlobStore, BlobLi
     DiskBlobStore.open(root_dir, DEFAULT_MAX_CACHE_ENTRIES, DEFAULT_MAX_CACHE_BYTES)
 }
 
-/// Atomically stores raw blob bytes keyed by their verified SHA-256 `BlobHash` and populates the LRU cache.
-pub fn DiskBlobStore.put_blob(
+priv fn put_blob_with_digest(
     mut store: DiskBlobStore,
     data: [u8],
+    digest: bm_reach_blobs.BlobHash,
 ) -> Result<bm_reach_blobs.BlobHash, BlobLiveError> needs { std.sys.Fs, std.sys.Clock } {
     if data.len() > bm_reach_blobs.MAX_PACK_BYTES {
         return .Err(.FileTooLarge)
     }
-    let digest = bm_reach_blobs.sha256(data)
     let path = blob_file_path(store.blobs_dir, digest)
     let already_exists = DiskBlobStore.has_blob(store, digest)?
     store.write_nonce = store.write_nonce.wrapping_add(1u32)
@@ -905,6 +914,18 @@ pub fn DiskBlobStore.put_blob(
     }
     cache_insert_lru(mut store, digest, data)
     .Ok(digest)
+}
+
+/// Atomically stores raw blob bytes keyed by their verified SHA-256 `BlobHash` and populates the LRU cache.
+pub fn DiskBlobStore.put_blob(
+    mut store: DiskBlobStore,
+    data: [u8],
+) -> Result<bm_reach_blobs.BlobHash, BlobLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    if data.len() > bm_reach_blobs.MAX_PACK_BYTES {
+        return .Err(.FileTooLarge)
+    }
+    let digest = bm_reach_blobs.sha256(data)
+    put_blob_with_digest(mut store, data, digest)
 }
 
 /// Returns true if a regular (non-symlink) blob file for `digest` exists on disk.
@@ -1033,12 +1054,13 @@ pub fn DiskBlobStore.put_pack(
         .Ok(p) => p,
         .Err(e) => return .Err(.CoreError(e.kind)),
     }
-    let content_sha = store.put_blob(data)?
+    let content_sha = bm_reach_blobs.sha256(data)
     let manifest = AssetPackManifest {
         blob_manifest: pack.manifest.clone_manifest(),
         content_sha256: content_sha,
     }
     let encoded = manifest.encode()?
+    let _ = put_blob_with_digest(mut store, data, content_sha)?
     let mpath = manifest_file_path(store.manifests_dir, valid_name)
     store.write_nonce = store.write_nonce.wrapping_add(1u32)
     write_file_atomic(mpath, encoded, store.write_nonce)?
@@ -1219,8 +1241,11 @@ pub fn save_have_bitset_atomic(
         .Ok(b) => b,
         .Err(e) => return .Err(.CoreError(e.kind)),
     }
+    if encoded.len() > MAX_CHECKPOINT_FILE_BYTES {
+        return .Err(.FileTooLarge)
+    }
     let raw = bytes_to_vec(encoded)
-    write_file_atomic(path, raw, 77u32)
+    write_file_atomic(path, raw, raw.len().to_u32())
 }
 
 /// Safely reloads and validates a persisted `bm_reach_blobs.BlobHaveBitset` checkpoint using `O_NOFOLLOW`.
@@ -1352,11 +1377,9 @@ priv fn sat_add_u64(a: u64, b: u64) -> u64 {
     if a > MAX_U64 - b { MAX_U64 } else { a + b }
 }
 
-priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    let max_ms = MAX_U64 / NS_PER_MS
-    let delta = if timeout_ms > max_ms { MAX_U64 } else { timeout_ms * NS_PER_MS }
-    sat_add_u64(now, delta)
+priv fn deadline_from_ms_checked(timeout_ms: u64) -> Result<u64, BlobLiveError> needs { std.sys.Clock } {
+    let delta = validate_timeout_ms(timeout_ms)?
+    .Ok(sat_add_u64(std.sys.Clock.now(), delta))
 }
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
@@ -1367,6 +1390,13 @@ priv fn is_retryable(err: std.sys.IoError) -> bool {
     match err.kind {
         .WouldBlock => true,
         .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn is_msg_too_long(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other(code) => code == std.os.EMSGSIZE,
         _ => false,
     }
 }
@@ -1447,12 +1477,11 @@ priv fn listen_tcp_loopback() -> Result<(i32, u16), BlobLiveError> needs { std.s
     }
 }
 
-priv fn poll_fd_ready(
+priv fn poll_fd_ready_deadline(
     raw: i32,
     want_write: bool,
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<bool, BlobLiveError> needs { std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let poll_opt: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
     } catch {
@@ -1531,13 +1560,14 @@ priv fn send_udp_frame(
     res
 }
 
-priv fn recv_udp_frame(
+priv fn recv_udp_frame_deadline(
     raw: i32,
     max_bytes: u64,
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<(std.sys.SocketAddr, Vec<u8>), BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let _ = validate_timeout_ms(timeout_ms)?
-    let deadline_ns = deadline_from_ms(timeout_ms)
+    if max_bytes == 0u64 || max_bytes > UDP_MAX_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
     let probe_cap = max_bytes + 1u64
     loop {
         let buf = std.bytes.Bytes.with_capacity(probe_cap)
@@ -1556,15 +1586,16 @@ priv fn recv_udp_frame(
                 return .Ok((info.addr, bytes_to_vec_prefix(buf, info.len)))
             },
             .Err(err) => {
+                if is_msg_too_long(err) {
+                    return .Err(.FrameTooLarge)
+                }
                 if !is_retryable(err) {
                     return .Err(.NetworkError)
                 }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 {
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 {
                     return .Err(.TimedOut)
                 }
-                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
-                if !poll_fd_ready(raw, false, rem_ms)? {
+                if !poll_fd_ready_deadline(raw, false, deadline_ns)? {
                     return .Err(.TimedOut)
                 }
             },
@@ -1572,12 +1603,10 @@ priv fn recv_udp_frame(
     }
 }
 
-priv fn accept_tcp_wait(
+priv fn accept_tcp_wait_deadline(
     listener_fd: i32,
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<i32, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let _ = validate_timeout_ms(timeout_ms)?
-    let deadline_ns = deadline_from_ms(timeout_ms)
     loop {
         let l = std.os.from_raw(listener_fd)
         let accepted: Result<Option<i32>, BlobLiveError> = try {
@@ -1607,12 +1636,10 @@ priv fn accept_tcp_wait(
         match accepted {
             .Ok(.Some(cfd)) => return .Ok(cfd),
             .Ok(.None) => {
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 {
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 {
                     return .Err(.TimedOut)
                 }
-                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
-                if !poll_fd_ready(listener_fd, false, rem_ms)? {
+                if !poll_fd_ready_deadline(listener_fd, false, deadline_ns)? {
                     return .Err(.TimedOut)
                 }
             },
@@ -1621,14 +1648,13 @@ priv fn accept_tcp_wait(
     }
 }
 
-priv fn connect_tcp_loopback(
+priv fn connect_tcp_loopback_deadline(
     addr: std.sys.SocketAddr,
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<i32, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !is_valid_loopback_target(addr) {
         return .Err(.NonLoopbackAddress)
     }
-    let _ = validate_timeout_ms(timeout_ms)?
     let started = try {
         std.sys.Net.connect_start(addr)?
     } catch {
@@ -1650,7 +1676,7 @@ priv fn connect_tcp_loopback(
         },
         .InProgress { fd } => {
             let raw = std.os.into_raw(move fd)
-            let ready = match poll_fd_ready(raw, true, timeout_ms) {
+            let ready = match poll_fd_ready_deadline(raw, true, deadline_ns) {
                 .Ok(r) => r,
                 .Err(e) => {
                     close_raw_fd(raw)
@@ -1679,17 +1705,16 @@ priv fn connect_tcp_loopback(
     }
 }
 
-priv fn write_tcp_all(
+priv fn write_tcp_all_deadline(
     fd: i32,
     data: [u8],
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<(), BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let total = data.len()
     if total == 0u64 {
         return .Ok(())
     }
     let tx = vec_to_bytes(data)
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sent = 0u64
     while sent < total {
         let f = std.os.from_raw(fd)
@@ -1710,12 +1735,10 @@ priv fn write_tcp_all(
                 if !is_retryable(err) {
                     return .Err(.NetworkError)
                 }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 {
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 {
                     return .Err(.TimedOut)
                 }
-                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
-                if !poll_fd_ready(fd, true, rem_ms)? {
+                if !poll_fd_ready_deadline(fd, true, deadline_ns)? {
                     return .Err(.TimedOut)
                 }
             },
@@ -1724,15 +1747,16 @@ priv fn write_tcp_all(
     .Ok(())
 }
 
-priv fn read_tcp_exact(
+priv fn read_tcp_exact_deadline(
     fd: i32,
     want: u64,
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<Vec<u8>, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
-    let out: Vec<u8> = Vec.with_capacity(want)
+    let init_cap = if want < IO_CHUNK_BYTES { want } else { IO_CHUNK_BYTES }
+    let out: Vec<u8> = Vec.with_capacity(init_cap)
     while out.len() < want {
-        let need = want - out.len()
+        let rem = want - out.len()
+        let need = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
         let chunk = std.bytes.Bytes.with_capacity(need)
         let f = std.os.from_raw(fd)
         let res: Result<u64, std.sys.IoError> = try {
@@ -1754,12 +1778,10 @@ priv fn read_tcp_exact(
                 if !is_retryable(err) {
                     return .Err(.NetworkError)
                 }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 {
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 {
                     return .Err(.TimedOut)
                 }
-                let rem_ms = (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS
-                if !poll_fd_ready(fd, false, rem_ms)? {
+                if !poll_fd_ready_deadline(fd, false, deadline_ns)? {
                     return .Err(.TimedOut)
                 }
             },
@@ -1768,10 +1790,10 @@ priv fn read_tcp_exact(
     .Ok(move out)
 }
 
-priv fn write_tcp_framed(
+priv fn write_tcp_framed_deadline(
     fd: i32,
     payload: [u8],
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<(), BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if payload.len() > TCP_MAX_FRAME_BYTES {
         return .Err(.FrameTooLarge)
@@ -1781,20 +1803,23 @@ priv fn write_tcp_framed(
     for i in 0u64..payload.len() {
         wire.push(payload[i])
     }
-    write_tcp_all(fd, wire, timeout_ms)
+    write_tcp_all_deadline(fd, wire, deadline_ns)
 }
 
-priv fn read_tcp_framed(
+priv fn read_tcp_framed_deadline(
     fd: i32,
     max_bytes: u64,
-    timeout_ms: u64,
+    deadline_ns: u64,
 ) -> Result<Vec<u8>, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let hdr = read_tcp_exact(fd, 4u64, timeout_ms)?
+    if max_bytes == 0u64 || max_bytes > TCP_MAX_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let hdr = read_tcp_exact_deadline(fd, 4u64, deadline_ns)?
     let frame_len = read_u32_be_slice(hdr, 0u64).to_u64()
     if frame_len == 0u64 || frame_len > max_bytes {
         return .Err(.FrameTooLarge)
     }
-    read_tcp_exact(fd, frame_len, timeout_ms)
+    read_tcp_exact_deadline(fd, frame_len, deadline_ns)
 }
 
 // ---------------------------------------------------------------------------
@@ -1919,8 +1944,9 @@ pub fn BlobServer.serve_one_tcp(
     if server.closed {
         return .Err(.ServerClosed)
     }
-    let cfd = accept_tcp_wait(server.tcp_fd, timeout_ms)?
-    let req_raw = match read_tcp_framed(cfd, TCP_MAX_FRAME_BYTES, timeout_ms) {
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
+    let cfd = accept_tcp_wait_deadline(server.tcp_fd, deadline_ns)?
+    let req_raw = match read_tcp_framed_deadline(cfd, MAX_REQ_FRAME_BYTES, deadline_ns) {
         .Ok(b) => b,
         .Err(e) => {
             close_raw_fd(cfd)
@@ -1932,7 +1958,7 @@ pub fn BlobServer.serve_one_tcp(
         .Ok(r) => r,
         .Err(_) => {
             let err_frame = encode_resp_error(ERR_CODE_BAD_REQUEST)
-            let _ = write_tcp_framed(cfd, err_frame, timeout_ms)
+            let _ = write_tcp_framed_deadline(cfd, err_frame, deadline_ns)
             close_raw_fd(cfd)
             server.errors_sent += 1u64
             return .Ok(ServeOutcome {
@@ -1956,7 +1982,7 @@ pub fn BlobServer.serve_one_tcp(
                             return .Err(e)
                         },
                     }
-                    let wr = write_tcp_framed(cfd, wire, timeout_ms)
+                    let wr = write_tcp_framed_deadline(cfd, wire, deadline_ns)
                     close_raw_fd(cfd)
                     wr?
                     server.manifests_served += 1u64
@@ -1971,7 +1997,7 @@ pub fn BlobServer.serve_one_tcp(
                 },
                 .Err(_) => {
                     let err_frame = encode_resp_error(ERR_CODE_NOT_FOUND)
-                    let _ = write_tcp_framed(cfd, err_frame, timeout_ms)
+                    let _ = write_tcp_framed_deadline(cfd, err_frame, deadline_ns)
                     close_raw_fd(cfd)
                     server.errors_sent += 1u64
                     ServeOutcome {
@@ -1987,6 +2013,19 @@ pub fn BlobServer.serve_one_tcp(
             .Ok(outcome)
         },
         .GetChunks => {
+            if req.count == 0u32 {
+                let _ = write_tcp_framed_deadline(cfd, encode_resp_error(ERR_CODE_BAD_REQUEST), deadline_ns)
+                close_raw_fd(cfd)
+                server.errors_sent += 1u64
+                return .Ok(ServeOutcome {
+                    transport: .Tcp,
+                    request_kind: .GetChunks,
+                    pack_name: req.pack_name.clone(),
+                    chunks_sent: 0u32,
+                    fault_triggered: false,
+                    sent_error: true,
+                })
+            }
             let pack = match store.load_pack(req.pack_name) {
                 .Ok(p) => p,
                 .Err(e) => {
@@ -1994,7 +2033,7 @@ pub fn BlobServer.serve_one_tcp(
                         .NotFound => ERR_CODE_NOT_FOUND,
                         _ => ERR_CODE_CORRUPT_STORE,
                     }
-                    let _ = write_tcp_framed(cfd, encode_resp_error(code), timeout_ms)
+                    let _ = write_tcp_framed_deadline(cfd, encode_resp_error(code), deadline_ns)
                     close_raw_fd(cfd)
                     server.errors_sent += 1u64
                     return .Ok(ServeOutcome {
@@ -2008,7 +2047,7 @@ pub fn BlobServer.serve_one_tcp(
                 },
             }
             if !bm_reach_blobs.BlobHash.equals(pack.manifest.root_hash, req.root_hash) {
-                let _ = write_tcp_framed(cfd, encode_resp_error(ERR_CODE_ROOT_MISMATCH), timeout_ms)
+                let _ = write_tcp_framed_deadline(cfd, encode_resp_error(ERR_CODE_ROOT_MISMATCH), deadline_ns)
                 close_raw_fd(cfd)
                 server.errors_sent += 1u64
                 return .Ok(ServeOutcome {
@@ -2022,7 +2061,7 @@ pub fn BlobServer.serve_one_tcp(
             }
             let end_chunk = req.start_chunk.to_u64() + req.count.to_u64()
             if end_chunk > pack.manifest.chunk_count.to_u64() {
-                let _ = write_tcp_framed(cfd, encode_resp_error(ERR_CODE_BAD_REQUEST), timeout_ms)
+                let _ = write_tcp_framed_deadline(cfd, encode_resp_error(ERR_CODE_BAD_REQUEST), deadline_ns)
                 close_raw_fd(cfd)
                 server.errors_sent += 1u64
                 return .Ok(ServeOutcome {
@@ -2058,7 +2097,13 @@ pub fn BlobServer.serve_one_tcp(
                         return .Err(e)
                     },
                 }
-                match write_tcp_framed(cfd, wire, timeout_ms) {
+                if wire.len() > TCP_MAX_FRAME_BYTES {
+                    let _ = write_tcp_framed_deadline(cfd, encode_resp_error(ERR_CODE_FRAME_TOO_LARGE), deadline_ns)
+                    close_raw_fd(cfd)
+                    server.errors_sent += 1u64
+                    return .Err(.FrameTooLarge)
+                }
+                match write_tcp_framed_deadline(cfd, wire, deadline_ns) {
                     .Ok(_) => {},
                     .Err(e) => {
                         close_raw_fd(cfd)
@@ -2068,7 +2113,7 @@ pub fn BlobServer.serve_one_tcp(
                 sent += 1u32
                 server.chunks_served += 1u64
             }
-            let end_res = write_tcp_framed(cfd, encode_resp_end(sent), timeout_ms)
+            let end_res = write_tcp_framed_deadline(cfd, encode_resp_end(sent), deadline_ns)
             close_raw_fd(cfd)
             end_res?
             .Ok(ServeOutcome {
@@ -2092,7 +2137,8 @@ pub fn BlobServer.serve_one_udp(
     if server.closed {
         return .Err(.ServerClosed)
     }
-    let (peer, req_raw) = recv_udp_frame(server.udp_fd, UDP_MAX_FRAME_BYTES, timeout_ms)?
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
+    let (peer, req_raw) = recv_udp_frame_deadline(server.udp_fd, MAX_REQ_FRAME_BYTES, deadline_ns)?
     server.udp_requests += 1u64
     let req = match bm_reach_blobs.BlobReq.decode(vec_to_bytes(req_raw)) {
         .Ok(r) => r,
@@ -2140,6 +2186,18 @@ pub fn BlobServer.serve_one_udp(
             }
         },
         .GetChunks => {
+            if req.count == 0u32 {
+                let _ = send_udp_frame(server.udp_fd, peer, encode_resp_error(ERR_CODE_BAD_REQUEST))
+                server.errors_sent += 1u64
+                return .Ok(ServeOutcome {
+                    transport: .Udp,
+                    request_kind: .GetChunks,
+                    pack_name: req.pack_name.clone(),
+                    chunks_sent: 0u32,
+                    fault_triggered: false,
+                    sent_error: true,
+                })
+            }
             let pack = match store.load_pack(req.pack_name) {
                 .Ok(p) => p,
                 .Err(e) => {
@@ -2257,6 +2315,7 @@ pub fn TcpPendingCall.close(mut call: TcpPendingCall) needs { std.sys.Net } {
     if !call.closed {
         close_raw_fd(call.fd)
         call.fd = -1i32
+        call.expected_chunks = 0u32
         call.closed = true
     }
 }
@@ -2294,6 +2353,7 @@ pub fn BlobClient.begin_manifest_req_tcp(
     if client.closed {
         return .Err(.ClientClosed)
     }
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
     let valid_name = validate_pack_name(pack_name)?
     let req = match bm_reach_blobs.BlobReq.get_manifest(valid_name) {
         .Ok(r) => r,
@@ -2303,8 +2363,11 @@ pub fn BlobClient.begin_manifest_req_tcp(
         .Ok(b) => bytes_to_vec(b),
         .Err(e) => return .Err(.CoreError(e.kind)),
     }
-    let fd = connect_tcp_loopback(server_addr, timeout_ms)?
-    match write_tcp_framed(fd, wire, timeout_ms) {
+    if wire.len() > MAX_REQ_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let fd = connect_tcp_loopback_deadline(server_addr, deadline_ns)?
+    match write_tcp_framed_deadline(fd, wire, deadline_ns) {
         .Ok(_) => {},
         .Err(e) => {
             close_raw_fd(fd)
@@ -2312,7 +2375,7 @@ pub fn BlobClient.begin_manifest_req_tcp(
         },
     }
     client.tcp_requests += 1u64
-    .Ok(TcpPendingCall { fd: fd, closed: false })
+    .Ok(TcpPendingCall { fd: fd, closed: false, expected_chunks: 0u32 })
 }
 
 /// Reads the `AssetPackManifest` response from `call` and closes the TCP socket.
@@ -2322,10 +2385,14 @@ pub fn BlobClient.finish_manifest_tcp(
     timeout_ms: u64,
 ) -> Result<AssetPackManifest, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer TcpPendingCall.close(mut call)
-    if call.closed {
+    if client.closed || call.closed {
         return .Err(.ClientClosed)
     }
-    let raw = read_tcp_framed(call.fd, TCP_MAX_FRAME_BYTES, timeout_ms)?
+    if call.expected_chunks != 0u32 {
+        return .Err(.InvalidWireFrame)
+    }
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
+    let raw = read_tcp_framed_deadline(call.fd, TCP_MAX_FRAME_BYTES, deadline_ns)?
     match decode_wire_response(raw)? {
         .Manifest(m) => {
             client.manifests_fetched += 1u64
@@ -2346,12 +2413,20 @@ pub fn BlobClient.begin_chunks_req_tcp(
     if client.closed {
         return .Err(.ClientClosed)
     }
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
+    let _ = validate_pack_name(req.pack_name)?
+    if req.count == 0u32 || req.count > bm_reach_blobs.MAX_RANGE_COUNT {
+        return .Err(.InvalidParameter)
+    }
     let wire = match req.encode() {
         .Ok(b) => bytes_to_vec(b),
         .Err(e) => return .Err(.CoreError(e.kind)),
     }
-    let fd = connect_tcp_loopback(server_addr, timeout_ms)?
-    match write_tcp_framed(fd, wire, timeout_ms) {
+    if wire.len() > MAX_REQ_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
+    let fd = connect_tcp_loopback_deadline(server_addr, deadline_ns)?
+    match write_tcp_framed_deadline(fd, wire, deadline_ns) {
         .Ok(_) => {},
         .Err(e) => {
             close_raw_fd(fd)
@@ -2359,7 +2434,7 @@ pub fn BlobClient.begin_chunks_req_tcp(
         },
     }
     client.tcp_requests += 1u64
-    .Ok(TcpPendingCall { fd: fd, closed: false })
+    .Ok(TcpPendingCall { fd: fd, closed: false, expected_chunks: req.count })
 }
 
 /// Reads all `BlobChunkFrame` responses until `End` from `call` and closes the TCP socket.
@@ -2369,18 +2444,34 @@ pub fn BlobClient.finish_chunks_tcp(
     timeout_ms: u64,
 ) -> Result<Vec<bm_reach_blobs.BlobChunkFrame>, BlobLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer TcpPendingCall.close(mut call)
-    if call.closed {
+    if client.closed || call.closed {
         return .Err(.ClientClosed)
     }
+    if call.expected_chunks == 0u32 {
+        return .Err(.InvalidWireFrame)
+    }
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
+    let exp_u64 = call.expected_chunks.to_u64()
+    let max_chunks = if exp_u64 < MAX_CHUNKS_PER_RESPONSE { exp_u64 } else { MAX_CHUNKS_PER_RESPONSE }
+    let total_bytes = 0u64
     let frames: Vec<bm_reach_blobs.BlobChunkFrame> = []
     loop {
-        let raw = read_tcp_framed(call.fd, TCP_MAX_FRAME_BYTES, timeout_ms)?
+        let raw = read_tcp_framed_deadline(call.fd, TCP_MAX_FRAME_BYTES, deadline_ns)?
         match decode_wire_response(raw)? {
             .Chunk(frame) => {
+                if frames.len() >= max_chunks || frame.data.len() > bm_reach_blobs.MAX_PACK_BYTES - total_bytes {
+                    return .Err(.FrameTooLarge)
+                }
+                total_bytes += frame.data.len()
                 frames.push(frame)
                 client.chunks_fetched += 1u64
             },
-            .End { count: _ } => break,
+            .End { count } => {
+                if count.to_u64() != frames.len() {
+                    return .Err(.InvalidWireFrame)
+                }
+                break
+            },
             .Error { code: _ } => return .Err(.RemoteError),
             _ => return .Err(.InvalidWireFrame),
         }
@@ -2406,6 +2497,9 @@ pub fn BlobClient.send_manifest_req_udp(
         .Ok(b) => bytes_to_vec(b),
         .Err(e) => return .Err(.CoreError(e.kind)),
     }
+    if wire.len() > MAX_REQ_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
+    }
     let _ = send_udp_frame(client.udp_fd, server_addr, wire)?
     client.udp_requests += 1u64
     .Ok(())
@@ -2419,7 +2513,8 @@ pub fn BlobClient.recv_manifest_udp(
     if client.closed {
         return .Err(.ClientClosed)
     }
-    let (_, raw) = recv_udp_frame(client.udp_fd, UDP_MAX_FRAME_BYTES, timeout_ms)?
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
+    let (_, raw) = recv_udp_frame_deadline(client.udp_fd, UDP_MAX_FRAME_BYTES, deadline_ns)?
     match decode_wire_response(raw)? {
         .Manifest(m) => {
             client.manifests_fetched += 1u64
@@ -2439,9 +2534,16 @@ pub fn BlobClient.send_chunks_req_udp(
     if client.closed {
         return .Err(.ClientClosed)
     }
+    let _ = validate_pack_name(req.pack_name)?
+    if req.count == 0u32 || req.count > bm_reach_blobs.MAX_RANGE_COUNT {
+        return .Err(.InvalidParameter)
+    }
     let wire = match req.encode() {
         .Ok(b) => bytes_to_vec(b),
         .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    if wire.len() > MAX_REQ_FRAME_BYTES {
+        return .Err(.FrameTooLarge)
     }
     let _ = send_udp_frame(client.udp_fd, server_addr, wire)?
     client.udp_requests += 1u64
@@ -2456,15 +2558,28 @@ pub fn BlobClient.recv_chunks_udp(
     if client.closed {
         return .Err(.ClientClosed)
     }
+    let deadline_ns = deadline_from_ms_checked(timeout_ms)?
+    let total_bytes = 0u64
     let frames: Vec<bm_reach_blobs.BlobChunkFrame> = []
     loop {
-        let (_, raw) = recv_udp_frame(client.udp_fd, UDP_MAX_FRAME_BYTES, timeout_ms)?
+        let (_, raw) = recv_udp_frame_deadline(client.udp_fd, UDP_MAX_FRAME_BYTES, deadline_ns)?
         match decode_wire_response(raw)? {
             .Chunk(frame) => {
+                if frames.len() >= MAX_CHUNKS_PER_RESPONSE
+                    || frame.data.len() > bm_reach_blobs.MAX_PACK_BYTES - total_bytes
+                {
+                    return .Err(.FrameTooLarge)
+                }
+                total_bytes += frame.data.len()
                 frames.push(frame)
                 client.chunks_fetched += 1u64
             },
-            .End { count: _ } => break,
+            .End { count } => {
+                if count.to_u64() != frames.len() {
+                    return .Err(.InvalidWireFrame)
+                }
+                break
+            },
             .Error { code: _ } => return .Err(.RemoteError),
             _ => return .Err(.InvalidWireFrame),
         }

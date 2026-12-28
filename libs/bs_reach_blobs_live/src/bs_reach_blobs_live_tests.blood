@@ -1283,3 +1283,95 @@ test "deterministic JSON snapshots for store, server, client, and transfer leak 
         }
     }
 }
+
+test "adversarial blobs hardening rejects control roots, invalid timeouts, oversized requests, End mismatch, and closed handles" {
+    assert validate_store_root("/tmp/bad\troot") is .Err(.InvalidPathByte)
+    let del_root = std.bytes.Bytes.new()
+    del_root.push_str("/tmp/bad")
+    del_root.push_byte(127u8)
+    del_root.push_str("root")
+    assert validate_store_root(del_root.into_str_lossy()) is .Err(.InvalidPathByte)
+
+    provide { std.sys.Host } {
+        let src_root = make_temp_dir("adv_src")
+        defer remove_tree_quiet(src_root)
+        let store = match DiskBlobStore.open_default(src_root) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let payload = make_pattern(512u64, 7u8)
+        let m = match store.put_pack("adv-pack", payload, 256u32) { .Ok(v) => v, .Err(_) => { assert false; return } }
+
+        // Directory masquerading as .blob inside blobs/ is rejected on open.
+        let fake_blob = join_path(store.blobs_dir, "deadbeef.blob")
+        try {
+            std.sys.Fs.create_dir(fake_blob)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert DiskBlobStore.open_default(src_root) is .Err(.NotRegularFile)
+        remove_tree_quiet(fake_blob)
+
+        // Invalid timeout_ms (0 and > MAX_TIMEOUT_MS) rejected on server and client.
+        let server = match BlobServer.bind_loopback() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let client = match BlobClient.bind_loopback() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert server.serve_one_tcp(mut store, 0u64) is .Err(.InvalidTimeout)
+        assert server.serve_one_udp(mut store, MAX_TIMEOUT_MS + 1u64) is .Err(.InvalidTimeout)
+        assert client.begin_manifest_req_tcp(server.tcp_addr(), "adv-pack", 0u64) is .Err(.InvalidTimeout)
+        assert client.recv_chunks_udp(MAX_TIMEOUT_MS + 1u64) is .Err(.InvalidTimeout)
+
+        // Oversized TCP request frame (> MAX_REQ_FRAME_BYTES) rejected cleanly before BlobReq decode.
+        let dl = match deadline_from_ms_checked(DEFAULT_TIMEOUT_MS) {
+            .Ok(d) => d,
+            .Err(_) => { BlobServer.close(mut server); BlobClient.close(mut client); assert false; return },
+        }
+        let raw_fd = match connect_tcp_loopback_deadline(server.tcp_addr(), dl) {
+            .Ok(f) => f,
+            .Err(_) => { BlobServer.close(mut server); BlobClient.close(mut client); assert false; return },
+        }
+        let big_req = make_pattern(MAX_REQ_FRAME_BYTES + 16u64, 9u8)
+        let _ = write_tcp_framed_deadline(raw_fd, big_req, dl)
+        close_raw_fd(raw_fd)
+        assert server.serve_one_tcp(mut store, DEFAULT_TIMEOUT_MS) is .Err(.FrameTooLarge)
+
+        // Mismatched End.count over UDP rejected as InvalidWireFrame.
+        let forged_end = encode_resp_end(9u32)
+        let (forge_fd, _forge_port) = match bind_udp_loopback() {
+            .Ok(p) => p,
+            .Err(_) => { BlobServer.close(mut server); BlobClient.close(mut client); assert false; return },
+        }
+        let _ = send_udp_frame(forge_fd, std.sys.SocketAddr.localhost(client.udp_port), forged_end)
+        assert client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) is .Err(.InvalidWireFrame)
+
+        // Oversized UDP datagram (> UDP_MAX_FRAME_BYTES + 1) triggers EMSGSIZE -> FrameTooLarge.
+        let big_udp = make_pattern(UDP_MAX_FRAME_BYTES + 100u64, 11u8)
+        let ff = std.os.from_raw(forge_fd)
+        let _ = try { let _ = std.sys.Net.send_to(ff, std.sys.SocketAddr.localhost(client.udp_port), big_udp.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move ff)
+        close_raw_fd(forge_fd)
+        assert client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) is .Err(.FrameTooLarge)
+
+        // Mismatched TcpPendingCall kind (manifest call passed to finish_chunks_tcp) rejected and closed.
+        let mcall = match client.begin_manifest_req_tcp(server.tcp_addr(), "adv-pack", DEFAULT_TIMEOUT_MS) {
+            .Ok(c) => c,
+            .Err(_) => { BlobServer.close(mut server); BlobClient.close(mut client); assert false; return },
+        }
+        assert server.serve_one_tcp(mut store, DEFAULT_TIMEOUT_MS) is .Ok(_)
+        assert client.finish_chunks_tcp(mut mcall, DEFAULT_TIMEOUT_MS) is .Err(.InvalidWireFrame)
+
+        // Closed handles fail cleanly.
+        BlobServer.close(mut server)
+        BlobClient.close(mut client)
+        assert server.serve_one_tcp(mut store, DEFAULT_TIMEOUT_MS) is .Err(.ServerClosed)
+        assert server.serve_one_udp(mut store, DEFAULT_TIMEOUT_MS) is .Err(.ServerClosed)
+        assert client.send_manifest_req_udp(std.sys.SocketAddr.localhost(12345u16), "adv-pack") is .Err(.ClientClosed)
+        assert client.recv_manifest_udp(DEFAULT_TIMEOUT_MS) is .Err(.ClientClosed)
+        assert client.recv_chunks_udp(DEFAULT_TIMEOUT_MS) is .Err(.ClientClosed)
+
+        // Manifest encode rejects pack_name traversal.
+        let bad_inner = m.blob_manifest.clone_manifest()
+        bad_inner.pack_name = "../evil"
+        let bad_m = AssetPackManifest {
+            blob_manifest: bad_inner,
+            content_sha256: m.content_sha256,
+        }
+        assert bad_m.encode() is .Err(.PathTraversal)
+    }
+}
