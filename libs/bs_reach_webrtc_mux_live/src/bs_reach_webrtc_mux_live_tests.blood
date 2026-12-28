@@ -98,3 +98,106 @@ test "Live loopback WebRtcMuxHost enforces pre-admit guard, multiplexes streams,
         assert !host.snapshot_json().contains("127.0.0.1")
     }
 }
+
+test "MuxLink enforces bounds, bad state transitions, SAN reserved ranges, and close cleanup" {
+    let link = MuxLink.new(true)
+    link.admit()
+    let big: Vec<u8> = Vec.with_capacity(CHUNK_MAX + 1u64)
+    for _ in 0u64..(CHUNK_MAX + 1u64) { big.push(0x41u8) }
+    assert link.on_frame(.Data { stream: 0u32, bytes: big }) is .Err(.ChunkTooLarge)
+    let long_reason = std.bytes.Bytes.with_capacity(REASON_MAX + 1u64)
+    for _ in 0u64..(REASON_MAX + 1u64) { long_reason.push_byte(120u8) }
+    assert link.on_frame(.Close { code: 1u32, reason: long_reason.into_str_lossy() }) is .Err(.ReasonTooLong)
+    assert link.on_frame(.Data { stream: stream_id(STREAMS_AHEAD_MAX, .Bi, .Client), bytes: [1u8] }) is .Err(.StreamsAheadExceeded)
+
+    assert link.on_frame(.Data { stream: 0u32, bytes: [1u8, 2u8] }) is .Ok(())
+    assert link.on_frame(.Fin { stream: 0u32 }) is .Ok(())
+    assert link.on_frame(.Data { stream: 0u32, bytes: [3u8] }) is .Err(.StreamClosed)
+    assert link.on_frame(.Data { stream: 4u32, bytes: [1u8] }) is .Ok(())
+    assert link.on_frame(.Reset { stream: 4u32, code: 7u32 }) is .Ok(())
+    assert link.on_frame(.Data { stream: 4u32, bytes: [2u8] }) is .Err(.StreamClosed)
+    assert link.on_frame(.Close { code: 9u32, reason: "done" }) is .Ok(())
+    assert link.streams.len() == 0u64
+    assert link.unread_bytes == 0u64
+    assert link.open_bi() is .Err(.StreamClosed)
+    assert link.on_datagram([1u8]) is .Err(.StreamClosed)
+    assert !validate_san_name("0.1.2.3")
+    assert !validate_san_name("240.0.0.1")
+    assert !validate_san_name("255.255.255.255")
+}
+
+test "Live loopback mux rejects oversized TCP header, truncated header, oversized UDP datagram, and bad timeout" {
+    provide { std.sys.Host } {
+        let der: Vec<u8> = [0x30u8, 0x01u8, 0x02u8, 0x03u8]
+        let pin = match DoorCertPin.from_der("127.0.0.1", der.view_of(), 0u64, CERT_VALIDITY_SECS) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let host = match WebRtcMuxHost.bind_loopback(pin) {
+            .Ok(h) => h,
+            .Err(_) => { assert false; return },
+        }
+        defer WebRtcMuxHost.close(mut host)
+
+        assert host.accept_channel0(MAX_TIMEOUT_MS + 1u64) is .Err(.InvalidTimeout)
+        assert host.accept_channel0(15u64) is .Err(.TimedOut)
+
+        let cli = match WebRtcMuxClient.connect_loopback(host.tcp_port, host.udp_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer WebRtcMuxClient.close(mut cli)
+        assert host.accept_channel0(500u64) is .Ok(())
+        // Pre-admit datagram rejected immediately.
+        assert host.recv_datagram(50u64) is .Err(.NotAdmitted)
+        host.link.admit()
+
+        // Client outbound datagram cap enforced.
+        let big_dg: Vec<u8> = Vec.with_capacity(DATAGRAM_MAX + 1u64)
+        for _ in 0u64..(DATAGRAM_MAX + 1u64) { big_dg.push(0x5au8) }
+        assert cli.send_datagram(big_dg.view_of()) is .Err(.DatagramTooLarge)
+
+        // Raw oversized UDP datagram rejected by host without allocating past DATAGRAM_MAX.
+        let (raw_u, _) = match bind_udp_loopback() {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let uf = std.os.from_raw(raw_u)
+        let sent_ok = try { let _ = std.sys.Net.send_to(uf, std.sys.SocketAddr.localhost(host.udp_port), big_dg.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move uf)
+        assert sent_ok
+        assert host.recv_datagram(500u64) is .Err(.DatagramTooLarge)
+
+        // Oversized TCP frame length header rejected and closes channel 0 to prevent desync.
+        let bad_hdr: Vec<u8> = [0x00u8, 0x00u8, 0x40u8, 0x06u8]
+        let cli_big = match WebRtcMuxClient.connect_loopback(host.tcp_port, host.udp_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let tf = std.os.from_raw(cli_big.tcp_fd)
+        let b = std.bytes.Bytes.with_capacity(4u64)
+        for i in 0u64..4u64 { b.push_byte(bad_hdr[i]) }
+        let _ = try { std.sys.Net.send_from(tf, b, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move tf)
+        cli_big.close()
+        assert host.accept_channel0(500u64) is .Ok(())
+        assert host.recv_mux_frame(500u64) is .Err(.ChunkTooLarge)
+        assert host.recv_mux_frame(50u64) is .Err(.SocketClosed)
+
+        // Truncated TCP frame header (n = 3 < 5) rejected and closes channel 0.
+        let trunc_hdr: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x03u8]
+        let cli_trunc = match WebRtcMuxClient.connect_loopback(host.tcp_port, host.udp_port, 500u64) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        let tf2 = std.os.from_raw(cli_trunc.tcp_fd)
+        let b2 = std.bytes.Bytes.with_capacity(4u64)
+        for i in 0u64..4u64 { b2.push_byte(trunc_hdr[i]) }
+        let _ = try { std.sys.Net.send_from(tf2, b2, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move tf2)
+        cli_trunc.close()
+        assert host.accept_channel0(500u64) is .Ok(())
+        assert host.recv_mux_frame(500u64) is .Err(.InvalidFrame)
+        assert host.recv_mux_frame(50u64) is .Err(.SocketClosed)
+    }
+}

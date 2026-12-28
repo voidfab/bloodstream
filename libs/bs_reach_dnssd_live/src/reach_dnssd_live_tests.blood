@@ -970,5 +970,118 @@ test "invalid inputs bounds timeouts and empty socket timeout enforced cleanly" 
         assert ReachDnssdError.label(.TimedOut) == "timed_out"
         assert ReachDnssdError.label(.TransactionIdMismatch) == "tx_id_mismatch"
         browser.close()
+        assert browser.send_ptr_query(loopback(5353u16)) is .Err(.NetworkError)
+        assert browser.recv_response(.None, 10u64) is .Err(.NetworkError)
+        assert wait_fd_ready(-1i32, std.sys.Interest.of(.Readable), 10u64) is .Err(.NetworkError)
+        assert send_udp_bytes(-1i32, loopback(5353u16), [1u8]) is .Err(.NetworkError)
+        assert recv_udp_bytes(-1i32, 64u64, 10u64) is .Err(.NetworkError)
+    }
+}
+
+test "adversarial TXT, reflection QR bit, question cap, off-link records, and closed advertiser guards" {
+    let lead_zero: Vec<str> = ["tag=p1", "route=lan", "ver=01"]
+    assert parse_reach_txt(lead_zero) is .Err(.InvalidTxtRecord)
+    let many_txt: Vec<str> = []
+    for _ in 0u64..65u64 { many_txt.push("k=v") }
+    assert parse_reach_txt(many_txt) is .Err(.InvalidTxtRecord)
+
+    provide { std.sys.Host } {
+        let adv = match ReachAdvertiser.bind(loopback(0u16)) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        let browser = match ReachBrowser.bind(loopback(0u16), 4u64) {
+            .Ok(b) => b,
+            .Err(_) => { adv.close(); assert false; return },
+        }
+        let (sender_fd, _) = match bind_udp_nonblocking(loopback(0u16)) {
+            .Ok(v) => v,
+            .Err(_) => { browser.close(); adv.close(); assert false; return },
+        }
+
+        // Advertiser rejects DNS response packet (qr=1) to prevent reflection loops.
+        let fake_resp = bm_dns_wire.DnsMessage {
+            header: bm_dns_wire.DnsHeader.new_response(0x4455u16, 0u8),
+            questions: [],
+            answers: [],
+            authorities: [],
+            additionals: [],
+        }
+        assert send_dns_message(sender_fd, loopback(adv.bound_port), fake_resp) is .Ok(_)
+        assert adv.serve_once(500u64) is .Err(.InvalidInput)
+
+        // Advertiser rejects query exceeding MAX_QUERY_QUESTIONS.
+        let qs: Vec<bm_dns_wire.DnsQuestion> = []
+        for _ in 0u64..17u64 {
+            qs.push(bm_dns_wire.DnsQuestion {
+                name: REACH_SERVICE_TYPE,
+                qtype: bm_dns_wire.DNS_TYPE_PTR,
+                qclass: bm_dns_wire.DNS_CLASS_IN,
+            })
+        }
+        let many_q = bm_dns_wire.DnsMessage {
+            header: bm_dns_wire.DnsHeader {
+                id: 0x5566u16, qr: false, opcode: 0u8, aa: false, tc: false, rd: false, ra: false, ad: false, cd: false,
+                rcode: 0u8, qdcount: 17u16, ancount: 0u16, nscount: 0u16, arcount: 0u16,
+            },
+            questions: move qs,
+            answers: [],
+            authorities: [],
+            additionals: [],
+        }
+        assert send_dns_message(sender_fd, loopback(adv.bound_port), many_q) is .Ok(_)
+        assert adv.serve_once(500u64) is .Err(.InvalidInput)
+        assert adv.rejected_packets == 2u64
+        assert adv.queries_served == 0u64
+
+        // Browser rejects spoofed DNS query (qr=0) on response socket.
+        let spoof_q = match build_ptr_query(0x7788u16, REACH_SERVICE_TYPE, true) {
+            .Ok(m) => m,
+            .Err(_) => { close_raw_fd(sender_fd); browser.close(); adv.close(); assert false; return },
+        }
+        assert send_dns_message(sender_fd, loopback(browser.bound_port), spoof_q) is .Ok(_)
+        assert browser.recv_response(.Some(0x7788u16), 500u64) is .Err(.InvalidInput)
+        assert browser.rejected_packets == 1u64
+
+        // Browser rejects non-zero rcode, non-.local SRV target, non-.local host, and dotted instance label.
+        let bad_msg = bm_dns_wire.DnsMessage {
+            header: bm_dns_wire.DnsHeader.new_response(0x8899u16, 3u8),
+            questions: [],
+            answers: [bm_dns_wire.DnsRecord {
+                name: REACH_SERVICE_TYPE, rtype: bm_dns_wire.DNS_TYPE_PTR, rclass: bm_dns_wire.DNS_CLASS_IN, ttl: 60u32,
+                rdata: bm_dns_wire.DnsRData.Ptr("bad.dot._reach._udp.local"),
+            }],
+            authorities: [],
+            additionals: [],
+        }
+        assert browser.ingest_message(bad_msg) == 0u64
+        assert browser.rejected_packets == 2u64
+        let offlink = bm_dns_wire.DnsMessage {
+            header: bm_dns_wire.DnsHeader.new_response(0x889au16, 0u8),
+            questions: [],
+            answers: [bm_dns_wire.DnsRecord {
+                name: REACH_SERVICE_TYPE, rtype: bm_dns_wire.DNS_TYPE_PTR, rclass: bm_dns_wire.DNS_CLASS_IN, ttl: 60u32,
+                rdata: bm_dns_wire.DnsRData.Ptr("bad.dot._reach._udp.local"),
+            }],
+            authorities: [],
+            additionals: [
+                bm_dns_wire.DnsRecord {
+                    name: "offlink._reach._udp.local", rtype: bm_dns_wire.DNS_TYPE_SRV, rclass: bm_dns_wire.DNS_CLASS_IN, ttl: 60u32,
+                    rdata: bm_dns_wire.DnsRData.Srv(bm_dns_wire.SrvData { priority: 0u16, weight: 0u16, port: 4444u16, target: "evil.example.com" }),
+                },
+                bm_dns_wire.DnsRecord {
+                    name: "evil.example.com", rtype: bm_dns_wire.DNS_TYPE_A, rclass: bm_dns_wire.DNS_CLASS_IN, ttl: 60u32,
+                    rdata: bm_dns_wire.DnsRData.A([127u8, 0u8, 0u8, 1u8]),
+                },
+            ],
+        }
+        assert browser.ingest_message(offlink) == 0u64
+        assert browser.rejected_records == 3u64
+        assert browser.gateways.len() == 0u64
+
+        close_raw_fd(sender_fd)
+        browser.close()
+        adv.close()
+        assert adv.serve_once(10u64) is .Err(.NetworkError)
     }
 }

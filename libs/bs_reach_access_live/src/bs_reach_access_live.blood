@@ -18,6 +18,7 @@ pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: relay access HTTP respon
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const POLL_TOKEN: u64 = 1u64
 priv const TCP_BACKLOG: i32 = 32i32
+priv const MAX_HTTP_RESPONSE: u64 = 4096u64
 
 @derive(Copy, Eq)
 pub enum PqPolicy {
@@ -308,7 +309,7 @@ pub struct AccessCounts {
 }
 
 /// Parses an HTTP/1.1 request head (`POST <target> HTTP/1.x` + single `X-Reach-Endpoint-Id: <64-hex>`).
-/// Rejects control chars, duplicate key headers, non-POST methods, or invalid hex IDs.
+/// Rejects control chars, non-ASCII bytes, embedded blank lines, duplicate key headers, non-POST methods, or invalid hex IDs.
 pub fn parse_asked_endpoint_id(head: str) -> Option<str> {
     if head.len() == 0u64 || head.len() > MAX_HTTP_HEAD { return .None }
     let lines: Vec<str> = []
@@ -318,7 +319,8 @@ pub fn parse_asked_endpoint_id(head: str) -> Option<str> {
         if i + 1u64 < head.len() && head.byte(i) == 13u8 && head.byte(i + 1u64) == 10u8 {
             let b = std.bytes.Bytes.with_capacity(i - start)
             for j in start..i { b.push_byte(head.byte(j)) }
-            lines.push(b.into_str_lossy())
+            let ln_res: Result<str, ()> = try { .Ok(b.to_str()?) } catch { std.Malformed { .. } => .Err(()) }
+            match ln_res { .Ok(s) => lines.push(s), .Err(()) => return .None }
             i += 2u64
             start = i
         } else {
@@ -328,7 +330,8 @@ pub fn parse_asked_endpoint_id(head: str) -> Option<str> {
     if start < head.len() {
         let b = std.bytes.Bytes.with_capacity(head.len() - start)
         for j in start..head.len() { b.push_byte(head.byte(j)) }
-        lines.push(b.into_str_lossy())
+        let ln_res: Result<str, ()> = try { .Ok(b.to_str()?) } catch { std.Malformed { .. } => .Err(()) }
+        match ln_res { .Ok(s) => lines.push(s), .Err(()) => return .None }
     }
     if lines.len() == 0u64 { return .None }
 
@@ -336,7 +339,7 @@ pub fn parse_asked_endpoint_id(head: str) -> Option<str> {
     let req = lines[0u64]
     for c in 0u64..req.len() {
         let b = req.byte(c)
-        if b < 32u8 || b == 127u8 { return .None }
+        if b < 32u8 || b > 126u8 { return .None }
     }
     let sp1: Option<u64> = .None
     let sp2: Option<u64> = .None
@@ -359,13 +362,16 @@ pub fn parse_asked_endpoint_id(head: str) -> Option<str> {
     if !str_eq(ver, "HTTP/1.1") && !str_eq(ver, "HTTP/1.0") { return .None }
 
     let found: Option<str> = .None
+    let seen_empty = false
     for li in 1u64..lines.len() {
         let ln = lines[li]
-        if ln.len() == 0u64 { continue }
+        if ln.len() == 0u64 { seen_empty = true; continue }
+        // Refuse headers after an embedded blank line to prevent request smuggling.
+        if seen_empty { return .None }
         let colon: Option<u64> = .None
         for c in 0u64..ln.len() {
             let b = ln.byte(c)
-            if (b < 32u8 && b != 9u8) || b == 127u8 { return .None }
+            if (b < 32u8 && b != 9u8) || b >= 127u8 { return .None }
             if b == 58u8 && colon is .None { colon = .Some(c) }
         }
         let col = match colon { .Some(v) => v, .None => return .None }
@@ -409,8 +415,14 @@ pub fn format_http_response(status: u16, body: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, AccessError> {
+    if timeout_ms > MAX_TIMEOUT_MS { return .Err(.InvalidTimeout) }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> Result<u64, AccessError> needs { std.sys.Clock } {
+    let ns = validate_timeout_ms(timeout_ms)?
+    .Ok(std.sys.Clock.now().wrapping_add(ns))
 }
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
@@ -431,8 +443,8 @@ priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, AccessError> needs { std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn poll_fd_deadline(raw: i32, want_write: bool, deadline_ns: u64) -> Result<bool, AccessError> needs { std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 { return .Err(.SocketClosed) }
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
     let token = std.sys.Token { raw: POLL_TOKEN }
     let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
@@ -453,11 +465,10 @@ priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, Acc
     out
 }
 
-priv fn write_str_tcp(fd: i32, s: str, timeout_ms: u64) -> Result<(), AccessError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn write_str_tcp(fd: i32, s: str, deadline_ns: u64) -> Result<(), AccessError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let tx = std.bytes.Bytes.with_capacity(s.len())
     tx.push_str(s)
     let total = tx.len()
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sent = 0u64
     while sent < total {
         let f = std.os.from_raw(fd)
@@ -469,25 +480,24 @@ priv fn write_str_tcp(fd: i32, s: str, timeout_ms: u64) -> Result<(), AccessErro
                 if !is_retryable(e) { return .Err(.NetworkError) }
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
                 if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, true, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, true, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
     .Ok(())
 }
 
-priv fn read_http_head_tcp(fd: i32, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn read_http_head_tcp(fd: i32, deadline_ns: u64) -> Result<Option<str>, AccessError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let out = std.bytes.Bytes.with_capacity(256u64)
     loop {
-        if out.len() > MAX_HTTP_HEAD + 4u64 { return .None }
+        if out.len() >= MAX_HTTP_HEAD + 4u64 { return .Ok(.None) }
         let chunk = std.bytes.Bytes.with_capacity(1u64)
         let f = std.os.from_raw(fd)
         let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, 1u64)?) } catch { e => .Err(e) }
         let _ = std.os.into_raw(move f)
         match res {
             .Ok(n) => {
-                if n == 0u64 { return .None }
+                if n == 0u64 { return .Ok(.None) }
                 out.push_byte(chunk.byte(0u64))
                 let len = out.len()
                 if len >= 4u64
@@ -498,18 +508,15 @@ priv fn read_http_head_tcp(fd: i32, timeout_ms: u64) -> Option<str> needs { std.
                 {
                     let head = std.bytes.Bytes.with_capacity(len - 4u64)
                     for i in 0u64..(len - 4u64) { head.push_byte(out.byte(i)) }
-                    return .Some(head.into_str_lossy())
+                    let head_res: Result<Option<str>, AccessError> = try { .Ok(.Some(head.to_str()?)) } catch { std.Malformed { .. } => .Ok(.None) }
+                    return head_res
                 }
             },
             .Err(e) => {
-                if !is_retryable(e) { return .None }
+                if !is_retryable(e) { return .Err(.NetworkError) }
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .None }
-                let ready = match poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS) {
-                    .Ok(r) => r,
-                    .Err(_) => false,
-                }
-                if !ready { return .None }
+                if rem_ns == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
@@ -599,7 +606,7 @@ pub fn RelayAccessServer.serve_once(
     timeout_ms: u64,
 ) -> Result<(u16, str), AccessError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if srv.closed { return .Err(.SocketClosed) }
-    let deadline_ns = deadline_from_ms(timeout_ms)
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let cfd = loop {
         let l = std.os.from_raw(srv.listener_fd)
         let acc: Result<Option<i32>, AccessError> = try {
@@ -613,15 +620,18 @@ pub fn RelayAccessServer.serve_once(
             .Ok(.None) => {
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
                 if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(srv.listener_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if !poll_fd_deadline(srv.listener_fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
             .Err(e) => return .Err(e),
         }
     }
-    let head = read_http_head_tcp(cfd, timeout_ms)
+    let head = match read_http_head_tcp(cfd, deadline_ns) {
+        .Ok(h) => h,
+        .Err(e) => { close_raw_fd(cfd); return .Err(e) },
+    }
     let (status, body) = srv.evaluate(caller_ip, head)
     let resp = format_http_response(status, body)
-    let wr = write_str_tcp(cfd, resp, timeout_ms)
+    let wr = write_str_tcp(cfd, resp, deadline_ns)
     close_raw_fd(cfd)
     wr?
     .Ok((status, body))
@@ -647,17 +657,19 @@ pub fn AccessHttpClient.send_request(
     raw_http: str,
     timeout_ms: u64,
 ) -> Result<AccessHttpClient, AccessError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let started = try {
         std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
     } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
     let cfd = match started {
         .Connected { fd } => {
-            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            let nb = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !nb { std.sys.Net.close_quiet(move fd); return .Err(.NetworkError) }
             std.os.into_raw(move fd)
         },
         .InProgress { fd } => {
             let raw = std.os.into_raw(move fd)
-            let ready = match poll_fd(raw, true, timeout_ms) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); return .Err(e) } }
+            let ready = match poll_fd_deadline(raw, true, deadline_ns) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); return .Err(e) } }
             if !ready { close_raw_fd(raw); return .Err(.TimedOut) }
             let f = std.os.from_raw(raw)
             let ok = try { std.sys.Net.connect_finish(f)?; std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
@@ -666,7 +678,7 @@ pub fn AccessHttpClient.send_request(
             raw2
         },
     }
-    match write_str_tcp(cfd, raw_http, timeout_ms) {
+    match write_str_tcp(cfd, raw_http, deadline_ns) {
         .Ok(()) => .Ok(AccessHttpClient { raw_fd: cfd, closed: false, label: "access_http" }),
         .Err(e) => { close_raw_fd(cfd); .Err(e) },
     }
@@ -677,35 +689,42 @@ pub fn AccessHttpClient.read_response(
     timeout_ms: u64,
 ) -> Result<str, AccessError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if cli.closed { return .Err(.SocketClosed) }
-    let deadline_ns = deadline_from_ms(timeout_ms)
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let out = std.bytes.Bytes.with_capacity(256u64)
+    let err_out: Option<AccessError> = .None
     loop {
-        let chunk = std.bytes.Bytes.with_capacity(256u64)
+        if out.len() >= MAX_HTTP_RESPONSE { break }
+        let rem_cap = MAX_HTTP_RESPONSE - out.len()
+        let want = if rem_cap < 256u64 { rem_cap } else { 256u64 }
+        let chunk = std.bytes.Bytes.with_capacity(want)
         let f = std.os.from_raw(cli.raw_fd)
-        let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, 256u64)?) } catch { e => .Err(e) }
+        let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, want)?) } catch { e => .Err(e) }
         let _ = std.os.into_raw(move f)
         match res {
             .Ok(n) => {
                 if n == 0u64 { break }
-                for i in 0u64..chunk.len() { out.push_byte(chunk.byte(i)) }
-                if out.len() >= 4096u64 { break }
+                if n > want || chunk.len() > want { err_out = .Some(.NetworkError); break }
+                for i in 0u64..n { out.push_byte(chunk.byte(i)) }
             },
             .Err(e) => {
-                if !is_retryable(e) { break }
+                if !is_retryable(e) { err_out = .Some(.NetworkError); break }
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { break }
-                let ready = match poll_fd(cli.raw_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS) {
+                if rem_ns == 0u64 { err_out = .Some(.TimedOut); break }
+                let ready = match poll_fd_deadline(cli.raw_fd, false, deadline_ns) {
                     .Ok(r) => r,
-                    .Err(_) => false,
+                    .Err(pe) => { err_out = .Some(pe); break },
                 }
-                if !ready { break }
+                if !ready { err_out = .Some(.TimedOut); break }
             },
         }
     }
     close_raw_fd(cli.raw_fd)
     cli.raw_fd = -1i32
     cli.closed = true
-    .Ok(out.into_str_lossy())
+    match err_out {
+        .Some(e) => .Err(e),
+        .None => .Ok(out.into_str_lossy()),
+    }
 }
 
 pub fn RelayAccessServer.snapshot_json(srv: RelayAccessServer) -> str {

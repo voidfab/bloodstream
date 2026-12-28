@@ -39,7 +39,8 @@ priv const KIND_CLOSE: u8 = 4u8
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const POLL_TOKEN: u64 = 1u64
 priv const TCP_BACKLOG: i32 = 32i32
-priv const MAX_TCP_FRAME: u64 = 32768u64
+priv const MAX_TCP_FRAME: u64 = 5u64 + CHUNK_MAX
+priv const MAX_STREAM_ORDINAL: u32 = 0x40000000u32
 
 @derive(Copy, Eq)
 pub enum MuxError {
@@ -299,7 +300,7 @@ priv fn find_stream_idx(streams: [MuxStreamState], sid: u32) -> Option<u64> {
 
 pub fn MuxLink.open_bi(mut link: MuxLink) -> Result<u32, MuxError> {
     if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
-    if link.streams.len() >= STREAMS_OPEN_MAX { return .Err(.StreamsOpenExceeded) }
+    if link.streams.len() >= STREAMS_OPEN_MAX || link.next_bi >= MAX_STREAM_ORDINAL { return .Err(.StreamsOpenExceeded) }
     let opener = if link.by_door { StreamOpener.Door } else { StreamOpener.Client }
     let sid = stream_id(link.next_bi, .Bi, opener)
     link.next_bi += 1u32
@@ -315,7 +316,7 @@ pub fn MuxLink.open_bi(mut link: MuxLink) -> Result<u32, MuxError> {
 
 pub fn MuxLink.open_uni(mut link: MuxLink) -> Result<u32, MuxError> {
     if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
-    if link.streams.len() >= STREAMS_OPEN_MAX { return .Err(.StreamsOpenExceeded) }
+    if link.streams.len() >= STREAMS_OPEN_MAX || link.next_uni >= MAX_STREAM_ORDINAL { return .Err(.StreamsOpenExceeded) }
     let opener = if link.by_door { StreamOpener.Door } else { StreamOpener.Client }
     let sid = stream_id(link.next_uni, .Uni, opener)
     link.next_uni += 1u32
@@ -344,8 +345,12 @@ pub fn MuxLink.on_frame(mut link: MuxLink, frame: MuxFrame) -> Result<(), MuxErr
     if link.closed_code is .Some(_) { return .Err(.StreamClosed) }
     match frame {
         .Close { code, reason } => {
+            if reason.len() > REASON_MAX { return .Err(.ReasonTooLong) }
             link.closed_code = .Some(code)
             link.closed_reason = reason.clone()
+            link.streams.clear()
+            link.unread_bytes = 0u64
+            link.datagrams_in.clear()
             .Ok(())
         },
         .Data { stream, bytes } => {
@@ -353,26 +358,34 @@ pub fn MuxLink.on_frame(mut link: MuxLink, frame: MuxFrame) -> Result<(), MuxErr
             if peer_opened && !link.admitted {
                 return .Err(.NotAdmitted)
             }
+            if bytes.len() > CHUNK_MAX {
+                return .Err(.ChunkTooLarge)
+            }
             let cap = if link.admitted { BUFFER_MAX } else { EARLY_BUFFER_MAX }
-            if link.unread_bytes + bytes.len() > cap {
+            if link.unread_bytes > cap || bytes.len() > cap - link.unread_bytes {
                 return .Err(.BufferExceeded)
             }
             let idx = match find_stream_idx(link.streams.view_of(), stream) {
-                .Some(i) => i,
+                .Some(i) => {
+                    if link.streams[i].fin || link.streams[i].reset_code is .Some(_) {
+                        return .Err(.StreamClosed)
+                    }
+                    i
+                },
                 .None => {
                     if !peer_opened { return .Err(.StreamNotFound) }
                     let ord = stream_ordinal(stream)
                     let high = if is_one_way(stream) { link.peer_uni_high } else { link.peer_bi_high }
-                    if ord >= high + STREAMS_AHEAD_MAX {
+                    if ord >= high && ord - high >= STREAMS_AHEAD_MAX {
                         return .Err(.StreamsAheadExceeded)
                     }
                     if link.streams.len() >= STREAMS_OPEN_MAX {
                         return .Err(.StreamsOpenExceeded)
                     }
                     if is_one_way(stream) {
-                        if ord + 1u32 > link.peer_uni_high { link.peer_uni_high = ord + 1u32 }
+                        if ord < 0xffffffffu32 && ord + 1u32 > link.peer_uni_high { link.peer_uni_high = ord + 1u32 }
                     } else {
-                        if ord + 1u32 > link.peer_bi_high { link.peer_bi_high = ord + 1u32 }
+                        if ord < 0xffffffffu32 && ord + 1u32 > link.peer_bi_high { link.peer_bi_high = ord + 1u32 }
                     }
                     link.streams.push(MuxStreamState {
                         id: stream,
@@ -477,7 +490,7 @@ pub fn validate_san_name(name: str) -> bool {
             }
         }
         if dots != 3u64 || part_len == 0u64 || part_val > 255u64 { return false }
-        if first_oct >= 224u64 && first_oct <= 239u64 { return false }
+        if first_oct == 0u64 || first_oct >= 224u64 { return false }
         return true
     }
     // Check DNS labels
@@ -548,8 +561,14 @@ pub fn check_wt_path(path: str) -> u16 {
 
 // --- Live OS Loopback TCP (Channel 0) + UDP (Channel 1) Carrier ---
 
-priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, MuxError> {
+    if timeout_ms > MAX_TIMEOUT_MS { return .Err(.InvalidTimeout) }
+    .Ok(timeout_ms.wrapping_mul(NS_PER_MS))
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> Result<u64, MuxError> needs { std.sys.Clock } {
+    let ns = validate_timeout_ms(timeout_ms)?
+    .Ok(std.sys.Clock.now().wrapping_add(ns))
 }
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
@@ -570,8 +589,8 @@ priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, MuxError> needs { std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn poll_fd_deadline(raw: i32, want_write: bool, deadline_ns: u64) -> Result<bool, MuxError> needs { std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 { return .Err(.SocketClosed) }
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
     let token = std.sys.Token { raw: POLL_TOKEN }
     let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
@@ -622,6 +641,7 @@ priv fn listen_tcp_loopback() -> Result<(i32, u16), MuxError> needs { std.sys.Ne
 
 priv fn write_len_frame_tcp(fd: i32, payload: [u8], timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if payload.len() > MAX_TCP_FRAME { return .Err(.ChunkTooLarge) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let tx = std.bytes.Bytes.with_capacity(4u64 + payload.len())
     let n32 = payload.len().to_u32()
     tx.push_byte((n32 >> 24u32).to_u8())
@@ -630,7 +650,6 @@ priv fn write_len_frame_tcp(fd: i32, payload: [u8], timeout_ms: u64) -> Result<(
     tx.push_byte((n32 & 0xffu32).to_u8())
     for i in 0u64..payload.len() { tx.push_byte(payload[i]) }
     let total = tx.len()
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sent = 0u64
     while sent < total {
         let f = std.os.from_raw(fd)
@@ -642,15 +661,15 @@ priv fn write_len_frame_tcp(fd: i32, payload: [u8], timeout_ms: u64) -> Result<(
                 if !is_retryable(e) { return .Err(.NetworkError) }
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
                 if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, true, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, true, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
     .Ok(())
 }
 
-priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn read_exact_tcp(fd: i32, want: u64, deadline_ns: u64) -> Result<Vec<u8>, MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if want > MAX_TCP_FRAME { return .Err(.ChunkTooLarge) }
     let out: Vec<u8> = Vec.with_capacity(want)
     while out.len() < want {
         let need = want - out.len()
@@ -660,14 +679,14 @@ priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, M
         let _ = std.os.into_raw(move f)
         match res {
             .Ok(n) => {
-                if n == 0u64 { return .Err(.InvalidFrame) }
-                for i in 0u64..chunk.len() { out.push(chunk.byte(i)) }
+                if n == 0u64 || n > need || chunk.len() > need { return .Err(.InvalidFrame) }
+                for i in 0u64..n { out.push(chunk.byte(i)) }
             },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
                 if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
@@ -675,10 +694,12 @@ priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, M
 }
 
 priv fn read_len_frame_tcp(fd: i32, timeout_ms: u64) -> Result<Vec<u8>, MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let hdr = read_exact_tcp(fd, 4u64, timeout_ms)?
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let hdr = read_exact_tcp(fd, 4u64, deadline_ns)?
     let n = read_u32_be(hdr.view_of(), 0u64).to_u64()
-    if n == 0u64 || n > MAX_TCP_FRAME { return .Err(.InvalidFrame) }
-    read_exact_tcp(fd, n, timeout_ms)
+    if n < 5u64 { return .Err(.InvalidFrame) }
+    if n > MAX_TCP_FRAME { return .Err(.ChunkTooLarge) }
+    read_exact_tcp(fd, n, deadline_ns)
 }
 
 /// Live loopback WebRTC/WebTransport mux host pairing Channel 0 (TCP) & Channel 1 (UDP).
@@ -735,7 +756,7 @@ pub fn WebRtcMuxHost.close(mut host: WebRtcMuxHost) needs { std.sys.Net } {
 
 pub fn WebRtcMuxHost.accept_channel0(mut host: WebRtcMuxHost, timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if host.closed { return .Err(.SocketClosed) }
-    let deadline_ns = deadline_from_ms(timeout_ms)
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     loop {
         let l = std.os.from_raw(host.tcp_listener_fd)
         let acc: Result<Option<i32>, MuxError> = try {
@@ -745,11 +766,15 @@ pub fn WebRtcMuxHost.accept_channel0(mut host: WebRtcMuxHost, timeout_ms: u64) -
         } catch { e => if is_retryable(e) { .Ok(.None) } else { .Err(.NetworkError) } }
         let _ = std.os.into_raw(move l)
         match acc {
-            .Ok(.Some(cfd)) => { host.tcp_conn_fd = cfd; return .Ok(()) },
+            .Ok(.Some(cfd)) => {
+                if host.tcp_conn_fd >= 0i32 { close_raw_fd(host.tcp_conn_fd) }
+                host.tcp_conn_fd = cfd
+                return .Ok(())
+            },
             .Ok(.None) => {
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
                 if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(host.tcp_listener_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if !poll_fd_deadline(host.tcp_listener_fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
             .Err(e) => return .Err(e),
         }
@@ -767,25 +792,41 @@ pub fn WebRtcMuxHost.check_request_path(mut host: WebRtcMuxHost, path: str) -> R
 
 pub fn WebRtcMuxHost.recv_mux_frame(mut host: WebRtcMuxHost, timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if host.closed || host.tcp_conn_fd < 0i32 { return .Err(.SocketClosed) }
-    let raw = read_len_frame_tcp(host.tcp_conn_fd, timeout_ms)?
+    // Close channel 0 on transport/framing errors so subsequent calls cannot read a desynced stream.
+    let raw = match read_len_frame_tcp(host.tcp_conn_fd, timeout_ms) {
+        .Ok(r) => r,
+        .Err(e) => {
+            close_raw_fd(host.tcp_conn_fd)
+            host.tcp_conn_fd = -1i32
+            return .Err(e)
+        },
+    }
     let frame = MuxFrame.decode(raw.view_of())?
     host.link.on_frame(frame)?
     host.frames_received += 1u64
+    if host.link.closed_code is .Some(_) {
+        close_raw_fd(host.tcp_conn_fd)
+        host.tcp_conn_fd = -1i32
+    }
     .Ok(())
 }
 
 pub fn WebRtcMuxHost.recv_datagram(mut host: WebRtcMuxHost, timeout_ms: u64) -> Result<(), MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if host.closed { return .Err(.SocketClosed) }
-    let deadline_ns = deadline_from_ms(timeout_ms)
+    if host.link.closed_code is .Some(_) { return .Err(.StreamClosed) }
+    if !host.link.admitted { return .Err(.NotAdmitted) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let probe_cap = DATAGRAM_MAX + 1u64
     loop {
-        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let buf = std.bytes.Bytes.with_capacity(probe_cap)
         let f = std.os.from_raw(host.udp_fd)
         let got: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
-            .Ok(std.sys.Net.recv_from(f, mut buf, 2048u64)?)
+            .Ok(std.sys.Net.recv_from(f, mut buf, probe_cap)?)
         } catch { e => .Err(e) }
         let _ = std.os.into_raw(move f)
         match got {
             .Ok(info) => {
+                if info.len > DATAGRAM_MAX { return .Err(.DatagramTooLarge) }
                 let vec: Vec<u8> = Vec.with_capacity(info.len)
                 for i in 0u64..info.len { vec.push(buf.byte(i)) }
                 host.link.on_datagram(vec.view_of())?
@@ -796,7 +837,7 @@ pub fn WebRtcMuxHost.recv_datagram(mut host: WebRtcMuxHost, timeout_ms: u64) -> 
                 if !is_retryable(e) { return .Err(.NetworkError) }
                 let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
                 if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(host.udp_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if !poll_fd_deadline(host.udp_fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
@@ -815,6 +856,7 @@ pub fn WebRtcMuxClient.connect_loopback(
     host_udp_port: u16,
     timeout_ms: u64,
 ) -> Result<WebRtcMuxClient, MuxError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let started = try {
         std.sys.Net.connect_start(std.sys.SocketAddr.localhost(host_tcp_port))?
     } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
@@ -826,7 +868,7 @@ pub fn WebRtcMuxClient.connect_loopback(
         },
         .InProgress { fd } => {
             let raw = std.os.into_raw(move fd)
-            let ready = match poll_fd(raw, true, timeout_ms) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); return .Err(e) } }
+            let ready = match poll_fd_deadline(raw, true, deadline_ns) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); return .Err(e) } }
             if !ready { close_raw_fd(raw); return .Err(.TimedOut) }
             let f = std.os.from_raw(raw)
             let ok = try { std.sys.Net.connect_finish(f)?; std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
@@ -874,6 +916,7 @@ pub fn WebRtcMuxClient.send_datagram(
     payload: [u8],
 ) -> Result<u64, MuxError> needs { std.sys.Net } {
     if cli.closed { return .Err(.SocketClosed) }
+    if payload.len() > DATAGRAM_MAX { return .Err(.DatagramTooLarge) }
     let f = std.os.from_raw(cli.udp_fd)
     let res: Result<u64, MuxError> = try {
         .Ok(std.sys.Net.send_to(f, std.sys.SocketAddr.localhost(cli.host_udp_port), payload)?)
