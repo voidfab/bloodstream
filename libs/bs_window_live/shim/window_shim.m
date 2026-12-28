@@ -12,7 +12,10 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#include <dns_sd.h>
+#include <poll.h>
 #include <pthread.h>
+#include <time.h>
 #endif
 
 #define BS_WIN_ERR_BUF_SIZE 512u
@@ -1193,6 +1196,293 @@ int32_t bs_win_destroy(uint64_t handle) {
     return BS_WIN_OK;
 }
 
+static uint64_t bs_win_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0u;
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static size_t bs_win_sanitize_ascii_name(const char *src, size_t src_len, char *out, size_t cap) {
+    if (out == NULL || cap == 0u) {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (src == NULL || src_len == 0u || cap < 2u) {
+        return 0u;
+    }
+    size_t lim = cap - 1u;
+    size_t n = 0u;
+    for (size_t i = 0u; i < src_len && n < lim; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20u || c >= 0x7Fu || c == (unsigned char)'|') {
+            continue;
+        }
+        if (c == (unsigned char)' ' && n == 0u) {
+            continue;
+        }
+        out[n++] = (char)c;
+    }
+    while (n > 0u && out[n - 1u] == ' ') {
+        n--;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static void bs_win_append_line(uint8_t *out_buf, size_t cap, size_t *pos, const char *prefix, const char *name, size_t name_len) {
+    if (out_buf == NULL || pos == NULL || name == NULL || name_len == 0u) {
+        return;
+    }
+    size_t plen = prefix != NULL ? strlen(prefix) : 0u;
+    if (*pos >= cap) {
+        return;
+    }
+    size_t rem = cap - *pos;
+    if (plen > rem || name_len > rem - plen || 1u > rem - plen - name_len) {
+        return;
+    }
+    if (plen > 0u) {
+        memcpy(out_buf + *pos, prefix, plen);
+        *pos += plen;
+    }
+    memcpy(out_buf + *pos, name, name_len);
+    *pos += name_len;
+    out_buf[(*pos)++] = (uint8_t)'\n';
+}
+
+int32_t bs_win_list_screens(uint8_t *out_buf, size_t cap, uint64_t *out_len) {
+    bs_win_clear_error();
+    if (out_len == NULL || (cap > 0u && out_buf == NULL)) {
+        bs_win_set_error("invalid buffer arguments for list_screens");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_len = 0u;
+    if (!bs_win_has_display() || ![NSThread isMainThread]) {
+        return BS_WIN_OK;
+    }
+    size_t pos = 0u;
+    @autoreleasepool {
+        NSScreen *main_scr = [NSScreen mainScreen];
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        for (NSScreen *scr in screens) {
+            NSString *raw = nil;
+            if (@available(macOS 10.15, *)) {
+                raw = [scr localizedName];
+            }
+            const char *utf8 = raw != nil ? [raw UTF8String] : NULL;
+            char clean[128];
+            size_t nlen = bs_win_sanitize_ascii_name(utf8, utf8 != NULL ? strlen(utf8) : 0u, clean, sizeof(clean));
+            if (nlen == 0u) {
+                memcpy(clean, "Display", 8u);
+                nlen = 7u;
+            }
+            const char *tag = (scr == main_scr) ? "MAIN|" : "EXT|";
+            bs_win_append_line(out_buf, cap, &pos, tag, clean, nlen);
+        }
+    }
+    *out_len = (uint64_t)pos;
+    return BS_WIN_OK;
+}
+
+#define BS_WIN_AIRPLAY_MAX_NAMES 32u
+#define BS_WIN_AIRPLAY_NAME_CAP 128u
+
+typedef struct {
+    char names[BS_WIN_AIRPLAY_MAX_NAMES][BS_WIN_AIRPLAY_NAME_CAP];
+    size_t lens[BS_WIN_AIRPLAY_MAX_NAMES];
+    size_t count;
+} BsWinAirPlayList;
+
+static bool bs_win_airplay_contains(const BsWinAirPlayList *list, const char *name, size_t nlen) {
+    for (size_t i = 0u; i < list->count; i++) {
+        if (list->lens[i] == nlen && strncasecmp(list->names[i], name, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void DNSSD_API bs_win_airplay_browse_cb(
+    DNSServiceRef sd_ref,
+    DNSServiceFlags flags,
+    uint32_t interface_index,
+    DNSServiceErrorType err,
+    const char *service_name,
+    const char *regtype,
+    const char *reply_domain,
+    void *ctx) {
+    (void)sd_ref;
+    (void)interface_index;
+    (void)regtype;
+    (void)reply_domain;
+    if (err != kDNSServiceErr_NoError || (flags & kDNSServiceFlagsAdd) == 0u || service_name == NULL || ctx == NULL) {
+        return;
+    }
+    BsWinAirPlayList *list = (BsWinAirPlayList *)ctx;
+    if (list->count >= BS_WIN_AIRPLAY_MAX_NAMES) {
+        return;
+    }
+    char clean[BS_WIN_AIRPLAY_NAME_CAP];
+    size_t nlen = bs_win_sanitize_ascii_name(service_name, strlen(service_name), clean, sizeof(clean));
+    if (nlen == 0u || bs_win_airplay_contains(list, clean, nlen)) {
+        return;
+    }
+    memcpy(list->names[list->count], clean, nlen + 1u);
+    list->lens[list->count] = nlen;
+    list->count++;
+}
+
+int32_t bs_win_discover_airplay(uint8_t *out_buf, size_t cap, uint32_t timeout_ms, uint64_t *out_len) {
+    bs_win_clear_error();
+    if (out_len == NULL || (cap > 0u && out_buf == NULL)) {
+        bs_win_set_error("invalid buffer arguments for discover_airplay");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_len = 0u;
+    uint32_t clamped = timeout_ms > BS_WIN_MAX_DISCOVER_MS ? BS_WIN_MAX_DISCOVER_MS : timeout_ms;
+    if (clamped == 0u) {
+        return BS_WIN_OK;
+    }
+    BsWinAirPlayList list;
+    memset(&list, 0, sizeof(list));
+    DNSServiceRef sd = NULL;
+    DNSServiceErrorType err = DNSServiceBrowse(
+        &sd,
+        0u,
+        0u,
+        "_airplay._tcp.",
+        NULL,
+        bs_win_airplay_browse_cb,
+        &list);
+    if (err != kDNSServiceErr_NoError || sd == NULL) {
+        if (sd != NULL) {
+            DNSServiceRefDeallocate(sd);
+        }
+        return BS_WIN_OK;
+    }
+    int fd = DNSServiceRefSockFD(sd);
+    if (fd >= 0) {
+        uint64_t start_ms = bs_win_monotonic_ms();
+        uint64_t deadline_ms = start_ms + (uint64_t)clamped;
+        while (list.count < BS_WIN_AIRPLAY_MAX_NAMES) {
+            uint64_t now_ms = bs_win_monotonic_ms();
+            if (now_ms >= deadline_ms) {
+                break;
+            }
+            uint64_t rem = deadline_ms - now_ms;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1u, (int)rem);
+            if (prc <= 0) {
+                break;
+            }
+            if ((pfd.revents & POLLIN) == 0) {
+                break;
+            }
+            DNSServiceErrorType proc_err = DNSServiceProcessResult(sd);
+            if (proc_err != kDNSServiceErr_NoError) {
+                break;
+            }
+        }
+    }
+    DNSServiceRefDeallocate(sd);
+    size_t pos = 0u;
+    for (size_t i = 0u; i < list.count; i++) {
+        bs_win_append_line(out_buf, cap, &pos, NULL, list.names[i], list.lens[i]);
+    }
+    *out_len = (uint64_t)pos;
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_toggle_external_screen(uint64_t handle, const uint8_t *pref, size_t pref_len, int32_t *out_state) {
+    bs_win_clear_error();
+    if (out_state == NULL || (pref_len > 0u && pref == NULL)) {
+        bs_win_set_error("invalid arguments for toggle_external_screen");
+        return BS_WIN_ERR_INVALID;
+    }
+    *out_state = -1;
+    bool headless = true;
+    NSWindow *win = nil;
+    pthread_mutex_lock(&g_mu);
+    uint32_t idx = 0u;
+    if (!bs_win_lookup_locked(handle, &idx)) {
+        pthread_mutex_unlock(&g_mu);
+        bs_win_set_error("invalid window handle");
+        return BS_WIN_ERR_STATE;
+    }
+    headless = g_slots[idx].headless;
+    win = g_slots[idx].window;
+    pthread_mutex_unlock(&g_mu);
+    if (headless || win == nil || ![NSThread isMainThread] || !bs_win_has_display()) {
+        return BS_WIN_OK;
+    }
+    @autoreleasepool {
+        NSScreen *main_scr = [NSScreen mainScreen];
+        if (main_scr == nil) {
+            return BS_WIN_OK;
+        }
+        if (win.screen != nil && win.screen != main_scr) {
+            [win setFrame:[main_scr visibleFrame] display:YES animate:YES];
+            [win makeKeyAndOrderFront:nil];
+            *out_state = 0;
+            return BS_WIN_OK;
+        }
+        char pref_clean[128];
+        size_t clean_len = 0u;
+        if (pref_len > 0u) {
+            size_t bounded = pref_len > 127u ? 127u : pref_len;
+            clean_len = bs_win_sanitize_ascii_name((const char *)pref, bounded, pref_clean, sizeof(pref_clean));
+        }
+        NSString *pref_ns = clean_len > 0u
+            ? [[NSString alloc] initWithBytes:pref_clean length:clean_len encoding:NSASCIIStringEncoding]
+            : nil;
+        NSScreen *target = nil;
+        for (NSScreen *scr in [NSScreen screens]) {
+            if (scr == main_scr) {
+                continue;
+            }
+            if (pref_ns == nil || pref_ns.length == 0u) {
+                target = scr;
+                break;
+            }
+            NSString *sname = nil;
+            if (@available(macOS 10.15, *)) {
+                sname = [scr localizedName];
+            }
+            if (sname != nil && [sname rangeOfString:pref_ns options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                target = scr;
+                break;
+            }
+        }
+        if (target == nil) {
+            *out_state = -1;
+            return BS_WIN_OK;
+        }
+        [win setFrame:[target visibleFrame] display:YES animate:YES];
+        [win makeKeyAndOrderFront:nil];
+        *out_state = 1;
+    }
+    return BS_WIN_OK;
+}
+
+int32_t bs_win_open_display_picker(void) {
+    bs_win_clear_error();
+    if (![NSThread isMainThread] || !bs_win_has_display()) {
+        return BS_WIN_OK;
+    }
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Displays-Settings.extension"];
+        if (url != nil) {
+            [[NSWorkspace sharedWorkspace] openURL:url];
+        }
+    }
+    return BS_WIN_OK;
+}
+
 #else
 
 int32_t bs_win_create(
@@ -1263,6 +1553,28 @@ int32_t bs_win_queue_stats(uint64_t handle, uint64_t *out_len, uint64_t *out_dro
 }
 int32_t bs_win_destroy(uint64_t handle) {
     (void)handle;
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_list_screens(uint8_t *out_buf, size_t cap, uint64_t *out_len) {
+    (void)out_buf; (void)cap;
+    if (out_len != NULL) { *out_len = 0u; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_discover_airplay(uint8_t *out_buf, size_t cap, uint32_t timeout_ms, uint64_t *out_len) {
+    (void)out_buf; (void)cap; (void)timeout_ms;
+    if (out_len != NULL) { *out_len = 0u; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_toggle_external_screen(uint64_t handle, const uint8_t *pref, size_t pref_len, int32_t *out_state) {
+    (void)handle; (void)pref; (void)pref_len;
+    if (out_state != NULL) { *out_state = -1; }
+    bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
+    return BS_WIN_ERR_UNSUPPORTED;
+}
+int32_t bs_win_open_display_picker(void) {
     bs_win_set_error("bs_window_live native windowing is only implemented on macOS");
     return BS_WIN_ERR_UNSUPPORTED;
 }

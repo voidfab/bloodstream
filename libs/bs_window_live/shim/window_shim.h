@@ -17,6 +17,8 @@ extern "C" {
 #define BS_WIN_MAX_DT_S 0.1
 #define BS_WIN_DEFAULT_VSYNC_HZ 60.0
 #define BS_WIN_KEY_ESCAPE 53u
+#define BS_WIN_MAX_DISCOVER_MS 400u
+#define BS_WIN_SCREEN_BUF_MAX 4096u
 
 enum {
     BS_WIN_OK = 0,
@@ -120,6 +122,22 @@ int32_t bs_win_poll_event(
 int32_t bs_win_queue_stats(uint64_t handle, uint64_t *out_len, uint64_t *out_dropped);
 
 int32_t bs_win_destroy(uint64_t handle);
+
+int32_t bs_win_list_screens(uint8_t *out_buf, size_t cap, uint64_t *out_len);
+
+int32_t bs_win_discover_airplay(
+    uint8_t *out_buf,
+    size_t cap,
+    uint32_t timeout_ms,
+    uint64_t *out_len);
+
+int32_t bs_win_toggle_external_screen(
+    uint64_t handle,
+    const uint8_t *pref,
+    size_t pref_len,
+    int32_t *out_state);
+
+int32_t bs_win_open_display_picker(void);
 
 #ifdef __cplusplus
 }
