@@ -27,6 +27,83 @@ pub const MAX_TIMEOUT_MS: u64 = 60000u64
 pub const MAX_UDP_DATAGRAM_BYTES: u64 = 2048u64
 /// Maximum bound Wake-on-LAN sink routes stored per `WakeDaemon`.
 pub const DEFAULT_MAX_SINKS: u64 = 64u64
+/// Four-byte wire magic for Ed25519-signed wake packet wrappers (`"RWKS"`).
+pub const SIGNED_WAKE_MAGIC: [u8; 4] = [0x52u8, 0x57u8, 0x4bu8, 0x53u8]
+/// Wire version for `"RWKS"` signed wake packet wrappers.
+pub const SIGNED_WAKE_VERSION: u8 = 1u8
+/// Fixed header length for `"RWKS"` signed wake packet wrappers (`4 + 1 + 64 = 69`).
+pub const SIGNED_WAKE_HEADER_BYTES: u64 = 69u64
+
+priv struct WakeSignerKey {
+    sender_tag: str,
+    pub_key: [u8; 32],
+}
+
+priv fn is_zero_32(b: [u8; 32]) -> bool {
+    let acc = 0u8
+    for i in 0u64..32u64 { acc = acc | b[i] }
+    acc == 0u8
+}
+
+priv fn has_signed_wake_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0u64] == SIGNED_WAKE_MAGIC[0u64]
+        && bytes[1u64] == SIGNED_WAKE_MAGIC[1u64]
+        && bytes[2u64] == SIGNED_WAKE_MAGIC[2u64]
+        && bytes[3u64] == SIGNED_WAKE_MAGIC[3u64]
+}
+
+priv fn find_signer_key(keys: Vec<WakeSignerKey>, sender_tag: str) -> Option<[u8; 32]> {
+    for i in 0u64..keys.len() {
+        if str_eq(keys[i].sender_tag, sender_tag) {
+            return .Some(keys[i].pub_key)
+        }
+    }
+    .None
+}
+
+/// Encodes and Ed25519-signs a `bm_reach_wake.WakePacket` into a `"RWKS"` v1 wrapper.
+pub fn encode_signed_wake_packet(
+    pkt: bm_reach_wake.WakePacket,
+    signer_seed: [u8; 32],
+) -> Result<Vec<u8>, WakeLiveError> {
+    if is_zero_32(signer_seed) {
+        return .Err(.InvalidInput)
+    }
+    let inner = match pkt.encode() {
+        .Ok(b) => copy_bytes_to_vec(b, b.len()),
+        .Err(e) => return .Err(.WakeError(e.kind)),
+    }
+    if SIGNED_WAKE_HEADER_BYTES + inner.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    let sig = sign_wake_packet_ed25519(signer_seed, pkt.target_tag, pkt.nonce, pkt.issued_at_ms)
+    let out: Vec<u8> = Vec.with_capacity(SIGNED_WAKE_HEADER_BYTES + inner.len())
+    for i in 0u64..4u64 { out.push(SIGNED_WAKE_MAGIC[i]) }
+    out.push(SIGNED_WAKE_VERSION)
+    for i in 0u64..64u64 { out.push(sig[i]) }
+    for i in 0u64..inner.len() { out.push(inner[i]) }
+    .Ok(out)
+}
+
+/// Decodes a `"RWKS"` v1 signed wake wrapper into `(sig64, inner_rwkp_wire)`.
+pub fn decode_signed_wake_packet(wire: [u8]) -> Result<([u8; 64], Vec<u8>), WakeLiveError> {
+    if wire.len() <= SIGNED_WAKE_HEADER_BYTES || !has_signed_wake_magic(wire) {
+        return .Err(.InvalidInput)
+    }
+    if wire.len() > MAX_UDP_DATAGRAM_BYTES {
+        return .Err(.DatagramTooLarge)
+    }
+    if wire[4u64] != SIGNED_WAKE_VERSION {
+        return .Err(.InvalidInput)
+    }
+    let sig: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { sig[i] = wire[5u64 + i] }
+    let inner_len = wire.len() - SIGNED_WAKE_HEADER_BYTES
+    let inner: Vec<u8> = Vec.with_capacity(inner_len)
+    for i in 0u64..inner_len { inner.push(wire[SIGNED_WAKE_HEADER_BYTES + i]) }
+    .Ok((sig, inner))
+}
 /// Explicit framing-only and redaction disclaimer included in every JSON snapshot.
 pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: caller supplies cryptographic packet verification and broadcast policy; MACs, relay endpoints, and socket addresses are redacted"
 
@@ -153,6 +230,10 @@ pub struct WakeDaemon {
     pub presence_heartbeats_received: u64,
     pub presence_ticks_received: u64,
     pub presence_packets_rejected: u64,
+    pub wake_sigs_verified: u64,
+    pub wake_sigs_rejected: u64,
+    signer_keys: Vec<WakeSignerKey>,
+    require_signed_wake: bool,
     sink_targets: Vec<TargetSinkRoute>,
     recent_nonces: Vec<[u8; 16]>,
     nonce_cursor: u64,
@@ -837,6 +918,19 @@ pub fn WakeClient.send_raw_bytes(
     send_udp_bytes(client.raw_fd, target, payload)
 }
 
+/// Encodes, Ed25519-signs (`"RWKS"` v1), and sends a `bm_reach_wake.WakePacket` over OS UDP.
+pub fn WakeClient.send_signed_wake_packet(
+    mut client: WakeClient,
+    target: std.sys.SocketAddr,
+    pkt: bm_reach_wake.WakePacket,
+    signer_seed: [u8; 32],
+) -> Result<u64, WakeLiveError> needs { std.sys.Net } {
+    let payload = encode_signed_wake_packet(pkt, signer_seed)?
+    let sent = send_udp_bytes(client.raw_fd, target, payload)?
+    client.wake_packets_sent = client.wake_packets_sent.wrapping_add(1u64)
+    .Ok(sent)
+}
+
 /// Encodes and sends a `bm_reach_wake.WakePacket` (`RWKP`, `reach/wake/1`) over OS UDP.
 pub fn WakeClient.send_wake_packet(
     mut client: WakeClient,
@@ -961,6 +1055,10 @@ pub fn WakeDaemon.bind_loopback(
         presence_heartbeats_received: 0u64,
         presence_ticks_received: 0u64,
         presence_packets_rejected: 0u64,
+        wake_sigs_verified: 0u64,
+        wake_sigs_rejected: 0u64,
+        signer_keys: [],
+        require_signed_wake: false,
         sink_targets: [],
         recent_nonces: [],
         nonce_cursor: 0u64,
@@ -1068,6 +1166,30 @@ pub fn WakeDaemon.prune_expired(mut d: WakeDaemon, now_ms: u64) -> u64 {
     pruned
 }
 
+/// Registers an authorized Ed25519 signer public key for `sender_tag`.
+pub fn WakeDaemon.register_signer_key(
+    mut d: WakeDaemon,
+    sender_tag: str,
+    pub_key: [u8; 32],
+) -> Result<(), WakeLiveError> {
+    if !is_valid_ascii_tag(sender_tag) || is_zero_32(pub_key) {
+        return .Err(.InvalidInput)
+    }
+    for i in 0u64..d.signer_keys.len() {
+        if str_eq(d.signer_keys[i].sender_tag, sender_tag) {
+            d.signer_keys[i].pub_key = pub_key
+            return .Ok(())
+        }
+    }
+    d.signer_keys.push(WakeSignerKey { sender_tag: sender_tag.clone(), pub_key: pub_key })
+    .Ok(())
+}
+
+/// Requires `"RWKS"` Ed25519-signed `WakePacket` frames when `required` is true.
+pub fn WakeDaemon.set_require_signed_wake(mut d: WakeDaemon, required: bool) {
+    d.require_signed_wake = required
+}
+
 /// Monotonically advances the daemon's `WakeReplayGuard` minimum sequence floor.
 pub fn WakeDaemon.advance_replay_floor(mut d: WakeDaemon, new_floor: u64) {
     d.guard.advance_floor(new_floor)
@@ -1082,13 +1204,47 @@ pub fn WakeDaemon.serve_wake_once(
     timeout_ms: u64,
 ) -> Result<WakeDispatchResult, WakeLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let dg = recv_udp_bytes(d.wake_fd, MAX_UDP_DATAGRAM_BYTES, timeout_ms)?
-    let wire_bytes = vec_to_bytes(dg.bytes)
+    let is_signed = has_signed_wake_magic(dg.bytes)
+    let sig64: [u8; 64] = [0u8; 64]
+    let inner_vec: Vec<u8> = []
+    if is_signed {
+        match decode_signed_wake_packet(dg.bytes) {
+            .Ok((s, inner)) => {
+                sig64 = s
+                inner_vec = inner
+            },
+            .Err(e) => {
+                d.wake_sigs_rejected = d.wake_sigs_rejected.wrapping_add(1u64)
+                d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+                return .Err(e)
+            },
+        }
+    } else if d.require_signed_wake {
+        d.wake_sigs_rejected = d.wake_sigs_rejected.wrapping_add(1u64)
+        d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+        return .Err(.InvalidInput)
+    }
+    let wire_bytes = if is_signed { vec_to_bytes(inner_vec) } else { vec_to_bytes(dg.bytes) }
     let pkt = match bm_reach_wake.WakePacket.decode(wire_bytes) {
         .Ok(p) => p,
         .Err(e) => {
+            if is_signed { d.wake_sigs_rejected = d.wake_sigs_rejected.wrapping_add(1u64) }
             d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
             return .Err(.WakeError(e.kind))
         },
+    }
+    // Verify Ed25519 signature BEFORE mutating the replay guard so forged frames cannot poison state.
+    if is_signed {
+        let sig_ok = match find_signer_key(d.signer_keys, pkt.sender_tag) {
+            .Some(pk) => verify_wake_packet_ed25519(pk, pkt.target_tag, pkt.nonce, pkt.issued_at_ms, sig64),
+            .None => false,
+        }
+        if !sig_ok {
+            d.wake_sigs_rejected = d.wake_sigs_rejected.wrapping_add(1u64)
+            d.wake_packets_rejected = d.wake_packets_rejected.wrapping_add(1u64)
+            return .Err(.InvalidInput)
+        }
+        d.wake_sigs_verified = d.wake_sigs_verified.wrapping_add(1u64)
     }
     let probe_guard = d.guard
     match probe_guard.check_and_record(pkt, now_ms) {
@@ -1247,6 +1403,12 @@ pub fn WakeDaemon.snapshot_json(d: WakeDaemon) -> str {
     out.push_u64(d.presence_ticks_received)
     out.push_str(",\"presence_packets_rejected\":")
     out.push_u64(d.presence_packets_rejected)
+    out.push_str(",\"wake_ed25519_required\":")
+    push_bool(mut out, d.require_signed_wake)
+    out.push_str(",\"wake_sigs_verified\":")
+    out.push_u64(d.wake_sigs_verified)
+    out.push_str(",\"wake_sigs_rejected\":")
+    out.push_u64(d.wake_sigs_rejected)
     out.push_str(",\"core\":")
     out.push_str(bm_reach_wake.snapshot_json(d.guard, d.registry, d.presence))
     out.push_byte(125u8)

@@ -34,6 +34,10 @@ pub const MAX_ACTIVE_SESSIONS: u64 = 256u64
 pub const MAX_REASON_BYTES: u64 = 128u64
 /// Maximum byte length of a delegated admission identifier.
 pub const MAX_ADMISSION_ID_LEN: u64 = 64u64
+/// `BRCH` v1 header flag indicating ChaCha20-Poly1305 sealed frame payload.
+pub const FLAG_SEALED: u8 = 0x01u8
+/// `BRCH` v1 header flag indicating X25519 public key prefix on `Connect`/`Admit`.
+pub const FLAG_CRYPTO_HS: u8 = 0x02u8
 
 priv const MAGIC_0: u8 = 0x42u8
 priv const MAGIC_1: u8 = 0x52u8
@@ -261,6 +265,10 @@ pub struct ActiveSession {
     pub closed: bool,
     pub close_code: bm_reach_core.CloseCode,
     pub peer_addr: std.sys.SocketAddr,
+    priv has_session_keys: bool,
+    priv session_keys: ReachSessionKeys,
+    priv last_recv_seq: u64,
+    priv has_recv_seq: bool,
 }
 
 /// Cumulative telemetry counters for a live Reach server.
@@ -320,6 +328,9 @@ pub struct ReachUdpServer {
     pub next_session_id: u64,
     pub max_datagram_bytes: u64,
     pub metrics: ServerMetrics,
+    priv has_session_key: bool,
+    priv server_priv: [u8; 32],
+    priv server_pub: [u8; 32],
 }
 
 /// Live OS loopback UDP Reach client bound on `127.0.0.1:0`.
@@ -334,6 +345,14 @@ pub struct ReachUdpClient {
     pub via_delegation: bool,
     pub next_seq: u64,
     pub last_close_code: bm_reach_core.CloseCode,
+    priv has_session_keys: bool,
+    priv awaiting_hs: bool,
+    priv client_priv: [u8; 32],
+    priv client_pub: [u8; 32],
+    priv hs_alpn: bm_reach_core.Alpn,
+    priv session_keys: ReachSessionKeys,
+    priv last_recv_seq: u64,
+    priv has_recv_seq: bool,
 }
 
 /// Live OS loopback TCP Reach listener enforcing `bm_reach_core.AcceptGate` before payload handling.
@@ -345,6 +364,9 @@ pub struct ReachTcpServer {
     pub next_session_id: u64,
     pub max_datagram_bytes: u64,
     pub metrics: ServerMetrics,
+    priv has_session_key: bool,
+    priv server_priv: [u8; 32],
+    priv server_pub: [u8; 32],
 }
 
 /// Live OS loopback TCP Reach stream connection (used by both client and accepted server side).
@@ -361,6 +383,14 @@ pub struct ReachTcpConn {
     pub door_hello_seen: bool,
     pub next_seq: u64,
     pub last_close_code: bm_reach_core.CloseCode,
+    priv has_session_keys: bool,
+    priv awaiting_hs: bool,
+    priv client_priv: [u8; 32],
+    priv client_pub: [u8; 32],
+    priv hs_alpn: bm_reach_core.Alpn,
+    priv session_keys: ReachSessionKeys,
+    priv last_recv_seq: u64,
+    priv has_recv_seq: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,13 +1057,68 @@ pub fn read_receipt_file(path: str, max_bytes: u64) -> Result<str, ReachLiveErro
 // `BRCH` v1 CRC32C wire framing codecs
 // ---------------------------------------------------------------------------
 
-/// Encodes a `BRCH` v1 wire frame with Castagnoli CRC32C trailer.
-pub fn encode_wire_frame(
+priv fn zero_session_keys() -> ReachSessionKeys {
+    ReachSessionKeys { c2s_key: [0u8; 32], s2c_key: [0u8; 32] }
+}
+
+priv fn is_zero_key_32(b: [u8; 32]) -> bool {
+    let acc = 0u8
+    for i in 0u64..32u64 { acc = acc | b[i] }
+    acc == 0u8
+}
+
+priv fn push_hex_32(mut out: std.bytes.Bytes, raw: [u8; 32]) {
+    for i in 0u64..32u64 {
+        out.push_byte(hex_digit_lower(raw[i] >> 4u8))
+        out.push_byte(hex_digit_lower(raw[i]))
+    }
+}
+
+priv fn hs_transcript_context(
+    alpn: bm_reach_core.Alpn,
+    client_pub: [u8; 32],
+    server_pub: [u8; 32],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str(alpn.as_str())
+    out.push_byte(B_COLON)
+    push_hex_32(mut out, client_pub)
+    out.push_byte(B_COLON)
+    push_hex_32(mut out, server_pub)
+    out.into_str_lossy()
+}
+
+priv fn prepend_pub32(pub_key: [u8; 32], rest: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32u64 + rest.len())
+    for i in 0u64..32u64 { out.push(pub_key[i]) }
+    for i in 0u64..rest.len() { out.push(rest[i]) }
+    out
+}
+
+priv fn split_hs_payload(raw: [u8]) -> Result<([u8; 32], Vec<u8>), ReachLiveError> {
+    if raw.len() <= 32u64 {
+        return .Err(.TruncatedFrame)
+    }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { pk[i] = raw[i] }
+    if is_zero_key_32(pk) {
+        return .Err(.InvalidPayload)
+    }
+    let rest: Vec<u8> = Vec.with_capacity(raw.len() - 32u64)
+    for i in 32u64..raw.len() { rest.push(raw[i]) }
+    .Ok((pk, rest))
+}
+
+priv fn encode_wire_frame_flags(
     kind: FrameKind,
+    flags: u8,
     session_id: u64,
     seq: u64,
     payload: [u8],
 ) -> Result<Vec<u8>, ReachLiveError> {
+    if flags != 0u8 && flags != FLAG_SEALED && flags != FLAG_CRYPTO_HS {
+        return .Err(.BadFlags)
+    }
     let body_len = WIRE_HEADER_SIZE + payload.len()
     let total_len = body_len + WIRE_TRAILER_SIZE
     if total_len > MAX_WIRE_FRAME_BYTES || payload.len() > 65535u64 {
@@ -1046,7 +1131,7 @@ pub fn encode_wire_frame(
     out.push(MAGIC_3)
     out.push(WIRE_VERSION)
     out.push(kind.wire_id())
-    out.push(0u8)
+    out.push(flags)
     out.push(0u8)
     push_u64_be(mut out, session_id)
     push_u64_be(mut out, seq)
@@ -1059,8 +1144,7 @@ pub fn encode_wire_frame(
     .Ok(out)
 }
 
-/// Decodes and CRC32C-verifies a `BRCH` v1 wire frame.
-pub fn decode_wire_frame(raw: [u8]) -> Result<WireFrame, ReachLiveError> {
+priv fn decode_wire_frame_flags(raw: [u8]) -> Result<(WireFrame, u8), ReachLiveError> {
     let n = raw.len()
     if n > MAX_WIRE_FRAME_BYTES {
         return .Err(.FrameTooLarge)
@@ -1078,7 +1162,8 @@ pub fn decode_wire_frame(raw: [u8]) -> Result<WireFrame, ReachLiveError> {
         .Some(k) => k,
         .None => return .Err(.BadFrameKind),
     }
-    if raw[6u64] != 0u8 || raw[7u64] != 0u8 {
+    let flags = raw[6u64]
+    if (flags != 0u8 && flags != FLAG_SEALED && flags != FLAG_CRYPTO_HS) || raw[7u64] != 0u8 {
         return .Err(.BadFlags)
     }
     let session_id = read_u64_be(raw, 8u64)
@@ -1104,13 +1189,32 @@ pub fn decode_wire_frame(raw: [u8]) -> Result<WireFrame, ReachLiveError> {
     for i in 0u64..payload_len {
         payload.push(raw[WIRE_HEADER_SIZE + i])
     }
-    .Ok(WireFrame {
+    .Ok((WireFrame {
         kind: kind,
         session_id: session_id,
         seq: seq,
         payload: payload,
         crc32c: stored_crc,
-    })
+    }, flags))
+}
+
+/// Encodes a `BRCH` v1 wire frame with Castagnoli CRC32C trailer.
+pub fn encode_wire_frame(
+    kind: FrameKind,
+    session_id: u64,
+    seq: u64,
+    payload: [u8],
+) -> Result<Vec<u8>, ReachLiveError> {
+    encode_wire_frame_flags(kind, 0u8, session_id, seq, payload)
+}
+
+/// Decodes and CRC32C-verifies a `BRCH` v1 wire frame.
+pub fn decode_wire_frame(raw: [u8]) -> Result<WireFrame, ReachLiveError> {
+    let (frame, flags) = decode_wire_frame_flags(raw)?
+    if flags != 0u8 {
+        return .Err(.BadFlags)
+    }
+    .Ok(frame)
 }
 
 /// Encodes a `Connect` request payload carrying `PeerId`, `Alpn`, and optional `DelegatedAdmission`.
@@ -1649,10 +1753,10 @@ priv fn tcp_read_exact_raw(
     .Ok(out)
 }
 
-priv fn tcp_recv_wire_frame_raw(
+priv fn tcp_recv_wire_frame_flags_raw(
     raw: i32,
     timeout_ms: u64,
-) -> Result<WireFrame, ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Result<(WireFrame, u8), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let hdr = tcp_read_exact_raw(raw, WIRE_HEADER_SIZE, timeout_ms)?
     if hdr[0u64] != MAGIC_0 || hdr[1u64] != MAGIC_1 || hdr[2u64] != MAGIC_2 || hdr[3u64] != MAGIC_3 {
         return .Err(.BadMagic)
@@ -1673,7 +1777,7 @@ priv fn tcp_recv_wire_frame_raw(
     for i in 0u64..rest.len() {
         full.push(rest[i])
     }
-    decode_wire_frame(full.view_of())
+    decode_wire_frame_flags(full.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -1695,7 +1799,34 @@ pub fn ReachUdpServer.bind_loopback(
         next_session_id: 1u64,
         max_datagram_bytes: MAX_DATAGRAM_BYTES,
         metrics: ServerMetrics.zero(),
+        has_session_key: false,
+        server_priv: [0u8; 32],
+        server_pub: [0u8; 32],
     })
+}
+
+/// Enables real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 encrypted sessions on `s`.
+/// Once set, unencrypted `Connect` and unsealed session frames fail closed.
+pub fn ReachUdpServer.set_session_key(
+    mut s: ReachUdpServer,
+    server_priv: [u8; 32],
+) -> Result<(), ReachLiveError> {
+    if is_zero_key_32(server_priv) {
+        return .Err(.InvalidParameter)
+    }
+    let pub_key = std.crypto.x25519_public(server_priv)
+    if is_zero_key_32(pub_key) {
+        return .Err(.InvalidParameter)
+    }
+    s.server_priv = server_priv
+    s.server_pub = pub_key
+    s.has_session_key = true
+    .Ok(())
+}
+
+/// Returns the server's X25519 public key when session crypto is enabled.
+pub fn ReachUdpServer.server_public_key(s: ReachUdpServer) -> Option<[u8; 32]> {
+    if s.has_session_key { .Some(s.server_pub) } else { .None }
 }
 
 /// Loads a paired-peer registry fail-closed from disk and binds a loopback UDP Reach server.
@@ -1786,8 +1917,8 @@ pub fn ReachUdpServer.step_once(
         return .Err(.SessionClosed)
     }
     let (peer, raw) = recv_udp_bytes(s.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
-    let frame = match decode_wire_frame(raw.view_of()) {
-        .Ok(f) => f,
+    let (frame, flags) = match decode_wire_frame_flags(raw.view_of()) {
+        .Ok(pair) => pair,
         .Err(err) => {
             if err == .CrcMismatch {
                 s.metrics.crc_errors = sat_add_u64(s.metrics.crc_errors, 1u64)
@@ -1801,7 +1932,41 @@ pub fn ReachUdpServer.step_once(
     match frame.kind {
         .Connect => {
             s.metrics.connect_attempts = sat_add_u64(s.metrics.connect_attempts, 1u64)
-            let req = match decode_connect_payload(frame.payload.view_of()) {
+            let is_hs = flags == FLAG_CRYPTO_HS
+            if s.has_session_key && !is_hs {
+                s.metrics.sessions_denied = sat_add_u64(s.metrics.sessions_denied, 1u64)
+                let _ = udp_send_close(mut s, peer, 0u64, frame.seq, .AttestRequired, "crypto_handshake_required")
+                return .Ok(StepOutcome {
+                    kind: .Connect,
+                    session_id: 0u64,
+                    accepted: false,
+                    close_code: .AttestRequired,
+                    echoed_bytes: 0u64,
+                    detail: "crypto_handshake_required",
+                })
+            }
+            if (!s.has_session_key && is_hs) || flags == FLAG_SEALED {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = udp_send_close(mut s, peer, 0u64, frame.seq, .InvalidFrame, "bad_flags")
+                return .Err(.BadFlags)
+            }
+            let client_pub: [u8; 32] = [0u8; 32]
+            let connect_bytes: Vec<u8> = []
+            if is_hs {
+                match split_hs_payload(frame.payload.view_of()) {
+                    .Ok((pk, rest)) => {
+                        client_pub = pk
+                        connect_bytes = rest
+                    },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = udp_send_close(mut s, peer, 0u64, frame.seq, .InvalidFrame, err.label())
+                        return .Err(err)
+                    },
+                }
+            }
+            let decode_src = if is_hs { connect_bytes.view_of() } else { frame.payload.view_of() }
+            let req = match decode_connect_payload(decode_src) {
                 .Ok(r) => r,
                 .Err(err) => {
                     s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
@@ -1827,6 +1992,18 @@ pub fn ReachUdpServer.step_once(
                 let _ = udp_send_close(mut s, peer, 0u64, frame.seq, .InvalidFrame, "session_limit_exceeded")
                 return .Err(.SessionLimitExceeded)
             }
+            let sess_keys = zero_session_keys()
+            if is_hs {
+                let ctx = hs_transcript_context(req.alpn, client_pub, s.server_pub)
+                match derive_reach_session_keys(s.server_priv, client_pub, ctx) {
+                    .Ok(k) => { sess_keys = k },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = udp_send_close(mut s, peer, 0u64, frame.seq, .InvalidFrame, "kdf_failed")
+                        return .Err(err)
+                    },
+                }
+            }
             let sid = s.next_session_id
             s.next_session_id = sat_add_u64(s.next_session_id, 1u64)
             s.metrics.sessions_admitted = sat_add_u64(s.metrics.sessions_admitted, 1u64)
@@ -1841,6 +2018,10 @@ pub fn ReachUdpServer.step_once(
                 closed: false,
                 close_code: .Ok,
                 peer_addr: peer,
+                has_session_keys: is_hs,
+                session_keys: sess_keys,
+                last_recv_seq: 0u64,
+                has_recv_seq: false,
             })
             let rep = AdmitReply {
                 session_id: sid,
@@ -1849,7 +2030,12 @@ pub fn ReachUdpServer.step_once(
                 via_delegation: decision.via_delegation,
             }
             let rep_payload = encode_admit_payload(rep)
-            let rep_frame = encode_wire_frame(.Admit, sid, frame.seq, rep_payload.view_of())?
+            let rep_frame = if is_hs {
+                let hs_rep = prepend_pub32(s.server_pub, rep_payload.view_of())
+                encode_wire_frame_flags(.Admit, FLAG_CRYPTO_HS, sid, frame.seq, hs_rep.view_of())?
+            } else {
+                encode_wire_frame(.Admit, sid, frame.seq, rep_payload.view_of())?
+            }
             let _ = send_udp_bytes(s.fd, peer, rep_frame.view_of())?
             .Ok(StepOutcome {
                 kind: .Connect,
@@ -1889,7 +2075,38 @@ pub fn ReachUdpServer.step_once(
                     detail: "revoked",
                 })
             }
-            let hello = match decode_door_hello_payload(frame.payload.view_of()) {
+            let plain_bytes: Vec<u8> = []
+            let sealed_sess = s.sessions[idx].has_session_keys
+            if sealed_sess {
+                if flags != FLAG_SEALED {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "unsealed_frame_rejected")
+                    return .Err(.BadFlags)
+                }
+                if s.sessions[idx].has_recv_seq && frame.seq <= s.sessions[idx].last_recv_seq {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "replay_detected")
+                    return .Err(.InvalidPayload)
+                }
+                match open_reach_session_payload(s.sessions[idx].session_keys, .ClientToServer, frame.session_id, frame.seq, frame.payload.view_of()) {
+                    .Ok(pt) => {
+                        s.sessions[idx].last_recv_seq = frame.seq
+                        s.sessions[idx].has_recv_seq = true
+                        plain_bytes = pt
+                    },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "decrypt_failed")
+                        return .Err(err)
+                    },
+                }
+            } else if flags != 0u8 {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "bad_flags")
+                return .Err(.BadFlags)
+            }
+            let hello_src = if sealed_sess { plain_bytes.view_of() } else { frame.payload.view_of() }
+            let hello = match decode_door_hello_payload(hello_src) {
                 .Ok(h) => h,
                 .Err(err) => {
                     s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
@@ -1920,7 +2137,12 @@ pub fn ReachUdpServer.step_once(
             s.sessions[idx].door_hello_seen = true
             s.metrics.door_hellos_accepted = sat_add_u64(s.metrics.door_hellos_accepted, 1u64)
             let ack_payload = str_to_vec_u8(hello.peer_tag)
-            let ack = encode_wire_frame(.DoorAck, frame.session_id, frame.seq, ack_payload.view_of())?
+            let ack = if sealed_sess {
+                let sealed_ack = seal_reach_session_payload(s.sessions[idx].session_keys, .ServerToClient, frame.session_id, frame.seq, ack_payload.view_of())?
+                encode_wire_frame_flags(.DoorAck, FLAG_SEALED, frame.session_id, frame.seq, sealed_ack.view_of())?
+            } else {
+                encode_wire_frame(.DoorAck, frame.session_id, frame.seq, ack_payload.view_of())?
+            }
             let _ = send_udp_bytes(s.fd, peer, ack.view_of())?
             .Ok(StepOutcome {
                 kind: .DoorHello,
@@ -1960,7 +2182,38 @@ pub fn ReachUdpServer.step_once(
                     detail: "revoked",
                 })
             }
-            let hdr = match decode_service_header_payload(frame.payload.view_of()) {
+            let plain_bytes: Vec<u8> = []
+            let sealed_sess = s.sessions[idx].has_session_keys
+            if sealed_sess {
+                if flags != FLAG_SEALED {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "unsealed_frame_rejected")
+                    return .Err(.BadFlags)
+                }
+                if s.sessions[idx].has_recv_seq && frame.seq <= s.sessions[idx].last_recv_seq {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "replay_detected")
+                    return .Err(.InvalidPayload)
+                }
+                match open_reach_session_payload(s.sessions[idx].session_keys, .ClientToServer, frame.session_id, frame.seq, frame.payload.view_of()) {
+                    .Ok(pt) => {
+                        s.sessions[idx].last_recv_seq = frame.seq
+                        s.sessions[idx].has_recv_seq = true
+                        plain_bytes = pt
+                    },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "decrypt_failed")
+                        return .Err(err)
+                    },
+                }
+            } else if flags != 0u8 {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "bad_flags")
+                return .Err(.BadFlags)
+            }
+            let svc_src = if sealed_sess { plain_bytes.view_of() } else { frame.payload.view_of() }
+            let hdr = match decode_service_header_payload(svc_src) {
                 .Ok(h) => h,
                 .Err(err) => {
                     s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
@@ -1991,7 +2244,12 @@ pub fn ReachUdpServer.step_once(
             s.sessions[idx].authorized_service = hdr.service_name.clone()
             s.metrics.services_authorized = sat_add_u64(s.metrics.services_authorized, 1u64)
             let ack_payload = str_to_vec_u8(hdr.service_name)
-            let ack = encode_wire_frame(.ServiceAck, frame.session_id, frame.seq, ack_payload.view_of())?
+            let ack = if sealed_sess {
+                let sealed_ack = seal_reach_session_payload(s.sessions[idx].session_keys, .ServerToClient, frame.session_id, frame.seq, ack_payload.view_of())?
+                encode_wire_frame_flags(.ServiceAck, FLAG_SEALED, frame.session_id, frame.seq, sealed_ack.view_of())?
+            } else {
+                encode_wire_frame(.ServiceAck, frame.session_id, frame.seq, ack_payload.view_of())?
+            }
             let _ = send_udp_bytes(s.fd, peer, ack.view_of())?
             .Ok(StepOutcome {
                 kind: .ServiceHeader,
@@ -2031,7 +2289,38 @@ pub fn ReachUdpServer.step_once(
                     detail: "revoked",
                 })
             }
-            let dlen = frame.payload.len()
+            let sealed_sess = s.sessions[idx].has_session_keys
+            let plain_bytes: Vec<u8> = []
+            if sealed_sess {
+                if flags != FLAG_SEALED {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "unsealed_frame_rejected")
+                    return .Err(.BadFlags)
+                }
+                if s.sessions[idx].has_recv_seq && frame.seq <= s.sessions[idx].last_recv_seq {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "replay_detected")
+                    return .Err(.InvalidPayload)
+                }
+                match open_reach_session_payload(s.sessions[idx].session_keys, .ClientToServer, frame.session_id, frame.seq, frame.payload.view_of()) {
+                    .Ok(pt) => {
+                        s.sessions[idx].last_recv_seq = frame.seq
+                        s.sessions[idx].has_recv_seq = true
+                        plain_bytes = pt
+                    },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "decrypt_failed")
+                        return .Err(err)
+                    },
+                }
+            } else if flags != 0u8 {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .InvalidFrame, "bad_flags")
+                return .Err(.BadFlags)
+            }
+            let dgram_src = if sealed_sess { plain_bytes.view_of() } else { frame.payload.view_of() }
+            let dlen = dgram_src.len()
             if dlen > s.sessions[idx].max_datagram_bytes || dlen > MAX_DATAGRAM_BYTES {
                 s.metrics.datagram_cap_rejections = sat_add_u64(s.metrics.datagram_cap_rejections, 1u64)
                 let _ = udp_send_close(mut s, peer, frame.session_id, frame.seq, .DatagramCap, "datagram_cap")
@@ -2044,7 +2333,12 @@ pub fn ReachUdpServer.step_once(
                     detail: "datagram_cap",
                 })
             }
-            let echo = encode_datagram_frame(frame.session_id, frame.seq, frame.payload.view_of())?
+            let echo = if sealed_sess {
+                let sealed_echo = seal_reach_session_payload(s.sessions[idx].session_keys, .ServerToClient, frame.session_id, frame.seq, dgram_src)?
+                encode_wire_frame_flags(.Datagram, FLAG_SEALED, frame.session_id, frame.seq, sealed_echo.view_of())?
+            } else {
+                encode_datagram_frame(frame.session_id, frame.seq, dgram_src)?
+            }
             let _ = send_udp_bytes(s.fd, peer, echo.view_of())?
             s.metrics.datagrams_echoed = sat_add_u64(s.metrics.datagrams_echoed, 1u64)
             s.metrics.bytes_echoed = sat_add_u64(s.metrics.bytes_echoed, dlen)
@@ -2124,7 +2418,9 @@ pub fn ReachUdpServer.snapshot_json(s: ReachUdpServer) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"adapter\":\"bs_reach_udp_live\",\"transport\":\"udp_loopback\",\"wire_magic\":\"BRCH\",\"wire_version\":")
     out.push_u64(WIRE_VERSION.to_u64())
-    out.push_str(",\"framing_only\":true,\"local_port\":")
+    out.push_str(",\"framing_only\":")
+    out.push_str(if s.has_session_key { "false,\"transport_crypto\":true,\"cipher\":\"x25519-hkdf-sha256-chacha20-poly1305\"" } else { "true" })
+    out.push_str(",\"local_port\":")
     out.push_u64(s.port.to_u64())
     out.push_str(",\"max_datagram_bytes\":")
     out.push_u64(s.max_datagram_bytes)
@@ -2164,6 +2460,14 @@ pub fn ReachUdpClient.bind_loopback(server_port: u16) -> Result<ReachUdpClient, 
         via_delegation: false,
         next_seq: 1u64,
         last_close_code: .Ok,
+        has_session_keys: false,
+        awaiting_hs: false,
+        client_priv: [0u8; 32],
+        client_pub: [0u8; 32],
+        hs_alpn: .Voice,
+        session_keys: zero_session_keys(),
+        last_recv_seq: 0u64,
+        has_recv_seq: false,
     })
 }
 
@@ -2218,6 +2522,43 @@ pub fn ReachUdpClient.send_connect(
     send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
 }
 
+/// Sends a `BRCH` v1 `Connect` frame initiating an X25519 + HKDF-SHA256 + ChaCha20-Poly1305 session.
+pub fn ReachUdpClient.send_connect_encrypted(
+    mut c: ReachUdpClient,
+    peer_id: bm_reach_core.PeerId,
+    alpn: bm_reach_core.Alpn,
+    delegated: Option<bm_reach_core.DelegatedAdmission>,
+    client_priv: [u8; 32],
+) -> Result<u64, ReachLiveError> needs { std.sys.Net } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    if is_zero_key_32(client_priv) {
+        return .Err(.InvalidParameter)
+    }
+    let client_pub = std.crypto.x25519_public(client_priv)
+    if is_zero_key_32(client_pub) {
+        return .Err(.InvalidParameter)
+    }
+    let payload = encode_connect_payload(ConnectRequest {
+        peer_id: peer_id,
+        alpn: alpn,
+        delegated: clone_opt_delegated(delegated),
+    })?
+    let hs_payload = prepend_pub32(client_pub, payload.view_of())
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    c.awaiting_hs = true
+    c.client_priv = client_priv
+    c.client_pub = client_pub
+    c.hs_alpn = alpn
+    c.has_session_keys = false
+    c.has_recv_seq = false
+    c.last_recv_seq = 0u64
+    let frame = encode_wire_frame_flags(.Connect, FLAG_CRYPTO_HS, 0u64, seq, hs_payload.view_of())?
+    send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
+}
+
 /// Receives the server's `Admit` or `Close` reply to a `Connect` request.
 pub fn ReachUdpClient.recv_connect_reply(
     mut c: ReachUdpClient,
@@ -2227,10 +2568,30 @@ pub fn ReachUdpClient.recv_connect_reply(
         return .Err(.SessionClosed)
     }
     let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
-    let frame = decode_wire_frame(raw.view_of())?
+    let (frame, flags) = decode_wire_frame_flags(raw.view_of())?
     match frame.kind {
         .Admit => {
-            let rep = decode_admit_payload(frame.payload.view_of(), frame.session_id)?
+            if c.awaiting_hs && flags != FLAG_CRYPTO_HS {
+                return .Err(.BadFlags)
+            }
+            if !c.awaiting_hs && flags != 0u8 {
+                return .Err(.BadFlags)
+            }
+            let rep = if flags == FLAG_CRYPTO_HS {
+                let (server_pub, rest) = split_hs_payload(frame.payload.view_of())?
+                let r = decode_admit_payload(rest.view_of(), frame.session_id)?
+                if r.alpn != c.hs_alpn {
+                    return .Err(.InvalidPayload)
+                }
+                let ctx = hs_transcript_context(r.alpn, c.client_pub, server_pub)
+                let keys = derive_reach_session_keys(c.client_priv, server_pub, ctx)?
+                c.session_keys = keys
+                c.has_session_keys = true
+                c.awaiting_hs = false
+                r
+            } else {
+                decode_admit_payload(frame.payload.view_of(), frame.session_id)?
+            }
             c.session_id = rep.session_id
             c.connected = true
             c.max_datagram_bytes = rep.max_datagram_bytes
@@ -2241,6 +2602,8 @@ pub fn ReachUdpClient.recv_connect_reply(
         .Close => {
             let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
             c.connected = false
+            c.awaiting_hs = false
+            c.has_session_keys = false
             c.last_close_code = cl.close_code
             .Err(.ClosedByPeer { code: cl.close_code.code() })
         },
@@ -2258,7 +2621,16 @@ pub fn ReachUdpClient.send_door_hello(
     }
     let seq = c.next_seq
     c.next_seq = sat_add_u64(c.next_seq, 1u64)
-    let frame = encode_door_hello_frame(c.session_id, seq, hello)?
+    let frame = if c.has_session_keys {
+        let inner = match hello.encode() {
+            .Ok(b) => vec_from_bytes(b),
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        let sealed = seal_reach_session_payload(c.session_keys, .ClientToServer, c.session_id, seq, inner.view_of())?
+        encode_wire_frame_flags(.DoorHello, FLAG_SEALED, c.session_id, seq, sealed.view_of())?
+    } else {
+        encode_door_hello_frame(c.session_id, seq, hello)?
+    }
     send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
 }
 
@@ -2271,9 +2643,21 @@ pub fn ReachUdpClient.recv_door_ack(
         return .Err(.SessionClosed)
     }
     let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
-    let frame = decode_wire_frame(raw.view_of())?
+    let (frame, flags) = decode_wire_frame_flags(raw.view_of())?
     match frame.kind {
-        .DoorAck => vec_u8_to_str(frame.payload.view_of()),
+        .DoorAck => {
+            if c.has_session_keys {
+                if flags != FLAG_SEALED { return .Err(.BadFlags) }
+                if c.has_recv_seq && frame.seq <= c.last_recv_seq { return .Err(.InvalidPayload) }
+                let pt = open_reach_session_payload(c.session_keys, .ServerToClient, frame.session_id, frame.seq, frame.payload.view_of())?
+                c.last_recv_seq = frame.seq
+                c.has_recv_seq = true
+                vec_u8_to_str(pt.view_of())
+            } else {
+                if flags != 0u8 { return .Err(.BadFlags) }
+                vec_u8_to_str(frame.payload.view_of())
+            }
+        },
         .Close => {
             let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
             c.last_close_code = cl.close_code
@@ -2293,7 +2677,16 @@ pub fn ReachUdpClient.send_service_header(
     }
     let seq = c.next_seq
     c.next_seq = sat_add_u64(c.next_seq, 1u64)
-    let frame = encode_service_header_frame(c.session_id, seq, hdr)?
+    let frame = if c.has_session_keys {
+        let inner = match hdr.encode() {
+            .Ok(b) => vec_from_bytes(b),
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        let sealed = seal_reach_session_payload(c.session_keys, .ClientToServer, c.session_id, seq, inner.view_of())?
+        encode_wire_frame_flags(.ServiceHeader, FLAG_SEALED, c.session_id, seq, sealed.view_of())?
+    } else {
+        encode_service_header_frame(c.session_id, seq, hdr)?
+    }
     send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
 }
 
@@ -2306,9 +2699,21 @@ pub fn ReachUdpClient.recv_service_ack(
         return .Err(.SessionClosed)
     }
     let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
-    let frame = decode_wire_frame(raw.view_of())?
+    let (frame, flags) = decode_wire_frame_flags(raw.view_of())?
     match frame.kind {
-        .ServiceAck => vec_u8_to_str(frame.payload.view_of()),
+        .ServiceAck => {
+            if c.has_session_keys {
+                if flags != FLAG_SEALED { return .Err(.BadFlags) }
+                if c.has_recv_seq && frame.seq <= c.last_recv_seq { return .Err(.InvalidPayload) }
+                let pt = open_reach_session_payload(c.session_keys, .ServerToClient, frame.session_id, frame.seq, frame.payload.view_of())?
+                c.last_recv_seq = frame.seq
+                c.has_recv_seq = true
+                vec_u8_to_str(pt.view_of())
+            } else {
+                if flags != 0u8 { return .Err(.BadFlags) }
+                vec_u8_to_str(frame.payload.view_of())
+            }
+        },
         .Close => {
             let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
             c.last_close_code = cl.close_code
@@ -2331,7 +2736,12 @@ pub fn ReachUdpClient.send_datagram(
     }
     let seq = c.next_seq
     c.next_seq = sat_add_u64(c.next_seq, 1u64)
-    let frame = encode_datagram_frame(c.session_id, seq, payload)?
+    let frame = if c.has_session_keys {
+        let sealed = seal_reach_session_payload(c.session_keys, .ClientToServer, c.session_id, seq, payload)?
+        encode_wire_frame_flags(.Datagram, FLAG_SEALED, c.session_id, seq, sealed.view_of())?
+    } else {
+        encode_datagram_frame(c.session_id, seq, payload)?
+    }
     send_udp_bytes(c.fd, c.remote_addr, frame.view_of())
 }
 
@@ -2355,9 +2765,21 @@ pub fn ReachUdpClient.recv_datagram(
         return .Err(.SessionClosed)
     }
     let (_peer, raw) = recv_udp_bytes(c.fd, MAX_WIRE_FRAME_BYTES, timeout_ms)?
-    let frame = decode_wire_frame(raw.view_of())?
+    let (frame, flags) = decode_wire_frame_flags(raw.view_of())?
     match frame.kind {
-        .Datagram => .Ok(frame.payload),
+        .Datagram => {
+            if c.has_session_keys {
+                if flags != FLAG_SEALED { return .Err(.BadFlags) }
+                if c.has_recv_seq && frame.seq <= c.last_recv_seq { return .Err(.InvalidPayload) }
+                let pt = open_reach_session_payload(c.session_keys, .ServerToClient, frame.session_id, frame.seq, frame.payload.view_of())?
+                c.last_recv_seq = frame.seq
+                c.has_recv_seq = true
+                .Ok(pt)
+            } else {
+                if flags != 0u8 { return .Err(.BadFlags) }
+                .Ok(frame.payload)
+            }
+        },
         .Close => {
             let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
             c.last_close_code = cl.close_code
@@ -2411,12 +2833,38 @@ pub fn ReachTcpServer.bind_loopback(
             next_session_id: 1u64,
             max_datagram_bytes: MAX_DATAGRAM_BYTES,
             metrics: ServerMetrics.zero(),
+            has_session_key: false,
+            server_priv: [0u8; 32],
+            server_pub: [0u8; 32],
         }),
         .Err(e) => {
             std.sys.Net.close_quiet(move listener)
             .Err(e)
         },
     }
+}
+
+/// Enables real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 encrypted TCP sessions on `s`.
+pub fn ReachTcpServer.set_session_key(
+    mut s: ReachTcpServer,
+    server_priv: [u8; 32],
+) -> Result<(), ReachLiveError> {
+    if is_zero_key_32(server_priv) {
+        return .Err(.InvalidParameter)
+    }
+    let pub_key = std.crypto.x25519_public(server_priv)
+    if is_zero_key_32(pub_key) {
+        return .Err(.InvalidParameter)
+    }
+    s.server_priv = server_priv
+    s.server_pub = pub_key
+    s.has_session_key = true
+    .Ok(())
+}
+
+/// Returns the TCP server's X25519 public key when session crypto is enabled.
+pub fn ReachTcpServer.server_public_key(s: ReachTcpServer) -> Option<[u8; 32]> {
+    if s.has_session_key { .Some(s.server_pub) } else { .None }
 }
 
 /// Returns the bound local TCP port.
@@ -2493,6 +2941,14 @@ pub fn ReachTcpServer.accept_conn(
                     door_hello_seen: false,
                     next_seq: 1u64,
                     last_close_code: .Ok,
+                    has_session_keys: false,
+                    awaiting_hs: false,
+                    client_priv: [0u8; 32],
+                    client_pub: [0u8; 32],
+                    hs_alpn: .Tcp,
+                    session_keys: zero_session_keys(),
+                    last_recv_seq: 0u64,
+                    has_recv_seq: false,
                 })
             },
             .Ok(.None) => {
@@ -2535,8 +2991,8 @@ pub fn ReachTcpServer.serve_conn_step(
     if s.closed || conn.closed {
         return .Err(.SessionClosed)
     }
-    let frame = match tcp_recv_wire_frame_raw(conn.fd, timeout_ms) {
-        .Ok(f) => f,
+    let (frame, flags) = match tcp_recv_wire_frame_flags_raw(conn.fd, timeout_ms) {
+        .Ok(pair) => pair,
         .Err(err) => {
             if err == .CrcMismatch {
                 s.metrics.crc_errors = sat_add_u64(s.metrics.crc_errors, 1u64)
@@ -2563,7 +3019,44 @@ pub fn ReachTcpServer.serve_conn_step(
             })
         }
         s.metrics.connect_attempts = sat_add_u64(s.metrics.connect_attempts, 1u64)
-        let req = match decode_connect_payload(frame.payload.view_of()) {
+        let is_hs = flags == FLAG_CRYPTO_HS
+        if s.has_session_key && !is_hs {
+            s.metrics.sessions_denied = sat_add_u64(s.metrics.sessions_denied, 1u64)
+            let _ = tcp_send_close(mut s, mut conn, frame.seq, .AttestRequired, "crypto_handshake_required", timeout_ms)
+            conn.close()
+            return .Ok(StepOutcome {
+                kind: .Connect,
+                session_id: 0u64,
+                accepted: false,
+                close_code: .AttestRequired,
+                echoed_bytes: 0u64,
+                detail: "crypto_handshake_required",
+            })
+        }
+        if (!s.has_session_key && is_hs) || flags == FLAG_SEALED {
+            s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+            let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "bad_flags", timeout_ms)
+            conn.close()
+            return .Err(.BadFlags)
+        }
+        let client_pub: [u8; 32] = [0u8; 32]
+        let connect_bytes: Vec<u8> = []
+        if is_hs {
+            match split_hs_payload(frame.payload.view_of()) {
+                .Ok((pk, rest)) => {
+                    client_pub = pk
+                    connect_bytes = rest
+                },
+                .Err(err) => {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, err.label(), timeout_ms)
+                    conn.close()
+                    return .Err(err)
+                },
+            }
+        }
+        let decode_src = if is_hs { connect_bytes.view_of() } else { frame.payload.view_of() }
+        let req = match decode_connect_payload(decode_src) {
             .Ok(r) => r,
             .Err(err) => {
                 s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
@@ -2587,6 +3080,19 @@ pub fn ReachTcpServer.serve_conn_step(
                 detail: decision.reason,
             })
         }
+        let sess_keys = zero_session_keys()
+        if is_hs {
+            let ctx = hs_transcript_context(req.alpn, client_pub, s.server_pub)
+            match derive_reach_session_keys(s.server_priv, client_pub, ctx) {
+                .Ok(k) => { sess_keys = k },
+                .Err(err) => {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "kdf_failed", timeout_ms)
+                    conn.close()
+                    return .Err(err)
+                },
+            }
+        }
         let sid = s.next_session_id
         s.next_session_id = sat_add_u64(s.next_session_id, 1u64)
         s.metrics.sessions_admitted = sat_add_u64(s.metrics.sessions_admitted, 1u64)
@@ -2596,13 +3102,22 @@ pub fn ReachTcpServer.serve_conn_step(
         conn.alpn = req.alpn
         conn.via_delegation = decision.via_delegation
         conn.max_datagram_bytes = s.max_datagram_bytes
+        conn.has_session_keys = is_hs
+        conn.session_keys = sess_keys
+        conn.last_recv_seq = 0u64
+        conn.has_recv_seq = false
         let rep_payload = encode_admit_payload(AdmitReply {
             session_id: sid,
             alpn: req.alpn,
             max_datagram_bytes: s.max_datagram_bytes,
             via_delegation: decision.via_delegation,
         })
-        let rep_frame = encode_wire_frame(.Admit, sid, frame.seq, rep_payload.view_of())?
+        let rep_frame = if is_hs {
+            let hs_rep = prepend_pub32(s.server_pub, rep_payload.view_of())
+            encode_wire_frame_flags(.Admit, FLAG_CRYPTO_HS, sid, frame.seq, hs_rep.view_of())?
+        } else {
+            encode_wire_frame(.Admit, sid, frame.seq, rep_payload.view_of())?
+        }
         tcp_write_all_raw(conn.fd, rep_frame.view_of(), timeout_ms)?
         return .Ok(StepOutcome {
             kind: .Connect,
@@ -2628,7 +3143,37 @@ pub fn ReachTcpServer.serve_conn_step(
     }
     match frame.kind {
         .ServiceHeader => {
-            let hdr = match decode_service_header_payload(frame.payload.view_of()) {
+            let plain_bytes: Vec<u8> = []
+            if conn.has_session_keys {
+                if flags != FLAG_SEALED {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "unsealed_frame_rejected", timeout_ms)
+                    return .Err(.BadFlags)
+                }
+                if conn.has_recv_seq && frame.seq <= conn.last_recv_seq {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "replay_detected", timeout_ms)
+                    return .Err(.InvalidPayload)
+                }
+                match open_reach_session_payload(conn.session_keys, .ClientToServer, conn.session_id, frame.seq, frame.payload.view_of()) {
+                    .Ok(pt) => {
+                        conn.last_recv_seq = frame.seq
+                        conn.has_recv_seq = true
+                        plain_bytes = pt
+                    },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "decrypt_failed", timeout_ms)
+                        return .Err(err)
+                    },
+                }
+            } else if flags != 0u8 {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "bad_flags", timeout_ms)
+                return .Err(.BadFlags)
+            }
+            let svc_src = if conn.has_session_keys { plain_bytes.view_of() } else { frame.payload.view_of() }
+            let hdr = match decode_service_header_payload(svc_src) {
                 .Ok(h) => h,
                 .Err(err) => {
                     s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
@@ -2659,7 +3204,12 @@ pub fn ReachTcpServer.serve_conn_step(
             conn.authorized_service = hdr.service_name.clone()
             s.metrics.services_authorized = sat_add_u64(s.metrics.services_authorized, 1u64)
             let ack_payload = str_to_vec_u8(hdr.service_name)
-            let ack = encode_wire_frame(.ServiceAck, conn.session_id, frame.seq, ack_payload.view_of())?
+            let ack = if conn.has_session_keys {
+                let sealed_ack = seal_reach_session_payload(conn.session_keys, .ServerToClient, conn.session_id, frame.seq, ack_payload.view_of())?
+                encode_wire_frame_flags(.ServiceAck, FLAG_SEALED, conn.session_id, frame.seq, sealed_ack.view_of())?
+            } else {
+                encode_wire_frame(.ServiceAck, conn.session_id, frame.seq, ack_payload.view_of())?
+            }
             tcp_write_all_raw(conn.fd, ack.view_of(), timeout_ms)?
             .Ok(StepOutcome {
                 kind: .ServiceHeader,
@@ -2671,7 +3221,37 @@ pub fn ReachTcpServer.serve_conn_step(
             })
         },
         .DoorHello => {
-            let hello = match decode_door_hello_payload(frame.payload.view_of()) {
+            let plain_bytes: Vec<u8> = []
+            if conn.has_session_keys {
+                if flags != FLAG_SEALED {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "unsealed_frame_rejected", timeout_ms)
+                    return .Err(.BadFlags)
+                }
+                if conn.has_recv_seq && frame.seq <= conn.last_recv_seq {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "replay_detected", timeout_ms)
+                    return .Err(.InvalidPayload)
+                }
+                match open_reach_session_payload(conn.session_keys, .ClientToServer, conn.session_id, frame.seq, frame.payload.view_of()) {
+                    .Ok(pt) => {
+                        conn.last_recv_seq = frame.seq
+                        conn.has_recv_seq = true
+                        plain_bytes = pt
+                    },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "decrypt_failed", timeout_ms)
+                        return .Err(err)
+                    },
+                }
+            } else if flags != 0u8 {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "bad_flags", timeout_ms)
+                return .Err(.BadFlags)
+            }
+            let hello_src = if conn.has_session_keys { plain_bytes.view_of() } else { frame.payload.view_of() }
+            let hello = match decode_door_hello_payload(hello_src) {
                 .Ok(h) => h,
                 .Err(err) => {
                     s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
@@ -2700,7 +3280,12 @@ pub fn ReachTcpServer.serve_conn_step(
             conn.door_hello_seen = true
             s.metrics.door_hellos_accepted = sat_add_u64(s.metrics.door_hellos_accepted, 1u64)
             let ack_payload = str_to_vec_u8(hello.peer_tag)
-            let ack = encode_wire_frame(.DoorAck, conn.session_id, frame.seq, ack_payload.view_of())?
+            let ack = if conn.has_session_keys {
+                let sealed_ack = seal_reach_session_payload(conn.session_keys, .ServerToClient, conn.session_id, frame.seq, ack_payload.view_of())?
+                encode_wire_frame_flags(.DoorAck, FLAG_SEALED, conn.session_id, frame.seq, sealed_ack.view_of())?
+            } else {
+                encode_wire_frame(.DoorAck, conn.session_id, frame.seq, ack_payload.view_of())?
+            }
             tcp_write_all_raw(conn.fd, ack.view_of(), timeout_ms)?
             .Ok(StepOutcome {
                 kind: .DoorHello,
@@ -2712,7 +3297,37 @@ pub fn ReachTcpServer.serve_conn_step(
             })
         },
         .Datagram => {
-            let dlen = frame.payload.len()
+            let plain_bytes: Vec<u8> = []
+            if conn.has_session_keys {
+                if flags != FLAG_SEALED {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "unsealed_frame_rejected", timeout_ms)
+                    return .Err(.BadFlags)
+                }
+                if conn.has_recv_seq && frame.seq <= conn.last_recv_seq {
+                    s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                    let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "replay_detected", timeout_ms)
+                    return .Err(.InvalidPayload)
+                }
+                match open_reach_session_payload(conn.session_keys, .ClientToServer, conn.session_id, frame.seq, frame.payload.view_of()) {
+                    .Ok(pt) => {
+                        conn.last_recv_seq = frame.seq
+                        conn.has_recv_seq = true
+                        plain_bytes = pt
+                    },
+                    .Err(err) => {
+                        s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                        let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "decrypt_failed", timeout_ms)
+                        return .Err(err)
+                    },
+                }
+            } else if flags != 0u8 {
+                s.metrics.invalid_frames = sat_add_u64(s.metrics.invalid_frames, 1u64)
+                let _ = tcp_send_close(mut s, mut conn, frame.seq, .InvalidFrame, "bad_flags", timeout_ms)
+                return .Err(.BadFlags)
+            }
+            let dgram_src = if conn.has_session_keys { plain_bytes.view_of() } else { frame.payload.view_of() }
+            let dlen = dgram_src.len()
             if dlen > conn.max_datagram_bytes || dlen > MAX_DATAGRAM_BYTES {
                 s.metrics.datagram_cap_rejections = sat_add_u64(s.metrics.datagram_cap_rejections, 1u64)
                 let _ = tcp_send_close(mut s, mut conn, frame.seq, .DatagramCap, "datagram_cap", timeout_ms)
@@ -2725,7 +3340,12 @@ pub fn ReachTcpServer.serve_conn_step(
                     detail: "datagram_cap",
                 })
             }
-            let echo = encode_datagram_frame(conn.session_id, frame.seq, frame.payload.view_of())?
+            let echo = if conn.has_session_keys {
+                let sealed_echo = seal_reach_session_payload(conn.session_keys, .ServerToClient, conn.session_id, frame.seq, dgram_src)?
+                encode_wire_frame_flags(.Datagram, FLAG_SEALED, conn.session_id, frame.seq, sealed_echo.view_of())?
+            } else {
+                encode_datagram_frame(conn.session_id, frame.seq, dgram_src)?
+            }
             tcp_write_all_raw(conn.fd, echo.view_of(), timeout_ms)?
             s.metrics.datagrams_echoed = sat_add_u64(s.metrics.datagrams_echoed, 1u64)
             s.metrics.bytes_echoed = sat_add_u64(s.metrics.bytes_echoed, dlen)
@@ -2769,7 +3389,9 @@ pub fn ReachTcpServer.snapshot_json(s: ReachTcpServer) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"adapter\":\"bs_reach_udp_live\",\"transport\":\"tcp_loopback\",\"wire_magic\":\"BRCH\",\"wire_version\":")
     out.push_u64(WIRE_VERSION.to_u64())
-    out.push_str(",\"framing_only\":true,\"local_port\":")
+    out.push_str(",\"framing_only\":")
+    out.push_str(if s.has_session_key { "false,\"transport_crypto\":true,\"cipher\":\"x25519-hkdf-sha256-chacha20-poly1305\"" } else { "true" })
+    out.push_str(",\"local_port\":")
     out.push_u64(s.port.to_u64())
     out.push_str(",\"max_datagram_bytes\":")
     out.push_u64(s.max_datagram_bytes)
@@ -2846,6 +3468,14 @@ pub fn ReachTcpConn.connect_loopback(
         door_hello_seen: false,
         next_seq: 1u64,
         last_close_code: .Ok,
+        has_session_keys: false,
+        awaiting_hs: false,
+        client_priv: [0u8; 32],
+        client_pub: [0u8; 32],
+        hs_alpn: .Tcp,
+        session_keys: zero_session_keys(),
+        last_recv_seq: 0u64,
+        has_recv_seq: false,
     })
 }
 
@@ -2880,6 +3510,44 @@ pub fn ReachTcpConn.send_connect(
     tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)
 }
 
+/// Sends a `BRCH` v1 `Connect` frame initiating an X25519 + HKDF-SHA256 + ChaCha20-Poly1305 TCP session.
+pub fn ReachTcpConn.send_connect_encrypted(
+    mut c: ReachTcpConn,
+    peer_id: bm_reach_core.PeerId,
+    alpn: bm_reach_core.Alpn,
+    delegated: Option<bm_reach_core.DelegatedAdmission>,
+    client_priv: [u8; 32],
+    timeout_ms: u64,
+) -> Result<(), ReachLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.closed {
+        return .Err(.SessionClosed)
+    }
+    if is_zero_key_32(client_priv) {
+        return .Err(.InvalidParameter)
+    }
+    let client_pub = std.crypto.x25519_public(client_priv)
+    if is_zero_key_32(client_pub) {
+        return .Err(.InvalidParameter)
+    }
+    let payload = encode_connect_payload(ConnectRequest {
+        peer_id: peer_id,
+        alpn: alpn,
+        delegated: clone_opt_delegated(delegated),
+    })?
+    let hs_payload = prepend_pub32(client_pub, payload.view_of())
+    let seq = c.next_seq
+    c.next_seq = sat_add_u64(c.next_seq, 1u64)
+    c.awaiting_hs = true
+    c.client_priv = client_priv
+    c.client_pub = client_pub
+    c.hs_alpn = alpn
+    c.has_session_keys = false
+    c.has_recv_seq = false
+    c.last_recv_seq = 0u64
+    let frame = encode_wire_frame_flags(.Connect, FLAG_CRYPTO_HS, 0u64, seq, hs_payload.view_of())?
+    tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)
+}
+
 /// Receives an `Admit` or `Close` reply on a TCP client connection.
 pub fn ReachTcpConn.recv_connect_reply(
     mut c: ReachTcpConn,
@@ -2888,10 +3556,30 @@ pub fn ReachTcpConn.recv_connect_reply(
     if c.closed {
         return .Err(.SessionClosed)
     }
-    let frame = tcp_recv_wire_frame_raw(c.fd, timeout_ms)?
+    let (frame, flags) = tcp_recv_wire_frame_flags_raw(c.fd, timeout_ms)?
     match frame.kind {
         .Admit => {
-            let rep = decode_admit_payload(frame.payload.view_of(), frame.session_id)?
+            if c.awaiting_hs && flags != FLAG_CRYPTO_HS {
+                return .Err(.BadFlags)
+            }
+            if !c.awaiting_hs && flags != 0u8 {
+                return .Err(.BadFlags)
+            }
+            let rep = if flags == FLAG_CRYPTO_HS {
+                let (server_pub, rest) = split_hs_payload(frame.payload.view_of())?
+                let r = decode_admit_payload(rest.view_of(), frame.session_id)?
+                if r.alpn != c.hs_alpn {
+                    return .Err(.InvalidPayload)
+                }
+                let ctx = hs_transcript_context(r.alpn, c.client_pub, server_pub)
+                let keys = derive_reach_session_keys(c.client_priv, server_pub, ctx)?
+                c.session_keys = keys
+                c.has_session_keys = true
+                c.awaiting_hs = false
+                r
+            } else {
+                decode_admit_payload(frame.payload.view_of(), frame.session_id)?
+            }
             c.admitted = true
             c.session_id = rep.session_id
             c.alpn = rep.alpn
@@ -2903,6 +3591,8 @@ pub fn ReachTcpConn.recv_connect_reply(
         .Close => {
             let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
             c.admitted = false
+            c.awaiting_hs = false
+            c.has_session_keys = false
             c.last_close_code = cl.close_code
             .Err(.ClosedByPeer { code: cl.close_code.code() })
         },
@@ -2921,7 +3611,16 @@ pub fn ReachTcpConn.send_service_header(
     }
     let seq = c.next_seq
     c.next_seq = sat_add_u64(c.next_seq, 1u64)
-    let frame = encode_service_header_frame(c.session_id, seq, hdr)?
+    let frame = if c.has_session_keys {
+        let inner = match hdr.encode() {
+            .Ok(b) => vec_from_bytes(b),
+            .Err(e) => return .Err(.CoreError(e.kind)),
+        }
+        let sealed = seal_reach_session_payload(c.session_keys, .ClientToServer, c.session_id, seq, inner.view_of())?
+        encode_wire_frame_flags(.ServiceHeader, FLAG_SEALED, c.session_id, seq, sealed.view_of())?
+    } else {
+        encode_service_header_frame(c.session_id, seq, hdr)?
+    }
     tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)
 }
 
@@ -2933,9 +3632,21 @@ pub fn ReachTcpConn.recv_service_ack(
     if c.closed {
         return .Err(.SessionClosed)
     }
-    let frame = tcp_recv_wire_frame_raw(c.fd, timeout_ms)?
+    let (frame, flags) = tcp_recv_wire_frame_flags_raw(c.fd, timeout_ms)?
     match frame.kind {
-        .ServiceAck => vec_u8_to_str(frame.payload.view_of()),
+        .ServiceAck => {
+            if c.has_session_keys {
+                if flags != FLAG_SEALED { return .Err(.BadFlags) }
+                if c.has_recv_seq && frame.seq <= c.last_recv_seq { return .Err(.InvalidPayload) }
+                let pt = open_reach_session_payload(c.session_keys, .ServerToClient, frame.session_id, frame.seq, frame.payload.view_of())?
+                c.last_recv_seq = frame.seq
+                c.has_recv_seq = true
+                vec_u8_to_str(pt.view_of())
+            } else {
+                if flags != 0u8 { return .Err(.BadFlags) }
+                vec_u8_to_str(frame.payload.view_of())
+            }
+        },
         .Close => {
             let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
             c.last_close_code = cl.close_code
@@ -2959,7 +3670,12 @@ pub fn ReachTcpConn.send_datagram(
     }
     let seq = c.next_seq
     c.next_seq = sat_add_u64(c.next_seq, 1u64)
-    let frame = encode_datagram_frame(c.session_id, seq, payload)?
+    let frame = if c.has_session_keys {
+        let sealed = seal_reach_session_payload(c.session_keys, .ClientToServer, c.session_id, seq, payload)?
+        encode_wire_frame_flags(.Datagram, FLAG_SEALED, c.session_id, seq, sealed.view_of())?
+    } else {
+        encode_datagram_frame(c.session_id, seq, payload)?
+    }
     tcp_write_all_raw(c.fd, frame.view_of(), timeout_ms)
 }
 
@@ -2971,9 +3687,21 @@ pub fn ReachTcpConn.recv_datagram(
     if c.closed {
         return .Err(.SessionClosed)
     }
-    let frame = tcp_recv_wire_frame_raw(c.fd, timeout_ms)?
+    let (frame, flags) = tcp_recv_wire_frame_flags_raw(c.fd, timeout_ms)?
     match frame.kind {
-        .Datagram => .Ok(frame.payload),
+        .Datagram => {
+            if c.has_session_keys {
+                if flags != FLAG_SEALED { return .Err(.BadFlags) }
+                if c.has_recv_seq && frame.seq <= c.last_recv_seq { return .Err(.InvalidPayload) }
+                let pt = open_reach_session_payload(c.session_keys, .ServerToClient, frame.session_id, frame.seq, frame.payload.view_of())?
+                c.last_recv_seq = frame.seq
+                c.has_recv_seq = true
+                .Ok(pt)
+            } else {
+                if flags != 0u8 { return .Err(.BadFlags) }
+                .Ok(frame.payload)
+            }
+        },
         .Close => {
             let cl = decode_close_payload(frame.payload.view_of(), frame.session_id)?
             c.last_close_code = cl.close_code

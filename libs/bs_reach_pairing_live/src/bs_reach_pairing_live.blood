@@ -48,6 +48,59 @@ priv const CUSTODY_MAGIC_1: u8 = 0x43u8
 priv const CUSTODY_MAGIC_2: u8 = 0x4cu8
 priv const CUSTODY_MAGIC_3: u8 = 0x47u8
 
+priv const CUSTODY_SEAL_MAGIC_0: u8 = 0x52u8
+priv const CUSTODY_SEAL_MAGIC_1: u8 = 0x43u8
+priv const CUSTODY_SEAL_MAGIC_2: u8 = 0x4cu8
+priv const CUSTODY_SEAL_MAGIC_3: u8 = 0x53u8
+
+priv struct RegisteredAttestKey {
+    key_id: str,
+    pub_key: [u8; 32],
+}
+
+priv struct CustodySealConfig {
+    enabled: bool,
+    master_secret: [u8; 32],
+    key_id: str,
+    nonce_prefix: [u8; 4],
+    save_counter: u64,
+}
+
+priv fn default_custody_seal() -> CustodySealConfig {
+    CustodySealConfig {
+        enabled: false,
+        master_secret: [0u8; 32],
+        key_id: "",
+        nonce_prefix: [0u8; 4],
+        save_counter: 0u64,
+    }
+}
+
+priv fn is_zero_32(b: [u8; 32]) -> bool {
+    let acc = 0u8
+    for i in 0u64..32u64 { acc = acc | b[i] }
+    acc == 0u8
+}
+
+priv fn find_attest_pubkey(keys: Vec<RegisteredAttestKey>, key_id: str) -> Option<[u8; 32]> {
+    for i in 0u64..keys.len() {
+        if str_eq(keys[i].key_id, key_id) {
+            return .Some(keys[i].pub_key)
+        }
+    }
+    .None
+}
+
+priv fn next_seal_nonce(mut cfg: CustodySealConfig) -> [u8; 12] {
+    cfg.save_counter = sat_add_u64(cfg.save_counter, 1u64)
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0u64..4u64 { n[i] = cfg.nonce_prefix[i] }
+    for i in 0u64..8u64 {
+        n[4u64 + i] = ((cfg.save_counter >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+    }
+    n
+}
+
 priv const INVITE_STORE_MAGIC_0: u8 = 0x52u8
 priv const INVITE_STORE_MAGIC_1: u8 = 0x49u8
 priv const INVITE_STORE_MAGIC_2: u8 = 0x52u8
@@ -425,6 +478,11 @@ pub struct PairingDaemon {
     storage_dir: str,
     pub hub: bm_reach_pairing.PairingHub,
     pub metrics: DaemonMetrics,
+    pub attest_ed25519_verified: u64,
+    pub attest_ed25519_rejected: u64,
+    priv attest_keys: Vec<RegisteredAttestKey>,
+    priv require_ed25519_attest: bool,
+    priv custody_seal: CustodySealConfig,
 }
 
 /// Accepted server-side TCP stream handle served by `PairingDaemon.serve_tcp_step`.
@@ -1218,6 +1276,71 @@ pub fn load_custody_ledger(
     deserialize_custody_ledger(raw.view_of())
 }
 
+/// Atomically persists `ledger` sealed with HKDF-SHA256 + ChaCha20-Poly1305 (`"RCLS"` v1, mode `0600`).
+pub fn save_custody_ledger_sealed_atomic(
+    dir: str,
+    ledger: bm_reach_pairing.CustodyLedger,
+    master_secret: [u8; 32],
+    key_id: str,
+    nonce: [u8; 12],
+) -> Result<PersistReport, PairingLiveError> needs { std.sys.Fs } {
+    if is_zero_32(master_secret) || key_id.len() == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let valid_dir = ensure_safe_dir(dir, true)?
+    let path = join_dir_file(valid_dir, CUSTODY_STORE_FILENAME)?
+    let plain = serialize_custody_ledger(ledger)?
+    let sealed = seal_custody_blob(master_secret, key_id, nonce, plain.view_of())?
+    let out: Vec<u8> = Vec.with_capacity(17u64 + sealed.len())
+    out.push(CUSTODY_SEAL_MAGIC_0)
+    out.push(CUSTODY_SEAL_MAGIC_1)
+    out.push(CUSTODY_SEAL_MAGIC_2)
+    out.push(CUSTODY_SEAL_MAGIC_3)
+    out.push(STORE_VERSION)
+    for i in 0u64..12u64 { out.push(nonce[i]) }
+    for i in 0u64..sealed.len() { out.push(sealed[i]) }
+    let len = out.len()
+    let checksum = crc32c(out.view_of())
+    let mode = write_file_atomic_0600(path, out)?
+    .Ok(PersistReport {
+        path: path,
+        entry_count: ledger.keys.len(),
+        bytes_written: len,
+        crc32c: checksum,
+        mode: mode,
+    })
+}
+
+/// Loads, authenticates, and decrypts a `"RCLS"` v1 ChaCha20-Poly1305 sealed `CustodyLedger`.
+pub fn load_custody_ledger_sealed(
+    dir: str,
+    max_bytes: u64,
+    master_secret: [u8; 32],
+    key_id: str,
+) -> Result<bm_reach_pairing.CustodyLedger, PairingLiveError> needs { std.sys.Fs } {
+    if is_zero_32(master_secret) || key_id.len() == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let valid_dir = ensure_safe_dir(dir, false)?
+    let path = join_dir_file(valid_dir, CUSTODY_STORE_FILENAME)?
+    let raw = read_regular_file_nofollow(path, max_bytes)?
+    if raw.len() < 34u64
+        || raw[0u64] != CUSTODY_SEAL_MAGIC_0
+        || raw[1u64] != CUSTODY_SEAL_MAGIC_1
+        || raw[2u64] != CUSTODY_SEAL_MAGIC_2
+        || raw[3u64] != CUSTODY_SEAL_MAGIC_3
+        || raw[4u64] != STORE_VERSION
+    {
+        return .Err(.InvalidStoreFormat)
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 { nonce[i] = raw[5u64 + i] }
+    let sealed: Vec<u8> = Vec.with_capacity(raw.len() - 17u64)
+    for i in 17u64..raw.len() { sealed.push(raw[i]) }
+    let plain = open_custody_blob(master_secret, key_id, nonce, sealed.view_of())?
+    deserialize_custody_ledger(plain.view_of())
+}
+
 /// Serializes `InviteRegistry` into a canonical CRC32C-protected `"RIRG"` v1 binary store,
 /// encoding each `InviteToken` via `bm_reach_pairing.InviteToken.encode_wire`.
 pub fn serialize_invite_registry(
@@ -1837,9 +1960,10 @@ priv fn decode_attest_exchange_resp(raw: [u8]) -> Result<AttestExchangeReceipt, 
         return .Err(.TruncatedFrame)
     }
     let fo_b = raw[0u64]
-    if fo_b != 1u8 {
+    if fo_b > 1u8 {
         return .Err(.InvalidPayload)
     }
+    let is_framing_only = fo_b == 1u8
     let off = 1u64
     let domain = read_lp_str(raw, mut off, bm_reach_pairing.MAX_ID_LEN)?
     let peer_tag = read_lp_str(raw, mut off, bm_reach_pairing.MAX_PEER_TAG_LEN)?
@@ -1864,8 +1988,8 @@ priv fn decode_attest_exchange_resp(raw: [u8]) -> Result<AttestExchangeReceipt, 
         return .Err(.InvalidPayload)
     }
     .Ok(AttestExchangeReceipt {
-        framing_only: true,
-        disclaimer: FRAMING_ONLY_DISCLAIMER,
+        framing_only: is_framing_only,
+        disclaimer: if is_framing_only { FRAMING_ONLY_DISCLAIMER } else { "ed25519_verified: attestation statement verified via std.crypto.ed25519" },
         domain: domain,
         peer_tag: peer_tag,
         device_class: device_class,
@@ -1878,12 +2002,16 @@ priv fn decode_attest_exchange_resp(raw: [u8]) -> Result<AttestExchangeReceipt, 
     })
 }
 
-/// Formats `AttestExchangeReceipt` as redacted JSON with `"framing_only":true` and explicit disclaimer.
+/// Formats `AttestExchangeReceipt` as redacted JSON (`"framing_only":false` when Ed25519-verified).
 /// Never emits raw nonce, signature bytes, or network IP/port information.
 pub fn AttestExchangeReceipt.snapshot_json(rcp: AttestExchangeReceipt) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"adapter\":\"bs_reach_pairing_live\",\"framing_only\":true,\"disclaimer\":")
-    push_json_str(mut out, FRAMING_ONLY_DISCLAIMER)
+    out.push_str("{\"adapter\":\"bs_reach_pairing_live\",\"framing_only\":")
+    out.push_str(if rcp.framing_only { "true" } else { "false" })
+    out.push_str(",\"ed25519_verified\":")
+    out.push_str(if rcp.framing_only { "false" } else { "true" })
+    out.push_str(",\"disclaimer\":")
+    push_json_str(mut out, rcp.disclaimer)
     out.push_str(",\"domain\":")
     push_json_str(mut out, rcp.domain)
     out.push_str(",\"peer_tag\":")
@@ -2285,6 +2413,11 @@ pub fn PairingDaemon.bind_loopback(
         storage_dir: valid_dir,
         hub: bm_reach_pairing.PairingHub.new(),
         metrics: DaemonMetrics.zero(),
+        attest_ed25519_verified: 0u64,
+        attest_ed25519_rejected: 0u64,
+        attest_keys: [],
+        require_ed25519_attest: false,
+        custody_seal: default_custody_seal(),
     })
 }
 
@@ -2352,7 +2485,116 @@ pub fn PairingDaemon.load_or_init_loopback(
         storage_dir: valid_dir,
         hub: hub,
         metrics: DaemonMetrics.zero(),
+        attest_ed25519_verified: 0u64,
+        attest_ed25519_rejected: 0u64,
+        attest_keys: [],
+        require_ed25519_attest: false,
+        custody_seal: default_custody_seal(),
     })
+}
+
+/// Cold-starts a live loopback `PairingDaemon` from a ChaCha20-Poly1305 sealed `custody_ledger.bin`
+/// and enables automatic sealed persistence for subsequent custody saves.
+pub fn PairingDaemon.load_or_init_loopback_sealed(
+    storage_dir: str,
+    max_store_bytes: u64,
+    master_secret: [u8; 32],
+    key_id: str,
+    nonce_prefix: [u8; 4],
+) -> Result<PairingDaemon, PairingLiveError> needs { std.sys.Net, std.sys.Fs } {
+    if is_zero_32(master_secret) || key_id.len() == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    let valid_dir = ensure_safe_dir(storage_dir, true)?
+    let custody = match load_custody_ledger_sealed(valid_dir, max_store_bytes, master_secret, key_id) {
+        .Ok(ledger) => clone_custody_ledger(ledger),
+        .Err(.NotFound) => bm_reach_pairing.CustodyLedger.new(),
+        .Err(e) => return .Err(e),
+    }
+    let invites = match load_invite_registry(valid_dir, max_store_bytes) {
+        .Ok(reg) => clone_invite_registry(reg),
+        .Err(.NotFound) => bm_reach_pairing.InviteRegistry.new(),
+        .Err(e) => return .Err(e),
+    }
+    let hub = bm_reach_pairing.PairingHub {
+        invites: invites,
+        nearby: bm_reach_pairing.NearbyApprovalQueue.new(),
+        custody: custody,
+    }
+    let (ufd, uport) = bind_udp_loopback_raw()?
+    let tcp_res = bind_tcp_loopback_raw()
+    let (tfd, tport) = match tcp_res {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            close_raw_fd(ufd)
+            return .Err(e)
+        },
+    }
+    .Ok(PairingDaemon {
+        udp_fd: ufd,
+        udp_port_num: uport,
+        tcp_fd: tfd,
+        tcp_port_num: tport,
+        closed: false,
+        storage_dir: valid_dir,
+        hub: hub,
+        metrics: DaemonMetrics.zero(),
+        attest_ed25519_verified: 0u64,
+        attest_ed25519_rejected: 0u64,
+        attest_keys: [],
+        require_ed25519_attest: false,
+        custody_seal: CustodySealConfig {
+            enabled: true,
+            master_secret: master_secret,
+            key_id: key_id.clone(),
+            nonce_prefix: nonce_prefix,
+            save_counter: 0u64,
+        },
+    })
+}
+
+/// Registers an Ed25519 public key for `key_id` so `AttestExchangeReq` verifies real signatures.
+pub fn PairingDaemon.register_attest_pubkey(
+    mut d: PairingDaemon,
+    key_id: str,
+    pub_key: [u8; 32],
+) -> Result<(), PairingLiveError> {
+    if key_id.len() == 0u64 || key_id.len() > bm_reach_pairing.MAX_ID_LEN || is_zero_32(pub_key) {
+        return .Err(.InvalidParameter)
+    }
+    for i in 0u64..d.attest_keys.len() {
+        if str_eq(d.attest_keys[i].key_id, key_id) {
+            d.attest_keys[i].pub_key = pub_key
+            return .Ok(())
+        }
+    }
+    d.attest_keys.push(RegisteredAttestKey { key_id: key_id.clone(), pub_key: pub_key })
+    .Ok(())
+}
+
+/// Requires real Ed25519 verification on every `AttestExchangeReq` when `required` is true.
+pub fn PairingDaemon.set_require_ed25519_attest(mut d: PairingDaemon, required: bool) {
+    d.require_ed25519_attest = required
+}
+
+/// Enables automatic HKDF-SHA256 + ChaCha20-Poly1305 sealing for `custody_ledger.bin` saves.
+pub fn PairingDaemon.enable_custody_seal(
+    mut d: PairingDaemon,
+    master_secret: [u8; 32],
+    key_id: str,
+    nonce_prefix: [u8; 4],
+) -> Result<(), PairingLiveError> {
+    if is_zero_32(master_secret) || key_id.len() == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    d.custody_seal = CustodySealConfig {
+        enabled: true,
+        master_secret: master_secret,
+        key_id: key_id.clone(),
+        nonce_prefix: nonce_prefix,
+        save_counter: 0u64,
+    }
+    .Ok(())
 }
 
 /// Returns the bound local loopback UDP port.
@@ -2377,10 +2619,16 @@ pub fn PairingDaemon.close(mut d: PairingDaemon) needs { std.sys.Net } {
 }
 
 /// Atomically saves `d.hub.custody` to `<storage_dir>/custody_ledger.bin` with mode `0600`.
+/// Uses ChaCha20-Poly1305 sealing automatically when custody sealing is enabled.
 pub fn PairingDaemon.save_custody(
     mut d: PairingDaemon,
 ) -> Result<PersistReport, PairingLiveError> needs { std.sys.Fs } {
-    let rep = save_custody_ledger_atomic(d.storage_dir, d.hub.custody)?
+    let rep = if d.custody_seal.enabled {
+        let nonce = next_seal_nonce(mut d.custody_seal)
+        save_custody_ledger_sealed_atomic(d.storage_dir, d.hub.custody, d.custody_seal.master_secret, d.custody_seal.key_id, nonce)?
+    } else {
+        save_custody_ledger_atomic(d.storage_dir, d.hub.custody)?
+    }
     d.metrics.disk_saves = sat_add_u64(d.metrics.disk_saves, 1u64)
     .Ok(rep)
 }
@@ -2815,10 +3063,43 @@ priv fn dispatch_wire_frame(
                 let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
                 return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: "key_not_valid" }))
             }
+            let pub_opt = find_attest_pubkey(d.attest_keys, key_id)
+            let ed25519_verified = match pub_opt {
+                .Some(att_pub) => {
+                    if sig_raw.len() != 64u64 {
+                        d.attest_ed25519_rejected = sat_add_u64(d.attest_ed25519_rejected, 1u64)
+                        d.metrics.attest_rejected = sat_add_u64(d.metrics.attest_rejected, 1u64)
+                        let ep = encode_error_payload(.InvalidSignatureLen, "invalid_signature_len")?
+                        let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                        return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: "invalid_signature_len" }))
+                    }
+                    let sig64: [u8; 64] = [0u8; 64]
+                    for i in 0u64..64u64 { sig64[i] = sig_raw[i] }
+                    if !verify_attest_statement_ed25519(att_pub, canon_raw.view_of(), sig64) {
+                        d.attest_ed25519_rejected = sat_add_u64(d.attest_ed25519_rejected, 1u64)
+                        d.metrics.attest_rejected = sat_add_u64(d.metrics.attest_rejected, 1u64)
+                        let ep = encode_error_payload(.KeyNotValid, "attest_signature_invalid")?
+                        let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                        return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: "attest_signature_invalid" }))
+                    }
+                    d.attest_ed25519_verified = sat_add_u64(d.attest_ed25519_verified, 1u64)
+                    true
+                },
+                .None => {
+                    if d.require_ed25519_attest {
+                        d.attest_ed25519_rejected = sat_add_u64(d.attest_ed25519_rejected, 1u64)
+                        d.metrics.attest_rejected = sat_add_u64(d.metrics.attest_rejected, 1u64)
+                        let ep = encode_error_payload(.KeyNotValid, "attest_pubkey_missing")?
+                        let rf = encode_wire_frame(.ErrorResp, frame.req_seq, ep.view_of())?
+                        return .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: false, detail: "attest_pubkey_missing" }))
+                    }
+                    false
+                },
+            }
             d.metrics.attest_exchanged = sat_add_u64(d.metrics.attest_exchanged, 1u64)
             let rcp = AttestExchangeReceipt {
-                framing_only: true,
-                disclaimer: FRAMING_ONLY_DISCLAIMER,
+                framing_only: !ed25519_verified,
+                disclaimer: if ed25519_verified { "ed25519_verified: attestation statement verified via std.crypto.ed25519" } else { FRAMING_ONLY_DISCLAIMER },
                 domain: stmt.domain,
                 peer_tag: stmt.peer_tag,
                 device_class: stmt.device_class,
@@ -2831,7 +3112,7 @@ priv fn dispatch_wire_frame(
             }
             let rp = encode_attest_exchange_resp(rcp)?
             let rf = encode_wire_frame(.AttestExchangeResp, frame.req_seq, rp.view_of())?
-            .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: true, detail: "attest_exchanged_framing_only" }))
+            .Ok((rf, StepOutcome { op: .AttestExchangeReq, req_seq: frame.req_seq, accepted: true, detail: if ed25519_verified { "attest_verified_ed25519" } else { "attest_exchanged_framing_only" } }))
         },
         _ => {
             d.metrics.invalid_frames = sat_add_u64(d.metrics.invalid_frames, 1u64)
@@ -3009,6 +3290,14 @@ pub fn PairingDaemon.snapshot_json(d: PairingDaemon) -> str {
     out.push_str(if !d.closed && d.udp_port_num > 0u16 { "true" } else { "false" })
     out.push_str(",\"tcp_bound\":")
     out.push_str(if !d.closed && d.tcp_port_num > 0u16 { "true" } else { "false" })
+    out.push_str(",\"custody_seal_enabled\":")
+    out.push_str(if d.custody_seal.enabled { "true" } else { "false" })
+    out.push_str(",\"attest_ed25519_required\":")
+    out.push_str(if d.require_ed25519_attest { "true" } else { "false" })
+    out.push_str(",\"attest_ed25519_verified\":")
+    out.push_u64(d.attest_ed25519_verified)
+    out.push_str(",\"attest_ed25519_rejected\":")
+    out.push_u64(d.attest_ed25519_rejected)
     out.push_str(",\"metrics\":")
     push_metrics_json(mut out, d.metrics)
     out.push_str(",\"hub\":")
@@ -3348,6 +3637,31 @@ pub fn PairingClient.recv_nearby_sweep(
         .ErrorResp => .Err(decode_error_payload(frame.payload.view_of())?),
         _ => .Err(.InvalidPayload),
     }
+}
+
+/// Signs canonical `AttestStatement` bytes with Ed25519 and sends an `AttestExchangeReq`.
+pub fn PairingClient.send_attest_exchange_signed(
+    mut c: PairingClient,
+    stmt: bm_reach_pairing.AttestStatement,
+    key_id: str,
+    attester_seed: [u8; 32],
+    timeout_ms: u64,
+) -> Result<u64, PairingLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if is_zero_32(attester_seed) {
+        return .Err(.InvalidParameter)
+    }
+    let canon = match stmt.canonical_bytes() {
+        .Ok(b) => vec_from_bytes(b),
+        .Err(e) => return .Err(.CoreError(e.kind)),
+    }
+    let sig = sign_attest_statement_ed25519(attester_seed, canon.view_of())
+    let sig_vec: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { sig_vec.push(sig[i]) }
+    let payload: Vec<u8> = Vec.with_capacity(canon.len() + key_id.len() + 80u64)
+    push_lp_bytes(mut payload, canon.view_of())?
+    push_lp_str(mut payload, key_id)?
+    push_lp_bytes(mut payload, sig_vec.view_of())?
+    client_send_frame(mut c, .AttestExchangeReq, payload.view_of(), timeout_ms)
 }
 
 /// Sends a canonical `AttestStatement` + `key_id` + caller-supplied signature bytes (framing-only).
