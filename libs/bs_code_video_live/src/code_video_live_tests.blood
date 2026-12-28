@@ -708,3 +708,247 @@ test "07_three_storyboard_presets_preflight_and_render_mp4" {
         assert storyboard_preset_script("unknown_preset") is .Err(.InvalidConfig)
     }
 }
+
+priv fn push_be_u32_t(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn make_box_t(box_type: str, payload: str) -> buf<u8> {
+    let total = 8u32 + payload.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(total.to_u64())
+    push_be_u32_t(mut out, total)
+    out.push_str(box_type)
+    out.push_str(payload)
+    out.into_buf()
+}
+
+test "08_adversarial_injection_symlink_oversize_truncated_mp4_and_redaction" {
+    provide { std.sys.Host } {
+        let root = make_test_dir("08_adv")
+        defer remove_dir_quiet_t(root)
+
+        // 1. Control/DEL bytes and traversal rejected.
+        let ctrl_b = std.bytes.Bytes.new()
+        ctrl_b.push_str("/tmp/bad")
+        ctrl_b.push_byte(10u8)
+        ctrl_b.push_str("name")
+        let ctrl_path = ctrl_b.into_str_lossy()
+        let del_b = std.bytes.Bytes.new()
+        del_b.push_str("/tmp/bad")
+        del_b.push_byte(127u8)
+        del_b.push_str("name")
+        let del_path = del_b.into_str_lossy()
+        assert match build_ffmpeg_mux_args(ctrl_path, "/tmp/out.mp4", 30u32, .PreviewFast) {
+            .Err(.Io { err: .InvalidPathByte }) => true,
+            _ => false,
+        }
+        assert match build_ffmpeg_mux_args("/tmp/b_in", del_path, 30u32, .PreviewFast) {
+            .Err(.Io { err: .InvalidPathByte }) => true,
+            _ => false,
+        }
+        assert match verify_video_bundle_dir(del_path) {
+            .Err(.Io { err: .InvalidPathByte }) => true,
+            _ => false,
+        }
+
+        // 2. Segment-leading '-', protocol ':', image2 '%', backslash, shell metacharacters, and equal/zero-timeout config.
+        let bad_paths: [str] = [
+            "/tmp/-evil.mp4",
+            "/tmp/-dir/sub",
+            "file:/etc/passwd",
+            "pipe:1",
+            "http://example.invalid/out.mp4",
+            "/tmp/100%s",
+            "/tmp/a;id.mp4",
+            "/tmp/$(id).mp4",
+            "/tmp/a|b.mp4",
+            "/tmp/a\\b.mp4",
+        ]
+        for i in 0u64..bad_paths.len() {
+            let p = bad_paths[i]
+            assert match build_ffmpeg_mux_args(p, "/tmp/out.mp4", 30u32, .PreviewFast) {
+                .Err(.OptionInjectionRejected) => true,
+                _ => false,
+            }
+            assert match build_ffmpeg_mux_args("/tmp/b_in", p, 30u32, .PreviewFast) {
+                .Err(.OptionInjectionRejected) => true,
+                _ => false,
+            }
+        }
+        assert match build_ffmpeg_mux_args("/tmp/same", "/tmp/same", 30u32, .PreviewFast) {
+            .Err(.InvalidConfig) => true,
+            _ => false,
+        }
+        let ok_args = match build_ffmpeg_mux_args("/tmp/b_in", "/tmp/out.mp4", 30u32, .PreviewFast) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return }
+        }
+        let has_proto_wl = false
+        let has_fmt_mp4 = false
+        for i in 0u64..ok_args.len() {
+            if ok_args[i] == "-protocol_whitelist" { has_proto_wl = true }
+            if ok_args[i] == "-f" && i + 1u64 < ok_args.len() && ok_args[i + 1u64] == "mp4" {
+                has_fmt_mp4 = true
+            }
+        }
+        assert has_proto_wl && has_fmt_mp4
+
+        let zero_cfg = BundleRenderConfig {
+            sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+            max_frames: DEFAULT_MAX_FRAMES,
+            max_width: 1280u32,
+            max_height: 720u32,
+            cast_profile: .PreviewFast,
+            ffmpeg_timeout_ns: 0u64,
+        }
+        let proj = make_short_valid_project()
+        let zero_dir = join_path_t(root, "zero_cfg_dir")
+        assert match render_project_to_mp4(zero_dir, join_path_t(root, "zero.mp4"), proj, zero_cfg) {
+            .Err(.InvalidConfig) => true,
+            _ => false,
+        }
+        assert !path_exists_t(zero_dir)
+
+        // 3. Symlink MP4 output target rejected BEFORE creating bundle dir; victim untouched.
+        let victim = join_path_t(root, "victim.mp4")
+        let _wv = match bs_io_core.write_file_atomic(victim, str_to_buf("keep")) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let link_mp4 = join_path_t(root, "link.mp4")
+        try {
+            std.sys.Fs.symlink(victim, link_mp4)?
+        } catch {
+            _ => { assert false }
+        }
+        let sym_bundle_dir = join_path_t(root, "must_not_create_for_sym_mp4")
+        assert match render_project_to_mp4(sym_bundle_dir, link_mp4, proj, BundleRenderConfig.preview()) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        assert !path_exists_t(sym_bundle_dir)
+        assert read_str_t(victim) == "keep"
+
+        // 4. Oversized storyboard file rejected pre-parse with zero bundle files created.
+        let huge_sb = join_path_t(root, "huge.sb")
+        let huge = std.bytes.Bytes.with_capacity(MAX_STORYBOARD_FILE_BYTES + 1u64)
+        for _i in 0u64..(MAX_STORYBOARD_FILE_BYTES + 1u64) {
+            huge.push_byte(B_HASH)
+        }
+        let _wh = match bs_io_core.write_file_atomic(huge_sb, huge.into_buf()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let huge_dir = join_path_t(root, "must_not_create_huge")
+        assert match render_storyboard_file_to_dir(huge_sb, huge_dir, BundleRenderConfig.preview()) {
+            .Err(.Io { err: .MaxFileBytesExceeded }) => true,
+            _ => false,
+        }
+        assert !path_exists_t(huge_dir)
+
+        // 5. Truncated / malformed ISO-BMFF MP4 containers rejected.
+        let ftyp_only = make_box_t("ftyp", "isom0000")
+        assert match validate_mp4_isobmff(std.buf.view_of(ftyp_only)) {
+            .Err(.MalformedMp4Container) => true,
+            _ => false,
+        }
+        let trunc_moov = std.bytes.Bytes.new()
+        trunc_moov.push_bytes(std.buf.view_of(ftyp_only))
+        push_be_u32_t(mut trunc_moov, 64u32)
+        trunc_moov.push_str("moov0123")
+        assert match validate_mp4_isobmff(std.buf.view_of(trunc_moov.into_buf())) {
+            .Err(.MalformedMp4Container) => true,
+            _ => false,
+        }
+        let empty_boxes = std.bytes.Bytes.new()
+        empty_boxes.push_bytes(std.buf.view_of(ftyp_only))
+        empty_boxes.push_bytes(std.buf.view_of(make_box_t("moov", "")))
+        empty_boxes.push_bytes(std.buf.view_of(make_box_t("mdat", "")))
+        assert match validate_mp4_isobmff(std.buf.view_of(empty_boxes.into_buf())) {
+            .Err(.MalformedMp4Container) => true,
+            _ => false,
+        }
+        let misalign = make_box_t("ftyp", "isom0000x")
+        let misalign_full = std.bytes.Bytes.new()
+        misalign_full.push_bytes(std.buf.view_of(misalign))
+        misalign_full.push_bytes(std.buf.view_of(make_box_t("moov", "a")))
+        misalign_full.push_bytes(std.buf.view_of(make_box_t("mdat", "b")))
+        assert match validate_mp4_isobmff(std.buf.view_of(misalign_full.into_buf())) {
+            .Err(.MalformedMp4Container) => true,
+            _ => false,
+        }
+
+        // 6. Strict manifest parser rejects duplicate keys, paths_redacted:false, DEL, and \u0000.
+        let m_dir = join_path_t(root, "manifest_adv")
+        let _mr = match render_project_bundle_to_dir(m_dir, proj, BundleRenderConfig.preview()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let mp = join_path_t(m_dir, BUNDLE_MANIFEST_FILE)
+        let dup_m = "{\"schema_version\":1,\"schema_version\":1,\"paths_redacted\":true,\"project_title\":\"x\",\"width\":320,\"height\":180,\"fps\":30,\"safe_margin_pct\":5,\"duration_ms\":200,\"frame_count\":1,\"sample_rate_hz\":48000,\"cast_profile\":\"preview_fast\",\"bundle_fnv1a64\":\"0x0000000000000001\",\"audio\":{\"file\":\"audio.wav\",\"format\":\"wav_pcm16\",\"bytes\":100,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"scene\":{\"file\":\"scene.blood\",\"format\":\"bloodshot_source\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"ffmpeg_manifest\":{\"file\":\"ffmpeg_manifest.json\",\"format\":\"ffmpeg_manifest_json\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"frames\":[{\"file\":\"frame_000000.ppm\",\"format\":\"ppm_p6\",\"bytes\":100,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"}]}\n"
+        let _w1 = match bs_io_core.write_file_atomic(mp, str_to_buf(dup_m)) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert match verify_video_bundle_dir(m_dir) { .Err(.MalformedManifest) => true, _ => false }
+
+        let unred_m = "{\"schema_version\":1,\"paths_redacted\":false,\"project_title\":\"x\",\"width\":320,\"height\":180,\"fps\":30,\"safe_margin_pct\":5,\"duration_ms\":200,\"frame_count\":1,\"sample_rate_hz\":48000,\"cast_profile\":\"preview_fast\",\"bundle_fnv1a64\":\"0x0000000000000001\",\"audio\":{\"file\":\"audio.wav\",\"format\":\"wav_pcm16\",\"bytes\":100,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"scene\":{\"file\":\"scene.blood\",\"format\":\"bloodshot_source\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"ffmpeg_manifest\":{\"file\":\"ffmpeg_manifest.json\",\"format\":\"ffmpeg_manifest_json\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"frames\":[{\"file\":\"frame_000000.ppm\",\"format\":\"ppm_p6\",\"bytes\":100,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"}]}\n"
+        let _w2 = match bs_io_core.write_file_atomic(mp, str_to_buf(unred_m)) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert match verify_video_bundle_dir(m_dir) { .Err(.MalformedManifest) => true, _ => false }
+
+        let nul_m = "{\"schema_version\":1,\"paths_redacted\":true,\"project_title\":\"a\\u0000b\",\"width\":320,\"height\":180,\"fps\":30,\"safe_margin_pct\":5,\"duration_ms\":200,\"frame_count\":1,\"sample_rate_hz\":48000,\"cast_profile\":\"preview_fast\",\"bundle_fnv1a64\":\"0x0000000000000001\",\"audio\":{\"file\":\"audio.wav\",\"format\":\"wav_pcm16\",\"bytes\":100,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"scene\":{\"file\":\"scene.blood\",\"format\":\"bloodshot_source\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"ffmpeg_manifest\":{\"file\":\"ffmpeg_manifest.json\",\"format\":\"ffmpeg_manifest_json\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"frames\":[{\"file\":\"frame_000000.ppm\",\"format\":\"ppm_p6\",\"bytes\":100,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"}]}\n"
+        let _w3 = match bs_io_core.write_file_atomic(mp, str_to_buf(nul_m)) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert match verify_video_bundle_dir(m_dir) { .Err(.MalformedManifest) => true, _ => false }
+
+        let huge_ent_m = "{\"schema_version\":1,\"paths_redacted\":true,\"project_title\":\"x\",\"width\":320,\"height\":180,\"fps\":30,\"safe_margin_pct\":5,\"duration_ms\":200,\"frame_count\":1,\"sample_rate_hz\":48000,\"cast_profile\":\"preview_fast\",\"bundle_fnv1a64\":\"0x0000000000000001\",\"audio\":{\"file\":\"audio.wav\",\"format\":\"wav_pcm16\",\"bytes\":100,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"scene\":{\"file\":\"scene.blood\",\"format\":\"bloodshot_source\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"ffmpeg_manifest\":{\"file\":\"ffmpeg_manifest.json\",\"format\":\"ffmpeg_manifest_json\",\"bytes\":10,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"},\"frames\":[{\"file\":\"frame_000000.ppm\",\"format\":\"ppm_p6\",\"bytes\":99999999999,\"crc32c\":\"0x00000001\",\"fnv1a64\":\"0x0000000000000001\"}]}\n"
+        let _w4 = match bs_io_core.write_file_atomic(mp, str_to_buf(huge_ent_m)) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert match verify_video_bundle_dir(m_dir) { .Err(.Io { err: .MaxFileBytesExceeded }) => true, _ => false }
+
+        // 7. Error-detail & receipt host-path redaction (including length cap and control bytes).
+        let raw_err = "open /Users/example_user/video/frame_000000.ppm: denied\nand /tmp/secret.mp4\nrel_dir/a.wav"
+        let redacted_err = redact_host_paths_and_sanitize(
+            raw_err,
+            RedactPaths { tmp_path: "/tmp/secret.mp4", out_path: "", dir_path: "rel_dir" },
+        )
+        assert !str_contains_t(redacted_err, "/Users/")
+        assert !str_contains_t(redacted_err, "/tmp/")
+        assert !str_contains_t(redacted_err, "rel_dir")
+        assert str_contains_t(redacted_err, "[REDACTED_PATH]")
+        assert !str_contains_t(redacted_err, "\n")
+
+        let noisy = std.bytes.Bytes.with_capacity(4096u64)
+        for _i in 0u64..4096u64 { noisy.push_byte(65u8) }
+        assert redact_host_paths_and_sanitize(
+            noisy.into_str_lossy(),
+            RedactPaths { tmp_path: "", out_path: "", dir_path: "" },
+        ).len() <= MAX_ERROR_DETAIL_BYTES
+
+        let leaked_rec = VideoBundleReceipt {
+            paths_redacted: true,
+            out_dir_path: "/Users/example_user/out",
+            out_dir_name: "out",
+            project_title: "demo /Users/example_user/secret /tmp/x",
+            width: 320u32,
+            height: 180u32,
+            fps: 30u32,
+            safe_margin_pct: 5u32,
+            duration_ms: 200u64,
+            frame_count: 1u64,
+            sample_rate_hz: 48000u32,
+            cast_profile: .PreviewFast,
+            bundle_fnv1a64: 1u64,
+            frames: [],
+            audio: empty_file_info(),
+            scene: empty_file_info(),
+            ffmpeg_manifest: empty_file_info(),
+            manifest_bytes: 0u64,
+            manifest_crc32c: 0u32,
+            total_bytes: 0u64,
+            elapsed_us: 0u64,
+        }
+        let rec_json = render_video_receipt_json(leaked_rec, true)
+        assert !str_contains_t(rec_json, "/Users/")
+        assert !str_contains_t(rec_json, "/tmp/")
+        assert str_contains_t(rec_json, "[REDACTED_PATH]")
+    }
+}

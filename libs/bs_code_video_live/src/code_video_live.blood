@@ -18,6 +18,16 @@ pub const MAX_MP4_FILE_BYTES: u64 = 268435456u64
 pub const DEFAULT_FFMPEG_TIMEOUT_NS: u64 = 120000000000u64
 pub const WAV_HEADER_BYTES: u64 = 44u64
 
+priv const MAX_FFMPEG_TIMEOUT_NS: u64 = 3600000000000u64
+priv const MAX_MP4_BOXES: u64 = 65536u64
+priv const MAX_ERROR_DETAIL_BYTES: u64 = 1024u64
+priv const MAX_FFMPEG_STDERR_SCAN_BYTES: u64 = 8192u64
+priv const TMP_CREATE_ATTEMPTS: u64 = 16u64
+priv const MAX_U64: u64 = 18446744073709551615u64
+priv const BOX_FTYP: u32 = 0x66747970u32
+priv const BOX_MOOV: u32 = 0x6d6f6f76u32
+priv const BOX_MDAT: u32 = 0x6d646174u32
+
 priv const FMT_PPM_P6: str = "ppm_p6"
 priv const FMT_WAV_PCM16: str = "wav_pcm16"
 priv const FMT_BLOODSHOT_SRC: str = "bloodshot_source"
@@ -33,6 +43,7 @@ priv const B_CR: u8 = 13u8
 priv const B_SPACE: u8 = 32u8
 priv const B_QUOTE: u8 = 34u8
 priv const B_HASH: u8 = 35u8
+priv const B_PERCENT: u8 = 37u8
 priv const B_COMMA: u8 = 44u8
 priv const B_MINUS: u8 = 45u8
 priv const B_SLASH: u8 = 47u8
@@ -354,17 +365,144 @@ priv fn map_sys_io_err(err: std.sys.IoError) -> bs_io_core.IoCoreError {
     }
 }
 
-priv fn sanitize_control_bytes(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
+priv fn checked_add_u64(a: u64, b: u64) -> Result<u64, CodeVideoLiveError> {
+    if a > MAX_U64 - b {
+        return .Err(.ByteSizeMismatch)
+    }
+    .Ok(a + b)
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Result<u64, CodeVideoLiveError> {
+    if b != 0u64 && a > MAX_U64 / b {
+        return .Err(.ByteSizeMismatch)
+    }
+    .Ok(a * b)
+}
+
+priv fn matches_at(s: str, pos: u64, lim: u64, needle: str) -> bool {
+    if needle.len() == 0u64 || pos > lim || needle.len() > lim - pos {
+        return false
+    }
+    for j in 0u64..needle.len() {
+        if s.byte(pos + j) != needle.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_path_terminator(b: u8) -> bool {
+    b <= B_SPACE
+        || b == B_DEL
+        || b == B_QUOTE
+        || b == 39u8
+        || b == 96u8
+        || b == 59u8
+        || b == 61u8
+        || b == 41u8
+        || b == B_RBRACKET
+        || b == B_RBRACE
+        || b == B_COMMA
+        || b == 124u8
+        || b == 60u8
+        || b == 62u8
+}
+
+priv fn starts_with_host_path_prefix(s: str, pos: u64, lim: u64) -> bool {
+    matches_at(s, pos, lim, "/Users/")
+        || matches_at(s, pos, lim, "/home/")
+        || matches_at(s, pos, lim, "/tmp/")
+        || matches_at(s, pos, lim, "/var/")
+        || matches_at(s, pos, lim, "/private/")
+        || matches_at(s, pos, lim, "/root/")
+        || matches_at(s, pos, lim, "/Volumes/")
+}
+
+priv fn is_exact_path_match(raw: str, i: u64, lim: u64, p: str) -> bool {
+    if p.len() == 0u64 || !matches_at(raw, i, lim, p) {
+        return false
+    }
+    let left_ok = i == 0u64 || is_path_terminator(raw.byte(i - 1u64)) || raw.byte(i - 1u64) == B_COLON
+    let end = i + p.len()
+    let right_ok = end >= lim || raw.byte(end) == B_SLASH || raw.byte(end) == B_COLON || is_path_terminator(raw.byte(end))
+    left_ok && right_ok
+}
+
+priv fn skip_path_tail(s: str, pos: u64, lim: u64) -> u64 {
+    let i = pos
+    while i < lim {
         let b = s.byte(i)
-        if b >= B_SPACE && b < B_DEL {
-            out.push_byte(b)
+        if is_path_terminator(b) {
+            break
+        }
+        if b == B_COLON && i + 1u64 < lim && s.byte(i + 1u64) <= B_SPACE {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv struct RedactPaths {
+    tmp_path: str,
+    out_path: str,
+    dir_path: str,
+}
+
+priv fn redact_host_paths_and_sanitize(raw: str, paths: RedactPaths) -> str {
+    let lim = if raw.len() < MAX_FFMPEG_STDERR_SCAN_BYTES { raw.len() } else { MAX_FFMPEG_STDERR_SCAN_BYTES }
+    let out_cap = if lim < MAX_ERROR_DETAIL_BYTES { lim } else { MAX_ERROR_DETAIL_BYTES }
+    let out = std.bytes.Bytes.with_capacity(out_cap)
+    let i = 0u64
+    while i < lim && out.len() < MAX_ERROR_DETAIL_BYTES {
+        let matched_len = 0u64
+        if is_exact_path_match(raw, i, lim, paths.tmp_path) {
+            matched_len = paths.tmp_path.len()
+        } else if is_exact_path_match(raw, i, lim, paths.out_path) {
+            matched_len = paths.out_path.len()
+        } else if is_exact_path_match(raw, i, lim, paths.dir_path) {
+            matched_len = paths.dir_path.len()
+        } else if starts_with_host_path_prefix(raw, i, lim) {
+            matched_len = 1u64
+        }
+        if matched_len > 0u64 {
+            let next_i = skip_path_tail(raw, i + matched_len, lim)
+            if out.len() + REDACTED_PATH.len() <= MAX_ERROR_DETAIL_BYTES {
+                out.push_str(REDACTED_PATH)
+            } else {
+                break
+            }
+            i = next_i
         } else {
-            out.push_byte(B_SPACE)
+            let b = raw.byte(i)
+            if b >= B_SPACE && b < B_DEL {
+                out.push_byte(b)
+            } else {
+                out.push_byte(B_SPACE)
+            }
+            i += 1u64
         }
     }
     out.into_str_lossy()
+}
+
+priv fn maybe_redact_text(s: str, redact: bool) -> str {
+    if !redact {
+        return s.clone()
+    }
+    let lim = s.len()
+    let has_prefix = for i in 0u64..lim {
+        if starts_with_host_path_prefix(s, i, lim) {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_prefix {
+        redact_host_paths_and_sanitize(s, RedactPaths { tmp_path: "", out_path: "", dir_path: "" })
+    } else {
+        s.clone()
+    }
 }
 
 priv fn join_path(dir: str, name: str) -> str {
@@ -438,7 +576,36 @@ priv fn validate_render_config(config: BundleRenderConfig) -> Result<(), CodeVid
     {
         return .Err(.InvalidConfig)
     }
+    if config.ffmpeg_timeout_ns == 0u64 || config.ffmpeg_timeout_ns > MAX_FFMPEG_TIMEOUT_NS {
+        return .Err(.InvalidConfig)
+    }
     .Ok(())
+}
+
+priv fn is_forbidden_ffmpeg_char(b: u8) -> bool {
+    b == B_COLON
+        || b == B_PERCENT
+        || b == B_BSLASH
+        || b == 33u8
+        || b == B_QUOTE
+        || b == B_HASH
+        || b == 36u8
+        || b == 38u8
+        || b == 39u8
+        || b == 40u8
+        || b == 41u8
+        || b == 42u8
+        || b == 59u8
+        || b == 60u8
+        || b == 62u8
+        || b == 63u8
+        || b == B_LBRACKET
+        || b == B_RBRACKET
+        || b == 96u8
+        || b == B_LBRACE
+        || b == 124u8
+        || b == B_RBRACE
+        || b == 126u8
 }
 
 priv fn validate_ffmpeg_path(path: str) -> Result<str, CodeVideoLiveError> {
@@ -446,9 +613,14 @@ priv fn validate_ffmpeg_path(path: str) -> Result<str, CodeVideoLiveError> {
         .Ok(p) => p,
         .Err(e) => return .Err(.Io { err: e }),
     }
-    // Reject leading '-' so ffmpeg never interprets a filename as an option flag.
-    if valid.byte(0u64) == B_MINUS {
-        return .Err(.OptionInjectionRejected)
+    let seg_start = true
+    for i in 0u64..valid.len() {
+        let b = valid.byte(i)
+        // Reject leading '-' on any segment, URL ':', image2 '%', backslash, and shell metacharacters.
+        if (seg_start && b == B_MINUS) || is_forbidden_ffmpeg_char(b) {
+            return .Err(.OptionInjectionRejected)
+        }
+        seg_start = b == B_SLASH
     }
     .Ok(valid)
 }
@@ -522,8 +694,18 @@ pub fn validate_ppm_p6_header(data: [u8]) -> Result<PpmHeaderInfo, CodeVideoLive
         return .Err(.MalformedPpmHeader)
     }
     let header_bytes = p3 + 1u64
-    let expected_payload = w.to_u64() * h.to_u64() * 3u64
-    if data.len() < header_bytes || (data.len() - header_bytes) != expected_payload {
+    let wh = match checked_mul_u64(w.to_u64(), h.to_u64()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.MalformedPpmHeader),
+    }
+    let expected_payload = match checked_mul_u64(wh, 3u64) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.MalformedPpmHeader),
+    }
+    if expected_payload > MAX_FRAME_FILE_BYTES
+        || data.len() < header_bytes
+        || (data.len() - header_bytes) != expected_payload
+    {
         return .Err(.MalformedPpmHeader)
     }
     .Ok(PpmHeaderInfo {
@@ -551,6 +733,20 @@ priv fn read_u32_be(data: [u8], off: u64) -> u32 {
         | (data[off + 1u64].to_u32() << 16u32)
         | (data[off + 2u64].to_u32() << 8u32)
         | data[off + 3u64].to_u32()
+}
+
+priv fn read_u64_be(data: [u8], off: u64) -> u64 {
+    (read_u32_be(data, off).to_u64() << 32u64) | read_u32_be(data, off + 4u64).to_u64()
+}
+
+priv fn is_printable_fourcc(fourcc: u32) -> bool {
+    for shift in 0u32..4u32 {
+        let b = ((fourcc >> (shift * 8u32)) & 0xFFu32).to_u8()
+        if b < B_SPACE || b >= B_DEL {
+            return false
+        }
+    }
+    true
 }
 
 pub fn validate_wav_pcm16_header(data: [u8]) -> Result<WavHeaderInfo, CodeVideoLiveError> {
@@ -599,7 +795,7 @@ pub fn validate_wav_pcm16_header(data: [u8]) -> Result<WavHeaderInfo, CodeVideoL
     if block_align != expected_align {
         return .Err(.MalformedWavHeader)
     }
-    if byte_rate != sample_rate_hz * block_align.to_u32() {
+    if byte_rate.to_u64() != sample_rate_hz.to_u64() * block_align.to_u64() {
         return .Err(.MalformedWavHeader)
     }
     if data[36u64] != 0x64u8 || data[37u64] != 0x61u8 || data[38u64] != 0x74u8 || data[39u64] != 0x61u8 {
@@ -626,18 +822,63 @@ pub fn validate_wav_pcm16_header(data: [u8]) -> Result<WavHeaderInfo, CodeVideoL
 
 pub fn validate_mp4_isobmff(data: [u8]) -> Result<Mp4BoxInfo, CodeVideoLiveError> {
     let n = data.len()
-    if n < 16u64 {
+    if n < 16u64 || n > MAX_MP4_FILE_BYTES {
         return .Err(.MalformedMp4Container)
     }
     let ftyp_size = read_u32_be(data, 0u64)
-    // ISO-BMFF "ftyp" box type at bytes 4..8.
-    if data[4u64] != 0x66u8 || data[5u64] != 0x74u8 || data[6u64] != 0x79u8 || data[7u64] != 0x70u8 {
+    if read_u32_be(data, 4u64) != BOX_FTYP {
         return .Err(.MalformedMp4Container)
     }
-    if ftyp_size < 16u32 || ftyp_size.to_u64() > n {
+    if ftyp_size < 16u32 || (ftyp_size % 4u32) != 0u32 || ftyp_size.to_u64() >= n {
         return .Err(.MalformedMp4Container)
     }
     let major_brand = read_u32_be(data, 8u64)
+    if !is_printable_fourcc(major_brand) {
+        return .Err(.MalformedMp4Container)
+    }
+    let pos = ftyp_size.to_u64()
+    let seen_moov = false
+    let seen_mdat = false
+    let boxes = 0u64
+    while pos < n {
+        if boxes >= MAX_MP4_BOXES || n - pos < 8u64 {
+            return .Err(.MalformedMp4Container)
+        }
+        let box_size32 = read_u32_be(data, pos)
+        let box_type = read_u32_be(data, pos + 4u64)
+        if !is_printable_fourcc(box_type) {
+            return .Err(.MalformedMp4Container)
+        }
+        let box_hdr = 8u64
+        let box_size = 0u64
+        if box_size32 == 0u32 {
+            box_size = n - pos
+        } else if box_size32 == 1u32 {
+            if n - pos < 16u64 {
+                return .Err(.MalformedMp4Container)
+            }
+            box_hdr = 16u64
+            box_size = read_u64_be(data, pos + 8u64)
+            if box_size < 16u64 || box_size > n - pos {
+                return .Err(.MalformedMp4Container)
+            }
+        } else {
+            box_size = box_size32.to_u64()
+            if box_size < 8u64 || box_size > n - pos {
+                return .Err(.MalformedMp4Container)
+            }
+        }
+        if box_type == BOX_MOOV && box_size > box_hdr {
+            seen_moov = true
+        } else if box_type == BOX_MDAT && box_size > box_hdr {
+            seen_mdat = true
+        }
+        pos += box_size
+        boxes += 1u64
+    }
+    if pos != n || !seen_moov || !seen_mdat {
+        return .Err(.MalformedMp4Container)
+    }
     .Ok(Mp4BoxInfo {
         ftyp_size: ftyp_size,
         major_brand: major_brand,
@@ -795,8 +1036,26 @@ pub fn render_project_bundle_to_dir(
     let _report = preflight_gate(project)?
     validate_render_config(config)?
 
-    if project.spec.width > config.max_width || project.spec.height > config.max_height {
+    if project.spec.width == 0u32
+        || project.spec.height == 0u32
+        || project.spec.width > config.max_width
+        || project.spec.height > config.max_height
+    {
         return .Err(.DimensionLimitExceeded)
+    }
+    let frame_pixels = checked_mul_u64(project.spec.width.to_u64(), project.spec.height.to_u64())?
+    let frame_payload = checked_mul_u64(frame_pixels, 3u64)?
+    if frame_payload > MAX_FRAME_FILE_BYTES - 64u64 {
+        return .Err(.DimensionLimitExceeded)
+    }
+    let duration_ms = bm_code_video.VideoProject.total_duration_ms(project)
+    if duration_ms == 0u64 || duration_ms > bm_code_video.MAX_DURATION_MS {
+        return .Err(.InvalidConfig)
+    }
+    let audio_sample_prod = checked_mul_u64(duration_ms, config.sample_rate_hz.to_u64())?
+    let min_wav_bytes = checked_add_u64(checked_mul_u64(audio_sample_prod / 1000u64, 2u64)?, WAV_HEADER_BYTES)?
+    if min_wav_bytes > MAX_WAV_FILE_BYTES {
+        return .Err(.InvalidConfig)
     }
     let frame_count = bm_code_video.VideoProject.total_frames(project)
     if frame_count == 0u64 {
@@ -822,8 +1081,11 @@ pub fn render_project_bundle_to_dir(
             .Ok(v) => v,
             .Err(e) => return .Err(.Video { err: e }),
         }
+        if ppm_vec.len() > MAX_FRAME_FILE_BYTES {
+            return .Err(.Io { err: .MaxFileBytesExceeded })
+        }
         let info = write_bundle_artifact(valid_dir, frame_filename(i), FMT_PPM_P6, vec_to_buf(ppm_vec))?
-        artifact_bytes += info.bytes
+        artifact_bytes = checked_add_u64(artifact_bytes, info.bytes)?
         frame_infos.push(move info)
     }
 
@@ -831,26 +1093,34 @@ pub fn render_project_bundle_to_dir(
         .Ok(v) => v,
         .Err(e) => return .Err(.Video { err: e }),
     }
+    if wav_vec.len() > MAX_WAV_FILE_BYTES {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
     let audio_info = write_bundle_artifact(valid_dir, AUDIO_WAV_FILE, FMT_WAV_PCM16, vec_to_buf(wav_vec))?
-    artifact_bytes += audio_info.bytes
+    artifact_bytes = checked_add_u64(artifact_bytes, audio_info.bytes)?
 
     let scene_src = match bm_code_video.emit_bloodshot_source(project) {
         .Ok(s) => s,
         .Err(e) => return .Err(.Video { err: e }),
     }
+    if scene_src.len() > MAX_TEXT_ARTIFACT_BYTES {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
     let scene_info = write_bundle_artifact(valid_dir, SCENE_SOURCE_FILE, FMT_BLOODSHOT_SRC, str_to_buf(scene_src))?
-    artifact_bytes += scene_info.bytes
+    artifact_bytes = checked_add_u64(artifact_bytes, scene_info.bytes)?
 
     let ff_manifest = bm_code_video.emit_ffmpeg_manifest_json(project)
+    if ff_manifest.len() > MAX_TEXT_ARTIFACT_BYTES {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
     let ff_info = write_bundle_artifact(
         valid_dir,
         FFMPEG_MANIFEST_FILE,
         FMT_FFMPEG_MANIFEST,
         str_to_buf(ff_manifest),
     )?
-    artifact_bytes += ff_info.bytes
+    artifact_bytes = checked_add_u64(artifact_bytes, ff_info.bytes)?
 
-    let duration_ms = bm_code_video.VideoProject.total_duration_ms(project)
     let bundle_digest = compute_bundle_fnv1a64(
         project.title,
         project.spec.width,
@@ -883,13 +1153,16 @@ pub fn render_project_bundle_to_dir(
         ff_info,
         frame_infos,
     )
+    if manifest_json.len() > MAX_MANIFEST_BYTES {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
     let manifest_path = join_path(valid_dir, BUNDLE_MANIFEST_FILE)
     let manifest_rec = match bs_io_core.write_file_atomic(manifest_path, str_to_buf(manifest_json)) {
         .Ok(r) => r,
         .Err(e) => return .Err(.Io { err: e }),
     }
 
-    let total_bytes = artifact_bytes + manifest_rec.bytes_written
+    let total_bytes = checked_add_u64(artifact_bytes, manifest_rec.bytes_written)?
     let end_ns = bs_io_core.now_ns()
 
     .Ok(VideoBundleReceipt {
@@ -995,7 +1268,7 @@ priv fn parse_json_str(data: [u8], pos: u64) -> Result<(str, u64), CodeVideoLive
         if b == B_QUOTE {
             return .Ok((out.into_str_lossy(), i + 1u64))
         }
-        if b < B_SPACE {
+        if b < B_SPACE || b == B_DEL {
             return .Err(.MalformedManifest)
         }
         if b == B_BSLASH {
@@ -1034,6 +1307,9 @@ priv fn parse_json_str(data: [u8], pos: u64) -> Result<(str, u64), CodeVideoLive
                     return .Err(.MalformedManifest)
                 }
                 let cp = (h0 << 12i32) | (h1 << 8i32) | (h2 << 4i32) | h3
+                if cp < 32i32 || cp == 127i32 {
+                    return .Err(.MalformedManifest)
+                }
                 out.push_byte(if cp < 128i32 { cp.to_u8() } else { 63u8 })
                 i += 5u64
             } else {
@@ -1135,26 +1411,31 @@ priv fn parse_file_entry_json(
         let (k, p1) = parse_json_str(data, i)?
         let p2 = expect_json_byte(data, p1, B_COLON)?
         if k == "file" {
+            if seen_file { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_str(data, p2)?
             filename = v
             seen_file = true
             i = p3
         } else if k == "format" {
+            if seen_fmt { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_str(data, p2)?
             format = v
             seen_fmt = true
             i = p3
         } else if k == "bytes" {
+            if seen_bytes { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             bytes = v
             seen_bytes = true
             i = p3
         } else if k == "crc32c" {
+            if seen_crc { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_str(data, p2)?
             crc = parse_hex_u32(v)?
             seen_crc = true
             i = p3
         } else if k == "fnv1a64" {
+            if seen_fnv { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_str(data, p2)?
             fnv = parse_hex_u64(v)?
             seen_fnv = true
@@ -1216,6 +1497,14 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
     let frames: Vec<BundleFileInfo> = []
 
     let seen_schema = false
+    let seen_redacted = false
+    let seen_bundle_dir = false
+    let seen_bundle_dir_name = false
+    let seen_h264_profile = false
+    let seen_h264_level = false
+    let seen_pix_fmt = false
+    let seen_audio_codec = false
+    let seen_movflags = false
     let seen_title = false
     let seen_w = false
     let seen_h = false
@@ -1248,28 +1537,63 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
         let (k, p1) = parse_json_str(data, i)?
         let p2 = expect_json_byte(data, p1, B_COLON)?
         if k == "schema_version" {
+            if seen_schema { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             schema_version = v
             seen_schema = true
             i = p3
         } else if k == "paths_redacted" {
-            i = skip_json_bool(data, p2)?
-        } else if k == "bundle_dir"
-            || k == "bundle_dir_name"
-            || k == "cast_h264_profile"
-            || k == "cast_h264_level"
-            || k == "cast_pix_fmt"
-            || k == "cast_audio_codec"
-            || k == "cast_movflags"
-        {
+            if seen_redacted { return .Err(.MalformedManifest) }
+            let bpos = skip_json_ws(data, p2)
+            let p3 = skip_json_bool(data, p2)?
+            if bpos >= data.len() || data[bpos] != B_LOWER_T {
+                return .Err(.MalformedManifest)
+            }
+            seen_redacted = true
+            i = p3
+        } else if k == "bundle_dir" {
+            if seen_bundle_dir { return .Err(.MalformedManifest) }
             let (_v, p3) = parse_json_str(data, p2)?
+            seen_bundle_dir = true
+            i = p3
+        } else if k == "bundle_dir_name" {
+            if seen_bundle_dir_name { return .Err(.MalformedManifest) }
+            let (_v, p3) = parse_json_str(data, p2)?
+            seen_bundle_dir_name = true
+            i = p3
+        } else if k == "cast_h264_profile" {
+            if seen_h264_profile { return .Err(.MalformedManifest) }
+            let (_v, p3) = parse_json_str(data, p2)?
+            seen_h264_profile = true
+            i = p3
+        } else if k == "cast_h264_level" {
+            if seen_h264_level { return .Err(.MalformedManifest) }
+            let (_v, p3) = parse_json_str(data, p2)?
+            seen_h264_level = true
+            i = p3
+        } else if k == "cast_pix_fmt" {
+            if seen_pix_fmt { return .Err(.MalformedManifest) }
+            let (_v, p3) = parse_json_str(data, p2)?
+            seen_pix_fmt = true
+            i = p3
+        } else if k == "cast_audio_codec" {
+            if seen_audio_codec { return .Err(.MalformedManifest) }
+            let (_v, p3) = parse_json_str(data, p2)?
+            seen_audio_codec = true
+            i = p3
+        } else if k == "cast_movflags" {
+            if seen_movflags { return .Err(.MalformedManifest) }
+            let (_v, p3) = parse_json_str(data, p2)?
+            seen_movflags = true
             i = p3
         } else if k == "project_title" {
+            if seen_title { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_str(data, p2)?
             project_title = v
             seen_title = true
             i = p3
         } else if k == "width" {
+            if seen_w { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             if v < bm_code_video.MIN_WIDTH.to_u64() || v > bm_code_video.MAX_WIDTH.to_u64() {
                 return .Err(.MalformedManifest)
@@ -1278,6 +1602,7 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
             seen_w = true
             i = p3
         } else if k == "height" {
+            if seen_h { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             if v < bm_code_video.MIN_HEIGHT.to_u64() || v > bm_code_video.MAX_HEIGHT.to_u64() {
                 return .Err(.MalformedManifest)
@@ -1286,6 +1611,7 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
             seen_h = true
             i = p3
         } else if k == "fps" {
+            if seen_fps { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             if v < bm_code_video.MIN_FPS.to_u64() || v > bm_code_video.MAX_FPS.to_u64() {
                 return .Err(.MalformedManifest)
@@ -1294,6 +1620,7 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
             seen_fps = true
             i = p3
         } else if k == "safe_margin_pct" {
+            if seen_margin { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             if v > bm_code_video.MAX_SAFE_MARGIN_PCT.to_u64() {
                 return .Err(.MalformedManifest)
@@ -1302,6 +1629,7 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
             seen_margin = true
             i = p3
         } else if k == "duration_ms" {
+            if seen_dur { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             if v == 0u64 || v > bm_code_video.MAX_DURATION_MS {
                 return .Err(.MalformedManifest)
@@ -1310,6 +1638,7 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
             seen_dur = true
             i = p3
         } else if k == "frame_count" {
+            if seen_fc { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             if v == 0u64 || v > HARD_MAX_FRAMES {
                 return .Err(.MalformedManifest)
@@ -1318,6 +1647,7 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
             seen_fc = true
             i = p3
         } else if k == "sample_rate_hz" {
+            if seen_sr { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_u64(data, p2)?
             if v < bm_code_video.MIN_SAMPLE_RATE_HZ.to_u64()
                 || v > bm_code_video.MAX_SAMPLE_RATE_HZ.to_u64()
@@ -1328,31 +1658,37 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
             seen_sr = true
             i = p3
         } else if k == "cast_profile" {
+            if seen_prof { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_str(data, p2)?
             cast_profile = CastMuxProfile.parse(v)?
             seen_prof = true
             i = p3
         } else if k == "bundle_fnv1a64" {
+            if seen_digest { return .Err(.MalformedManifest) }
             let (v, p3) = parse_json_str(data, p2)?
             bundle_fnv1a64 = parse_hex_u64(v)?
             seen_digest = true
             i = p3
         } else if k == "audio" {
+            if seen_audio { return .Err(.MalformedManifest) }
             let (entry, p3) = parse_file_entry_json(data, p2, AUDIO_WAV_FILE, FMT_WAV_PCM16)?
             audio = move entry
             seen_audio = true
             i = p3
         } else if k == "scene" {
+            if seen_scene { return .Err(.MalformedManifest) }
             let (entry, p3) = parse_file_entry_json(data, p2, SCENE_SOURCE_FILE, FMT_BLOODSHOT_SRC)?
             scene = move entry
             seen_scene = true
             i = p3
         } else if k == "ffmpeg_manifest" {
+            if seen_ff { return .Err(.MalformedManifest) }
             let (entry, p3) = parse_file_entry_json(data, p2, FFMPEG_MANIFEST_FILE, FMT_FFMPEG_MANIFEST)?
             ffmpeg_manifest = move entry
             seen_ff = true
             i = p3
         } else if k == "frames" {
+            if seen_frames { return .Err(.MalformedManifest) }
             let fpos = expect_json_byte(data, p2, B_LBRACKET)?
             let ffirst = true
             let idx = 0u64
@@ -1371,6 +1707,9 @@ priv fn parse_bundle_manifest_json(data: [u8]) -> Result<ParsedBundleManifest, C
                 ffirst = false
                 if idx >= HARD_MAX_FRAMES {
                     return .Err(.FrameLimitExceeded)
+                }
+                if seen_fc && idx >= frame_count {
+                    return .Err(.MalformedManifest)
                 }
                 let (entry, np) = parse_file_entry_json(data, fpos, frame_filename(idx), FMT_PPM_P6)?
                 frames.push(move entry)
@@ -1455,6 +1794,9 @@ priv fn verify_plain_artifact(
     info: BundleFileInfo,
     max_bytes: u64,
 ) -> Result<(), CodeVideoLiveError> needs { std.sys.Fs } {
+    if info.bytes > max_bytes {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
     let raw = match bs_io_core.read_regular_file_safe(join_path(dir, info.filename), max_bytes) {
         .Ok(b) => b,
         .Err(e) => return .Err(.Io { err: e }),
@@ -1494,6 +1836,9 @@ pub fn verify_video_bundle_dir(
     let artifact_bytes = 0u64
     for i in 0u64..parsed.frames.len() {
         let finfo = parsed.frames[i]
+        if finfo.bytes > MAX_FRAME_FILE_BYTES {
+            return .Err(.Io { err: .MaxFileBytesExceeded })
+        }
         let raw = match bs_io_core.read_regular_file_safe(
             join_path(valid_dir, finfo.filename),
             MAX_FRAME_FILE_BYTES,
@@ -1512,9 +1857,12 @@ pub fn verify_video_bundle_dir(
         if bs_io_core.crc32c(slice) != finfo.crc32c || bs_io_core.fnv1a64(slice) != finfo.fnv1a64 {
             return .Err(.ChecksumMismatch)
         }
-        artifact_bytes += finfo.bytes
+        artifact_bytes = checked_add_u64(artifact_bytes, finfo.bytes)?
     }
 
+    if parsed.audio.bytes > MAX_WAV_FILE_BYTES {
+        return .Err(.Io { err: .MaxFileBytesExceeded })
+    }
     let wav_raw = match bs_io_core.read_regular_file_safe(
         join_path(valid_dir, parsed.audio.filename),
         MAX_WAV_FILE_BYTES,
@@ -1535,13 +1883,13 @@ pub fn verify_video_bundle_dir(
     {
         return .Err(.ChecksumMismatch)
     }
-    artifact_bytes += parsed.audio.bytes
+    artifact_bytes = checked_add_u64(artifact_bytes, parsed.audio.bytes)?
 
     verify_plain_artifact(valid_dir, parsed.scene, MAX_TEXT_ARTIFACT_BYTES)?
-    artifact_bytes += parsed.scene.bytes
+    artifact_bytes = checked_add_u64(artifact_bytes, parsed.scene.bytes)?
 
     verify_plain_artifact(valid_dir, parsed.ffmpeg_manifest, MAX_TEXT_ARTIFACT_BYTES)?
-    artifact_bytes += parsed.ffmpeg_manifest.bytes
+    artifact_bytes = checked_add_u64(artifact_bytes, parsed.ffmpeg_manifest.bytes)?
 
     let computed_digest = compute_bundle_fnv1a64(
         parsed.project_title,
@@ -1561,7 +1909,7 @@ pub fn verify_video_bundle_dir(
         return .Err(.DigestMismatch)
     }
 
-    let total_bytes = artifact_bytes + manifest_bytes
+    let total_bytes = checked_add_u64(artifact_bytes, manifest_bytes)?
     let end_ns = bs_io_core.now_ns()
 
     .Ok(VideoBundleVerifyReport {
@@ -1600,6 +1948,9 @@ pub fn build_ffmpeg_mux_args(
 ) -> Result<Vec<str>, CodeVideoLiveError> {
     let valid_dir = validate_ffmpeg_path(bundle_dir)?
     let valid_out = validate_ffmpeg_path(out_mp4_path)?
+    if valid_dir == valid_out {
+        return .Err(.InvalidConfig)
+    }
     if fps < bm_code_video.MIN_FPS || fps > bm_code_video.MAX_FPS {
         return .Err(.InvalidConfig)
     }
@@ -1611,9 +1962,11 @@ pub fn build_ffmpeg_mux_args(
         "-hide_banner",
         "-loglevel", "error",
         "-nostdin",
+        "-protocol_whitelist", "file",
         "-framerate", "${fps}",
         "-start_number", "0",
         "-i", frame_pattern,
+        "-protocol_whitelist", "file",
         "-i", audio_path,
         "-c:v", "libx264",
         "-profile:v", CastMuxProfile.h264_profile(profile),
@@ -1627,6 +1980,7 @@ pub fn build_ffmpeg_mux_args(
         "-ac", "2",
         "-movflags", "+faststart",
         "-shortest",
+        "-f", "mp4",
         valid_out,
     ])
 }
@@ -1652,46 +2006,120 @@ priv fn reject_target_if_symlink_or_dir(path: str) -> Result<(), CodeVideoLiveEr
     }
 }
 
-priv fn make_tmp_mp4_path(target: str, stamp_ns: u64, crc: u32) -> str {
-    let out = std.bytes.Bytes.with_capacity(target.len() + 48u64)
+priv fn verify_tmp_is_regular_file(path: str) -> Result<(), CodeVideoLiveError> needs { std.sys.Fs } {
+    let check: Result<(), bs_io_core.IoCoreError> = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => .Ok(()),
+            .Symlink => .Err(.SymlinkRejected),
+            .Dir => .Err(.IsDir),
+            _ => .Err(.NotRegularFile),
+        }
+    } catch {
+        e => .Err(map_sys_io_err(e)),
+    }
+    match check {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
+priv fn make_tmp_mp4_path(target: str, stamp_ns: u64, crc: u32, attempt: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(target.len() + 64u64)
     out.push_str(target)
     out.push_str(".bs_tmp.")
     out.push_u64(stamp_ns)
     out.push_str(".")
     out.push_u64(crc.to_u64())
+    out.push_str(".")
+    out.push_u64(attempt)
     out.push_str(".mp4")
     out.into_str_lossy()
 }
 
-pub fn mux_bundle_to_mp4(
+// Reserve an exclusive regular temp file (O_CREAT|O_EXCL|O_NOFOLLOW) so ffmpeg -y cannot follow a pre-planted symlink.
+priv fn reserve_tmp_mp4_path(
+    target: str,
+    stamp_ns: u64,
+    crc: u32,
+) -> Result<str, CodeVideoLiveError> needs { std.sys.Fs } {
+    for attempt in 0u64..TMP_CREATE_ATTEMPTS {
+        let candidate = validate_ffmpeg_path(make_tmp_mp4_path(target, stamp_ns, crc, attempt))?
+        let opened: Result<std.os.Fd, bs_io_core.IoCoreError> = try {
+            .Ok(std.sys.Fs.open(candidate, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            e => .Err(map_sys_io_err(e)),
+        }
+        match opened {
+            .Ok(fd) => {
+                let close_res: Result<(), bs_io_core.IoCoreError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(map_sys_io_err(e)),
+                }
+                match close_res {
+                    .Ok(()) => return .Ok(candidate),
+                    .Err(e) => {
+                        bs_io_core.remove_file_quiet(candidate)
+                        return .Err(.Io { err: e })
+                    }
+                }
+            }
+            .Err(.Exists) => {},
+            .Err(e) => return .Err(.Io { err: e }),
+        }
+    }
+    .Err(.Io { err: .Exists })
+}
+
+priv fn mux_bundle_to_mp4_with_timeout(
     bundle_dir: str,
     out_mp4_path: str,
     profile: CastMuxProfile,
+    timeout_ns: u64,
 ) -> Result<Mp4RenderReceipt, CodeVideoLiveError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if timeout_ns == 0u64 || timeout_ns > MAX_FFMPEG_TIMEOUT_NS {
+        return .Err(.InvalidConfig)
+    }
     let start_ns = bs_io_core.now_ns()
     let valid_dir = validate_ffmpeg_path(bundle_dir)?
     let valid_out = validate_ffmpeg_path(out_mp4_path)?
+    if valid_dir == valid_out {
+        return .Err(.InvalidConfig)
+    }
     reject_target_if_symlink_or_dir(valid_out)?
 
     // Verify full bundle integrity before invoking ffmpeg.
     let verified = verify_video_bundle_dir(valid_dir)?
 
-    let tmp_mp4 = make_tmp_mp4_path(valid_out, start_ns, bs_io_core.crc32c_str(valid_out))
-    let args = build_ffmpeg_mux_args(valid_dir, tmp_mp4, verified.fps, profile)?
+    let tmp_mp4 = reserve_tmp_mp4_path(valid_out, start_ns, bs_io_core.crc32c_str(valid_out))?
+    let args = match build_ffmpeg_mux_args(valid_dir, tmp_mp4, verified.fps, profile) {
+        .Ok(a) => a,
+        .Err(e) => {
+            bs_io_core.remove_file_quiet(tmp_mp4)
+            return .Err(e)
+        }
+    }
     let cmd = std.sys.Command {
         program: "ffmpeg",
         args: args,
         cwd: "",
         stdout: std.sys.Stream.Null,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: DEFAULT_FFMPEG_TIMEOUT_NS,
+        timeout_ns: timeout_ns,
     }
     let out = try {
         std.sys.Process.run_status(cmd)?
     } catch {
         e => {
             bs_io_core.remove_file_quiet(tmp_mp4)
-            return .Err(.FfmpegSpawnFailed { detail: sanitize_control_bytes(e.kind.message()) })
+            return .Err(.FfmpegSpawnFailed {
+                detail: redact_host_paths_and_sanitize(
+                    e.kind.message(),
+                    RedactPaths { tmp_path: tmp_mp4, out_path: valid_out, dir_path: valid_dir },
+                ),
+            })
         }
     }
     let exit_code: u8 = match out.status {
@@ -1702,9 +2130,38 @@ pub fn mux_bundle_to_mp4(
         bs_io_core.remove_file_quiet(tmp_mp4)
         return .Err(.FfmpegExitedNonZero {
             exit_code: exit_code,
-            detail: sanitize_control_bytes(out.stderr.trim()),
+            detail: redact_host_paths_and_sanitize(
+                out.stderr.trim(),
+                RedactPaths { tmp_path: tmp_mp4, out_path: valid_out, dir_path: valid_dir },
+            ),
         })
     }
+
+    match verify_tmp_is_regular_file(tmp_mp4) {
+        .Ok(()) => {},
+        .Err(e) => {
+            bs_io_core.remove_file_quiet(tmp_mp4)
+            return .Err(e)
+        }
+    }
+    // Validate size, regular-file status, and ISO-BMFF boxes BEFORE replacing valid_out.
+    let mp4_raw = match bs_io_core.read_regular_file_safe(tmp_mp4, MAX_MP4_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => {
+            bs_io_core.remove_file_quiet(tmp_mp4)
+            return .Err(.Io { err: e })
+        }
+    }
+    let mp4_slice = std.buf.view_of(mp4_raw)
+    let box_info = match validate_mp4_isobmff(mp4_slice) {
+        .Ok(bi) => bi,
+        .Err(e) => {
+            bs_io_core.remove_file_quiet(tmp_mp4)
+            return .Err(e)
+        }
+    }
+    let mp4_crc = bs_io_core.crc32c(mp4_slice)
+    let mp4_fnv = bs_io_core.fnv1a64(mp4_slice)
 
     match reject_target_if_symlink_or_dir(valid_out) {
         .Ok(()) => {},
@@ -1721,15 +2178,6 @@ pub fn mux_bundle_to_mp4(
             return .Err(.Io { err: map_sys_io_err(e) })
         }
     }
-
-    let mp4_raw = match bs_io_core.read_regular_file_safe(valid_out, MAX_MP4_FILE_BYTES) {
-        .Ok(b) => b,
-        .Err(e) => return .Err(.Io { err: e }),
-    }
-    let mp4_slice = std.buf.view_of(mp4_raw)
-    let box_info = validate_mp4_isobmff(mp4_slice)?
-    let mp4_crc = bs_io_core.crc32c(mp4_slice)
-    let mp4_fnv = bs_io_core.fnv1a64(mp4_slice)
     let end_ns = bs_io_core.now_ns()
 
     .Ok(Mp4RenderReceipt {
@@ -1754,14 +2202,29 @@ pub fn mux_bundle_to_mp4(
     })
 }
 
+pub fn mux_bundle_to_mp4(
+    bundle_dir: str,
+    out_mp4_path: str,
+    profile: CastMuxProfile,
+) -> Result<Mp4RenderReceipt, CodeVideoLiveError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    mux_bundle_to_mp4_with_timeout(bundle_dir, out_mp4_path, profile, DEFAULT_FFMPEG_TIMEOUT_NS)
+}
+
 pub fn render_project_to_mp4(
     bundle_dir: str,
     out_mp4_path: str,
     project: bm_code_video.VideoProject,
     config: BundleRenderConfig,
 ) -> Result<Mp4RenderReceipt, CodeVideoLiveError> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let _bundle = render_project_bundle_to_dir(bundle_dir, project, config)?
-    mux_bundle_to_mp4(bundle_dir, out_mp4_path, config.cast_profile)
+    validate_render_config(config)?
+    let valid_dir = validate_ffmpeg_path(bundle_dir)?
+    let valid_out = validate_ffmpeg_path(out_mp4_path)?
+    if valid_dir == valid_out {
+        return .Err(.InvalidConfig)
+    }
+    reject_target_if_symlink_or_dir(valid_out)?
+    let _bundle = render_project_bundle_to_dir(valid_dir, project, config)?
+    mux_bundle_to_mp4_with_timeout(valid_dir, valid_out, config.cast_profile, config.ffmpeg_timeout_ns)
 }
 
 priv fn buf_to_str(data: buf<u8>) -> str {
@@ -1824,6 +2287,9 @@ pub fn render_storyboard_file_to_mp4(
     let project = parse_storyboard_checked(script_text)?
     let valid_dir = validate_ffmpeg_path(out_dir)?
     let valid_out = validate_ffmpeg_path(out_mp4_path)?
+    if valid_dir == valid_out {
+        return .Err(.InvalidConfig)
+    }
     reject_target_if_symlink_or_dir(valid_out)?
     let eff_cfg = BundleRenderConfig {
         sample_rate_hz: config.sample_rate_hz,
@@ -1833,8 +2299,9 @@ pub fn render_storyboard_file_to_mp4(
         cast_profile: profile,
         ffmpeg_timeout_ns: config.ffmpeg_timeout_ns,
     }
+    validate_render_config(eff_cfg)?
     let _bundle = render_project_bundle_to_dir(valid_dir, project, eff_cfg)?
-    mux_bundle_to_mp4(valid_dir, valid_out, profile)
+    mux_bundle_to_mp4_with_timeout(valid_dir, valid_out, profile, eff_cfg.ffmpeg_timeout_ns)
 }
 
 pub const PRESET_DATA_REVEAL: str = "data_reveal"
@@ -1876,6 +2343,9 @@ pub fn render_storyboard_preset_to_mp4(
     let project = parse_storyboard_checked(script_text)?
     let valid_dir = validate_ffmpeg_path(out_dir)?
     let valid_out = validate_ffmpeg_path(out_mp4_path)?
+    if valid_dir == valid_out {
+        return .Err(.InvalidConfig)
+    }
     reject_target_if_symlink_or_dir(valid_out)?
     let eff_cfg = BundleRenderConfig {
         sample_rate_hz: config.sample_rate_hz,
@@ -1885,8 +2355,9 @@ pub fn render_storyboard_preset_to_mp4(
         cast_profile: profile,
         ffmpeg_timeout_ns: config.ffmpeg_timeout_ns,
     }
+    validate_render_config(eff_cfg)?
     let _bundle = render_project_bundle_to_dir(valid_dir, project, eff_cfg)?
-    mux_bundle_to_mp4(valid_dir, valid_out, profile)
+    mux_bundle_to_mp4_with_timeout(valid_dir, valid_out, profile, eff_cfg.ffmpeg_timeout_ns)
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,7 +2376,7 @@ pub fn render_video_receipt_json(receipt: VideoBundleReceipt, redact: bool) -> s
     let rendered_dir = if redact { REDACTED_PATH } else { receipt.out_dir_path.clone() }
     bs_io_core.json_append_kv_str(mut out, .Next, "out_dir", rendered_dir)
     bs_io_core.json_append_kv_str(mut out, .Next, "out_dir_name", safe_dir_name)
-    bs_io_core.json_append_kv_str(mut out, .Next, "project_title", receipt.project_title)
+    bs_io_core.json_append_kv_str(mut out, .Next, "project_title", maybe_redact_text(receipt.project_title, redact))
     bs_io_core.json_append_kv_u64(mut out, .Next, "width", receipt.width.to_u64())
     bs_io_core.json_append_kv_u64(mut out, .Next, "height", receipt.height.to_u64())
     bs_io_core.json_append_kv_u64(mut out, .Next, "fps", receipt.fps.to_u64())
@@ -1961,7 +2432,7 @@ pub fn render_mp4_receipt_json(receipt: Mp4RenderReceipt, redact: bool) -> str {
     bs_io_core.json_append_kv_str(mut out, .Next, "bundle_dir_name", safe_bundle)
     bs_io_core.json_append_kv_str(mut out, .Next, "out_mp4", rendered_mp4)
     bs_io_core.json_append_kv_str(mut out, .Next, "out_mp4_name", safe_mp4)
-    bs_io_core.json_append_kv_str(mut out, .Next, "project_title", receipt.project_title)
+    bs_io_core.json_append_kv_str(mut out, .Next, "project_title", maybe_redact_text(receipt.project_title, redact))
     bs_io_core.json_append_kv_u64(mut out, .Next, "width", receipt.width.to_u64())
     bs_io_core.json_append_kv_u64(mut out, .Next, "height", receipt.height.to_u64())
     bs_io_core.json_append_kv_u64(mut out, .Next, "fps", receipt.fps.to_u64())
