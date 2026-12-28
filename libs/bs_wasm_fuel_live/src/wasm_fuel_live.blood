@@ -90,6 +90,9 @@ pub enum WasmFuelLiveError {
     ByteSizeMismatch,
     ChecksumMismatch,
     DigestMismatch,
+    HistogramMismatch,
+    TrapReceiptFailed { err: bm_wasm_fuel.ReceiptError },
+    SnapshotFailed { err: bm_wasm_fuel.SnapshotError },
 }
 
 pub fn WasmFuelLiveError.label(err: WasmFuelLiveError) -> str {
@@ -110,6 +113,9 @@ pub fn WasmFuelLiveError.label(err: WasmFuelLiveError) -> str {
         .ByteSizeMismatch => "byte_size_mismatch",
         .ChecksumMismatch => "checksum_mismatch",
         .DigestMismatch => "digest_mismatch",
+        .HistogramMismatch => "histogram_mismatch",
+        .TrapReceiptFailed { err: e } => bm_wasm_fuel.ReceiptError.label(e),
+        .SnapshotFailed { err: e } => bm_wasm_fuel.SnapshotError.label(e),
     }
 }
 
@@ -1844,5 +1850,298 @@ pub fn write_wasm_receipt_json_file(
     match bs_io_core.write_file_atomic(path, str_to_buf(json)) {
         .Ok(r) => .Ok(r),
         .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
+pub const PROFILE_SUMMARY_SCHEMA: str = "bs_wasm_fuel_live.profile_summary.v1"
+
+pub struct ProfiledWasmReceipt {
+    pub paths_redacted: bool,
+    pub source_name: str,
+    pub receipt_name: str,
+    pub export_name: str,
+    pub ok: bool,
+    pub trap_kind: str,
+    pub input_wasm: WasmInputDigest,
+    pub fuel_limit: u64,
+    pub fuel_consumed: u64,
+    pub fuel_remaining: u64,
+    pub instructions_executed: u64,
+    pub total_trace_steps: u64,
+    pub dropped_trace_entries: u64,
+    pub histogram_total: u64,
+    pub histogram_conserved: bool,
+    pub category_costs: Vec<u64>,
+    pub category_counts: Vec<u64>,
+    pub trace_digest_hex: str,
+    pub trap_receipt_written: bool,
+    pub receipt_bytes: u64,
+    pub receipt_crc32c: u32,
+    pub receipt_fnv1a64: u64,
+    pub receipt_json: str,
+    pub elapsed_us: u64,
+}
+
+priv fn clone_vec_u64(src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn render_profiled_summary_json(
+    source_name: str,
+    receipt_name: str,
+    export_name: str,
+    input_wasm: WasmInputDigest,
+    report: bm_wasm_fuel.ExecReport,
+    profile: bm_wasm_fuel.FuelProfile,
+    hist_total: u64,
+    trace_digest_hex: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", PROFILE_SUMMARY_SCHEMA)
+    json_append_kv_bool(mut out, .Next, "paths_redacted", true)
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_path", REDACTED_PATH)
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_name", bs_io_core.sanitize_source_name(source_name))
+    bs_io_core.json_append_kv_str(mut out, .Next, "receipt_path", REDACTED_PATH)
+    bs_io_core.json_append_kv_str(mut out, .Next, "receipt_name", bs_io_core.sanitize_source_name(receipt_name))
+    bs_io_core.json_append_kv_str(mut out, .Next, "export", export_name)
+    json_append_kv_bool(mut out, .Next, "ok", true)
+    append_input_digest_json(mut out, .Next, "input_wasm", input_wasm)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "fuel_budget", report.fuel_limit)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "fuel_used", report.fuel_consumed)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "fuel_remaining", report.fuel_remaining)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "instructions_executed", report.instructions_executed)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_trace_steps", profile.total_steps)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "dropped_trace_entries", profile.dropped_entries)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "histogram_total", hist_total)
+    json_append_kv_bool(mut out, .Next, "histogram_conserved", hist_total == report.fuel_consumed)
+    out.push_str(",\"categories\":{")
+    for i in 0u64..bm_wasm_fuel.FUEL_CATEGORY_COUNT {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        let cat = match bm_wasm_fuel.FuelCategory.from_index(i) {
+            .Some(c) => c,
+            .None => bm_wasm_fuel.FuelCategory.Control,
+        }
+        out.push_byte(B_QUOTE)
+        bs_io_core.json_escape_into(mut out, bm_wasm_fuel.FuelCategory.label(cat))
+        out.push_str("\":{")
+        bs_io_core.json_append_kv_u64(mut out, .First, "cost", profile.category_costs[i])
+        bs_io_core.json_append_kv_u64(mut out, .Next, "count", profile.category_counts[i])
+        out.push_byte(B_RBRACE)
+    }
+    out.push_byte(B_RBRACE)
+    bs_io_core.json_append_kv_str(mut out, .Next, "trace_digest", trace_digest_hex)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+pub fn run_wasm_file_profiled_with_trap_receipt(
+    wasm_path: str,
+    receipt_path: str,
+    config: WasmRunConfig,
+    trace_capacity: u64,
+) -> Result<ProfiledWasmReceipt, WasmFuelLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_wasm = match bs_io_core.validate_safe_path(wasm_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let valid_receipt = match bs_io_core.validate_safe_path(receipt_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_target_not_symlink_or_dir(valid_receipt)?
+    let effective_fuel_cfg = validate_and_resolve_config(config)?
+
+    let raw_buf = match bs_io_core.read_regular_file_safe(valid_wasm, config.max_wasm_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let raw_slice = std.buf.view_of(raw_buf)
+    let input_digest = WasmInputDigest {
+        bytes: raw_slice.len(),
+        crc32c: bs_io_core.crc32c(raw_slice),
+        fnv1a64: bs_io_core.fnv1a64(raw_slice),
+    }
+
+    let parsed = match bm_wasm_fuel.parse_wasm_module(buf_to_bytes(raw_buf), effective_fuel_cfg.max_pages) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(.ParseFailed { kind: e.kind, offset: e.offset, message: e.message }),
+    }
+    let sb = build_host_sandbox(config)
+    let vm = match bm_wasm_fuel.WasmVm.from_module(move parsed, effective_fuel_cfg, sb) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.ParseFailed { kind: e.kind, offset: e.offset, message: e.message }),
+    }
+
+    let call_args = clone_wasm_vals(config.args)
+    let prof = bm_wasm_fuel.invoke_export_profiled(mut vm, config.export_name, call_args, config.fuel_limit, trace_capacity)
+    if vm.host.stdout.len() > config.max_io_bytes || vm.host.stderr.len() > config.max_io_bytes {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+
+    let hist_total = bm_wasm_fuel.FuelProfile.total_category_cost(prof.profile)
+    if !bm_wasm_fuel.FuelProfile.histogram_matches_fuel(prof.profile, prof.report.fuel_consumed) {
+        return .Err(.HistogramMismatch)
+    }
+    let trace_digest_hex = bm_wasm_fuel.FuelProfile.digest_hex(prof.profile)
+    let source_name = bs_io_core.sanitize_source_name(valid_wasm)
+    let receipt_name = bs_io_core.sanitize_source_name(valid_receipt)
+    let costs = clone_vec_u64(prof.profile.category_costs)
+    let counts = clone_vec_u64(prof.profile.category_counts)
+
+    let trap_kind_label = TRAP_NONE
+    let trap_receipt_written = false
+    let receipt_json = ""
+    let receipt_bytes = 0u64
+    let receipt_crc32c = 0u32
+    let receipt_fnv1a64 = 0u64
+
+    match prof.report.trap {
+        .Some(t) => {
+            trap_kind_label = bm_wasm_fuel.TrapKind.label(t.kind)
+            receipt_json = match bm_wasm_fuel.render_fuel_trap_receipt_json(prof) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(.TrapReceiptFailed { err: e }),
+            }
+            if receipt_json.len() > MAX_EXEC_REPORT_BYTES {
+                return .Err(.Io { err: .OutputBudgetExceeded })
+            }
+            let rbuf = str_to_buf(receipt_json)
+            receipt_fnv1a64 = bs_io_core.fnv1a64(std.buf.view_of(rbuf))
+            let wrec = match bs_io_core.write_file_atomic(valid_receipt, rbuf) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(.Io { err: e }),
+            }
+            receipt_bytes = wrec.bytes_written
+            receipt_crc32c = wrec.crc32c
+            trap_receipt_written = true
+        }
+        .None => {
+            receipt_json = render_profiled_summary_json(
+                source_name,
+                receipt_name,
+                prof.report.export_name,
+                input_digest,
+                prof.report,
+                prof.profile,
+                hist_total,
+                trace_digest_hex,
+            )
+            if receipt_json.len() > MAX_EXEC_REPORT_BYTES {
+                return .Err(.Io { err: .OutputBudgetExceeded })
+            }
+            let rbuf = str_to_buf(receipt_json)
+            let rslice = std.buf.view_of(rbuf)
+            receipt_bytes = rslice.len()
+            receipt_crc32c = bs_io_core.crc32c(rslice)
+            receipt_fnv1a64 = bs_io_core.fnv1a64(rslice)
+        }
+    }
+
+    let end_ns = bs_io_core.now_ns()
+    .Ok(ProfiledWasmReceipt {
+        paths_redacted: true,
+        source_name: source_name,
+        receipt_name: receipt_name,
+        export_name: prof.report.export_name,
+        ok: prof.report.ok,
+        trap_kind: trap_kind_label,
+        input_wasm: input_digest,
+        fuel_limit: prof.report.fuel_limit,
+        fuel_consumed: prof.report.fuel_consumed,
+        fuel_remaining: prof.report.fuel_remaining,
+        instructions_executed: prof.report.instructions_executed,
+        total_trace_steps: prof.profile.total_steps,
+        dropped_trace_entries: prof.profile.dropped_entries,
+        histogram_total: hist_total,
+        histogram_conserved: true,
+        category_costs: move costs,
+        category_counts: move counts,
+        trace_digest_hex: trace_digest_hex,
+        trap_receipt_written: trap_receipt_written,
+        receipt_bytes: receipt_bytes,
+        receipt_crc32c: receipt_crc32c,
+        receipt_fnv1a64: receipt_fnv1a64,
+        receipt_json: receipt_json,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+priv fn resolve_snapshot_cap(max_bytes: u64) -> Result<u64, WasmFuelLiveError> {
+    if max_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    if max_bytes > bm_wasm_fuel.MAX_SNAPSHOT_BYTES {
+        .Ok(bm_wasm_fuel.MAX_SNAPSHOT_BYTES)
+    } else {
+        .Ok(max_bytes)
+    }
+}
+
+pub fn write_vm_snapshot_atomic(
+    path: str,
+    vm: bm_wasm_fuel.WasmVm,
+    max_bytes: u64,
+) -> Result<bs_io_core.WriteReceipt, WasmFuelLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let cap = resolve_snapshot_cap(max_bytes)?
+    let valid_path = match bs_io_core.validate_safe_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_target_not_symlink_or_dir(valid_path)?
+    let snap = match bm_wasm_fuel.capture_vm_snapshot_bounded(vm, cap) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(.SnapshotFailed { err: e }),
+    }
+    let raw = bm_wasm_fuel.VmSnapshot.to_bytes(snap)
+    match bs_io_core.write_file_atomic(valid_path, bytes_to_buf(raw)) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
+pub fn load_vm_snapshot_verified(
+    path: str,
+    expected_module_digest: u64,
+    max_bytes: u64,
+) -> Result<bm_wasm_fuel.VmSnapshot, WasmFuelLiveError> needs { std.sys.Fs } {
+    let cap = resolve_snapshot_cap(max_bytes)?
+    let valid_path = match bs_io_core.validate_safe_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let raw_buf = match bs_io_core.read_regular_file_safe(valid_path, cap) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let snap = match bm_wasm_fuel.decode_vm_snapshot(buf_to_bytes(raw_buf), cap) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(.SnapshotFailed { err: e }),
+    }
+    if snap.module_digest != expected_module_digest {
+        return .Err(.SnapshotFailed { err: .ModuleMismatch })
+    }
+    .Ok(move snap)
+}
+
+pub fn restore_vm_snapshot_file_verified(
+    path: str,
+    mut vm: bm_wasm_fuel.WasmVm,
+    max_bytes: u64,
+) -> Result<bm_wasm_fuel.VmSnapshot, WasmFuelLiveError> needs { std.sys.Fs } {
+    let cap = resolve_snapshot_cap(max_bytes)?
+    let expected = bm_wasm_fuel.compute_module_digest(vm.module)
+    let snap = load_vm_snapshot_verified(path, expected, cap)?
+    let raw = bm_wasm_fuel.VmSnapshot.to_bytes(snap)
+    match bm_wasm_fuel.restore_vm_snapshot_bytes(mut vm, raw, cap) {
+        .Ok(()) => .Ok(move snap),
+        .Err(e) => .Err(.SnapshotFailed { err: e }),
     }
 }
