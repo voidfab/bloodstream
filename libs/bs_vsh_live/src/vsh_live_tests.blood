@@ -444,5 +444,200 @@ test "06_redacted_transcript_blocks_secrets_and_host_paths" {
         assert (st.mode & 0x1ffu16) == 0x180u16
         assert VshLiveError.label(.ChecksumMismatch) == "checksum_mismatch"
         assert VshLiveError.label(.Vsh { err: .FuelExhausted }) == "fuel_exhausted"
+        assert VshLiveError.label(.VfsExt { err: .DigestMismatch }) == "digest_mismatch"
+        assert VshLiveError.label(.MalformedPatch) == "malformed_patch"
+    }
+}
+
+test "07_vfs_patch_roundtrip_atomicity_tamper_and_guards" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("07_patch_ext")
+        defer remove_dir_quiet_t(dir)
+
+        let before_fs = bm_vsh_sandbox.VirtualFs.new()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut before_fs, "/app").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut before_fs, "/old").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut before_fs, "/app/cfg.txt", "mode=dev\n").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut before_fs, "/old/drop.txt", "bye\n").is_ok()
+
+        let after_fs = bm_vsh_sandbox.VirtualFs.new()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut after_fs, "/app").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut after_fs, "/app/sub").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut after_fs, "/app/cfg.txt", "mode=prod\n").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut after_fs, "/app/sub/new.txt", "hello\n").is_ok()
+
+        let patch_path = join_path_t(dir, "delta.patch.json")
+        let wr = match write_vfs_patch_atomic(before_fs, after_fs, patch_path) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert wr.output_name == "delta.patch.json"
+        assert wr.op_count == 5u64
+        let st_p_res: Result<std.sys.Stat, ()> = try { .Ok(std.sys.Fs.lstat(patch_path)?) } catch { _ => .Err(()) }
+        let st_p = match st_p_res {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        assert (st_p.mode & 0x1ffu16) == 0x180u16
+
+        let expected_after = match bm_vsh_sandbox.capture_vfs_snapshot(after_fs) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return }
+        }
+        let target_fs = bm_vsh_sandbox.VirtualFs.new()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut target_fs, "/app").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut target_fs, "/old").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut target_fs, "/app/cfg.txt", "mode=dev\n").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut target_fs, "/old/drop.txt", "bye\n").is_ok()
+
+        let applied = match load_and_apply_vfs_patch_verified(patch_path, mut target_fs) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return }
+        }
+        assert applied.digest == expected_after.digest
+        assert bm_vsh_sandbox.VirtualFs.read_file(target_fs, "/app/cfg.txt") == .Ok("mode=prod\n")
+        assert bm_vsh_sandbox.VirtualFs.read_file(target_fs, "/app/sub/new.txt") == .Ok("hello\n")
+        assert !bm_vsh_sandbox.VirtualFs.exists(target_fs, "/old/drop.txt")
+        assert !bm_vsh_sandbox.VirtualFs.exists(target_fs, "/old")
+
+        // before_digest mismatch leaves drifted target_fs untouched.
+        let drifted_fs = bm_vsh_sandbox.VirtualFs.new()
+        assert bm_vsh_sandbox.VirtualFs.mkdir(mut drifted_fs, "/app").is_ok()
+        assert bm_vsh_sandbox.VirtualFs.write_file(mut drifted_fs, "/app/cfg.txt", "mode=drift\n").is_ok()
+        assert match load_and_apply_vfs_patch_verified(patch_path, mut drifted_fs) {
+            .Err(.VfsExt { err: .DigestMismatch }) => true,
+            _ => false,
+        }
+        assert bm_vsh_sandbox.VirtualFs.read_file(drifted_fs, "/app/cfg.txt") == .Ok("mode=drift\n")
+        assert !bm_vsh_sandbox.VirtualFs.exists(drifted_fs, "/app/sub/new.txt")
+
+        // 1-byte tamper across every byte of the serialized patch JSON fails closed.
+        let raw_patch = read_bytes_t(patch_path)
+        let pv = std.buf.view_of(raw_patch)
+        let tamper_path = join_path_t(dir, "tamper.patch.json")
+        for idx in 0u64..pv.len() {
+            let mod_b = std.bytes.Bytes.with_capacity(pv.len())
+            for j in 0u64..pv.len() {
+                mod_b.push_byte(if j == idx { pv[j] ^ 0x01u8 } else { pv[j] })
+            }
+            write_bytes_t(tamper_path, mod_b.into_buf())
+            let check_fs = bm_vsh_sandbox.VirtualFs.new()
+            assert bm_vsh_sandbox.VirtualFs.mkdir(mut check_fs, "/app").is_ok()
+            assert bm_vsh_sandbox.VirtualFs.mkdir(mut check_fs, "/old").is_ok()
+            assert bm_vsh_sandbox.VirtualFs.write_file(mut check_fs, "/app/cfg.txt", "mode=dev\n").is_ok()
+            assert bm_vsh_sandbox.VirtualFs.write_file(mut check_fs, "/old/drop.txt", "bye\n").is_ok()
+            assert match load_and_apply_vfs_patch_verified(tamper_path, mut check_fs) {
+                .Err(_) => true,
+                .Ok(_) => false,
+            }
+            assert bm_vsh_sandbox.VirtualFs.read_file(check_fs, "/app/cfg.txt") == .Ok("mode=dev\n")
+        }
+
+        // Host path traversal (`..`, `\`, NUL, drive prefix) and symlink rejections.
+        let nul_b = std.bytes.Bytes.new()
+        nul_b.push_str(dir)
+        nul_b.push_str("/a")
+        nul_b.push_byte(0u8)
+        nul_b.push_str("b.json")
+        let nul_path = nul_b.into_str_lossy()
+        let bslash_path = join_path_t(dir, "a\\b.json")
+
+        let dummy_fs = bm_vsh_sandbox.VirtualFs.new()
+        assert match write_vfs_patch_atomic(before_fs, after_fs, "../escape.json") {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match write_vfs_patch_atomic(before_fs, after_fs, bslash_path) {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match write_vfs_patch_atomic(before_fs, after_fs, nul_path) {
+            .Err(.Io { err: .InvalidPathByte }) => true,
+            _ => false,
+        }
+        assert match write_vfs_patch_atomic(before_fs, after_fs, "C:/evil.json") {
+            .Err(.Io { err: .DrivePrefixRejected }) => true,
+            _ => false,
+        }
+        assert match load_and_apply_vfs_patch_verified("../escape.json", mut dummy_fs) {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match load_and_apply_vfs_patch_verified(bslash_path, mut dummy_fs) {
+            .Err(.Io { err: .PathTraversal }) => true,
+            _ => false,
+        }
+        assert match load_and_apply_vfs_patch_verified(nul_path, mut dummy_fs) {
+            .Err(.Io { err: .InvalidPathByte }) => true,
+            _ => false,
+        }
+        assert match load_and_apply_vfs_patch_verified("C:\\evil.json", mut dummy_fs) {
+            .Err(.Io { err: .DrivePrefixRejected }) => true,
+            _ => false,
+        }
+
+        // Virtual-path traversal (`..`, `\`, NUL `\u0000`, drive prefix) and symlink kind inside patch JSON.
+        let zero_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+        let forged_path = join_path_t(dir, "forged.json")
+        let bad_vpaths: [str; 4] = ["/a/../b", "/a\\\\b", "/a\\u0000b", "C:/x"]
+        for k in 0u64..4u64 {
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"schema_version\":\"bm.vsh.vfs_patch.v1\",\"hash_algorithm\":\"sha256\",\"before_digest\":\"")
+            jb.push_str(zero_hex)
+            jb.push_str("\",\"after_digest\":\"")
+            jb.push_str(zero_hex)
+            jb.push_str("\",\"patch_digest\":\"")
+            jb.push_str(zero_hex)
+            jb.push_str("\",\"verified\":true,\"op_count\":1,\"ops\":[{\"op\":\"add\",\"path\":\"")
+            jb.push_str(bad_vpaths[k])
+            jb.push_str("\",\"kind\":\"file\",\"before_digest\":\"\",\"after_digest\":\"")
+            jb.push_str(zero_hex)
+            jb.push_str("\",\"content\":\"x\"}]}")
+            write_bytes_t(forged_path, jb.into_buf())
+            assert match load_and_apply_vfs_patch_verified(forged_path, mut dummy_fs) {
+                .Err(.VfsExt { err: .PathTraversal }) => true,
+                .Err(.VfsExt { err: .InvalidPath }) => true,
+                _ => false,
+            }
+        }
+        let sym_jb = std.bytes.Bytes.new()
+        sym_jb.push_str("{\"schema_version\":\"bm.vsh.vfs_patch.v1\",\"hash_algorithm\":\"sha256\",\"before_digest\":\"")
+        sym_jb.push_str(zero_hex)
+        sym_jb.push_str("\",\"after_digest\":\"")
+        sym_jb.push_str(zero_hex)
+        sym_jb.push_str("\",\"patch_digest\":\"")
+        sym_jb.push_str(zero_hex)
+        sym_jb.push_str("\",\"verified\":true,\"op_count\":1,\"ops\":[{\"op\":\"add\",\"path\":\"/s\",\"kind\":\"symlink\",\"before_digest\":\"\",\"after_digest\":\"")
+        sym_jb.push_str(zero_hex)
+        sym_jb.push_str("\",\"content\":\"/etc/passwd\"}]}")
+        write_bytes_t(forged_path, sym_jb.into_buf())
+        assert match load_and_apply_vfs_patch_verified(forged_path, mut dummy_fs) {
+            .Err(.VfsExt { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+
+        let sentinel = join_path_t(dir, "sentinel.json")
+        let link_out = join_path_t(dir, "link_out.json")
+        let link_in = join_path_t(dir, "link_in.json")
+        write_text_t(sentinel, "UNTOUCHED")
+        try {
+            std.sys.Fs.symlink(sentinel, link_out)?
+            std.sys.Fs.symlink(patch_path, link_in)?
+        } catch {
+            _ => { assert false }
+        }
+        assert match write_vfs_patch_atomic(before_fs, after_fs, link_out) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        assert match load_and_apply_vfs_patch_verified(link_in, mut dummy_fs) {
+            .Err(.Io { err: .SymlinkRejected }) => true,
+            _ => false,
+        }
+        let kept = read_bytes_t(sentinel)
+        assert match bytes_slice_to_utf8(std.buf.view_of(kept), 0u64, std.buf.view_of(kept).len()) {
+            .Ok(s) => s == "UNTOUCHED",
+            .Err(_) => false,
+        }
     }
 }
