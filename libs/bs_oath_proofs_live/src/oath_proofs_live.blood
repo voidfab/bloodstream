@@ -3373,3 +3373,289 @@ pub fn verify_witness_file_stage_inclusion(
     }
     .Ok(move proof)
 }
+
+pub const WITNESS_DIFF_FILE_SCHEMA_VERSION: u64 = 1u64
+pub const MAX_WITNESS_DIFF_BYTES: u64 = 262144u64
+pub const WITNESS_FILE_MODE_PRIVATE: u32 = 0x180u32
+
+pub struct WitnessDiffReceipt {
+    pub paths_redacted: bool,
+    pub output_name: str,
+    pub matched: bool,
+    pub status: str,
+    pub kind: bm_oath_proofs.WitnessDiffKind,
+    pub diff_bytes: u64,
+    pub diff_crc32c: u32,
+    pub diff_fnv1a64: u64,
+    pub file_bytes: u64,
+    pub file_crc32c: u32,
+    pub elapsed_us: u64,
+}
+
+pub struct WitnessFileDiffResult {
+    pub left_name: str,
+    pub right_name: str,
+    pub left_envelope_crc_ok: bool,
+    pub right_envelope_crc_ok: bool,
+    pub left_file_crc32c: u32,
+    pub right_file_crc32c: u32,
+    pub diff: bm_oath_proofs.WitnessDiff,
+    pub diff_json: str,
+    pub diff_crc32c: u32,
+    pub elapsed_us: u64,
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let n = path.len()
+    let last_sep = 0u64
+    let found = false
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == B_SLASH || b == B_BSLASH {
+            last_sep = i
+            found = true
+        }
+    }
+    if !found || last_sep == 0u64 {
+        return .None
+    }
+    .Some(substr_range(path, 0u64, last_sep))
+}
+
+priv fn ensure_parent_dir_safe(path: str) -> Result<(), OathProofsLiveError> needs { std.sys.Fs } {
+    match parent_dir_of(path) {
+        .Some(dir) => match bs_io_core.ensure_dir_safe(dir) {
+            .Ok(()) => .Ok(()),
+            .Err(e) => .Err(.Io { err: e }),
+        },
+        .None => .Ok(()),
+    }
+}
+
+priv fn write_witness_file_atomic_0600(
+    path: str,
+    data: buf<u8>,
+) -> Result<bs_io_core.WriteReceipt, OathProofsLiveError> needs { std.sys.Fs } {
+    let valid_path = match bs_io_core.validate_safe_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_target_not_symlink_or_dir(valid_path)?
+    let slice = std.buf.view_of(data)
+    let len = slice.len()
+    let crc = bs_io_core.crc32c(slice)
+    let af = try {
+        std.sys.AtomicFile.create(valid_path, WITNESS_FILE_MODE_PRIVATE)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    let wr: Result<(), OathProofsLiveError> = try {
+        if len > 0u64 {
+            std.sys.AtomicFile.write_all(af, slice)?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    match wr {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    match check_target_not_symlink_or_dir(valid_path) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    } catch {
+        e => return .Err(.Io { err: map_sys_io_err(e) }),
+    }
+    .Ok(bs_io_core.WriteReceipt {
+        output_name: bs_io_core.sanitize_source_name(valid_path),
+        bytes_written: len,
+        crc32c: crc,
+    })
+}
+
+priv fn render_witness_diff_envelope_json(diff_json: str, diff_crc: u32, diff_fnv: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(diff_json.len() + 256u64)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_u64(mut out, .First, "schema_version", WITNESS_DIFF_FILE_SCHEMA_VERSION)
+    json_append_kv_bool(mut out, .Next, "paths_redacted", true)
+    bs_io_core.json_append_kv_str(mut out, .Next, "diff_format", bm_oath_proofs.WITNESS_DIFF_SCHEMA_VERSION)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "diff_bytes", diff_json.len())
+    bs_io_core.json_append_kv_str(mut out, .Next, "diff_crc32c", bs_io_core.format_hex_u32(diff_crc))
+    bs_io_core.json_append_kv_str(mut out, .Next, "diff_fnv1a64", bs_io_core.format_hex_u64(diff_fnv))
+    out.push_str(",\"diff\":")
+    out.push_str(diff_json)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+priv fn read_witness_envelope_for_diff(
+    path: str,
+) -> Result<(str, u32, bool, bm_oath_proofs.ReceiptWitnessBundle), OathProofsLiveError> needs { std.sys.Fs } {
+    let valid_path = match bs_io_core.validate_safe_path(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let raw_buf = match bs_io_core.read_regular_file_safe(valid_path, MAX_WITNESS_BUNDLE_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let data = std.buf.view_of(raw_buf)
+    let file_crc = bs_io_core.crc32c(data)
+    let env = parse_witness_envelope_json(data)?
+    let wbuf = slice_range_to_buf(data, env.ws_start, env.ws_end)
+    let wslice = std.buf.view_of(wbuf)
+    let crc_ok = wslice.len() == env.bundle_bytes
+        && bs_io_core.crc32c(wslice) == env.bundle_crc32c
+        && bs_io_core.fnv1a64(wslice) == env.bundle_fnv1a64
+    .Ok((bs_io_core.sanitize_source_name(valid_path), file_crc, crc_ok, move env.bundle))
+}
+
+pub fn ct_eq_witness_digest_hex(a: str, b: str) -> bool {
+    bm_oath_proofs.ct_eq_digest_hex(a, b)
+}
+
+pub fn diff_witness_bundle_files(
+    left_path: str,
+    right_path: str,
+) -> Result<WitnessFileDiffResult, OathProofsLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let (left_name, left_crc, left_crc_ok, left_bundle) = read_witness_envelope_for_diff(left_path)?
+    let (right_name, right_crc, right_crc_ok, right_bundle) = read_witness_envelope_for_diff(right_path)?
+    let diff = bm_oath_proofs.diff_witness_bundles(left_bundle, right_bundle)
+    let diff_json = match bm_oath_proofs.render_witness_diff_json(diff) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(map_witness_err(e)),
+    }
+    if diff_json.len() > MAX_WITNESS_DIFF_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    let diff_crc = bs_io_core.crc32c_str(diff_json)
+    let end_ns = bs_io_core.now_ns()
+    .Ok(WitnessFileDiffResult {
+        left_name: left_name,
+        right_name: right_name,
+        left_envelope_crc_ok: left_crc_ok,
+        right_envelope_crc_ok: right_crc_ok,
+        left_file_crc32c: left_crc,
+        right_file_crc32c: right_crc,
+        diff: move diff,
+        diff_json: diff_json,
+        diff_crc32c: diff_crc,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+pub fn write_witness_diff_report_to_file(
+    out_path: str,
+    diff: bm_oath_proofs.WitnessDiff,
+) -> Result<WitnessDiffReceipt, OathProofsLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_path = match bs_io_core.validate_safe_path(out_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_target_not_symlink_or_dir(valid_path)?
+    let diff_json = match bm_oath_proofs.render_witness_diff_json(diff) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(map_witness_err(e)),
+    }
+    if diff_json.len() > MAX_WITNESS_DIFF_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    let dbuf = str_to_buf(diff_json)
+    let dslice = std.buf.view_of(dbuf)
+    let diff_bytes = dslice.len()
+    let diff_crc = bs_io_core.crc32c(dslice)
+    let diff_fnv = bs_io_core.fnv1a64(dslice)
+    let env_json = render_witness_diff_envelope_json(diff_json, diff_crc, diff_fnv)
+    if env_json.len() > MAX_WITNESS_DIFF_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    ensure_parent_dir_safe(valid_path)?
+    let wrec = write_witness_file_atomic_0600(valid_path, str_to_buf(env_json))?
+    let end_ns = bs_io_core.now_ns()
+    .Ok(WitnessDiffReceipt {
+        paths_redacted: true,
+        output_name: wrec.output_name,
+        matched: diff.matched,
+        status: diff.status(),
+        kind: diff.kind,
+        diff_bytes: diff_bytes,
+        diff_crc32c: diff_crc,
+        diff_fnv1a64: diff_fnv,
+        file_bytes: wrec.bytes_written,
+        file_crc32c: wrec.crc32c,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+pub struct MergeWitnessFilesRequest {
+    pub out_path: str,
+    pub merged_bundle_id: str,
+    pub left_path: str,
+    pub right_path: str,
+}
+
+pub fn merge_witness_bundle_files(
+    req: MergeWitnessFilesRequest,
+) -> Result<WitnessFileReceipt, OathProofsLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_path = match bs_io_core.validate_safe_path(req.out_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_target_not_symlink_or_dir(valid_path)?
+    let left = verify_witness_bundle_file(req.left_path)?
+    let right = verify_witness_bundle_file(req.right_path)?
+    let merged = match bm_oath_proofs.merge_witness_bundles(req.merged_bundle_id, left.bundle, right.bundle) {
+        .Ok(b) => move b,
+        .Err(e) => return .Err(map_witness_err(e)),
+    }
+    if merged.stage_count == 0u64
+        || !bm_oath_proofs.verify_witness_bundle(merged)
+        || !bm_oath_proofs.ct_eq_digest_hex(merged.head_chain_digest, merged.chain_digests[merged.stage_count - 1u64])
+    {
+        return .Err(.WitnessDigestMismatch)
+    }
+    let witness_json = bm_oath_proofs.render_witness_bundle_json(merged)
+    if witness_json.len() > MAX_WITNESS_BUNDLE_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    let wbuf = str_to_buf(witness_json)
+    let wslice = std.buf.view_of(wbuf)
+    let bundle_bytes = wslice.len()
+    let bundle_crc = bs_io_core.crc32c(wslice)
+    let bundle_fnv = bs_io_core.fnv1a64(wslice)
+    let env_json = render_witness_envelope_json(witness_json, bundle_crc, bundle_fnv)
+    if env_json.len() > MAX_WITNESS_BUNDLE_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    ensure_parent_dir_safe(valid_path)?
+    let wrec = write_witness_file_atomic_0600(valid_path, str_to_buf(env_json))?
+    let end_ns = bs_io_core.now_ns()
+    .Ok(WitnessFileReceipt {
+        paths_redacted: true,
+        output_name: wrec.output_name,
+        bundle_id: merged.bundle_id.clone(),
+        stage_count: merged.stage_count,
+        head_chain_digest: merged.head_chain_digest.clone(),
+        merkle_root: merged.merkle_root.clone(),
+        bundle_digest: merged.bundle_digest.clone(),
+        bundle_bytes: bundle_bytes,
+        bundle_crc32c: bundle_crc,
+        bundle_fnv1a64: bundle_fnv,
+        file_bytes: wrec.bytes_written,
+        file_crc32c: wrec.crc32c,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
