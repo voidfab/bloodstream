@@ -5,6 +5,7 @@ pub const MANIFEST_SCHEMA_VERSION: u64 = 1u64
 pub const DEPTH_PGM_FILE: str = "depth_000.pgm"
 pub const SCENE_PLY_FILE: str = "scene.ply"
 pub const STATS_JSON_FILE: str = "splat_stats.json"
+pub const AUDIT_JSON_FILE: str = "splat_audit.json"
 pub const MANIFEST_FILE: str = "splat_manifest.json"
 
 pub const MIN_RENDER_DIM: u64 = 8u64
@@ -20,6 +21,7 @@ pub const MAX_PLY_FILE_BYTES: u64 = bm_gaussian_splat.MAX_PLY_BYTES
 pub const MAX_PPM_FILE_BYTES: u64 = 16777216u64
 pub const MAX_PGM_FILE_BYTES: u64 = 4194560u64
 pub const MAX_STATS_FILE_BYTES: u64 = 65536u64
+pub const MAX_AUDIT_FILE_BYTES: u64 = 262144u64
 pub const MAX_MANIFEST_BYTES: u64 = 262144u64
 pub const MAX_SCENE_NAME_BYTES: u64 = 128u64
 
@@ -27,6 +29,7 @@ priv const FMT_PPM_P6: str = "ppm_p6"
 priv const FMT_PGM_P5: str = "pgm_p5"
 priv const FMT_PLY_ASCII: str = "ply_ascii"
 priv const FMT_STATS_JSON: str = "splat_stats_json"
+priv const FMT_AUDIT_JSON: str = "splat_audit_json"
 priv const REDACTED_PATH: str = "[REDACTED_PATH]"
 priv const INLINE_SOURCE_NAME: str = "inline"
 priv const PI_F64: f64 = 3.14159265358979323846f64
@@ -92,6 +95,8 @@ pub enum GaussianSplatLiveError {
     ByteSizeMismatch,
     ChecksumMismatch,
     DigestMismatch,
+    AuditFailed,
+    GpuBudgetExceeded,
 }
 
 pub fn GaussianSplatLiveError.label(err: GaussianSplatLiveError) -> str {
@@ -113,6 +118,8 @@ pub fn GaussianSplatLiveError.label(err: GaussianSplatLiveError) -> str {
         .ByteSizeMismatch => "byte_size_mismatch",
         .ChecksumMismatch => "checksum_mismatch",
         .DigestMismatch => "digest_mismatch",
+        .AuditFailed => "audit_failed",
+        .GpuBudgetExceeded => "gpu_budget_exceeded",
     }
 }
 
@@ -1988,6 +1995,293 @@ pub fn write_splat_receipt_json_file(
     redact: bool,
 ) -> Result<bs_io_core.WriteReceipt, GaussianSplatLiveError> needs { std.sys.Fs, std.sys.Clock } {
     let json = render_splat_receipt_json(receipt, redact)
+    match bs_io_core.write_file_atomic(path, str_to_buf(json)) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
+pub struct SplatAuditBundleReceipt {
+    pub paths_redacted: bool,
+    pub source_path: str,
+    pub source_name: str,
+    pub out_dir_path: str,
+    pub out_dir_name: str,
+    pub scene_name: str,
+    pub input_splat_count: u64,
+    pub pruned_splat_count: u64,
+    pub kept_splat_count: u64,
+    pub estimated_gpu_bytes: u64,
+    pub audit_passed: bool,
+    pub finding_count: u64,
+    pub audit_digest_sha256: str,
+    pub audit_digest_fnv1a64: str,
+    pub audit_file: SplatArtifactInfo,
+    pub pruned_ply: SplatArtifactInfo,
+    pub total_bytes: u64,
+    pub elapsed_us: u64,
+}
+
+priv fn has_gpu_budget_finding(report: bm_gaussian_splat.SplatAuditReport) -> bool {
+    if report.gpu_bytes_overflow {
+        return true
+    }
+    for i in 0u64..report.findings.len() {
+        if report.findings[i].code == .GpuMemoryBudgetExceeded {
+            return true
+        }
+    }
+    false
+}
+
+pub fn audit_and_prune_splat_cloud(
+    scene: bm_gaussian_splat.SplatScene,
+    policy: bm_gaussian_splat.SplatAuditPolicy,
+    min_opacity: f64,
+    max_anisotropy: f64,
+) -> Result<(bm_gaussian_splat.SplatAuditReport, bm_gaussian_splat.SplatScene, bm_gaussian_splat.SplatAuditReport), GaussianSplatLiveError> {
+    if bm_gaussian_splat.SplatScene.len(scene) > MAX_SPLATS_LIVE {
+        return .Err(.TooManySplats)
+    }
+    match bm_gaussian_splat.validate_splat_audit_policy(policy) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    let pre_audit = match bm_gaussian_splat.audit_splat_cloud(scene, policy) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    let pruned = match bm_gaussian_splat.prune_splat_cloud(scene, min_opacity, max_anisotropy) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    let post_audit = match bm_gaussian_splat.audit_splat_cloud(pruned, policy) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    .Ok((move pre_audit, move pruned, move post_audit))
+}
+
+priv fn export_splat_audit_internal(
+    scene: bm_gaussian_splat.SplatScene,
+    meta: SourceMeta,
+    out_dir: str,
+    scene_name: str,
+    policy: bm_gaussian_splat.SplatAuditPolicy,
+    min_opacity: f64,
+    max_anisotropy: f64,
+    require_pass: bool,
+    start_ns: u64,
+) -> Result<SplatAuditBundleReceipt, GaussianSplatLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    validate_scene_name(scene_name)?
+    let valid_dir = match bs_io_core.validate_safe_path(out_dir) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_existing_dir_not_symlink(valid_dir)?
+
+    // Prune non-mutating, audit, and serialize before creating dirs or writing
+    // files so failures or refused audits write 0 bytes.
+    let input_count = bm_gaussian_splat.SplatScene.len(scene)
+    if input_count > MAX_SPLATS_LIVE {
+        return .Err(.TooManySplats)
+    }
+    match bm_gaussian_splat.validate_splat_audit_policy(policy) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    let pruned = match bm_gaussian_splat.prune_splat_cloud(scene, min_opacity, max_anisotropy) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    let post_audit = match bm_gaussian_splat.audit_splat_cloud(pruned, policy) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    if require_pass && !post_audit.passed {
+        if has_gpu_budget_finding(post_audit) {
+            return .Err(.GpuBudgetExceeded)
+        }
+        return .Err(.AuditFailed)
+    }
+
+    let audit_json = match bm_gaussian_splat.render_splat_audit_json(post_audit, scene_name) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    if audit_json.len() > MAX_AUDIT_FILE_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    let pruned_ply_text = match bm_gaussian_splat.encode_splats_ply_ascii(pruned) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    if pruned_ply_text.len() > MAX_PLY_FILE_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+
+    match bs_io_core.ensure_dir_safe(valid_dir) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_target_not_symlink_or_dir(join_path(valid_dir, AUDIT_JSON_FILE))?
+    check_target_not_symlink_or_dir(join_path(valid_dir, SCENE_PLY_FILE))?
+
+    let audit_info = write_artifact_file(valid_dir, AUDIT_JSON_FILE, FMT_AUDIT_JSON, str_to_buf(audit_json))?
+    let ply_info = write_artifact_file(valid_dir, SCENE_PLY_FILE, FMT_PLY_ASCII, str_to_buf(pruned_ply_text))?
+
+    let kept_count = post_audit.splat_count
+    let pruned_count = if input_count >= kept_count { input_count - kept_count } else { 0u64 }
+    let total_bytes = audit_info.bytes + ply_info.bytes
+    let end_ns = bs_io_core.now_ns()
+
+    .Ok(SplatAuditBundleReceipt {
+        paths_redacted: true,
+        source_path: meta.source_path.clone(),
+        source_name: bs_io_core.sanitize_source_name(meta.source_name),
+        out_dir_path: valid_dir.clone(),
+        out_dir_name: bs_io_core.sanitize_source_name(valid_dir),
+        scene_name: scene_name.clone(),
+        input_splat_count: input_count,
+        pruned_splat_count: pruned_count,
+        kept_splat_count: kept_count,
+        estimated_gpu_bytes: post_audit.estimated_gpu_bytes,
+        audit_passed: post_audit.passed,
+        finding_count: post_audit.finding_count,
+        audit_digest_sha256: post_audit.digest_sha256,
+        audit_digest_fnv1a64: post_audit.digest_fnv1a64,
+        audit_file: move audit_info,
+        pruned_ply: move ply_info,
+        total_bytes: total_bytes,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+pub fn export_splat_audit_to_dir(
+    scene: bm_gaussian_splat.SplatScene,
+    out_dir: str,
+    scene_name: str,
+    policy: bm_gaussian_splat.SplatAuditPolicy,
+    min_opacity: f64,
+    max_anisotropy: f64,
+    require_pass: bool,
+) -> Result<SplatAuditBundleReceipt, GaussianSplatLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let meta = SourceMeta {
+        source_path: INLINE_SOURCE_NAME,
+        source_name: INLINE_SOURCE_NAME,
+    }
+    export_splat_audit_internal(
+        scene,
+        meta,
+        out_dir,
+        scene_name,
+        policy,
+        min_opacity,
+        max_anisotropy,
+        require_pass,
+        start_ns,
+    )
+}
+
+pub fn export_ply_audit_to_dir(
+    ply_path: str,
+    out_dir: str,
+    scene_name: str,
+    policy: bm_gaussian_splat.SplatAuditPolicy,
+    min_opacity: f64,
+    max_anisotropy: f64,
+    max_ply_bytes: u64,
+    require_pass: bool,
+) -> Result<SplatAuditBundleReceipt, GaussianSplatLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    validate_scene_name(scene_name)?
+    if max_ply_bytes == 0u64 || max_ply_bytes > MAX_PLY_FILE_BYTES {
+        return .Err(.InvalidConfig)
+    }
+    let valid_ply = match bs_io_core.validate_safe_path(ply_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let valid_dir = match bs_io_core.validate_safe_path(out_dir) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_existing_dir_not_symlink(valid_dir)?
+
+    let raw = match bs_io_core.read_regular_file_safe(valid_ply, max_ply_bytes) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let ply_text = bytes_slice_to_utf8_str(std.buf.view_of(raw))?
+    let scene = match bm_gaussian_splat.parse_splats_ply_ascii(ply_text) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Splat { err: e }),
+    }
+    let meta = SourceMeta {
+        source_path: valid_ply.clone(),
+        source_name: bs_io_core.sanitize_source_name(valid_ply),
+    }
+    export_splat_audit_internal(
+        scene,
+        meta,
+        valid_dir,
+        scene_name,
+        policy,
+        min_opacity,
+        max_anisotropy,
+        require_pass,
+        start_ns,
+    )
+}
+
+pub fn render_splat_audit_receipt_json(receipt: SplatAuditBundleReceipt, redact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(896u64)
+    out.push_str("{\"paths_redacted\":")
+    out.push_str(if redact { "true" } else { "false" })
+    let safe_source_name = if receipt.source_name.len() > 0u64 {
+        bs_io_core.sanitize_source_name(receipt.source_name)
+    } else {
+        bs_io_core.sanitize_source_name(receipt.source_path)
+    }
+    let rendered_source = if redact { REDACTED_PATH } else { receipt.source_path.clone() }
+    let safe_dir_name = if receipt.out_dir_name.len() > 0u64 {
+        bs_io_core.sanitize_source_name(receipt.out_dir_name)
+    } else {
+        bs_io_core.sanitize_source_name(receipt.out_dir_path)
+    }
+    let rendered_dir = if redact { REDACTED_PATH } else { receipt.out_dir_path.clone() }
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_path", rendered_source)
+    bs_io_core.json_append_kv_str(mut out, .Next, "source_name", safe_source_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir", rendered_dir)
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir_name", safe_dir_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "scene_name", receipt.scene_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_schema", bm_gaussian_splat.SPLAT_AUDIT_SCHEMA_VERSION)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "input_splat_count", receipt.input_splat_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "pruned_splat_count", receipt.pruned_splat_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "kept_splat_count", receipt.kept_splat_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "estimated_gpu_bytes", receipt.estimated_gpu_bytes)
+    out.push_str(",\"audit_passed\":")
+    out.push_str(if receipt.audit_passed { "true" } else { "false" })
+    bs_io_core.json_append_kv_u64(mut out, .Next, "finding_count", receipt.finding_count)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_digest_sha256", receipt.audit_digest_sha256)
+    bs_io_core.json_append_kv_str(mut out, .Next, "audit_digest_fnv1a64", receipt.audit_digest_fnv1a64)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_bytes", receipt.total_bytes)
+    out.push_str(",\"artifacts\":{")
+    append_artifact_kv_json(mut out, .First, "audit_json", receipt.audit_file)
+    append_artifact_kv_json(mut out, .Next, "pruned_ply", receipt.pruned_ply)
+    out.push_byte(B_RBRACE)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", receipt.elapsed_us)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+pub fn write_splat_audit_receipt_json_file(
+    path: str,
+    receipt: SplatAuditBundleReceipt,
+    redact: bool,
+) -> Result<bs_io_core.WriteReceipt, GaussianSplatLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let json = render_splat_audit_receipt_json(receipt, redact)
     match bs_io_core.write_file_atomic(path, str_to_buf(json)) {
         .Ok(r) => .Ok(r),
         .Err(e) => .Err(.Io { err: e }),

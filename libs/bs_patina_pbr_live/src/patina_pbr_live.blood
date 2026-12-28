@@ -12,6 +12,8 @@ pub const ROUGHNESS_FILE: str = "roughness.pgm"
 pub const METALLIC_FILE: str = "metallic.pgm"
 pub const AO_FILE: str = "ao.pgm"
 pub const MANIFEST_FILE: str = "material.json"
+pub const INDUSTRIAL_MANIFEST_FILE: str = "industrial_manifest.json"
+pub const MAX_INDUSTRIAL_MANIFEST_BYTES: u64 = 65536u64
 
 priv const FMT_PPM_P6: str = "ppm_p6"
 priv const FMT_PGM_P5: str = "pgm_p5"
@@ -39,7 +41,9 @@ priv const B_UPPER_A: u8 = 65u8
 priv const B_UPPER_E: u8 = 69u8
 priv const B_UPPER_F: u8 = 70u8
 priv const B_UPPER_P: u8 = 80u8
+priv const B_LBRACKET: u8 = 91u8
 priv const B_BSLASH: u8 = 92u8
+priv const B_RBRACKET: u8 = 93u8
 priv const B_LOWER_A: u8 = 97u8
 priv const B_LOWER_B: u8 = 98u8
 priv const B_LOWER_E: u8 = 101u8
@@ -65,6 +69,7 @@ pub enum PatinaPbrLiveError {
     ByteSizeMismatch,
     ChecksumMismatch,
     DigestMismatch,
+    AuditFailed,
 }
 
 pub fn PatinaPbrLiveError.label(err: PatinaPbrLiveError) -> str {
@@ -79,6 +84,7 @@ pub fn PatinaPbrLiveError.label(err: PatinaPbrLiveError) -> str {
         .ByteSizeMismatch => "byte_size_mismatch",
         .ChecksumMismatch => "checksum_mismatch",
         .DigestMismatch => "digest_mismatch",
+        .AuditFailed => "audit_failed",
     }
 }
 
@@ -1138,6 +1144,683 @@ pub fn write_pbr_bake_receipt_json_file(
     redact: bool,
 ) -> Result<bs_io_core.WriteReceipt, PatinaPbrLiveError> needs { std.sys.Fs, std.sys.Clock } {
     let json = render_pbr_bake_receipt_json(receipt, redact)
+    match bs_io_core.write_file_atomic(path, str_to_buf(json)) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
+pub struct IndustrialPbrBakeReceipt {
+    pub paths_redacted: bool,
+    pub out_dir_path: str,
+    pub out_dir_name: str,
+    pub material_name: str,
+    pub preset: bm_patina_pbr.IndustrialMaterialPreset,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub map_fnv1a64: u64,
+    pub audit: bm_patina_pbr.PbrAuditReport,
+    pub albedo: PbrMapFileInfo,
+    pub normal: PbrMapFileInfo,
+    pub roughness: PbrMapFileInfo,
+    pub metallic: PbrMapFileInfo,
+    pub ao: PbrMapFileInfo,
+    pub manifest_bytes: u64,
+    pub manifest_crc32c: u32,
+    pub manifest_digest_sha256: str,
+    pub manifest_digest_fnv1a64: str,
+    pub total_bytes: u64,
+    pub elapsed_us: u64,
+}
+
+pub struct IndustrialPbrVerifyReport {
+    pub verified: bool,
+    pub dir_name: str,
+    pub material_label: str,
+    pub preset_label: str,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub maps_fnv1a64: u64,
+    pub manifest_bytes: u64,
+    pub manifest_crc32c: u32,
+    pub manifest_digest_sha256: str,
+    pub manifest_digest_fnv1a64: str,
+    pub audit_passed: bool,
+    pub elapsed_us: u64,
+}
+
+priv struct ParsedIndustrialManifest {
+    schema: str,
+    material_label: str,
+    preset_label: str,
+    width: u32,
+    height: u32,
+    seed: u64,
+    maps_fnv1a64: u64,
+    audit_passed: bool,
+    digest_sha256: str,
+    digest_fnv1a64: str,
+}
+
+priv fn check_existing_dir_not_symlink(dir_path: str) -> Result<(), PatinaPbrLiveError> needs { std.sys.Fs } {
+    let status: Result<(), bs_io_core.IoCoreError> = try {
+        let st = std.sys.Fs.lstat(dir_path)?
+        match st.kind {
+            .Dir => .Ok(()),
+            .Symlink => .Err(.SymlinkRejected),
+            _ => .Err(.NotDir),
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => .Ok(()),
+            _ => .Err(map_sys_io_err(e)),
+        },
+    }
+    match status {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
+priv fn check_target_not_symlink_or_dir(path: str) -> Result<(), PatinaPbrLiveError> needs { std.sys.Fs } {
+    let status: Result<(), bs_io_core.IoCoreError> = try {
+        let st = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .File => .Ok(()),
+            .Symlink => .Err(.SymlinkRejected),
+            .Dir => .Err(.IsDir),
+            _ => .Err(.NotRegularFile),
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => .Ok(()),
+            _ => .Err(map_sys_io_err(e)),
+        },
+    }
+    match status {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
+priv fn is_hex_str_exact(s: str, expect_len: u64) -> bool {
+    if s.len() != expect_len {
+        return false
+    }
+    for i in 0u64..expect_len {
+        if hex_val(s.byte(i)) < 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_raw_hex_u64(s: str) -> Result<u64, PatinaPbrLiveError> {
+    if !is_hex_str_exact(s, 16u64) {
+        return .Err(.MalformedManifest)
+    }
+    let val = 0u64
+    for i in 0u64..16u64 {
+        val = (val << 4u64) | hex_val(s.byte(i)).to_u64()
+    }
+    .Ok(val)
+}
+
+priv fn skip_json_null(data: [u8], pos: u64) -> Result<u64, PatinaPbrLiveError> {
+    let i = skip_json_ws(data, pos)
+    if i + 4u64 <= data.len()
+        && data[i] == B_LOWER_N
+        && data[i + 1u64] == B_LOWER_U
+        && data[i + 2u64] == 108u8
+        && data[i + 3u64] == 108u8
+    {
+        return .Ok(i + 4u64)
+    }
+    .Err(.MalformedManifest)
+}
+
+priv fn parse_json_bool(data: [u8], pos: u64) -> Result<(bool, u64), PatinaPbrLiveError> {
+    let i = skip_json_ws(data, pos)
+    if i + 4u64 <= data.len()
+        && data[i] == B_LOWER_T
+        && data[i + 1u64] == B_LOWER_R
+        && data[i + 2u64] == B_LOWER_U
+        && data[i + 3u64] == B_LOWER_E
+    {
+        return .Ok((true, i + 4u64))
+    }
+    if i + 5u64 <= data.len()
+        && data[i] == B_LOWER_F
+        && data[i + 1u64] == B_LOWER_A
+        && data[i + 2u64] == 108u8
+        && data[i + 3u64] == 115u8
+        && data[i + 4u64] == B_LOWER_E
+    {
+        return .Ok((false, i + 5u64))
+    }
+    .Err(.MalformedManifest)
+}
+
+priv fn skip_json_value(data: [u8], pos: u64, depth: u64) -> Result<u64, PatinaPbrLiveError> {
+    if depth > 8u64 {
+        return .Err(.MalformedManifest)
+    }
+    let i = skip_json_ws(data, pos)
+    if i >= data.len() {
+        return .Err(.MalformedManifest)
+    }
+    let b = data[i]
+    if b == B_QUOTE {
+        let (_s, p) = parse_json_str(data, i)?
+        .Ok(p)
+    } else if b == B_LBRACE {
+        let p = i + 1u64
+        let first = true
+        while true {
+            p = skip_json_ws(data, p)
+            if p >= data.len() {
+                return .Err(.MalformedManifest)
+            }
+            if data[p] == B_RBRACE {
+                return .Ok(p + 1u64)
+            }
+            if !first {
+                p = expect_json_byte(data, p, B_COMMA)?
+            }
+            first = false
+            let (_k, p1) = parse_json_str(data, p)?
+            let p2 = expect_json_byte(data, p1, B_COLON)?
+            p = skip_json_value(data, p2, depth + 1u64)?
+        }
+        .Err(.MalformedManifest)
+    } else if b == B_LBRACKET {
+        let p = i + 1u64
+        let first = true
+        while true {
+            p = skip_json_ws(data, p)
+            if p >= data.len() {
+                return .Err(.MalformedManifest)
+            }
+            if data[p] == B_RBRACKET {
+                return .Ok(p + 1u64)
+            }
+            if !first {
+                p = expect_json_byte(data, p, B_COMMA)?
+            }
+            first = false
+            p = skip_json_value(data, p, depth + 1u64)?
+        }
+        .Err(.MalformedManifest)
+    } else if b == B_LOWER_T || b == B_LOWER_F {
+        skip_json_bool(data, i)
+    } else if b == B_LOWER_N {
+        skip_json_null(data, i)
+    } else {
+        skip_json_number(data, i)
+    }
+}
+
+priv fn parse_industrial_manifest_json(data: [u8]) -> Result<ParsedIndustrialManifest, PatinaPbrLiveError> {
+    let i = expect_json_byte(data, 0u64, B_LBRACE)?
+    let schema = ""
+    let material_label = ""
+    let preset_label = ""
+    let width = 0u32
+    let height = 0u32
+    let seed = 0u64
+    let maps_fnv1a64 = 0u64
+    let audit_passed = false
+    let digest_sha256 = ""
+    let digest_fnv1a64 = ""
+
+    let seen_schema = false
+    let seen_label = false
+    let seen_preset = false
+    let seen_w = false
+    let seen_h = false
+    let seen_seed = false
+    let seen_maps_fnv = false
+    let seen_audit = false
+    let seen_passed = false
+    let seen_sha = false
+    let seen_fnv = false
+
+    let first = true
+    while true {
+        i = skip_json_ws(data, i)
+        if i >= data.len() {
+            return .Err(.MalformedManifest)
+        }
+        if data[i] == B_RBRACE {
+            i += 1u64
+            break
+        }
+        if !first {
+            i = expect_json_byte(data, i, B_COMMA)?
+        }
+        first = false
+        let (k, p1) = parse_json_str(data, i)?
+        let p2 = expect_json_byte(data, p1, B_COLON)?
+        if k == "schema" {
+            let (v, p3) = parse_json_str(data, p2)?
+            schema = v
+            seen_schema = true
+            i = p3
+        } else if k == "material_label" {
+            let (v, p3) = parse_json_str(data, p2)?
+            material_label = v
+            seen_label = true
+            i = p3
+        } else if k == "preset" {
+            let (v, p3) = parse_json_str(data, p2)?
+            preset_label = v
+            seen_preset = true
+            i = p3
+        } else if k == "width" {
+            let (v, p3) = parse_json_u64(data, p2)?
+            if v < bm_patina_pbr.INDUSTRIAL_MIN_TEX_DIM.to_u64() || v > bm_patina_pbr.INDUSTRIAL_MAX_TEX_DIM.to_u64() {
+                return .Err(.DimensionMismatch)
+            }
+            width = v.to_u32()
+            seen_w = true
+            i = p3
+        } else if k == "height" {
+            let (v, p3) = parse_json_u64(data, p2)?
+            if v < bm_patina_pbr.INDUSTRIAL_MIN_TEX_DIM.to_u64() || v > bm_patina_pbr.INDUSTRIAL_MAX_TEX_DIM.to_u64() {
+                return .Err(.DimensionMismatch)
+            }
+            height = v.to_u32()
+            seen_h = true
+            i = p3
+        } else if k == "seed" {
+            let (v, p3) = parse_json_u64(data, p2)?
+            seed = v
+            seen_seed = true
+            i = p3
+        } else if k == "scale" || k == "octaves" {
+            i = skip_json_number(data, p2)?
+        } else if k == "maps_fnv1a64" {
+            let (v, p3) = parse_json_str(data, p2)?
+            maps_fnv1a64 = parse_raw_hex_u64(v)?
+            seen_maps_fnv = true
+            i = p3
+        } else if k == "audit" {
+            let apos = expect_json_byte(data, p2, B_LBRACE)?
+            let afirst = true
+            while true {
+                apos = skip_json_ws(data, apos)
+                if apos >= data.len() {
+                    return .Err(.MalformedManifest)
+                }
+                if data[apos] == B_RBRACE {
+                    apos += 1u64
+                    break
+                }
+                if !afirst {
+                    apos = expect_json_byte(data, apos, B_COMMA)?
+                }
+                afirst = false
+                let (ak, ap1) = parse_json_str(data, apos)?
+                let ap2 = expect_json_byte(data, ap1, B_COLON)?
+                if ak == "passed" {
+                    let (bv, ap3) = parse_json_bool(data, ap2)?
+                    audit_passed = bv
+                    seen_passed = true
+                    apos = ap3
+                } else {
+                    apos = skip_json_value(data, ap2, 1u64)?
+                }
+            }
+            seen_audit = true
+            i = apos
+        } else if k == "digest_sha256" {
+            let (v, p3) = parse_json_str(data, p2)?
+            if !is_hex_str_exact(v, 64u64) {
+                return .Err(.MalformedManifest)
+            }
+            digest_sha256 = v
+            seen_sha = true
+            i = p3
+        } else if k == "digest_fnv1a64" {
+            let (v, p3) = parse_json_str(data, p2)?
+            if !is_hex_str_exact(v, 16u64) {
+                return .Err(.MalformedManifest)
+            }
+            digest_fnv1a64 = v
+            seen_fnv = true
+            i = p3
+        } else {
+            return .Err(.MalformedManifest)
+        }
+    }
+
+    if skip_json_ws(data, i) != data.len() {
+        return .Err(.MalformedManifest)
+    }
+    if !seen_schema {
+        return .Err(.MalformedManifest)
+    }
+    if schema != bm_patina_pbr.PBR_MANIFEST_SCHEMA_VERSION {
+        return .Err(.UnsupportedSchemaVersion)
+    }
+    if !seen_label
+        || !seen_preset
+        || !seen_w
+        || !seen_h
+        || !seen_seed
+        || !seen_maps_fnv
+        || !seen_audit
+        || !seen_passed
+        || !seen_sha
+        || !seen_fnv
+    {
+        return .Err(.MalformedManifest)
+    }
+    validate_material_name(material_label)?
+    .Ok(ParsedIndustrialManifest {
+        schema: schema,
+        material_label: material_label,
+        preset_label: preset_label,
+        width: width,
+        height: height,
+        seed: seed,
+        maps_fnv1a64: maps_fnv1a64,
+        audit_passed: audit_passed,
+        digest_sha256: digest_sha256,
+        digest_fnv1a64: digest_fnv1a64,
+    })
+}
+
+priv fn load_pnm_rgb_map(
+    dir: str,
+    filename: str,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PatinaPbrLiveError> needs { std.sys.Fs } {
+    let raw = match bs_io_core.read_regular_file_safe(join_path(dir, filename), MAX_MAP_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let slice = std.buf.view_of(raw)
+    let start = parse_pnm_payload_offset(slice, true, width, height)?
+    let n_px = width.to_u64() * height.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(n_px * 4u64)
+    for i in 0u64..n_px {
+        let off = start + i * 3u64
+        rgba.push(slice[off])
+        rgba.push(slice[off + 1u64])
+        rgba.push(slice[off + 2u64])
+        rgba.push(255u8)
+    }
+    .Ok(rgba)
+}
+
+priv fn load_pnm_gray_map(
+    dir: str,
+    filename: str,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, PatinaPbrLiveError> needs { std.sys.Fs } {
+    let raw = match bs_io_core.read_regular_file_safe(join_path(dir, filename), MAX_MAP_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let slice = std.buf.view_of(raw)
+    let start = parse_pnm_payload_offset(slice, false, width, height)?
+    let n_px = width.to_u64() * height.to_u64()
+    let gray: Vec<u8> = Vec.with_capacity<u8>(n_px)
+    for i in 0u64..n_px {
+        gray.push(slice[start + i])
+    }
+    .Ok(gray)
+}
+
+pub fn bake_industrial_pbr_pack_to_dir(
+    out_dir: str,
+    material_name: str,
+    recipe: bm_patina_pbr.IndustrialPbrRecipe,
+    audit_config: bm_patina_pbr.PbrAuditConfig,
+) -> Result<IndustrialPbrBakeReceipt, PatinaPbrLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    validate_material_name(material_name)?
+    let valid_dir = match bs_io_core.validate_safe_path(out_dir) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_existing_dir_not_symlink(valid_dir)?
+
+    // Synthesize, audit, encode, and render manifest before touching disk so
+    // any failure or failed audit writes 0 bytes.
+    let maps = match bm_patina_pbr.synthesize_industrial_pbr(recipe) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(.Patina { err: e }),
+    }
+    let map_digest = bm_patina_pbr.PbrMapSet.fnv1a_hash(maps)
+    let audit = match bm_patina_pbr.audit_pbr_material_set(maps, audit_config) {
+        .Ok(rep) => rep,
+        .Err(e) => return .Err(.Patina { err: e }),
+    }
+    if !audit.passed {
+        return .Err(.AuditFailed)
+    }
+
+    let manifest_json = match bm_patina_pbr.render_pbr_manifest_json(recipe, maps, audit, material_name) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Patina { err: e }),
+    }
+    if manifest_json.len() > MAX_INDUSTRIAL_MANIFEST_BYTES {
+        return .Err(.Io { err: .OutputBudgetExceeded })
+    }
+    let manifest_buf = str_to_buf(manifest_json)
+    let parsed_manifest = parse_industrial_manifest_json(std.buf.view_of(manifest_buf))?
+
+    let albedo_vec = match bm_patina_pbr.export_ppm_rgb(maps.albedo_rgba8.view_of(), maps.width, maps.height) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Patina { err: e }),
+    }
+    let normal_vec = match bm_patina_pbr.export_ppm_rgb(maps.normal_rgba8.view_of(), maps.width, maps.height) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Patina { err: e }),
+    }
+    let roughness_buf = encode_pgm_gray(maps.roughness_u8.view_of(), maps.width, maps.height)?
+    let metallic_buf = encode_pgm_gray(maps.metallic_u8.view_of(), maps.width, maps.height)?
+    let ao_buf = encode_pgm_gray(maps.ao_u8.view_of(), maps.width, maps.height)?
+
+    match bs_io_core.ensure_dir_safe(valid_dir) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    check_target_not_symlink_or_dir(join_path(valid_dir, ALBEDO_FILE))?
+    check_target_not_symlink_or_dir(join_path(valid_dir, NORMAL_FILE))?
+    check_target_not_symlink_or_dir(join_path(valid_dir, ROUGHNESS_FILE))?
+    check_target_not_symlink_or_dir(join_path(valid_dir, METALLIC_FILE))?
+    check_target_not_symlink_or_dir(join_path(valid_dir, AO_FILE))?
+    check_target_not_symlink_or_dir(join_path(valid_dir, INDUSTRIAL_MANIFEST_FILE))?
+
+    let albedo_info = write_map_file(valid_dir, ALBEDO_FILE, FMT_PPM_P6, vec_to_buf(albedo_vec))?
+    let normal_info = write_map_file(valid_dir, NORMAL_FILE, FMT_PPM_P6, vec_to_buf(normal_vec))?
+    let roughness_info = write_map_file(valid_dir, ROUGHNESS_FILE, FMT_PGM_P5, roughness_buf)?
+    let metallic_info = write_map_file(valid_dir, METALLIC_FILE, FMT_PGM_P5, metallic_buf)?
+    let ao_info = write_map_file(valid_dir, AO_FILE, FMT_PGM_P5, ao_buf)?
+    let manifest_rec = match bs_io_core.write_file_atomic(join_path(valid_dir, INDUSTRIAL_MANIFEST_FILE), manifest_buf) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+
+    let total_bytes =
+        albedo_info.bytes
+        + normal_info.bytes
+        + roughness_info.bytes
+        + metallic_info.bytes
+        + ao_info.bytes
+        + manifest_rec.bytes_written
+    let end_ns = bs_io_core.now_ns()
+
+    .Ok(IndustrialPbrBakeReceipt {
+        paths_redacted: true,
+        out_dir_path: valid_dir.clone(),
+        out_dir_name: bs_io_core.sanitize_source_name(valid_dir),
+        material_name: material_name.clone(),
+        preset: recipe.preset,
+        width: recipe.width,
+        height: recipe.height,
+        seed: recipe.seed,
+        map_fnv1a64: map_digest,
+        audit: move audit,
+        albedo: move albedo_info,
+        normal: move normal_info,
+        roughness: move roughness_info,
+        metallic: move metallic_info,
+        ao: move ao_info,
+        manifest_bytes: manifest_rec.bytes_written,
+        manifest_crc32c: manifest_rec.crc32c,
+        manifest_digest_sha256: parsed_manifest.digest_sha256,
+        manifest_digest_fnv1a64: parsed_manifest.digest_fnv1a64,
+        total_bytes: total_bytes,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+pub fn verify_industrial_pbr_pack_dir(
+    dir_path: str,
+    expected_manifest_crc32c: u32,
+    expected_digest_sha256: str,
+) -> Result<IndustrialPbrVerifyReport, PatinaPbrLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_dir = match bs_io_core.validate_safe_path(dir_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let dir_kind_err: Result<(), bs_io_core.IoCoreError> = try {
+        let st = std.sys.Fs.lstat(valid_dir)?
+        match st.kind {
+            .Dir => .Ok(()),
+            .Symlink => .Err(.SymlinkRejected),
+            _ => .Err(.NotDir),
+        }
+    } catch {
+        e => .Err(map_sys_io_err(e)),
+    }
+    match dir_kind_err {
+        .Ok(()) => {},
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+
+    let manifest_raw = match bs_io_core.read_regular_file_safe(
+        join_path(valid_dir, INDUSTRIAL_MANIFEST_FILE),
+        MAX_INDUSTRIAL_MANIFEST_BYTES,
+    ) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let manifest_slice = std.buf.view_of(manifest_raw)
+    let manifest_bytes = manifest_slice.len()
+    let manifest_crc = bs_io_core.crc32c(manifest_slice)
+    if manifest_crc != expected_manifest_crc32c {
+        return .Err(.ChecksumMismatch)
+    }
+    let parsed = parse_industrial_manifest_json(manifest_slice)?
+    if parsed.digest_sha256 != expected_digest_sha256 {
+        return .Err(.DigestMismatch)
+    }
+    if !parsed.audit_passed {
+        return .Err(.AuditFailed)
+    }
+
+    let albedo_rgba = load_pnm_rgb_map(valid_dir, ALBEDO_FILE, parsed.width, parsed.height)?
+    let normal_rgba = load_pnm_rgb_map(valid_dir, NORMAL_FILE, parsed.width, parsed.height)?
+    let roughness_u8 = load_pnm_gray_map(valid_dir, ROUGHNESS_FILE, parsed.width, parsed.height)?
+    let metallic_u8 = load_pnm_gray_map(valid_dir, METALLIC_FILE, parsed.width, parsed.height)?
+    let ao_u8 = load_pnm_gray_map(valid_dir, AO_FILE, parsed.width, parsed.height)?
+
+    let empty_height: Vec<f32> = Vec.new<f32>()
+    let reconstructed = bm_patina_pbr.PbrMapSet {
+        width: parsed.width,
+        height: parsed.height,
+        albedo_rgba8: move albedo_rgba,
+        normal_rgba8: move normal_rgba,
+        roughness_u8: move roughness_u8,
+        metallic_u8: move metallic_u8,
+        ao_u8: move ao_u8,
+        height_f32: move empty_height,
+    }
+    let computed_digest = bm_patina_pbr.PbrMapSet.fnv1a_hash(reconstructed)
+    if computed_digest != parsed.maps_fnv1a64 {
+        return .Err(.DigestMismatch)
+    }
+
+    let end_ns = bs_io_core.now_ns()
+    .Ok(IndustrialPbrVerifyReport {
+        verified: true,
+        dir_name: bs_io_core.sanitize_source_name(valid_dir),
+        material_label: parsed.material_label,
+        preset_label: parsed.preset_label,
+        width: parsed.width,
+        height: parsed.height,
+        seed: parsed.seed,
+        maps_fnv1a64: computed_digest,
+        manifest_bytes: manifest_bytes,
+        manifest_crc32c: manifest_crc,
+        manifest_digest_sha256: parsed.digest_sha256,
+        manifest_digest_fnv1a64: parsed.digest_fnv1a64,
+        audit_passed: parsed.audit_passed,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    })
+}
+
+pub fn render_industrial_pbr_receipt_json(receipt: IndustrialPbrBakeReceipt, redact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(896u64)
+    out.push_str("{\"paths_redacted\":")
+    out.push_str(if redact { "true" } else { "false" })
+    let safe_dir_name = if receipt.out_dir_name.len() > 0u64 {
+        bs_io_core.sanitize_source_name(receipt.out_dir_name)
+    } else {
+        bs_io_core.sanitize_source_name(receipt.out_dir_path)
+    }
+    let rendered_dir = if redact { REDACTED_PATH } else { receipt.out_dir_path.clone() }
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir", rendered_dir)
+    bs_io_core.json_append_kv_str(mut out, .Next, "out_dir_name", safe_dir_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "material_name", receipt.material_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "preset", bm_patina_pbr.IndustrialMaterialPreset.label(receipt.preset))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "width", receipt.width.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "height", receipt.height.to_u64())
+    bs_io_core.json_append_kv_u64(mut out, .Next, "seed", receipt.seed)
+    bs_io_core.json_append_kv_str(mut out, .Next, "map_fnv1a64", bs_io_core.format_hex_u64(receipt.map_fnv1a64))
+    bs_io_core.json_append_kv_str(mut out, .Next, "manifest_schema", bm_patina_pbr.PBR_MANIFEST_SCHEMA_VERSION)
+    bs_io_core.json_append_kv_str(mut out, .Next, "manifest_file", INDUSTRIAL_MANIFEST_FILE)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "manifest_bytes", receipt.manifest_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "manifest_crc32c", bs_io_core.format_hex_u32(receipt.manifest_crc32c))
+    bs_io_core.json_append_kv_str(mut out, .Next, "manifest_digest_sha256", receipt.manifest_digest_sha256)
+    bs_io_core.json_append_kv_str(mut out, .Next, "manifest_digest_fnv1a64", receipt.manifest_digest_fnv1a64)
+    out.push_str(",\"audit_passed\":")
+    out.push_str(if receipt.audit.passed { "true" } else { "false" })
+    out.push_str(",\"edge_seamless\":")
+    out.push_str(if receipt.audit.edge_seamless { "true" } else { "false" })
+    out.push_str(",\"normals_valid\":")
+    out.push_str(if receipt.audit.normals_valid { "true" } else { "false" })
+    out.push_str(",\"physical_bounds_valid\":")
+    out.push_str(if receipt.audit.physical_bounds_valid { "true" } else { "false" })
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_bytes", receipt.total_bytes)
+    out.push_str(",\"maps\":{")
+    append_map_info_json(mut out, .First, "albedo", receipt.albedo)
+    append_map_info_json(mut out, .Next, "normal", receipt.normal)
+    append_map_info_json(mut out, .Next, "roughness", receipt.roughness)
+    append_map_info_json(mut out, .Next, "metallic", receipt.metallic)
+    append_map_info_json(mut out, .Next, "ao", receipt.ao)
+    out.push_byte(B_RBRACE)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", receipt.elapsed_us)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+pub fn write_industrial_pbr_receipt_json_file(
+    path: str,
+    receipt: IndustrialPbrBakeReceipt,
+    redact: bool,
+) -> Result<bs_io_core.WriteReceipt, PatinaPbrLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let json = render_industrial_pbr_receipt_json(receipt, redact)
     match bs_io_core.write_file_atomic(path, str_to_buf(json)) {
         .Ok(r) => .Ok(r),
         .Err(e) => .Err(.Io { err: e }),
