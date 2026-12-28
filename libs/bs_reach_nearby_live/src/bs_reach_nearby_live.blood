@@ -23,6 +23,13 @@ pub const CODE_DIGITS: u64 = 6u64
 pub const DEFAULT_TIMEOUT_MS: u64 = 500u64
 pub const MAX_TIMEOUT_MS: u64 = 60000u64
 
+priv const MAX_INVITATION_LEN: u64 = 512u64
+priv const AEAD_TAG_LEN: u64 = 16u64
+priv const MIN_SEALED_WIRE_LEN: u64 = 17u64
+priv const MAX_SEALED_WIRE_LEN: u64 = MAX_INVITATION_LEN + AEAD_TAG_LEN
+priv const MIN_SEALED_HEX_LEN: u64 = MIN_SEALED_WIRE_LEN * 2u64
+priv const MAX_SEALED_HEX_LEN: u64 = MAX_SEALED_WIRE_LEN * 2u64
+priv const U64_MAX: u64 = 0xffffffffffffffffu64
 priv const COMMIT_DOMAIN: str = "reach-nearby-commit-v1"
 priv const TRANSCRIPT_DOMAIN: str = "reach-nearby-code-v1"
 priv const SEAL_SALT: str = "reach-nearby-seal-v1"
@@ -573,6 +580,11 @@ pub fn request_id_ok(id: str) -> bool {
 /// Parses a `NearbyGateway` from resolved TXT rdata pairs (validating gateway id & txtvers=1).
 pub fn parse_nearby_gateway(instance_name: str, pairs: [TxtPair]) -> Option<NearbyGateway> {
     let ver_ok = false
+    let saw_ver = false
+    let saw_id = false
+    let saw_proto = false
+    let saw_pair = false
+    let saw_ws = false
     let gw_id = ""
     let proto = ""
     let takes_pair = false
@@ -580,16 +592,27 @@ pub fn parse_nearby_gateway(instance_name: str, pairs: [TxtPair]) -> Option<Near
         let k = pairs[i].key
         let v = pairs[i].value
         if str_eq(k, "txtvers") {
+            if saw_ver { return .None }
+            saw_ver = true
             ver_ok = str_eq(v, TXT_VERSION)
         } else if str_eq(k, "id") {
+            if saw_id { return .None }
+            saw_id = true
             gw_id = v.clone()
         } else if str_eq(k, "proto") {
+            if saw_proto { return .None }
+            saw_proto = true
             proto = v.clone()
         } else if str_eq(k, "pair") {
+            if saw_pair { return .None }
+            saw_pair = true
             takes_pair = str_eq(v, "1")
+        } else if str_eq(k, WS_KEY) {
+            if saw_ws { return .None }
+            saw_ws = true
         }
     }
-    if !ver_ok || !gateway_id_ok(gw_id) || proto.len() == 0u64 {
+    if !ver_ok || !gateway_id_ok(gw_id) || proto.len() == 0u64 || proto.len() > VALUE_MAX {
         return .None
     }
     .Some(NearbyGateway {
@@ -639,6 +662,50 @@ priv fn arr32_to_vec(a: [u8; 32]) -> Vec<u8> {
     out
 }
 
+priv fn is_all_zero32(b: [u8; 32]) -> bool {
+    let acc: u8 = 0u8
+    for i in 0u64..32u64 {
+        acc = acc | b[i]
+    }
+    acc == 0u8
+}
+
+priv fn bytes_to_str_strict(b: std.bytes.Bytes, err: NearbyDoorError) -> Result<str, NearbyDoorError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(err),
+    }
+}
+
+priv fn parse_ttl_ms(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 6u64 || s.byte(0u64) == 48u8 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    if acc == 0u64 || acc > REQUEST_TTL_MS {
+        return .None
+    }
+    .Some(acc)
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a { U64_MAX } else { a + b }
+}
+
+priv fn session_matches(req: PendingRequest, conn: AcceptedSasConn) -> bool {
+    bm_aead_hkdf.ct_eq(req.client_key.view_of(), conn.client_key.view_of())
+        && str_eq(req.label, conn.label)
+        && req.kind == conn.kind
+}
+
 /// Derives an X25519 public key from a 32-byte secret key via `std.crypto.x25519_public`.
 pub fn x25519_public_key(priv_key: [u8; 32]) -> [u8; 32] {
     std.crypto.x25519_public(priv_key)
@@ -646,13 +713,23 @@ pub fn x25519_public_key(priv_key: [u8; 32]) -> [u8; 32] {
 
 /// Performs RFC 7748 X25519 Diffie-Hellman key agreement via `std.crypto.x25519_shared`, rejecting low-order points.
 pub fn x25519_agree(priv_key: [u8; 32], peer_pub: [u8]) -> Result<[u8; 32], NearbyDoorError> {
+    if is_all_zero32(priv_key) {
+        return .Err(.Crypto)
+    }
     let peer32 = vec_to_arr32(peer_pub)?
+    if is_all_zero32(peer32) {
+        return .Err(.Crypto)
+    }
     let res: Result<[u8; 32], NearbyDoorError> = try {
         .Ok(std.crypto.x25519_shared(priv_key, peer32)?)
     } catch {
         std.crypto.X25519Error.LowOrderPoint => .Err(.Crypto),
     }
-    res
+    let shared = res?
+    if is_all_zero32(shared) {
+        return .Err(.Crypto)
+    }
+    .Ok(shared)
 }
 
 /// Computes `SHA-256("reach-nearby-commit-v1" || nonce)` for step 1 (`ask`) via `std.crypto.sha256`.
@@ -721,7 +798,7 @@ pub fn compute_sas_code(transcript: [u8]) -> str {
 
 /// Derives the 32-byte invitation sealing key via RFC 5869 `std.crypto.hkdf_sha256_*` bound to `transcript`.
 pub fn derive_seal_key(shared_secret: [u8; 32], transcript: [u8]) -> Result<[u8; 32], NearbyDoorError> {
-    if transcript.len() == 0u64 {
+    if transcript.len() == 0u64 || is_all_zero32(shared_secret) {
         return .Err(.Crypto)
     }
     let salt: Vec<u8> = []
@@ -749,7 +826,7 @@ pub fn seal_invitation(
     transcript: [u8],
     invitation: str,
 ) -> Result<str, NearbyDoorError> {
-    if invitation.len() == 0u64 || invitation.len() > 512u64 {
+    if invitation.len() == 0u64 || invitation.len() > MAX_INVITATION_LEN {
         return .Err(.Shape)
     }
     let key = derive_seal_key(shared_secret, transcript)?
@@ -757,7 +834,7 @@ pub fn seal_invitation(
     let aad = seal_aad_bytes()
     let pt: Vec<u8> = Vec.with_capacity(invitation.len())
     push_str_bytes(mut pt, invitation)
-    let sealed = std.bytes.Bytes.with_capacity(pt.len() + 16u64)
+    let sealed = std.bytes.Bytes.with_capacity(pt.len() + AEAD_TAG_LEN)
     let seal_ok: Result<(), NearbyDoorError> = try {
         std.crypto.chacha20_poly1305_seal(key, nonce, aad.view_of(), pt.view_of(), mut sealed)?
         .Ok(())
@@ -774,17 +851,23 @@ pub fn open_invitation(
     transcript: [u8],
     sealed_hex: str,
 ) -> Result<str, NearbyDoorError> {
+    if sealed_hex.len() < MIN_SEALED_HEX_LEN
+        || sealed_hex.len() > MAX_SEALED_HEX_LEN
+        || (sealed_hex.len() & 1u64) != 0u64
+    {
+        return .Err(.Crypto)
+    }
     let wire = match bm_aead_hkdf.hex_to_bytes(sealed_hex) {
         .Ok(b) => b,
         .Err(_) => return .Err(.Crypto),
     }
-    if wire.len() < 17u64 {
+    if wire.len() < MIN_SEALED_WIRE_LEN || wire.len() > MAX_SEALED_WIRE_LEN {
         return .Err(.Crypto)
     }
     let key = derive_seal_key(shared_secret, transcript)?
     let nonce: [u8; 12] = [0u8; 12]
     let aad = seal_aad_bytes()
-    let pt = std.bytes.Bytes.with_capacity(wire.len() - 16u64)
+    let pt = std.bytes.Bytes.with_capacity(wire.len() - AEAD_TAG_LEN)
     let open_ok: Result<(), NearbyDoorError> = try {
         std.crypto.chacha20_poly1305_open(key, nonce, aad.view_of(), wire.view_of(), mut pt)?
         .Ok(())
@@ -792,7 +875,7 @@ pub fn open_invitation(
         _ => .Err(.Crypto),
     }
     open_ok?
-    .Ok(pt.into_str_lossy())
+    bytes_to_str_strict(pt, .Crypto)
 }
 
 // --- OS Loopback TCP helpers ---
@@ -805,7 +888,7 @@ priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, NearbyDoorError> {
 }
 
 priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+    saturating_add_u64(std.sys.Clock.now(), timeout_ms * NS_PER_MS)
 }
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
@@ -863,6 +946,7 @@ priv fn listen_tcp_loopback() -> Result<(i32, u16), NearbyDoorError> needs { std
 }
 
 priv fn poll_fd_ready(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, NearbyDoorError> needs { std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
     let deadline_ns = deadline_from_ms(timeout_ms)
     let poll = try {
         std.sys.Poll.open()?
@@ -1000,8 +1084,15 @@ priv fn connect_tcp_loopback(port: u16, timeout_ms: u64) -> Result<i32, NearbyDo
 }
 
 priv fn write_line_tcp(fd: i32, line: str, timeout_ms: u64) -> Result<(), NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if line.len() + 1u64 > LINE_MAX {
+    let _ = validate_timeout_ms(timeout_ms)?
+    if line.len() >= LINE_MAX {
         return .Err(.LineTooLong)
+    }
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == 10u8 || b == 13u8 || b == 0u8 {
+            return .Err(.Shape)
+        }
     }
     let tx = std.bytes.Bytes.with_capacity(line.len() + 1u64)
     tx.push_str(line)
@@ -1035,10 +1126,13 @@ priv fn write_line_tcp(fd: i32, line: str, timeout_ms: u64) -> Result<(), Nearby
 }
 
 priv fn read_line_tcp(fd: i32, timeout_ms: u64) -> Result<str, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
     let deadline_ns = deadline_from_ms(timeout_ms)
     let out = std.bytes.Bytes.with_capacity(256u64)
+    let seen = 0u64
+    let saw_cr = false
     loop {
-        if out.len() >= LINE_MAX {
+        if seen >= LINE_MAX {
             return .Err(.LineTooLong)
         }
         let chunk = std.bytes.Bytes.with_capacity(1u64)
@@ -1055,10 +1149,16 @@ priv fn read_line_tcp(fd: i32, timeout_ms: u64) -> Result<str, NearbyDoorError> 
                     return .Err(.Shape)
                 }
                 let b = chunk.byte(0u64)
+                seen += 1u64
                 if b == 10u8 {
-                    return .Ok(out.into_str_lossy())
+                    return bytes_to_str_strict(out, .Shape)
                 }
-                if b != 13u8 {
+                if saw_cr || b == 0u8 {
+                    return .Err(.Shape)
+                }
+                if b == 13u8 {
+                    saw_cr = true
+                } else {
                     out.push_byte(b)
                 }
             },
@@ -1130,6 +1230,7 @@ pub fn NearbyDoorServer.close(mut srv: NearbyDoorServer) needs { std.sys.Net } {
     if !srv.closed {
         close_raw_fd(srv.tcp_fd)
         srv.tcp_fd = -1i32
+        srv.pending = []
         srv.closed = true
     }
 }
@@ -1190,10 +1291,18 @@ pub fn NearbyDoorClient.start_ask(
     client_nonce: [u8],
     timeout_ms: u64,
 ) -> Result<NearbyDoorClient, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = validate_timeout_ms(timeout_ms)?
     if !gateway_id_ok(gateway_id) || !label_ok(label) || client_nonce.len() != NONCE_LEN {
         return .Err(.Shape)
     }
-    let client_pub = arr32_to_vec(x25519_public_key(client_priv_key))
+    if is_all_zero32(client_priv_key) {
+        return .Err(.Crypto)
+    }
+    let client_pub_arr = x25519_public_key(client_priv_key)
+    if is_all_zero32(client_pub_arr) {
+        return .Err(.Crypto)
+    }
+    let client_pub = arr32_to_vec(client_pub_arr)
     let commit = compute_commit(client_nonce)?
     let fd = connect_tcp_loopback(door_port, timeout_ms)?
     let line = std.bytes.Bytes.with_capacity(256u64)
@@ -1232,23 +1341,44 @@ pub fn NearbyDoorClient.read_held_and_reveal(
     timeout_ms: u64,
 ) -> Result<(), NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if cli.closed { return .Err(.SocketClosed) }
-    let held_line = read_line_tcp(cli.raw_fd, timeout_ms)?
+    let _ = validate_timeout_ms(timeout_ms)?
+    if cli.request_id.len() != 0u64 { return .Err(.Shape) }
+    let held_line = match read_line_tcp(cli.raw_fd, timeout_ms) {
+        .Ok(l) => l,
+        .Err(e) => {
+            if e != .TimedOut {
+                cli.close()
+            }
+            return .Err(e)
+        },
+    }
     let parts = split_pipe_fields(held_line)
     if parts.len() == 2u64 && str_eq(parts[0u64], "REFUSED") {
         let r = match refusal_from_word(parts[1u64]) { .Some(v) => v, .None => Refusal.Shape }
+        cli.close()
         return .Err(.Refused(r))
     }
     if parts.len() != 4u64 || !str_eq(parts[0u64], "HELD") || !request_id_ok(parts[1u64]) {
+        cli.close()
         return .Err(.Shape)
     }
-    let dk = match bm_aead_hkdf.hex_to_bytes(parts[2u64]) { .Ok(v) => v, .Err(_) => return .Err(.Shape) }
-    let dn = match bm_aead_hkdf.hex_to_bytes(parts[3u64]) { .Ok(v) => v, .Err(_) => return .Err(.Shape) }
+    let dk = match bm_aead_hkdf.hex_to_bytes(parts[2u64]) {
+        .Ok(v) => v,
+        .Err(_) => { cli.close(); return .Err(.Shape) },
+    }
+    let dn = match bm_aead_hkdf.hex_to_bytes(parts[3u64]) {
+        .Ok(v) => v,
+        .Err(_) => { cli.close(); return .Err(.Shape) },
+    }
     if dk.len() != EPHEMERAL_KEY_LEN || dn.len() != NONCE_LEN {
+        cli.close()
         return .Err(.Shape)
     }
-    cli.request_id = parts[1u64].clone()
-    cli.door_key = dk
-    cli.door_nonce = dn
+    // Reject low-order server keys before revealing the client nonce.
+    if !(x25519_agree(cli.client_priv_key, dk.view_of()) is .Ok(_)) {
+        cli.close()
+        return .Err(.Crypto)
+    }
     let reveal_bytes = match override_reveal_nonce {
         .Some(v) => v,
         .None => clone_vec_u8(cli.client_nonce.view_of()),
@@ -1256,7 +1386,19 @@ pub fn NearbyDoorClient.read_held_and_reveal(
     let rev = std.bytes.Bytes.with_capacity(64u64)
     rev.push_str("REVEAL|")
     rev.push_str(bm_aead_hkdf.bytes_to_hex(reveal_bytes.view_of()))
-    write_line_tcp(cli.raw_fd, rev.into_str_lossy(), timeout_ms)
+    match write_line_tcp(cli.raw_fd, rev.into_str_lossy(), timeout_ms) {
+        .Ok(()) => {},
+        .Err(e) => {
+            if e != .LineTooLong && e != .InvalidTimeout {
+                cli.close()
+            }
+            return .Err(e)
+        },
+    }
+    cli.request_id = parts[1u64].clone()
+    cli.door_key = dk
+    cli.door_nonce = dn
+    .Ok(())
 }
 
 /// Step 2b (client): reads `WAITING` (or `REFUSED`) and computes the 6-digit SAS code.
@@ -1265,16 +1407,34 @@ pub fn NearbyDoorClient.await_waiting(
     timeout_ms: u64,
 ) -> Result<str, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if cli.closed { return .Err(.SocketClosed) }
-    let wait_line = read_line_tcp(cli.raw_fd, timeout_ms)?
+    let _ = validate_timeout_ms(timeout_ms)?
+    if !request_id_ok(cli.request_id)
+        || cli.door_key.len() != EPHEMERAL_KEY_LEN
+        || cli.door_nonce.len() != NONCE_LEN
+        || cli.sas_code.len() != 0u64
+    {
+        return .Err(.Shape)
+    }
+    let wait_line = match read_line_tcp(cli.raw_fd, timeout_ms) {
+        .Ok(l) => l,
+        .Err(e) => {
+            if e != .TimedOut {
+                cli.close()
+            }
+            return .Err(e)
+        },
+    }
     let wparts = split_pipe_fields(wait_line)
     if wparts.len() == 2u64 && str_eq(wparts[0u64], "REFUSED") {
         let r = match refusal_from_word(wparts[1u64]) { .Some(v) => v, .None => Refusal.Shape }
+        cli.close()
         return .Err(.Refused(r))
     }
-    if wparts.len() != 2u64 || !str_eq(wparts[0u64], "WAITING") {
+    if wparts.len() != 2u64 || !str_eq(wparts[0u64], "WAITING") || parse_ttl_ms(wparts[1u64]) is .None {
+        cli.close()
         return .Err(.Shape)
     }
-    let transcript = build_sas_transcript(
+    let transcript = match build_sas_transcript(
         cli.gateway_id,
         cli.label,
         cli.kind,
@@ -1282,7 +1442,10 @@ pub fn NearbyDoorClient.await_waiting(
         cli.door_key.view_of(),
         cli.client_nonce.view_of(),
         cli.door_nonce.view_of(),
-    )?
+    ) {
+        .Ok(t) => t,
+        .Err(e) => { cli.close(); return .Err(e) },
+    }
     let code = compute_sas_code(transcript.view_of())
     cli.sas_code = code.clone()
     .Ok(code)
@@ -1304,16 +1467,34 @@ pub fn NearbyDoorClient.receive_decision(
     timeout_ms: u64,
 ) -> Result<ClientPairOutcome, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if cli.closed { return .Err(.SocketClosed) }
-    let line = read_line_tcp(cli.raw_fd, timeout_ms)?
+    let _ = validate_timeout_ms(timeout_ms)?
+    if !request_id_ok(cli.request_id)
+        || cli.door_key.len() != EPHEMERAL_KEY_LEN
+        || cli.door_nonce.len() != NONCE_LEN
+        || cli.sas_code.len() != CODE_DIGITS
+    {
+        return .Err(.Shape)
+    }
+    let line = match read_line_tcp(cli.raw_fd, timeout_ms) {
+        .Ok(l) => l,
+        .Err(e) => {
+            if e != .TimedOut {
+                cli.close()
+            }
+            return .Err(e)
+        },
+    }
     let parts = split_pipe_fields(line)
     if parts.len() == 2u64 && str_eq(parts[0u64], "REFUSED") {
         let r = match refusal_from_word(parts[1u64]) { .Some(v) => v, .None => Refusal.Shape }
+        cli.close()
         return .Err(.Refused(r))
     }
     if parts.len() != 2u64 || !str_eq(parts[0u64], "SEALED") {
+        cli.close()
         return .Err(.Shape)
     }
-    let transcript = build_sas_transcript(
+    let transcript = match build_sas_transcript(
         cli.gateway_id,
         cli.label,
         cli.kind,
@@ -1321,9 +1502,19 @@ pub fn NearbyDoorClient.receive_decision(
         cli.door_key.view_of(),
         cli.client_nonce.view_of(),
         cli.door_nonce.view_of(),
-    )?
-    let shared = x25519_agree(cli.client_priv_key, cli.door_key.view_of())?
-    let inv = open_invitation(shared, transcript.view_of(), parts[1u64])?
+    ) {
+        .Ok(t) => t,
+        .Err(e) => { cli.close(); return .Err(e) },
+    }
+    let shared = match x25519_agree(cli.client_priv_key, cli.door_key.view_of()) {
+        .Ok(s) => s,
+        .Err(e) => { cli.close(); return .Err(e) },
+    }
+    let inv = match open_invitation(shared, transcript.view_of(), parts[1u64]) {
+        .Ok(v) => v,
+        .Err(e) => { cli.close(); return .Err(e) },
+    }
+    cli.close()
     .Ok(ClientPairOutcome {
         request_id: cli.request_id.clone(),
         sas_code: cli.sas_code.clone(),
@@ -1362,10 +1553,18 @@ pub fn NearbyDoorServer.accept_ask(
     timeout_ms: u64,
 ) -> Result<AcceptedSasConn, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if srv.closed { return .Err(.SocketClosed) }
+    let _ = validate_timeout_ms(timeout_ms)?
     if door_nonce.len() != NONCE_LEN {
         return .Err(.InvalidConfig)
     }
-    let door_pub = arr32_to_vec(x25519_public_key(door_priv_key))
+    if is_all_zero32(door_priv_key) {
+        return .Err(.Crypto)
+    }
+    let door_pub_arr = x25519_public_key(door_priv_key)
+    if is_all_zero32(door_pub_arr) {
+        return .Err(.Crypto)
+    }
+    let door_pub = arr32_to_vec(door_pub_arr)
     let _ = srv.sweep_expired(now_ms)
     let cfd = accept_tcp_wait(srv.tcp_fd, timeout_ms)?
     let ask_line = match read_line_tcp(cfd, timeout_ms) {
@@ -1429,6 +1628,13 @@ pub fn NearbyDoorServer.accept_ask(
         srv.refused_count += 1u64
         return .Err(.Refused(.Shape))
     }
+    // Reject low-order client keys before allocating a pending slot or sending HELD.
+    if !(x25519_agree(door_priv_key, ckey.view_of()) is .Ok(_)) {
+        let _ = write_line_tcp(cfd, "REFUSED|shape", timeout_ms)
+        close_raw_fd(cfd)
+        srv.refused_count += 1u64
+        return .Err(.Crypto)
+    }
     let req_id = mint_request_id(srv.next_req_seq)
     srv.next_req_seq += 1u64
     let held = std.bytes.Bytes.with_capacity(160u64)
@@ -1455,7 +1661,7 @@ pub fn NearbyDoorServer.accept_ask(
         client_nonce: [],
         revealed: false,
         sas_code: "",
-        expires_at_ms: now_ms + REQUEST_TTL_MS,
+        expires_at_ms: saturating_add_u64(now_ms, REQUEST_TTL_MS),
     })
     .Ok(AcceptedSasConn {
         raw_fd: cfd,
@@ -1509,7 +1715,8 @@ pub fn NearbyDoorServer.verify_reveal(
     mut conn: AcceptedSasConn,
     timeout_ms: u64,
 ) -> Result<str, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if conn.closed { return .Err(.SocketClosed) }
+    if srv.closed || conn.closed { return .Err(.SocketClosed) }
+    let _ = validate_timeout_ms(timeout_ms)?
     let idx = match find_pending_idx(srv.pending.view_of(), conn.request_id) {
         .Some(i) => i,
         .None => {
@@ -1520,9 +1727,13 @@ pub fn NearbyDoorServer.verify_reveal(
             return .Err(.Refused(.Expired))
         },
     }
+    if !session_matches(srv.pending[idx], conn) || srv.pending[idx].revealed || conn.sas_code.len() != 0u64 {
+        return .Err(.Refused(.Shape))
+    }
     let rev_line = match read_line_tcp(conn.raw_fd, timeout_ms) {
         .Ok(l) => l,
         .Err(e) => {
+            let _ = write_line_tcp(conn.raw_fd, "REFUSED|shape", timeout_ms)
             remove_pending_by_id(mut srv.pending, conn.request_id)
             close_raw_fd(conn.raw_fd)
             conn.closed = true
@@ -1571,7 +1782,7 @@ pub fn NearbyDoorServer.verify_reveal(
         srv.refused_count += 1u64
         return .Err(.Refused(.Commit))
     }
-    let transcript = build_sas_transcript(
+    let transcript = match build_sas_transcript(
         srv.gateway_id,
         srv.pending[idx].label,
         srv.pending[idx].kind,
@@ -1579,17 +1790,36 @@ pub fn NearbyDoorServer.verify_reveal(
         srv.pending[idx].door_key.view_of(),
         cnonce.view_of(),
         srv.pending[idx].door_nonce.view_of(),
-    )?
+    ) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = write_line_tcp(conn.raw_fd, "REFUSED|shape", timeout_ms)
+            remove_pending_by_id(mut srv.pending, conn.request_id)
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.refused_count += 1u64
+            return .Err(e)
+        },
+    }
     let code = compute_sas_code(transcript.view_of())
+    let wait_msg = std.bytes.Bytes.with_capacity(32u64)
+    wait_msg.push_str("WAITING|")
+    wait_msg.push_u64(REQUEST_TTL_MS)
+    match write_line_tcp(conn.raw_fd, wait_msg.into_str_lossy(), timeout_ms) {
+        .Ok(()) => {},
+        .Err(e) => {
+            remove_pending_by_id(mut srv.pending, conn.request_id)
+            close_raw_fd(conn.raw_fd)
+            conn.closed = true
+            srv.refused_count += 1u64
+            return .Err(e)
+        },
+    }
     srv.pending[idx].client_nonce = cnonce
     srv.pending[idx].revealed = true
     srv.pending[idx].sas_code = code.clone()
     conn.sas_code = code.clone()
     conn.transcript = transcript
-    let wait_msg = std.bytes.Bytes.with_capacity(32u64)
-    wait_msg.push_str("WAITING|")
-    wait_msg.push_u64(REQUEST_TTL_MS)
-    write_line_tcp(conn.raw_fd, wait_msg.into_str_lossy(), timeout_ms)?
     .Ok(code)
 }
 
@@ -1601,18 +1831,55 @@ pub fn NearbyDoorServer.complete_decision(
     now_ms: u64,
     timeout_ms: u64,
 ) -> Result<SasExchangeOutcome, NearbyDoorError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if conn.closed { return .Err(.SocketClosed) }
+    if srv.closed || conn.closed { return .Err(.SocketClosed) }
+    let _ = validate_timeout_ms(timeout_ms)?
     let idx_opt = find_pending_idx(srv.pending.view_of(), conn.request_id)
+    let matched_pending = match idx_opt {
+        .Some(i) => {
+            if !session_matches(srv.pending[i], conn) {
+                return .Err(.Refused(.Shape))
+            }
+            true
+        },
+        .None => false,
+    }
     let expired = match idx_opt {
         .Some(i) => now_ms >= srv.pending[i].expires_at_ms,
         .None => true,
+    }
+    if !expired {
+        match decision {
+            .Approve { code: _, invitation } => {
+                let idx = match idx_opt {
+                    .Some(i) => i,
+                    .None => return .Err(.Refused(.Expired)),
+                }
+                let req_sas: Vec<u8> = []
+                push_str_bytes(mut req_sas, srv.pending[idx].sas_code)
+                let conn_sas: Vec<u8> = []
+                push_str_bytes(mut conn_sas, conn.sas_code)
+                if !srv.pending[idx].revealed
+                    || conn.sas_code.len() != CODE_DIGITS
+                    || conn.transcript.len() == 0u64
+                    || !std.crypto.ct_eq(req_sas.view_of(), conn_sas.view_of())
+                {
+                    return .Err(.Refused(.Shape))
+                }
+                if invitation.len() == 0u64 || invitation.len() > MAX_INVITATION_LEN {
+                    return .Err(.Shape)
+                }
+            },
+            .Decline => {},
+        }
     }
     remove_pending_by_id(mut srv.pending, conn.request_id)
     if expired {
         let _ = write_line_tcp(conn.raw_fd, "REFUSED|expired", timeout_ms)
         close_raw_fd(conn.raw_fd)
         conn.closed = true
-        srv.expired_count += 1u64
+        if matched_pending {
+            srv.expired_count += 1u64
+        }
         srv.refused_count += 1u64
         return .Ok(SasExchangeOutcome {
             request_id: conn.request_id.clone(),
@@ -1657,12 +1924,38 @@ pub fn NearbyDoorServer.complete_decision(
                     refusal: .Some(.Code),
                 })
             }
-            let shared = x25519_agree(conn.door_priv_key, conn.client_key.view_of())?
-            let sealed_hex = seal_invitation(shared, conn.transcript.view_of(), invitation)?
+            let shared = match x25519_agree(conn.door_priv_key, conn.client_key.view_of()) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    let _ = write_line_tcp(conn.raw_fd, "REFUSED|shape", timeout_ms)
+                    close_raw_fd(conn.raw_fd)
+                    conn.closed = true
+                    srv.refused_count += 1u64
+                    return .Err(e)
+                },
+            }
+            let sealed_hex = match seal_invitation(shared, conn.transcript.view_of(), invitation) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    let _ = write_line_tcp(conn.raw_fd, "REFUSED|shape", timeout_ms)
+                    close_raw_fd(conn.raw_fd)
+                    conn.closed = true
+                    srv.refused_count += 1u64
+                    return .Err(e)
+                },
+            }
             let resp = std.bytes.Bytes.with_capacity(sealed_hex.len() + 8u64)
             resp.push_str("SEALED|")
             resp.push_str(sealed_hex)
-            write_line_tcp(conn.raw_fd, resp.into_str_lossy(), timeout_ms)?
+            match write_line_tcp(conn.raw_fd, resp.into_str_lossy(), timeout_ms) {
+                .Ok(()) => {},
+                .Err(e) => {
+                    close_raw_fd(conn.raw_fd)
+                    conn.closed = true
+                    srv.refused_count += 1u64
+                    return .Err(e)
+                },
+            }
             close_raw_fd(conn.raw_fd)
             conn.closed = true
             srv.approved_count += 1u64
@@ -1682,7 +1975,11 @@ pub fn NearbyDoorServer.complete_decision(
 pub fn NearbyDoorServer.snapshot_json(srv: NearbyDoorServer) -> str {
     let out = std.bytes.Bytes.with_capacity(256u64)
     out.push_str("{\"framing_only\":false,\"crypto\":\"x25519+hkdf-sha256+chacha20-poly1305\",\"service_type\":\"_reach._tcp\",\"gateway_id\":\"")
-    out.push_str(srv.gateway_id)
+    if gateway_id_ok(srv.gateway_id) {
+        out.push_str(srv.gateway_id)
+    } else {
+        out.push_str("<redacted>")
+    }
     out.push_str("\",\"taking_requests\":")
     out.push_str(if srv.taking_requests { "true" } else { "false" })
     out.push_str(",\"pending\":")
