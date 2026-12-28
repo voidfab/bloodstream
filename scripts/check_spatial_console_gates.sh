@@ -31,7 +31,7 @@ run_gate "lint bs_spatial_console_live" blood lint libs/bs_spatial_console_live
 run_gate "check bs_spatial_console_native" blood check examples/bs_spatial_console_native
 run_gate "lint bs_spatial_console_native" blood lint examples/bs_spatial_console_native
 
-run_gate "test bs_window_live (tsan)" blood test bs_window_live --engine native --tsan --timeout 90
+run_gate "test bs_window_live (tsan)" blood test libs/bs_window_live --engine native --tsan --timeout 90
 run_gate "test bs_spatial_console_live" blood test bs_spatial_console_live --engine native
 run_gate "test bs_spatial_console_native (metal debug)" \
     env MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog \
