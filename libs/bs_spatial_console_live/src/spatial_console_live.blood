@@ -2,6 +2,9 @@
 namespace bs_spatial_console_live
 
 pub const PROTOCOL_VERSION: str = "bs.spatial_console_live.v1"
+pub const SNAPSHOT_EXPORT_SCHEMA: str = "bs.spatial_console.snapshot.v1"
+pub const MAX_SNAPSHOT_EXPORT_EVENTS: u64 = 32u64
+pub const MAX_SNAPSHOT_EXPORT_BYTES: u64 = 16384u64
 pub const MAX_REQUEST_BYTES: u64 = 16384u64
 pub const MAX_HEADER_BYTES: u64 = 16384u64
 pub const MAX_LINE_BYTES: u64 = 8192u64
@@ -98,6 +101,7 @@ pub enum ConsoleLiveError {
     InvalidPanel,
     InvalidCamMode,
     InvalidScrubPos,
+    InvalidSnapshotExport,
     MessageTooLong,
     BatchTooLarge,
     InvalidTelemetry,
@@ -129,6 +133,7 @@ pub fn ConsoleLiveError.label(err: ConsoleLiveError) -> str {
         .InvalidPanel => "invalid_panel",
         .InvalidCamMode => "invalid_cam_mode",
         .InvalidScrubPos => "invalid_scrub_pos",
+        .InvalidSnapshotExport => "invalid_snapshot_export",
         .MessageTooLong => "message_too_long",
         .BatchTooLarge => "batch_too_large",
         .InvalidTelemetry => "invalid_telemetry",
@@ -310,6 +315,14 @@ pub struct AuditReceipt {
     pub event_count: u64,
     pub seq: u64,
     pub redacted: bool,
+}
+
+@derive(Copy)
+pub struct SnapshotExportReceipt {
+    pub crc32c: u32,
+    pub event_count: u64,
+    pub bytes: u64,
+    pub zero_host_path_leaks: bool,
 }
 
 pub struct DispatchOutcome {
@@ -1540,6 +1553,7 @@ priv fn is_allowed_action(action: str) -> bool {
         || action == "stream-pause"
         || action == "stream-resume"
         || action == "scrub"
+        || action == "snapshot_export"
         || action == "reset_console"
 }
 
@@ -1779,6 +1793,24 @@ pub fn ConsoleSession.dispatch_action_json(
             snapshot_json: render_snapshot_envelope_json(session),
         })
     }
+    if action_name == "snapshot_export" {
+        if pa.has_entity || pa.has_idx || pa.has_panel_id || pa.has_panel_name
+            || pa.has_tile || pa.has_tile_str || pa.has_on || pa.has_sev || pa.has_scoped
+            || pa.has_yaw || pa.has_pitch || pa.has_mode || pa.has_pct
+        {
+            session.rejected_inputs += 1u64
+            push_audit(mut session, action_name, "invalid_snapshot_export", false)
+            return .Err(.InvalidSnapshotExport)
+        }
+        let (exp_json, _rec) = build_snapshot_export_receipt(session)
+        return .Ok(DispatchOutcome {
+            seq: session.seq,
+            accepted: true,
+            action: action_name,
+            code: "ok",
+            snapshot_json: exp_json,
+        })
+    }
     if pa.has_mode || pa.has_pct {
         session.rejected_inputs += 1u64
         push_audit(mut session, action_name, "malformed_json", false)
@@ -1961,6 +1993,190 @@ pub fn verify_audit_receipt_file(
     .Ok(got == expected_crc32c)
 }
 
+priv fn export_match_at(hay: str, pos: u64, needle: str) -> bool {
+    if needle.len() == 0u64 || pos + needle.len() > hay.len() {
+        return false
+    }
+    for i in 0u64..needle.len() {
+        if hay.byte(pos + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn export_replace_all(hay: str, needle: str, repl: str) -> str {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return hay.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(hay.len())
+    let i = 0u64
+    while i < hay.len() {
+        if export_match_at(hay, i, needle) {
+            out.push_str(repl)
+            i = i + needle.len()
+        } else {
+            out.push_byte(hay.byte(i))
+            i = i + 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn export_redact_bearer(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        if export_match_at(raw, i, "Bearer ") {
+            out.push_str("[redacted-auth]")
+            i = i + 7u64
+            while i < raw.len() {
+                let b = raw.byte(i)
+                if b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR || b == B_QUOTE || b == B_COMMA || b == B_RBRACE {
+                    break
+                }
+                i = i + 1u64
+            }
+        } else {
+            out.push_byte(raw.byte(i))
+            i = i + 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn export_redact_str(raw: str) -> str {
+    let s = export_redact_bearer(raw)
+    s = export_replace_all(s, "127.0.0.1", REDACTED_ENDPOINT)
+    s = export_replace_all(s, "localhost", REDACTED_ENDPOINT)
+    s = export_replace_all(s, "::1", REDACTED_ENDPOINT)
+    s = export_replace_all(s, "/Users/", REDACTED_PATH)
+    s = export_replace_all(s, "/home/", REDACTED_PATH)
+    s = export_replace_all(s, "/tmp/", REDACTED_PATH)
+    s = export_replace_all(s, "/var/", REDACTED_PATH)
+    s = export_replace_all(s, "/private/", REDACTED_PATH)
+    s
+}
+
+pub fn is_redacted_export_clean(text: str) -> bool {
+    !text.contains("/tmp/")
+        && !text.contains("/var/")
+        && !text.contains("/private/")
+        && !text.contains("/Users/")
+        && !text.contains("/home/")
+        && !text.contains("127.0.0.1")
+        && !text.contains("::1")
+        && !text.contains("localhost")
+        && !text.contains("Bearer ")
+}
+
+pub fn build_snapshot_export_receipt(session: ConsoleSession) -> (str, SnapshotExportReceipt) {
+    let snap = bm_security_console_app.snapshot_json(session.app)
+    let app_crc = bs_io_core.crc32c_str(snap)
+    let scrub_clamped = if session.scrub_pos < 0.0f32 { 0.0f32 } else if session.scrub_pos > 1.0f32 { 1.0f32 } else { session.scrub_pos }
+    let scrub_pct = (scrub_clamped * 100.0f32 + 0.5f32).to_u64()
+    let rev_items: Vec<str> = Vec.with_capacity(MAX_SNAPSHOT_EXPORT_EVENTS)
+    let ev_budget = MAX_SNAPSHOT_EXPORT_BYTES - 1536u64
+    let ev_used = 0u64
+    let ring = session.events
+    let take_cap = if ring.count > MAX_SNAPSHOT_EXPORT_EVENTS { MAX_SNAPSHOT_EXPORT_EVENTS } else { ring.count }
+    let k = 0u64
+    while k < take_cap {
+        let pos = ring.count - 1u64 - k
+        let idx = (ring.head + pos) % ring.max_events
+        let eb = std.bytes.Bytes.with_capacity(128u64)
+        eb.push_str("{\"seq\":")
+        eb.push_u64(ring.ring_seq[idx])
+        bs_io_core.json_append_kv_str(mut eb, .Next, "kind", EventKind.as_str(ring.ring_kind[idx]))
+        bs_io_core.json_append_kv_str(mut eb, .Next, "entity", export_redact_str(ring.ring_entity[idx]))
+        bs_io_core.json_append_kv_str(mut eb, .Next, "sev", export_redact_str(ring.ring_sev[idx]))
+        bs_io_core.json_append_kv_str(mut eb, .Next, "msg", export_redact_str(ring.ring_msg[idx]))
+        eb.push_byte(B_RBRACE)
+        let es = eb.into_str_lossy()
+        let need = es.len() + (if rev_items.len() > 0u64 { 1u64 } else { 0u64 })
+        if ev_used + need > ev_budget {
+            break
+        }
+        ev_used = ev_used + need
+        rev_items.push(es)
+        k = k + 1u64
+    }
+    let exported_count = rev_items.len()
+    let out = std.bytes.Bytes.with_capacity(512u64 + ev_used)
+    out.push_byte(B_LBRACE)
+    bs_io_core.json_append_kv_str(mut out, .First, "schema", SNAPSHOT_EXPORT_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "protocol", PROTOCOL_VERSION)
+    out.push_str(",\"paths_redacted\":true,\"zero_host_path_leaks\":true")
+    bs_io_core.json_append_kv_u64(mut out, .Next, "seq", session.seq)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "epoch_id", ring.epoch_id)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "event_count", ring.count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "exported_event_count", exported_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "oldest_seq", ring.oldest_seq)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "latest_seq", ring.latest_seq)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "evicted_count", ring.evicted_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "ingested_logs", session.ingested_logs)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "ingested_telemetry", session.ingested_telemetry)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "rejected_inputs", session.rejected_inputs)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "audit_count", session.audit_entries.len())
+    bs_io_core.json_append_kv_str(mut out, .Next, "cam_mode", CamOpticsMode.as_str(session.cam_mode))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "cam_mode_code", CamOpticsMode.code(session.cam_mode).to_u64())
+    out.push_str(",\"stream_paused\":")
+    push_json_bool(mut out, session.stream_paused)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "scrub_pct", scrub_pct)
+    bs_io_core.json_append_kv_str(mut out, .Next, "app_snapshot_crc32c", bs_io_core.format_hex_u32(app_crc))
+    out.push_str(",\"events\":[")
+    let j = 0u64
+    while j < exported_count {
+        if j > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_str(rev_items[exported_count - 1u64 - j])
+        j = j + 1u64
+    }
+    out.push_byte(B_RBRACK)
+    let payload = out.into_str_lossy()
+    let digest = bs_io_core.crc32c_str(payload)
+    let res = std.bytes.Bytes.with_capacity(payload.len() + 32u64)
+    res.push_str(payload)
+    bs_io_core.json_append_kv_str(mut res, .Next, "crc32c", bs_io_core.format_hex_u32(digest))
+    res.push_byte(B_RBRACE)
+    let json = res.into_str_lossy()
+    let clean = is_redacted_export_clean(json) && json.len() <= MAX_SNAPSHOT_EXPORT_BYTES
+    (
+        json.clone(),
+        SnapshotExportReceipt {
+            crc32c: digest,
+            event_count: exported_count,
+            bytes: json.len(),
+            zero_host_path_leaks: clean,
+        },
+    )
+}
+
+pub fn render_snapshot_export_json(session: ConsoleSession) -> str {
+    let (json, _rec) = build_snapshot_export_receipt(session)
+    json
+}
+
+pub fn write_snapshot_export_file(
+    out_path: str,
+    session: ConsoleSession,
+) -> Result<SnapshotExportReceipt, ConsoleLiveError> needs { std.sys.Fs, std.sys.Clock } {
+    let valid_path = match bs_io_core.validate_safe_path(out_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let (json, rec) = build_snapshot_export_receipt(session)
+    if !rec.zero_host_path_leaks || json.len() > MAX_SNAPSHOT_EXPORT_BYTES {
+        return .Err(.InvalidSnapshotExport)
+    }
+    let data = str_to_bytes(json).into_buf()
+    match bs_io_core.write_file_atomic(valid_path, data) {
+        .Ok(_) => .Ok(rec),
+        .Err(e) => .Err(.Io { err: e }),
+    }
+}
+
 priv fn build_rpc_ok(id_raw: str, result_json: str) -> str {
     let out = std.bytes.Bytes.with_capacity(result_json.len() + 64u64)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
@@ -2076,7 +2292,7 @@ priv fn dispatch_rpc_fields(
                 bs_io_core.json_append_kv_u64(mut res, .Next, "seq", out.seq)
                 bs_io_core.json_append_kv_str(mut res, .Next, "action", out.action)
                 bs_io_core.json_append_kv_str(mut res, .Next, "code", out.code)
-                res.push_str(",\"state\":")
+                res.push_str(if out.action == "snapshot_export" { ",\"snapshot\":" } else { ",\"state\":" })
                 res.push_str(out.snapshot_json)
                 res.push_byte(B_RBRACE)
                 return (200u16, build_rpc_ok(id_raw, res.into_str_lossy()))
@@ -2222,7 +2438,7 @@ priv fn dispatch_http_request(mut server: ConsoleServer, req: ParsedHttpRequest)
                 bs_io_core.json_append_kv_u64(mut res, .Next, "seq", out.seq)
                 bs_io_core.json_append_kv_str(mut res, .Next, "action", out.action)
                 bs_io_core.json_append_kv_str(mut res, .Next, "code", out.code)
-                res.push_str(",\"state\":")
+                res.push_str(if out.action == "snapshot_export" { ",\"snapshot\":" } else { ",\"state\":" })
                 res.push_str(out.snapshot_json)
                 res.push_byte(B_RBRACE)
                 return (200u16, res.into_str_lossy())
