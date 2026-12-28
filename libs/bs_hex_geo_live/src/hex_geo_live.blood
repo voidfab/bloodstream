@@ -46,6 +46,12 @@ pub enum HexGeoError {
     InvalidResolution,
     InvalidOption,
     OutputTooLarge,
+    MalformedReceipt,
+    MalformedGeoJson,
+    ChecksumMismatch,
+    DigestMismatch,
+    SizeMismatch,
+    ReceiptPathLeak,
 }
 
 /// Returns a stable snake_case error identifier.
@@ -63,6 +69,12 @@ pub fn HexGeoError.label(err: HexGeoError) -> str {
         .InvalidResolution => "invalid_resolution",
         .InvalidOption => "invalid_option",
         .OutputTooLarge => "output_too_large",
+        .MalformedReceipt => "malformed_receipt",
+        .MalformedGeoJson => "malformed_geojson",
+        .ChecksumMismatch => "checksum_mismatch",
+        .DigestMismatch => "digest_mismatch",
+        .SizeMismatch => "size_mismatch",
+        .ReceiptPathLeak => "receipt_path_leak",
     }
 }
 
@@ -930,4 +942,728 @@ pub fn write_receipt_json_file(
     let _stamp = bs_io_core.now_ns()
     let json = render_receipt_json(receipt)
     write_file_atomic_0600(path, str_to_buf(json))
+}
+
+priv const MAX_ROLLUP_RECEIPT_BYTES: u64 = 65536u64
+priv const U64_MAX_VAL: u64 = 18446744073709551615u64
+priv const B_COLON: u8 = 58u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_F: u8 = 102u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_UPPER_F: u8 = 70u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+priv const B_NINE: u8 = 57u8
+
+/// Path- and coordinate-redacted receipt for a `bm_hex_grid` rollup GeoJSON export.
+pub struct RollupGeoJsonReceipt {
+    pub paths_redacted: bool,
+    pub coords_redacted: bool,
+    pub schema: str,
+    pub label: str,
+    pub output_name: str,
+    pub resolution: u8,
+    pub winding: bm_hex_grid.RingWinding,
+    pub cell_count: u64,
+    pub total_samples: u64,
+    pub total_weight: f64,
+    pub output_bytes: u64,
+    pub crc32c: u32,
+    pub fnv1a64: u64,
+    pub elapsed_us: u64,
+}
+
+priv struct JsonCursor {
+    text: str,
+    pos: u64,
+}
+
+priv fn is_ascii_alpha_h(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+priv fn is_path_boundary_h(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR || b == B_QUOTE || b == 39u8
+        || b == 40u8 || b == B_LBRACKET || b == B_LBRACE || b == 61u8 || b == B_COLON
+        || b == B_COMMA || b == 59u8
+}
+
+priv fn match_ci_at_h(s: str, pos: u64, needle_lower: str) -> bool {
+    let m = needle_lower.len()
+    if pos > s.len() || m > s.len() - pos {
+        return false
+    }
+    for i in 0u64..m {
+        if ascii_lower(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_host_path_h(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if i > 0u64 && !is_path_boundary_h(s.byte(i - 1u64)) {
+            continue
+        }
+        if match_ci_at_h(s, i, "file://")
+            || match_ci_at_h(s, i, "~/")
+            || match_ci_at_h(s, i, "~\\")
+            || match_ci_at_h(s, i, "\\\\")
+            || match_ci_at_h(s, i, "/users/")
+            || match_ci_at_h(s, i, "/home/")
+            || match_ci_at_h(s, i, "/var/")
+            || match_ci_at_h(s, i, "/tmp/")
+            || match_ci_at_h(s, i, "/etc/")
+            || match_ci_at_h(s, i, "/opt/")
+            || match_ci_at_h(s, i, "/private/")
+            || match_ci_at_h(s, i, "/root/")
+            || match_ci_at_h(s, i, "/volumes/")
+            || match_ci_at_h(s, i, "/system/")
+            || match_ci_at_h(s, i, "/library/")
+            || match_ci_at_h(s, i, "/proc/")
+            || match_ci_at_h(s, i, "/sys/")
+        {
+            return true
+        }
+        if i + 2u64 < n && is_ascii_alpha_h(s.byte(i)) && s.byte(i + 1u64) == B_COLON {
+            let sep = s.byte(i + 2u64)
+            if sep == B_BSLASH || sep == 47u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_rollup_label(label: str) -> Result<(), HexGeoError> {
+    if label.len() > bm_hex_grid.MAX_GEOJSON_LABEL_BYTES {
+        return .Err(.InvalidOption)
+    }
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidOption)
+        }
+    }
+    if has_host_path_h(label) {
+        return .Err(.ReceiptPathLeak)
+    }
+    .Ok(())
+}
+
+priv fn sanitize_label_for_receipt(label: str) -> str {
+    if has_host_path_h(label) {
+        return "redacted"
+    }
+    let out = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if b >= B_SPACE && b != B_DEL {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Builds a `bm_hex_grid.HexRollupTable` along `hex_grid_path(start, end_cell, max_steps)`.
+pub fn build_path_rollup_table(
+    start: bm_hex_grid.HexCell,
+    end_cell: bm_hex_grid.HexCell,
+    max_steps: u64,
+    weight_per_cell: f64,
+    max_cells: u64,
+) -> Result<bm_hex_grid.HexRollupTable, HexGeoError> {
+    let res = match bm_hex_grid.HexCell.resolution(start) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(.Hex { err: e }),
+    }
+    if !std.f64.is_finite(weight_per_cell) || weight_per_cell < 0.0f64 {
+        return .Err(.InvalidWeight { line: 0u64 })
+    }
+    let path = match bm_hex_grid.hex_grid_path(start, end_cell, max_steps) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Hex { err: e }),
+    }
+    let table = match bm_hex_grid.HexRollupTable.new(res, max_cells) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(.Hex { err: e }),
+    }
+    for i in 0u64..path.len() {
+        match bm_hex_grid.HexRollupTable.add_cell(mut table, path[i], weight_per_cell) {
+            .Ok(()) => {},
+            .Err(bm_hex_grid.HexError.InvalidCoord) => return .Err(.InvalidWeight { line: i + 1u64 }),
+            .Err(e) => return .Err(.Hex { err: e }),
+        }
+    }
+    .Ok(move table)
+}
+
+priv fn validate_rollup_table(table: bm_hex_grid.HexRollupTable) -> Result<(u64, f64), HexGeoError> {
+    if table.resolution > bm_hex_grid.MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    if table.max_cells == 0u64 || table.max_cells > bm_hex_grid.MAX_ROLLUP_CELLS || table.entries.len() > table.max_cells {
+        return .Err(.MaxBucketsExceeded)
+    }
+    let total_samples = 0u64
+    let total_weight = 0.0f64
+    for i in 0u64..table.entries.len() {
+        let e = table.entries[i]
+        let r = match bm_hex_grid.HexCell.resolution(e.cell) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(.Hex { err: err }),
+        }
+        if r != table.resolution {
+            return .Err(.InvalidResolution)
+        }
+        if !std.f64.is_finite(e.weight_sum) || e.weight_sum < 0.0f64 {
+            return .Err(.InvalidWeight { line: i + 1u64 })
+        }
+        if e.sample_count > U64_MAX_VAL - total_samples {
+            return .Err(.MaxRowsExceeded)
+        }
+        total_samples += e.sample_count
+        total_weight += e.weight_sum
+        if !std.f64.is_finite(total_weight) {
+            return .Err(.InvalidWeight { line: i + 1u64 })
+        }
+        let boundary = match bm_hex_grid.cell_boundary(e.cell) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(.Hex { err: err }),
+        }
+        if boundary.len() != 6u64 {
+            return .Err(.MalformedGeoJson)
+        }
+        for k in 0u64..6u64 {
+            if !bm_hex_grid.GeoCoord.is_valid(boundary[k]) {
+                return .Err(.InvalidCoord { line: i + 1u64 })
+            }
+        }
+    }
+    .Ok((total_samples, if total_weight == 0.0f64 { 0.0f64 } else { total_weight }))
+}
+
+/// Renders a deterministic, path- and coordinate-redacted JSON receipt with CRC32C and FNV-1a-64 digests.
+pub fn render_rollup_receipt_json(receipt: RollupGeoJsonReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"paths_redacted\":true,\"coords_redacted\":true")
+    let safe_label = sanitize_label_for_receipt(receipt.label)
+    let safe_out = bs_io_core.sanitize_source_name(receipt.output_name)
+    bs_io_core.json_append_kv_str(mut out, .Next, "schema", bm_hex_grid.GEOJSON_ROLLUP_SCHEMA)
+    bs_io_core.json_append_kv_str(mut out, .Next, "label", safe_label)
+    bs_io_core.json_append_kv_str(mut out, .Next, "output_name", safe_out)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "resolution", receipt.resolution.to_u64())
+    bs_io_core.json_append_kv_str(mut out, .Next, "winding", bm_hex_grid.RingWinding.label(receipt.winding))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "cell_count", receipt.cell_count)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "total_samples", receipt.total_samples)
+    bs_io_core.json_append_kv_f64(mut out, .Next, "total_weight", receipt.total_weight, WEIGHT_PLACES)
+    bs_io_core.json_append_kv_u64(mut out, .Next, "output_bytes", receipt.output_bytes)
+    bs_io_core.json_append_kv_str(mut out, .Next, "crc32c", bs_io_core.format_hex_u32(receipt.crc32c))
+    bs_io_core.json_append_kv_str(mut out, .Next, "fnv1a64", bs_io_core.format_hex_u64(receipt.fnv1a64))
+    bs_io_core.json_append_kv_u64(mut out, .Next, "elapsed_us", receipt.elapsed_us)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+priv fn jc_skip_ws(mut c: JsonCursor) {
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jc_expect_byte(mut c: JsonCursor, want: u8, err: HexGeoError) -> Result<(), HexGeoError> {
+    jc_skip_ws(mut c)
+    if c.pos >= c.text.len() || c.text.byte(c.pos) != want {
+        return .Err(err)
+    }
+    c.pos += 1u64
+    .Ok(())
+}
+
+priv fn hex_val_h(b: u8) -> i32 {
+    if b >= B_ZERO && b <= B_NINE {
+        (b - B_ZERO).to_i32()
+    } else if b >= B_LOWER_A && b <= B_LOWER_F {
+        (b - B_LOWER_A + 10u8).to_i32()
+    } else if b >= B_UPPER_A && b <= B_UPPER_F {
+        (b - B_UPPER_A + 10u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn jc_parse_str(mut c: JsonCursor, err: HexGeoError) -> Result<str, HexGeoError> {
+    jc_expect_byte(mut c, B_QUOTE, err)?
+    let out = std.bytes.Bytes.new()
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        c.pos += 1u64
+        if b == B_QUOTE {
+            return .Ok(out.into_str_lossy())
+        }
+        if b == B_BSLASH {
+            if c.pos >= c.text.len() {
+                return .Err(err)
+            }
+            let esc = c.text.byte(c.pos)
+            c.pos += 1u64
+            if esc == B_QUOTE || esc == B_BSLASH || esc == 47u8 {
+                out.push_byte(esc)
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+            } else if esc == 110u8 {
+                out.push_byte(B_LF)
+            } else if esc == 114u8 {
+                out.push_byte(B_CR)
+            } else if esc == 116u8 {
+                out.push_byte(B_TAB)
+            } else if esc == 117u8 {
+                if c.pos + 4u64 > c.text.len() {
+                    return .Err(err)
+                }
+                let h0 = hex_val_h(c.text.byte(c.pos))
+                let h1 = hex_val_h(c.text.byte(c.pos + 1u64))
+                let h2 = hex_val_h(c.text.byte(c.pos + 2u64))
+                let h3 = hex_val_h(c.text.byte(c.pos + 3u64))
+                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 || h0 != 0i32 || h1 != 0i32 {
+                    return .Err(err)
+                }
+                c.pos += 4u64
+                out.push_byte((h2 * 16i32 + h3).to_u8())
+            } else {
+                return .Err(err)
+            }
+        } else if b < B_SPACE || b == B_DEL {
+            return .Err(err)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .Err(err)
+}
+
+priv fn jc_parse_key(mut c: JsonCursor, sep: bool, want: str, err: HexGeoError) -> Result<(), HexGeoError> {
+    if sep {
+        jc_expect_byte(mut c, B_COMMA, err)?
+    }
+    let got = jc_parse_str(mut c, err)?
+    if got != want {
+        return .Err(err)
+    }
+    jc_expect_byte(mut c, B_COLON, err)
+}
+
+priv fn jc_parse_bool(mut c: JsonCursor, err: HexGeoError) -> Result<bool, HexGeoError> {
+    jc_skip_ws(mut c)
+    if c.pos + 4u64 <= c.text.len()
+        && c.text.byte(c.pos) == 116u8
+        && c.text.byte(c.pos + 1u64) == 114u8
+        && c.text.byte(c.pos + 2u64) == 117u8
+        && c.text.byte(c.pos + 3u64) == 101u8
+    {
+        c.pos += 4u64
+        return .Ok(true)
+    }
+    if c.pos + 5u64 <= c.text.len()
+        && c.text.byte(c.pos) == 102u8
+        && c.text.byte(c.pos + 1u64) == 97u8
+        && c.text.byte(c.pos + 2u64) == 108u8
+        && c.text.byte(c.pos + 3u64) == 115u8
+        && c.text.byte(c.pos + 4u64) == 101u8
+    {
+        c.pos += 5u64
+        return .Ok(false)
+    }
+    .Err(err)
+}
+
+priv fn jc_parse_u64(mut c: JsonCursor, err: HexGeoError) -> Result<u64, HexGeoError> {
+    jc_skip_ws(mut c)
+    let start = c.pos
+    let val = 0u64
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if b >= B_ZERO && b <= B_NINE {
+            let d = (b - B_ZERO).to_u64()
+            if val > (U64_MAX_VAL - d) / 10u64 {
+                return .Err(err)
+            }
+            val = val * 10u64 + d
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if c.pos == start {
+        return .Err(err)
+    }
+    .Ok(val)
+}
+
+priv fn jc_parse_f64(mut c: JsonCursor, err: HexGeoError) -> Result<f64, HexGeoError> {
+    jc_skip_ws(mut c)
+    let start = c.pos
+    while c.pos < c.text.len() {
+        let b = c.text.byte(c.pos)
+        if (b >= B_ZERO && b <= B_NINE) || b == B_MINUS || b == 43u8 || b == B_DOT || b == 101u8 || b == 69u8 {
+            c.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if c.pos == start {
+        return .Err(err)
+    }
+    match parse_finite_f64_token(slice_str(c.text, start, c.pos)) {
+        .Ok(v) => .Ok(v),
+        .Err(()) => .Err(err),
+    }
+}
+
+priv fn parse_hex_fixed_u64(
+    s: str,
+    expect_prefix: bool,
+    digits: u64,
+    err: HexGeoError,
+) -> Result<u64, HexGeoError> {
+    let start = if expect_prefix {
+        if s.len() != digits + 2u64 || s.byte(0u64) != B_ZERO || s.byte(1u64) != 120u8 {
+            return .Err(err)
+        }
+        2u64
+    } else {
+        if s.len() != digits {
+            return .Err(err)
+        }
+        0u64
+    }
+    let val = 0u64
+    for i in 0u64..digits {
+        let nib = hex_val_h(s.byte(start + i))
+        if nib < 0i32 {
+            return .Err(err)
+        }
+        val = (val << 4u64) | nib.to_u64()
+    }
+    .Ok(val)
+}
+
+priv fn parse_winding_label(s: str, err: HexGeoError) -> Result<bm_hex_grid.RingWinding, HexGeoError> {
+    if s == "ccw" {
+        .Ok(.Ccw)
+    } else if s == "cw" {
+        .Ok(.Cw)
+    } else {
+        .Err(err)
+    }
+}
+
+priv fn parse_rollup_receipt_json(text: str) -> Result<RollupGeoJsonReceipt, HexGeoError> {
+    if has_host_path_h(text) {
+        return .Err(.ReceiptPathLeak)
+    }
+    let e = HexGeoError.MalformedReceipt
+    let c = JsonCursor { text: text.clone(), pos: 0u64 }
+    jc_expect_byte(mut c, B_LBRACE, e)?
+    jc_parse_key(mut c, false, "paths_redacted", e)?
+    let paths_red = jc_parse_bool(mut c, e)?
+    jc_parse_key(mut c, true, "coords_redacted", e)?
+    let coords_red = jc_parse_bool(mut c, e)?
+    jc_parse_key(mut c, true, "schema", e)?
+    let schema = jc_parse_str(mut c, e)?
+    jc_parse_key(mut c, true, "label", e)?
+    let label = jc_parse_str(mut c, e)?
+    jc_parse_key(mut c, true, "output_name", e)?
+    let out_name = jc_parse_str(mut c, e)?
+    jc_parse_key(mut c, true, "resolution", e)?
+    let res_u64 = jc_parse_u64(mut c, e)?
+    jc_parse_key(mut c, true, "winding", e)?
+    let winding = parse_winding_label(jc_parse_str(mut c, e)?, e)?
+    jc_parse_key(mut c, true, "cell_count", e)?
+    let cell_count = jc_parse_u64(mut c, e)?
+    jc_parse_key(mut c, true, "total_samples", e)?
+    let total_samples = jc_parse_u64(mut c, e)?
+    jc_parse_key(mut c, true, "total_weight", e)?
+    let total_weight = jc_parse_f64(mut c, e)?
+    jc_parse_key(mut c, true, "output_bytes", e)?
+    let output_bytes = jc_parse_u64(mut c, e)?
+    jc_parse_key(mut c, true, "crc32c", e)?
+    let crc_u64 = parse_hex_fixed_u64(jc_parse_str(mut c, e)?, true, 8u64, e)?
+    jc_parse_key(mut c, true, "fnv1a64", e)?
+    let fnv_u64 = parse_hex_fixed_u64(jc_parse_str(mut c, e)?, true, 16u64, e)?
+    jc_parse_key(mut c, true, "elapsed_us", e)?
+    let elapsed_us = jc_parse_u64(mut c, e)?
+    jc_expect_byte(mut c, B_RBRACE, e)?
+    jc_skip_ws(mut c)
+    if c.pos != c.text.len() || !paths_red || !coords_red || res_u64 > bm_hex_grid.MAX_RESOLUTION.to_u64() {
+        return .Err(.MalformedReceipt)
+    }
+    if schema != bm_hex_grid.GEOJSON_ROLLUP_SCHEMA || total_weight < 0.0f64 {
+        return .Err(.MalformedReceipt)
+    }
+    .Ok(RollupGeoJsonReceipt {
+        paths_redacted: true,
+        coords_redacted: true,
+        schema: schema,
+        label: label,
+        output_name: out_name,
+        resolution: res_u64.to_u8(),
+        winding: winding,
+        cell_count: cell_count,
+        total_samples: total_samples,
+        total_weight: total_weight,
+        output_bytes: output_bytes,
+        crc32c: crc_u64.to_u32(),
+        fnv1a64: fnv_u64,
+        elapsed_us: elapsed_us,
+    })
+}
+
+priv fn validate_rollup_geojson_payload(geojson: str, rec: RollupGeoJsonReceipt) -> Result<(), HexGeoError> {
+    if has_host_path_h(geojson) {
+        return .Err(.ReceiptPathLeak)
+    }
+    let e = HexGeoError.MalformedGeoJson
+    let c = JsonCursor { text: geojson.clone(), pos: 0u64 }
+    jc_expect_byte(mut c, B_LBRACE, e)?
+    jc_parse_key(mut c, false, "type", e)?
+    if jc_parse_str(mut c, e)? != "FeatureCollection" {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "properties", e)?
+    jc_expect_byte(mut c, B_LBRACE, e)?
+    jc_parse_key(mut c, false, "schema", e)?
+    if jc_parse_str(mut c, e)? != bm_hex_grid.GEOJSON_ROLLUP_SCHEMA {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "label", e)?
+    if jc_parse_str(mut c, e)? != rec.label {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "resolution", e)?
+    if jc_parse_u64(mut c, e)? != rec.resolution.to_u64() {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "winding", e)?
+    if parse_winding_label(jc_parse_str(mut c, e)?, e)? != rec.winding {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "cell_count", e)?
+    if jc_parse_u64(mut c, e)? != rec.cell_count {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "total_samples", e)?
+    if jc_parse_u64(mut c, e)? != rec.total_samples {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "total_weight", e)?
+    let prop_weight = jc_parse_f64(mut c, e)?
+    if prop_weight < 0.0f64 || std.f64.abs(prop_weight - rec.total_weight) > 1.0e-5f64 {
+        return .Err(.MalformedGeoJson)
+    }
+    jc_parse_key(mut c, true, "digest_fnv1a", e)?
+    let _d = parse_hex_fixed_u64(jc_parse_str(mut c, e)?, false, 16u64, e)?
+    jc_expect_byte(mut c, B_RBRACE, e)?
+    jc_parse_key(mut c, true, "features", e)?
+    jc_expect_byte(mut c, B_LBRACKET, e)?
+
+    let sample_sum = 0u64
+    let weight_sum = 0.0f64
+    for i in 0u64..rec.cell_count {
+        if i > 0u64 {
+            jc_expect_byte(mut c, B_COMMA, e)?
+        }
+        jc_expect_byte(mut c, B_LBRACE, e)?
+        jc_parse_key(mut c, false, "type", e)?
+        if jc_parse_str(mut c, e)? != "Feature" {
+            return .Err(.MalformedGeoJson)
+        }
+        jc_parse_key(mut c, true, "id", e)?
+        let id_str = jc_parse_str(mut c, e)?
+        jc_parse_key(mut c, true, "properties", e)?
+        jc_expect_byte(mut c, B_LBRACE, e)?
+        jc_parse_key(mut c, false, "cell", e)?
+        if jc_parse_str(mut c, e)? != id_str {
+            return .Err(.MalformedGeoJson)
+        }
+        jc_parse_key(mut c, true, "resolution", e)?
+        if jc_parse_u64(mut c, e)? != rec.resolution.to_u64() {
+            return .Err(.MalformedGeoJson)
+        }
+        jc_parse_key(mut c, true, "weight", e)?
+        let w = jc_parse_f64(mut c, e)?
+        if w < 0.0f64 {
+            return .Err(.InvalidWeight { line: i + 1u64 })
+        }
+        jc_parse_key(mut c, true, "sample_count", e)?
+        let sc = jc_parse_u64(mut c, e)?
+        if sc > U64_MAX_VAL - sample_sum {
+            return .Err(.MalformedGeoJson)
+        }
+        sample_sum += sc
+        weight_sum += w
+        if !std.f64.is_finite(weight_sum) {
+            return .Err(.InvalidWeight { line: i + 1u64 })
+        }
+        jc_expect_byte(mut c, B_RBRACE, e)?
+        jc_parse_key(mut c, true, "geometry", e)?
+        jc_expect_byte(mut c, B_LBRACE, e)?
+        jc_parse_key(mut c, false, "type", e)?
+        if jc_parse_str(mut c, e)? != "Polygon" {
+            return .Err(.MalformedGeoJson)
+        }
+        jc_parse_key(mut c, true, "coordinates", e)?
+        jc_expect_byte(mut c, B_LBRACKET, e)?
+        jc_expect_byte(mut c, B_LBRACKET, e)?
+        let lon0 = 0.0f64
+        let lat0 = 0.0f64
+        let lon_last = 0.0f64
+        let lat_last = 0.0f64
+        for v in 0u64..7u64 {
+            if v > 0u64 {
+                jc_expect_byte(mut c, B_COMMA, e)?
+            }
+            jc_expect_byte(mut c, B_LBRACKET, e)?
+            let lon = jc_parse_f64(mut c, e)?
+            jc_expect_byte(mut c, B_COMMA, e)?
+            let lat = jc_parse_f64(mut c, e)?
+            jc_expect_byte(mut c, B_RBRACKET, e)?
+            if lat < -90.0f64 || lat > 90.0f64 || lon < -180.0f64 || lon > 180.0f64 {
+                return .Err(.InvalidCoord { line: i + 1u64 })
+            }
+            if v == 0u64 {
+                lon0 = lon
+                lat0 = lat
+            }
+            if v == 6u64 {
+                lon_last = lon
+                lat_last = lat
+            }
+        }
+        if std.f64.abs(lon0 - lon_last) > 1.0e-12f64 || std.f64.abs(lat0 - lat_last) > 1.0e-12f64 {
+            return .Err(.MalformedGeoJson)
+        }
+        jc_expect_byte(mut c, B_RBRACKET, e)?
+        jc_expect_byte(mut c, B_RBRACKET, e)?
+        jc_expect_byte(mut c, B_RBRACE, e)?
+        jc_expect_byte(mut c, B_RBRACE, e)?
+    }
+    jc_expect_byte(mut c, B_RBRACKET, e)?
+    jc_expect_byte(mut c, B_RBRACE, e)?
+    jc_skip_ws(mut c)
+    if c.pos != c.text.len() || sample_sum != rec.total_samples {
+        return .Err(.MalformedGeoJson)
+    }
+    let wt_tol = 1.0e-5f64 * (rec.cell_count.to_f64() + 1.0f64)
+    if std.f64.abs(weight_sum - rec.total_weight) > wt_tol {
+        return .Err(.MalformedGeoJson)
+    }
+    .Ok(())
+}
+
+/// Validates `table`, renders closed-ring GeoJSON via `bm_hex_grid.render_rollup_geojson`, and atomically writes `0600` GeoJSON + redacted CRC32C/FNV-1a receipt JSON.
+pub fn export_rollup_geojson_atomic(
+    table: bm_hex_grid.HexRollupTable,
+    layer_label: str,
+    winding: bm_hex_grid.RingWinding,
+    out_geojson_path: str,
+    out_receipt_path: str,
+) -> Result<RollupGeoJsonReceipt, HexGeoError> needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = bs_io_core.now_ns()
+    let valid_geo = match bs_io_core.validate_safe_path(out_geojson_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let valid_rec = match bs_io_core.validate_safe_path(out_receipt_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    if valid_geo == valid_rec {
+        return .Err(.InvalidOption)
+    }
+    validate_rollup_label(layer_label)?
+    reject_target_if_symlink_or_dir(valid_geo)?
+    reject_target_if_symlink_or_dir(valid_rec)?
+
+    let (total_samples, total_weight) = validate_rollup_table(table)?
+    let geojson = match bm_hex_grid.render_rollup_geojson(table, layer_label, winding) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Hex { err: e }),
+    }
+    if geojson.len() > MAX_GEOJSON_BYTES {
+        return .Err(.OutputTooLarge)
+    }
+
+    let fnv = bs_io_core.fnv1a64_str(geojson)
+    let geo_wr = write_file_atomic_0600(valid_geo, str_to_buf(geojson))?
+    let end_ns = bs_io_core.now_ns()
+    let rec = RollupGeoJsonReceipt {
+        paths_redacted: true,
+        coords_redacted: true,
+        schema: bm_hex_grid.GEOJSON_ROLLUP_SCHEMA,
+        label: layer_label.clone(),
+        output_name: geo_wr.output_name,
+        resolution: table.resolution,
+        winding: winding,
+        cell_count: table.len(),
+        total_samples: total_samples,
+        total_weight: total_weight,
+        output_bytes: geo_wr.bytes_written,
+        crc32c: geo_wr.crc32c,
+        fnv1a64: fnv,
+        elapsed_us: bs_io_core.elapsed_us(start_ns, end_ns),
+    }
+    let rec_json = render_rollup_receipt_json(rec)
+    let _rec_wr = write_file_atomic_0600(valid_rec, str_to_buf(rec_json))?
+    .Ok(rec)
+}
+
+/// Safely reads (`O_NOFOLLOW`, bounded) and verifies a rollup GeoJSON file against its redacted CRC32C/FNV-1a receipt JSON, closed rings, and finite bounds.
+pub fn verify_rollup_geojson_file(
+    geojson_path: str,
+    receipt_path: str,
+    max_bytes: u64,
+) -> Result<RollupGeoJsonReceipt, HexGeoError> needs { std.sys.Fs } {
+    if max_bytes == 0u64 || max_bytes > MAX_GEOJSON_BYTES {
+        return .Err(.InvalidOption)
+    }
+    let valid_geo = match bs_io_core.validate_safe_path(geojson_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    let valid_rec = match bs_io_core.validate_safe_path(receipt_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(.Io { err: e }),
+    }
+    reject_target_if_symlink_or_dir(valid_rec)?
+    reject_target_if_symlink_or_dir(valid_geo)?
+    let rec_text = read_hex_geojson_file(valid_rec, MAX_ROLLUP_RECEIPT_BYTES)?
+    let rec = parse_rollup_receipt_json(rec_text)?
+    if rec.output_name != bs_io_core.sanitize_source_name(valid_geo) {
+        return .Err(.MalformedReceipt)
+    }
+    let geo_text = read_hex_geojson_file(valid_geo, max_bytes)?
+    if geo_text.len() != rec.output_bytes {
+        return .Err(.SizeMismatch)
+    }
+    if bs_io_core.crc32c_str(geo_text) != rec.crc32c {
+        return .Err(.ChecksumMismatch)
+    }
+    if bs_io_core.fnv1a64_str(geo_text) != rec.fnv1a64 {
+        return .Err(.DigestMismatch)
+    }
+    validate_rollup_geojson_payload(geo_text, rec)?
+    .Ok(rec)
 }
