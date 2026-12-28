@@ -577,3 +577,163 @@ test "05_atomic_audit_log_export_crc32c_redaction_and_traversal_rejection" {
         assert read_text_t(target_file) == "UNTOUCHED"
     }
 }
+
+test "06_macro_replay_rpc_auth_determinism_atomicity_and_adversarial_guards" {
+    provide { std.sys.Host } {
+        let secret = "replay-secret-token-2026"
+        let srv_a = match AgentControlServer.bind(
+            AgentServerConfig.loopback_with_token(0u16, secret),
+            make_sample_registry(),
+        ) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer AgentControlServer.close(move srv_a)
+        let srv_b = match AgentControlServer.bind(
+            AgentServerConfig.loopback_with_token(0u16, secret),
+            make_sample_registry(),
+        ) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer AgentControlServer.close(move srv_b)
+
+        let steps: [str] = [
+            "{\"action\":\"click\",\"id\":\"btn_play\"}",
+            "{\"kind\":\"rotary_knob\",\"id\":\"knob_gain\",\"value\":0.5}",
+            "{\"kind\":\"range_slider\",\"id\":\"rng_band\",\"lo\":20.0,\"hi\":80.0}",
+            "{\"kind\":\"caption_track\",\"id\":\"cc_main\",\"enabled\":true,\"cue_index\":2,\"language\":\"en-US\"}",
+            "{\"kind\":\"snapshot_export\",\"request_id\":\"req_1\",\"target_id\":\"strip_main\",\"format\":\"json\",\"include_values\":true,\"include_audit_log\":false,\"redact_text\":true,\"redacted_label\":\"bundle_01\",\"max_entries\":32}",
+        ]
+
+        // Auth 401 reject (missing token and wrong token) leaves registry untouched.
+        let unauth_cli = AgentControlClient.loopback(AgentControlServer.local_port(srv_a))
+        let r_unauth = match AgentControlClient.macro_replay(mut unauth_cli, mut srv_a, steps) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_unauth.http_status == 401u16
+        assert !r_unauth.ok
+        assert r_unauth.error_code == JSONRPC_UNAUTHORIZED
+
+        let wrong_cli = AgentControlClient.loopback_with_token(AgentControlServer.local_port(srv_a), "wrong-token")
+        let r_wrong = match AgentControlClient.macro_replay(mut wrong_cli, mut srv_a, steps) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_wrong.http_status == 401u16
+        assert r_wrong.error_code == JSONRPC_UNAUTHORIZED
+        assert srv_a.registry.next_seq == 0u64
+
+        let cli_a = AgentControlClient.loopback_with_token(AgentControlServer.local_port(srv_a), secret)
+        let cli_b = AgentControlClient.loopback_with_token(AgentControlServer.local_port(srv_b), secret)
+
+        // Mid-batch invalid steps fail closed BEFORE mutating registry state.
+        let bad_batches: [str] = [
+            "{\"steps\":[{\"action\":\"click\",\"id\":\"btn_play\"},{\"kind\":\"range_slider\",\"id\":\"rng_band\",\"lo\":80.0,\"hi\":20.0}]}",
+            "{\"steps\":[{\"action\":\"click\",\"id\":\"btn_play\"},{\"kind\":\"rotary_knob\",\"id\":\"knob_gain\",\"value\":1e309}]}",
+            "{\"steps\":[{\"action\":\"click\",\"id\":\"btn_play\"},{\"kind\":\"rotary_knob\",\"id\":\"knob_gain\",\"value\":0.5,\"extra\":1}]}",
+            "{\"steps\":[{\"action\":\"click\",\"id\":\"btn_play\"},{\"kind\":\"rotary_knob\",\"id\":\"knob_gain\",\"id\":\"knob_gain\",\"value\":0.5}]}",
+            "{\"steps\":[{\"action\":\"click\",\"id\":\"btn_play\"},{\"action\":\"click\",\"id\":\"btn_play\",\"bogus\":true}]}",
+            "{\"steps\":[{\"action\":\"click\",\"id\":\"btn_play\"},{\"kind\":\"snapshot_export\",\"request_id\":\"req_2\",\"target_id\":\"strip_main\",\"format\":\"json\",\"include_values\":true,\"include_audit_log\":false,\"redact_text\":true,\"redacted_label\":\"/etc/passwd\",\"max_entries\":8}]}",
+            "{\"steps\":[{\"action\":\"click\",\"id\":\"btn_play\"},{\"kind\":\"snapshot_export\",\"request_id\":\"req_3\",\"target_id\":\"../escape\",\"format\":\"json\",\"include_values\":true,\"include_audit_log\":false,\"redact_text\":true,\"redacted_label\":\"ok\",\"max_entries\":8}]}",
+        ]
+        for i in 0u64..bad_batches.len() {
+            let resp = match AgentControlClient.exchange_rpc(mut cli_a, mut srv_a, "agent.macro_replay", bad_batches[i]) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return }
+            }
+            assert resp.http_status == 400u16
+            assert !resp.ok
+            if i == 1u64 {
+                assert resp.error_code == JSONRPC_PARSE_ERROR
+            } else {
+                assert resp.error_code == JSONRPC_INVALID_PARAMS
+            }
+            assert srv_a.registry.next_seq == 0u64
+            assert match bm_agent_control.ControlRegistry.get_click_count(srv_a.registry, "btn_play") {
+                .Some(c) => c == 0u64,
+                .None => false,
+            }
+        }
+        // Specific wire error codes for inverted range and host-path rejection.
+        let r_inv = match AgentControlClient.exchange_rpc(mut cli_a, mut srv_a, "agent.macro_replay", bad_batches[0u64]) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_inv.error_message == "inverted_range"
+        let r_path = match AgentControlClient.exchange_rpc(mut cli_a, mut srv_a, "agent.macro_replay", bad_batches[5u64]) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_path.error_message == "path_forbidden"
+
+        // Valid multi-step replay produces redacted receipt with deterministic FNV-1a digest.
+        let ok_a = match AgentControlClient.macro_replay(mut cli_a, mut srv_a, steps) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        let ok_b = match AgentControlClient.macro_replay(mut cli_b, mut srv_b, steps) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert ok_a.ok
+        assert ok_b.ok
+        assert ok_a.result_json == ok_b.result_json
+        assert str_contains_t(ok_a.result_json, "\"protocol\":\"bm.agent_control.ext.v1\"")
+        assert str_contains_t(ok_a.result_json, "\"redacted\":true")
+        assert str_contains_t(ok_a.result_json, "\"endpoint\":\"[REDACTED_ENDPOINT]\"")
+        assert str_contains_t(ok_a.result_json, "\"host_path\":\"[REDACTED_PATH]\"")
+        assert str_contains_t(ok_a.result_json, "\"step_count\":5")
+        assert str_contains_t(ok_a.result_json, "\"core_succeeded\":1")
+        assert str_contains_t(ok_a.result_json, "\"rotary_knob_steps\":1")
+        assert str_contains_t(ok_a.result_json, "\"range_slider_steps\":1")
+        assert str_contains_t(ok_a.result_json, "\"caption_track_steps\":1")
+        assert str_contains_t(ok_a.result_json, "\"snapshot_export_steps\":1")
+        assert str_contains_t(ok_a.result_json, "\"snapshot_export_receipt\"")
+        assert !str_contains_t(ok_a.result_json, "127.0.0.1")
+        assert !str_contains_t(ok_a.result_json, secret)
+        assert match bm_agent_control.ControlRegistry.get_click_count(srv_a.registry, "btn_play") {
+            .Some(c) => c == 1u64,
+            .None => false,
+        }
+
+        // MAX_REPLAY_STEPS overflow (1025 steps) rejected cleanly before mutation.
+        let seq_before = srv_a.registry.next_seq
+        let many = std.bytes.Bytes.with_capacity(32000u64)
+        many.push_str("{\"steps\":[")
+        for i in 0u64..(bm_agent_control.MAX_REPLAY_STEPS + 1u64) {
+            if i > 0u64 { many.push_str(",") }
+            many.push_str("{\"action\":\"click\",\"id\":\"a\"}")
+        }
+        many.push_str("]}")
+        let r_many = match AgentControlClient.exchange_rpc(mut cli_a, mut srv_a, "agent.macro_replay", many.into_str_lossy()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert r_many.http_status == 400u16
+        assert r_many.error_message == "too_many_steps"
+        assert srv_a.registry.next_seq == seq_before
+
+        // Oversized HTTP body (> max_body_bytes) rejected with 413 + JSONRPC_PAYLOAD_TOO_LARGE.
+        let small_cfg = AgentServerConfig.loopback_with_token(0u16, secret)
+        small_cfg.limits.max_body_bytes = 256u64
+        let small_srv = match AgentControlServer.bind(small_cfg, make_sample_registry()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return }
+        }
+        defer AgentControlServer.close(move small_srv)
+        let small_cli = AgentControlClient.loopback_with_token(AgentControlServer.local_port(small_srv), secret)
+        let pad = std.bytes.Bytes.with_capacity(400u64)
+        pad.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"agent.macro_replay\",\"params\":{\"steps\":[{\"action\":\"text\",\"id\":\"t\",\"text\":\"")
+        for _k in 0u64..300u64 { pad.push_str("x") }
+        pad.push_str("\"}]}}")
+        let over = match AgentControlClient.exchange_http(small_cli, mut small_srv, "POST", "/rpc", pad.into_str_lossy()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return }
+        }
+        assert over.status_code == 413u16
+        assert str_contains_t(over.body, "-32003")
+        assert small_srv.rejected_payload_count == 1u64
+    }
+}
