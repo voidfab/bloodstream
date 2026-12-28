@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+namespace bs_reach_relay_live
+
+priv const E2E_H3_DOOR_PATH: str = "/reach/1"
+priv const E2E_H3_DOOR_DOMAIN: str = "reach-h3-door:1"
+priv const E2E_H3_MAX_AUTH_BYTES: u64 = 96u64
+
+priv fn e2e_hex_bytes(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        out.push_byte(hex_digit_lower(b >> 4u8))
+        out.push_byte(hex_digit_lower(b & 15u8))
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn e2e_str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn e2e_assert_no_secret_leak(text: str, seed: [u8; 32], pub_key: [u8; 32], token: [u8], port: u16) {
+    assert !e2e_str_contains(text, e2e_hex_bytes(seed))
+    assert !e2e_str_contains(text, e2e_hex_bytes(pub_key))
+    assert !e2e_str_contains(text, e2e_hex_bytes(token))
+    assert !e2e_str_contains(text, "127.0.0.1")
+    let pb = std.bytes.Bytes.new()
+    pb.push_u64(port.to_u64())
+    assert !e2e_str_contains(text, pb.into_str_lossy())
+}
+
+priv fn e2e_sign_h3_door_auth(seed: [u8; 32], path: str) -> Vec<u8> {
+    let pub_key = std.crypto.ed25519_public(seed)
+    let body: Vec<u8> = Vec.with_capacity(E2E_H3_DOOR_DOMAIN.len() + 1u64 + path.len())
+    for i in 0u64..E2E_H3_DOOR_DOMAIN.len() { body.push(E2E_H3_DOOR_DOMAIN.byte(i)) }
+    body.push(0u8)
+    for i in 0u64..path.len() { body.push(path.byte(i)) }
+    let sig = std.crypto.ed25519_sign_bytes(seed, body.view_of())
+    let out: Vec<u8> = Vec.with_capacity(E2E_H3_MAX_AUTH_BYTES)
+    for i in 0u64..32u64 { out.push(pub_key[i]) }
+    for i in 0u64..64u64 { out.push(sig[i]) }
+    out
+}
+
+priv fn e2e_verify_h3_door_auth(path: str, token: [u8], paired_pub: [u8; 32]) -> u16 {
+    if !str_eq(path, E2E_H3_DOOR_PATH) { return 404u16 }
+    if token.len() != E2E_H3_MAX_AUTH_BYTES { return 403u16 }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { pk[i] = token[i] }
+    let sig: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 32u64..96u64 { sig.push(token[i]) }
+    let body: Vec<u8> = Vec.with_capacity(E2E_H3_DOOR_DOMAIN.len() + 1u64 + path.len())
+    for i in 0u64..E2E_H3_DOOR_DOMAIN.len() { body.push(E2E_H3_DOOR_DOMAIN.byte(i)) }
+    body.push(0u8)
+    for i in 0u64..path.len() { body.push(path.byte(i)) }
+    if std.crypto.ed25519_verify_bytes(pk, body.view_of(), sig.view_of()) != .Valid {
+        return 403u16
+    }
+    if !std.crypto.ct_eq(pk, paired_pub) { return 403u16 }
+    200u16
+}
+
+priv fn e2e_h3_ingest_eval(
+    mut req_paths: Map<u64, str>,
+    mut req_bodies: Map<u64, std.bytes.Bytes>,
+    skey: u64,
+    data: [u8],
+    fin: bool,
+    paired_pub: [u8; 32],
+) -> u16 {
+    if !req_paths.contains(skey) {
+        let _ = req_bodies.remove(skey)
+        return 0u16
+    }
+    let buf = match req_bodies.remove(skey) {
+        .Some(b) => b,
+        .None => std.bytes.Bytes.new(),
+    }
+    if buf.len() > E2E_H3_MAX_AUTH_BYTES || data.len() > E2E_H3_MAX_AUTH_BYTES - buf.len() {
+        let path = match req_paths.remove(skey) { .Some(p) => p, .None => "" }
+        return if str_eq(path, E2E_H3_DOOR_PATH) { 413u16 } else { 404u16 }
+    }
+    buf.push_bytes(data)
+    if !fin && buf.len() < E2E_H3_MAX_AUTH_BYTES {
+        req_bodies.insert(skey, move buf)
+        return 1u16
+    }
+    let path = match req_paths.remove(skey) { .Some(p) => p, .None => "" }
+    e2e_verify_h3_door_auth(path, buf.view_of(), paired_pub)
+}
+
+test "E2E signed DoorHello and RHS1 HopEnvelope carry H3 door auth across live UDP and TCP relays" {
+    provide { std.sys.Host } {
+        let seed: [u8; 32] = [0x61u8; 32]
+        let pk = std.crypto.ed25519_public(seed)
+        let wrong_seed: [u8; 32] = [0x62u8; 32]
+        let door_peer = bm_reach_core.PeerId.from_filled(0x71u8)
+        let door_reg = bm_reach_core.PairedRegistry.new()
+        let door_row = match bm_reach_core.PairedRow.new("e2e-door", door_peer, .Client, standalone_door_grants(), true) {
+            .Ok(r) => r, .Err(_) => { assert false; return },
+        }
+        assert door_reg.register(move door_row) is .Ok(())
+        let door_sink = match LoopbackUdpSocket.bind() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer door_sink.close()
+        let relay = match DoorRelay.bind_loopback(move door_reg, .Udp, door_sink.port) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        defer relay.close()
+        assert relay.register_peer_key(door_peer.tag(), pk) is .Ok(())
+        relay.set_require_ed25519(true)
+
+        let hello = match bm_reach_core.DoorHello.new(.Door, door_peer.tag(), 16u8, 1200u32) {
+            .Ok(h) => h, .Err(_) => { assert false; return },
+        }
+        let hwire = match hello.encode() { .Ok(b) => bytes_to_vec(b), .Err(_) => { assert false; return } }
+        let fp: [u8; 32] = [0x81u8; 32]
+        let ch: [u8; 32] = [0x82u8; 32]
+        // Unsigned hello rejected when require_ed25519=true without admitting.
+        assert relay.handle_door_hello(door_peer, hwire.view_of(), 1000u64) is .Err(.AdmissionDenied(.AttestRequired))
+        // Wrong signer hello rejected without advancing admitted_count.
+        let wrong_dsig = sign_door_hello_ed25519(wrong_seed, fp, "reach/door/1", ch)
+        assert relay.handle_door_hello_signed(door_peer, hwire.view_of(), fp, ch, wrong_dsig, 1001u64) is .Err(.AdmissionDenied(.AttestRequired))
+        // Tampered hello sig rejected without advancing admitted_count.
+        let good_dsig = sign_door_hello_ed25519(seed, fp, "reach/door/1", ch)
+        let bad_dsig = good_dsig
+        bad_dsig[63u64] = bad_dsig[63u64] ^ 0x01u8
+        assert relay.handle_door_hello_signed(door_peer, hwire.view_of(), fp, ch, bad_dsig, 1002u64) is .Err(.AdmissionDenied(.AttestRequired))
+        assert relay.gate.admitted_count == 0u64 && relay.gate.denied_count == 3u64 && relay.ed25519_verified == 0u64
+        // Valid signed hello admitted cleanly.
+        assert relay.handle_door_hello_signed(door_peer, hwire.view_of(), fp, ch, good_dsig, 1003u64) is .Ok(_)
+        assert relay.gate.admitted_count == 1u64 && relay.ed25519_verified == 1u64 && relay.ed25519_rejected == 3u64
+
+        // Forward real H3 door auth token via CRC32C DoorRelay UDP frame.
+        let h3_tok = e2e_sign_h3_door_auth(seed, E2E_H3_DOOR_PATH)
+        let dframe = match encode_door_frame(h3_tok.view_of()) { .Ok(f) => f, .Err(_) => { assert false; return } }
+        let cli = match LoopbackUdpSocket.bind() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer cli.close()
+        assert cli.send_to_port(relay.frontend_port, dframe.view_of()) is .Ok(_)
+        let drc = match relay.forward_once(door_peer, 1004u64, 500u64) {
+            .Ok(r) => r, .Err(_) => { assert false; return },
+        }
+        assert drc.payload_len == E2E_H3_MAX_AUTH_BYTES
+        let door_rx = match door_sink.recv_once(MAX_DATAGRAM_BYTES, 500u64) {
+            .Ok(b) => b, .Err(_) => { assert false; return },
+        }
+        assert e2e_verify_h3_door_auth(E2E_H3_DOOR_PATH, door_rx.view_of(), pk) == 200u16
+
+        // Now wire live HopForwarder (UDP) with require_ed25519=true routing to H3 door sink.
+        let hop_peer = bm_reach_core.PeerId.from_filled(0x72u8)
+        let hop_reg = bm_reach_core.PairedRegistry.new()
+        let targets: Vec<str> = ["h3-door"]
+        let hg = match hop_grants(targets) { .Ok(g) => g, .Err(_) => { assert false; return } }
+        let hop_row = match bm_reach_core.PairedRow.new("e2e-hop", hop_peer, .Client, hg, true) {
+            .Ok(r) => r, .Err(_) => { assert false; return },
+        }
+        assert hop_reg.register(move hop_row) is .Ok(())
+        let h3_sink = match LoopbackUdpSocket.bind() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer h3_sink.close()
+        let fwd = match HopForwarder.bind_loopback(move hop_reg, .Udp, 8u64) { .Ok(f) => f, .Err(_) => { assert false; return } }
+        defer fwd.close()
+        assert fwd.register_loopback_route("h3-door", .Udp, h3_sink.port) is .Ok(())
+        assert fwd.register_peer_key(hop_peer.tag(), pk) is .Ok(())
+        fwd.set_require_ed25519(true)
+
+        // seq=1: valid signed HopEnvelope carrying 96-byte H3 door token.
+        let w1 = match encode_signed_hop_envelope_wire("h3-door", 1u64, h3_tok.view_of(), seed) {
+            .Ok(w) => w, .Err(_) => { assert false; return },
+        }
+        assert cli.send_to_port(fwd.frontend_port, w1.view_of()) is .Ok(_)
+        let hrc = match fwd.forward_once(hop_peer, 1005u64, 500u64) {
+            .Ok(r) => r, .Err(_) => { assert false; return },
+        }
+        assert hrc.payload_len == E2E_H3_MAX_AUTH_BYTES
+        let rx_tok = match h3_sink.recv_once(MAX_DATAGRAM_BYTES, 500u64) {
+            .Ok(b) => b, .Err(_) => { assert false; return },
+        }
+        let paths: Map<u64, str> = Map.new()
+        let bodies: Map<u64, std.bytes.Bytes> = Map.new()
+        let skey: u64 = 101u64
+        paths.insert(skey, E2E_H3_DOOR_PATH.clone())
+        let c1: Vec<u8> = Vec.with_capacity(40u64)
+        for i in 0u64..40u64 { c1.push(rx_tok[i]) }
+        let c2: Vec<u8> = Vec.with_capacity(56u64)
+        for i in 40u64..96u64 { c2.push(rx_tok[i]) }
+        assert e2e_h3_ingest_eval(mut paths, mut bodies, skey, c1.view_of(), false, pk) == 1u16
+        assert e2e_h3_ingest_eval(mut paths, mut bodies, skey, c2.view_of(), false, pk) == 200u16
+        // seq=2: trailing oversized DATA after auth eval -> ignored (0, no spurious 403/413).
+        let trailing: Vec<u8> = Vec.with_capacity(E2E_H3_MAX_AUTH_BYTES + 32u64)
+        for _ in 0u64..(E2E_H3_MAX_AUTH_BYTES + 32u64) { trailing.push(0x58u8) }
+        let w2 = match encode_signed_hop_envelope_wire("h3-door", 2u64, trailing.view_of(), seed) {
+            .Ok(w) => w, .Err(_) => { assert false; return },
+        }
+        assert cli.send_to_port(fwd.frontend_port, w2.view_of()) is .Ok(_)
+        assert fwd.forward_once(hop_peer, 1006u64, 500u64) is .Ok(_)
+        let rx_trail = match h3_sink.recv_once(MAX_DATAGRAM_BYTES, 500u64) {
+            .Ok(b) => b, .Err(_) => { assert false; return },
+        }
+        assert e2e_h3_ingest_eval(mut paths, mut bodies, skey, rx_trail.view_of(), true, pk) == 0u16
+
+        // seq=3: oversized H3 door auth body on new stream -> 413 pre-cap.
+        let skey_big: u64 = 102u64
+        paths.insert(skey_big, E2E_H3_DOOR_PATH.clone())
+        let w3 = match encode_signed_hop_envelope_wire("h3-door", 3u64, trailing.view_of(), seed) {
+            .Ok(w) => w, .Err(_) => { assert false; return },
+        }
+        assert cli.send_to_port(fwd.frontend_port, w3.view_of()) is .Ok(_)
+        assert fwd.forward_once(hop_peer, 1007u64, 500u64) is .Ok(_)
+        let rx_big = match h3_sink.recv_once(MAX_DATAGRAM_BYTES, 500u64) {
+            .Ok(b) => b, .Err(_) => { assert false; return },
+        }
+        assert e2e_h3_ingest_eval(mut paths, mut bodies, skey_big, rx_big.view_of(), true, pk) == 413u16
+        assert !paths.contains(skey_big) && bodies.remove(skey_big) is .None
+
+        // TCP HopForwarder carries signed H3 door token end-to-end.
+        let tcp_peer = bm_reach_core.PeerId.from_filled(0x73u8)
+        let tcp_reg = bm_reach_core.PairedRegistry.new()
+        let tcp_targets: Vec<str> = ["h3-door"]
+        let tcp_hg = match hop_grants(tcp_targets) { .Ok(g) => g, .Err(_) => { assert false; return } }
+        let tcp_row = match bm_reach_core.PairedRow.new("e2e-tcp", tcp_peer, .Client, tcp_hg, true) {
+            .Ok(r) => r, .Err(_) => { assert false; return },
+        }
+        assert tcp_reg.register(move tcp_row) is .Ok(())
+        let tcp_sink = match LoopbackTcpServer.bind() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer tcp_sink.close()
+        let tcp_fwd = match HopForwarder.bind_loopback(move tcp_reg, .Tcp, 4u64) { .Ok(f) => f, .Err(_) => { assert false; return } }
+        defer tcp_fwd.close()
+        assert tcp_fwd.register_loopback_route("h3-door", .Tcp, tcp_sink.port) is .Ok(())
+        assert tcp_fwd.register_peer_key(tcp_peer.tag(), pk) is .Ok(())
+        tcp_fwd.set_require_ed25519(true)
+        let wt = match encode_signed_hop_envelope_wire("h3-door", 1u64, h3_tok.view_of(), seed) {
+            .Ok(w) => w, .Err(_) => { assert false; return },
+        }
+        assert tcp_send_loopback_once(tcp_fwd.frontend_port, wt.view_of(), 500u64) is .Ok(())
+        assert tcp_fwd.forward_once(tcp_peer, 1008u64, 500u64) is .Ok(_)
+        let rx_tcp = match tcp_sink.accept_read_all(MAX_DATAGRAM_BYTES, 500u64) {
+            .Ok(b) => b, .Err(_) => { assert false; return },
+        }
+        assert e2e_verify_h3_door_auth(E2E_H3_DOOR_PATH, rx_tcp.view_of(), pk) == 200u16
+
+        // Zero secret/key/token/address/port leakage in snapshots, receipts, and error strings.
+        e2e_assert_no_secret_leak(relay.snapshot_json(), seed, pk, h3_tok.view_of(), door_sink.port)
+        e2e_assert_no_secret_leak(fwd.snapshot_json(), seed, pk, h3_tok.view_of(), h3_sink.port)
+        e2e_assert_no_secret_leak(tcp_fwd.snapshot_json(), seed, pk, h3_tok.view_of(), tcp_sink.port)
+        e2e_assert_no_secret_leak(RelayError.as_str(.AdmissionDenied(.AttestRequired)), seed, pk, h3_tok.view_of(), h3_sink.port)
+        e2e_assert_no_secret_leak(drc.peer_tag, seed, pk, h3_tok.view_of(), door_sink.port)
+        e2e_assert_no_secret_leak(hrc.peer_tag, seed, pk, h3_tok.view_of(), h3_sink.port)
+    }
+}
+
+test "E2E HopForwarder rejects tampered RHS1, wrong pubkey, unsigned envelope, and replay without poisoning state" {
+    provide { std.sys.Host } {
+        let seed: [u8; 32] = [0x65u8; 32]
+        let pk = std.crypto.ed25519_public(seed)
+        let wrong_seed: [u8; 32] = [0x66u8; 32]
+        let hpeer = bm_reach_core.PeerId.from_filled(0x74u8)
+        let hreg = bm_reach_core.PairedRegistry.new()
+        let targets: Vec<str> = ["h3-door"]
+        let hg = match hop_grants(targets) { .Ok(g) => g, .Err(_) => { assert false; return } }
+        let hrow = match bm_reach_core.PairedRow.new("e2e-neg", hpeer, .Client, hg, true) {
+            .Ok(r) => r, .Err(_) => { assert false; return },
+        }
+        assert hreg.register(move hrow) is .Ok(())
+        let sink = match LoopbackUdpSocket.bind() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer sink.close()
+        let fwd = match HopForwarder.bind_loopback(move hreg, .Udp, 4u64) { .Ok(f) => f, .Err(_) => { assert false; return } }
+        defer fwd.close()
+        assert fwd.register_loopback_route("h3-door", .Udp, sink.port) is .Ok(())
+        assert fwd.register_peer_key(hpeer.tag(), pk) is .Ok(())
+        fwd.set_require_ed25519(true)
+        let cli = match LoopbackUdpSocket.bind() { .Ok(s) => s, .Err(_) => { assert false; return } }
+        defer cli.close()
+
+        let h3_tok = e2e_sign_h3_door_auth(seed, E2E_H3_DOOR_PATH)
+        // Unsigned rejected.
+        let unsigned = match encode_hop_envelope_wire("h3-door", h3_tok.view_of()) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        assert cli.send_to_port(fwd.frontend_port, unsigned.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2000u64, 500u64) is .Err(.AdmissionDenied(.AttestRequired))
+        // Wrong signer at seq=10 rejected without poisoning seq=10 or admitted_count.
+        let wrong_w = match encode_signed_hop_envelope_wire("h3-door", 10u64, h3_tok.view_of(), wrong_seed) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        assert cli.send_to_port(fwd.frontend_port, wrong_w.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2001u64, 500u64) is .Err(.AdmissionDenied(.AttestRequired))
+        // Tampered signature byte at seq=10 rejected.
+        let good_10 = match encode_signed_hop_envelope_wire("h3-door", 10u64, h3_tok.view_of(), seed) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        let bad_sig = good_10.clone()
+        bad_sig[76u64] = bad_sig[76u64] ^ 0x01u8
+        assert cli.send_to_port(fwd.frontend_port, bad_sig.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2002u64, 500u64) is .Err(.AdmissionDenied(.AttestRequired))
+        // Tampered inner payload byte at seq=10 rejected.
+        let bad_body = good_10.clone()
+        bad_body[bad_body.len() - 1u64] = bad_body[bad_body.len() - 1u64] ^ 0x01u8
+        assert cli.send_to_port(fwd.frontend_port, bad_body.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2003u64, 500u64) is .Err(.AdmissionDenied(.AttestRequired))
+        assert fwd.gate.admitted_count == 0u64 && fwd.gate.denied_count == 4u64 && fwd.forwarded_packets == 0u64 && fwd.ed25519_verified == 0u64
+
+        // Valid seq=10 still succeeds cleanly.
+        assert cli.send_to_port(fwd.frontend_port, good_10.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2004u64, 500u64) is .Ok(_)
+        let rx10 = match sink.recv_once(MAX_DATAGRAM_BYTES, 500u64) { .Ok(b) => b, .Err(_) => { assert false; return } }
+        assert e2e_verify_h3_door_auth(E2E_H3_DOOR_PATH, rx10.view_of(), pk) == 200u16
+
+        // Replay seq=10 and older seq=9 rejected cleanly without poisoning seq=11.
+        assert cli.send_to_port(fwd.frontend_port, good_10.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2005u64, 500u64) is .Err(.AdmissionDenied(.AttestRequired))
+        let old_9 = match encode_signed_hop_envelope_wire("h3-door", 9u64, h3_tok.view_of(), seed) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        assert cli.send_to_port(fwd.frontend_port, old_9.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2006u64, 500u64) is .Err(.AdmissionDenied(.AttestRequired))
+        assert fwd.gate.admitted_count == 1u64 && fwd.forwarded_packets == 1u64 && fwd.ed25519_verified == 1u64
+
+        // Fresh seq=11 accepted cleanly.
+        let good_11 = match encode_signed_hop_envelope_wire("h3-door", 11u64, h3_tok.view_of(), seed) { .Ok(w) => w, .Err(_) => { assert false; return } }
+        assert cli.send_to_port(fwd.frontend_port, good_11.view_of()) is .Ok(_)
+        assert fwd.forward_once(hpeer, 2007u64, 500u64) is .Ok(_)
+        assert sink.recv_once(MAX_DATAGRAM_BYTES, 500u64) is .Ok(_)
+        assert fwd.gate.admitted_count == 2u64 && fwd.gate.denied_count == 6u64
+        assert fwd.ed25519_verified == 2u64 && fwd.ed25519_rejected == 6u64
+        e2e_assert_no_secret_leak(fwd.snapshot_json(), seed, pk, h3_tok.view_of(), sink.port)
+    }
+}
