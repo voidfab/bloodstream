@@ -21,6 +21,7 @@ pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: loopback-only TCP forwar
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const POLL_TOKEN: u64 = 1u64
 priv const TCP_BACKLOG: i32 = 32i32
+priv const IO_CHUNK_BYTES: u64 = 16384u64
 priv const RESP_OK: u8 = 0u8
 priv const RESP_REFUSED: u8 = 1u8
 
@@ -74,10 +75,13 @@ priv fn str_eq(a: str, b: str) -> bool {
     true
 }
 
-/// Validates a service name (`1..=64` ASCII `[a-z0-9._-]`, no leading `-`).
+/// Validates a service name (`1..=64` ASCII `[a-z0-9._-]`, no leading `-`, no leading/trailing `.`, no `..`).
 pub fn validate_service_name(name: str) -> bool {
     if name.len() == 0u64 || name.len() > MAX_SERVICE_NAME { return false }
-    if name.byte(0u64) == 45u8 { return false }
+    if name.byte(0u64) == 45u8 || name.byte(0u64) == 46u8 || name.byte(name.len() - 1u64) == 46u8 {
+        return false
+    }
+    let prev_dot = false
     for i in 0u64..name.len() {
         let b = name.byte(i)
         let ok = (b >= 97u8 && b <= 122u8)
@@ -86,6 +90,12 @@ pub fn validate_service_name(name: str) -> bool {
             || b == 95u8
             || b == 46u8
         if !ok { return false }
+        if b == 46u8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
     }
     true
 }
@@ -108,7 +118,7 @@ pub fn decode_service_header(wire: [u8]) -> Result<str, ForwardError> {
     }
     let b = std.bytes.Bytes.with_capacity(n)
     for i in 0u64..n { b.push_byte(wire[1u64 + i]) }
-    let name = b.into_str_lossy()
+    let name: str = try { b.to_str()? } catch { std.Malformed { .. } => return .Err(.InvalidServiceName) }
     if !validate_service_name(name) { return .Err(.InvalidServiceName) }
     .Ok(name)
 }
@@ -140,11 +150,21 @@ pub fn ServiceAllowlist.resolve(list: ServiceAllowlist, name: str) -> Result<u16
     .Err(.Refused)
 }
 
+priv fn safe_via_label(via: str) -> str {
+    if via.len() == 0u64 || via.len() > 32u64 { return "unknown" }
+    for i in 0u64..via.len() {
+        let b = via.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { return "unknown" }
+    }
+    via.clone()
+}
+
 /// Formats one `reach_path via=<direct|relay|local> rtt_ms=<n> [punch_ms=<n>]` status line.
 pub fn format_reach_path_line(via: str, rtt_ms: u64, punch_ms: Option<u64>) -> str {
     let out = std.bytes.Bytes.with_capacity(64u64)
     out.push_str("reach_path via=")
-    out.push_str(via)
+    out.push_str(safe_via_label(via))
     out.push_str(" rtt_ms=")
     out.push_u64(rtt_ms)
     match punch_ms {
@@ -212,7 +232,16 @@ priv fn join_path(a: str, b: str) -> str {
     out.into_str_lossy()
 }
 
+priv fn has_backslash_or_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == 92u8 { return true }
+    }
+    false
+}
+
 priv fn ensure_private_0700_dir(dir: str) -> Result<bool, ForwardError> needs { std.sys.Fs } {
+    if has_backslash_or_ctrl(dir) { return .Err(.UnsafePath) }
     let valid = match bs_io_core.validate_safe_path(dir) {
         .Ok(p) => p,
         .Err(_) => return .Err(.UnsafePath),
@@ -228,7 +257,10 @@ priv fn ensure_private_0700_dir(dir: str) -> Result<bool, ForwardError> needs { 
     match st_opt {
         .Some(st) => {
             match st.kind {
-                .Dir => .Ok((st.mode & 0x1ffu16) == 0x1c0u16),
+                .Dir => {
+                    if (st.mode & 0x1ffu16) != 0x1c0u16 { return .Err(.NotPrivateDir) }
+                    .Ok(true)
+                },
                 _ => .Err(.UnsafePath),
             }
         },
@@ -239,7 +271,13 @@ priv fn ensure_private_0700_dir(dir: str) -> Result<bool, ForwardError> needs { 
             } catch { std.sys.IoError { .. } => false }
             if !created { return .Err(.NotPrivateDir) }
             let st2 = try { std.sys.Fs.lstat(valid)? } catch { std.sys.IoError { .. } => return .Err(.NotPrivateDir) }
-            .Ok((st2.mode & 0x1ffu16) == 0x1c0u16)
+            match st2.kind {
+                .Dir => {
+                    if (st2.mode & 0x1ffu16) != 0x1c0u16 { return .Err(.NotPrivateDir) }
+                    .Ok(true)
+                },
+                _ => .Err(.UnsafePath),
+            }
         },
     }
 }
@@ -249,10 +287,12 @@ pub fn LocalStoreLayout.prepare(
     state_root: str,
     client_pid: u64,
 ) -> Result<LocalStoreLayout, ForwardError> needs { std.sys.Fs } {
+    if has_backslash_or_ctrl(state_root) { return .Err(.UnsafePath) }
     let clean_root = match bs_io_core.validate_safe_path(state_root) {
         .Ok(p) => p,
         .Err(_) => return .Err(.UnsafePath),
     }
+    if clean_root.len() > MAX_SOCKET_PATH { return .Err(.SocketPathTooLong) }
     let helper_dir = join_path(clean_root, "reach")
     let client_dir = join_path(clean_root, LOCAL_CLIENT_DIR)
     let helper_sock = join_path(helper_dir, LOCAL_SOCKET_NAME)
@@ -263,6 +303,11 @@ pub fn LocalStoreLayout.prepare(
     let client_sock = join_path(client_dir, cname.into_str_lossy())
     if helper_sock.len() > MAX_SOCKET_PATH || client_sock.len() > MAX_SOCKET_PATH {
         return .Err(.SocketPathTooLong)
+    }
+    let root_st = try { std.sys.Fs.lstat(clean_root)? } catch { std.sys.IoError { .. } => return .Err(.UnsafePath) }
+    match root_st.kind {
+        .Dir => {},
+        _ => return .Err(.UnsafePath),
     }
     let m1 = ensure_private_0700_dir(helper_dir)?
     let m2 = ensure_private_0700_dir(client_dir)?
@@ -277,8 +322,14 @@ pub fn LocalStoreLayout.prepare(
 
 // --- Live OS Loopback TCP Forwarder & Proxy Splice ---
 
-priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, ForwardError> {
+    if timeout_ms > MAX_TIMEOUT_MS { return .Err(.InvalidTimeout) }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> Result<u64, ForwardError> needs { std.sys.Clock } {
+    let ns = validate_timeout_ms(timeout_ms)?
+    .Ok(std.sys.Clock.now().wrapping_add(ns))
 }
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
@@ -299,8 +350,8 @@ priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, ForwardError> needs { std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn poll_fd_deadline(raw: i32, want_write: bool, deadline_ns: u64) -> Result<bool, ForwardError> needs { std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 { return .Err(.SocketClosed) }
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
     let token = std.sys.Token { raw: POLL_TOKEN }
     let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
@@ -334,8 +385,8 @@ priv fn listen_tcp_loopback() -> Result<(i32, u16), ForwardError> needs { std.sy
     }
 }
 
-priv fn accept_tcp_wait(lfd: i32, timeout_ms: u64) -> Result<i32, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn accept_tcp_wait_deadline(lfd: i32, deadline_ns: u64) -> Result<i32, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if lfd < 0i32 { return .Err(.SocketClosed) }
     loop {
         let l = std.os.from_raw(lfd)
         let acc: Result<Option<i32>, ForwardError> = try {
@@ -347,16 +398,16 @@ priv fn accept_tcp_wait(lfd: i32, timeout_ms: u64) -> Result<i32, ForwardError> 
         match acc {
             .Ok(.Some(fd)) => return .Ok(fd),
             .Ok(.None) => {
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(lfd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(lfd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
             .Err(e) => return .Err(e),
         }
     }
 }
 
-priv fn connect_tcp_loopback(port: u16, timeout_ms: u64) -> Result<i32, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn connect_tcp_loopback_deadline(port: u16, deadline_ns: u64) -> Result<i32, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if port == 0u16 { return .Err(.InvalidPort) }
     let started = try {
         std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
     } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
@@ -368,7 +419,7 @@ priv fn connect_tcp_loopback(port: u16, timeout_ms: u64) -> Result<i32, ForwardE
         },
         .InProgress { fd } => {
             let raw = std.os.into_raw(move fd)
-            let ready = match poll_fd(raw, true, timeout_ms) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); return .Err(e) } }
+            let ready = match poll_fd_deadline(raw, true, deadline_ns) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); return .Err(e) } }
             if !ready { close_raw_fd(raw); return .Err(.TimedOut) }
             let f = std.os.from_raw(raw)
             let ok = try { std.sys.Net.connect_finish(f)?; std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
@@ -379,12 +430,12 @@ priv fn connect_tcp_loopback(port: u16, timeout_ms: u64) -> Result<i32, ForwardE
     }
 }
 
-priv fn write_all_tcp(fd: i32, data: [u8], timeout_ms: u64) -> Result<(), ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn write_all_tcp_deadline(fd: i32, data: [u8], deadline_ns: u64) -> Result<(), ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fd < 0i32 { return .Err(.SocketClosed) }
     if data.len() == 0u64 { return .Ok(()) }
     let tx = std.bytes.Bytes.with_capacity(data.len())
     for i in 0u64..data.len() { tx.push_byte(data[i]) }
     let total = tx.len()
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sent = 0u64
     while sent < total {
         let f = std.os.from_raw(fd)
@@ -394,20 +445,21 @@ priv fn write_all_tcp(fd: i32, data: [u8], timeout_ms: u64) -> Result<(), Forwar
             .Ok(n) => { if n == 0u64 { return .Err(.NetworkError) }; sent += n },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, true, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, true, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
     .Ok(())
 }
 
-priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
-    let out: Vec<u8> = Vec.with_capacity(want)
+priv fn read_exact_tcp_deadline(fd: i32, want: u64, deadline_ns: u64) -> Result<Vec<u8>, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fd < 0i32 { return .Err(.SocketClosed) }
+    let init_cap = if want < IO_CHUNK_BYTES { want } else { IO_CHUNK_BYTES }
+    let out: Vec<u8> = Vec.with_capacity(init_cap)
     while out.len() < want {
-        let need = want - out.len()
+        let rem = want - out.len()
+        let need = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
         let chunk = std.bytes.Bytes.with_capacity(need)
         let f = std.os.from_raw(fd)
         let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?) } catch { e => .Err(e) }
@@ -419,16 +471,15 @@ priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, F
             },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
     .Ok(out)
 }
 
-priv fn write_len_payload(fd: i32, payload: [u8], timeout_ms: u64) -> Result<(), ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn write_len_payload_deadline(fd: i32, payload: [u8], deadline_ns: u64) -> Result<(), ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if payload.len() > MAX_SPLICE_BYTES { return .Err(.PayloadTooLarge) }
     let hdr: Vec<u8> = Vec.with_capacity(4u64 + payload.len())
     let n32 = payload.len().to_u32()
@@ -437,18 +488,18 @@ priv fn write_len_payload(fd: i32, payload: [u8], timeout_ms: u64) -> Result<(),
     hdr.push(((n32 >> 8u32) & 0xffu32).to_u8())
     hdr.push((n32 & 0xffu32).to_u8())
     for i in 0u64..payload.len() { hdr.push(payload[i]) }
-    write_all_tcp(fd, hdr.view_of(), timeout_ms)
+    write_all_tcp_deadline(fd, hdr.view_of(), deadline_ns)
 }
 
-priv fn read_len_payload(fd: i32, timeout_ms: u64) -> Result<Vec<u8>, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let hdr = read_exact_tcp(fd, 4u64, timeout_ms)?
+priv fn read_len_payload_deadline(fd: i32, deadline_ns: u64) -> Result<Vec<u8>, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hdr = read_exact_tcp_deadline(fd, 4u64, deadline_ns)?
     let n = ((hdr[0u64].to_u32() << 24u32)
         | (hdr[1u64].to_u32() << 16u32)
         | (hdr[2u64].to_u32() << 8u32)
         | hdr[3u64].to_u32()).to_u64()
     if n > MAX_SPLICE_BYTES { return .Err(.PayloadTooLarge) }
     if n == 0u64 { return .Ok([]) }
-    read_exact_tcp(fd, n, timeout_ms)
+    read_exact_tcp_deadline(fd, n, deadline_ns)
 }
 
 /// Live OS loopback TCP allowlist-gated forwarder (`reach/tcp/1`).
@@ -463,17 +514,14 @@ pub struct ForwardServer {
 }
 
 pub fn ForwardServer.bind_loopback(allowlist: ServiceAllowlist) -> Result<ForwardServer, ForwardError> needs { std.sys.Net } {
-    let (fd, port) = listen_tcp_loopback()?
-    let entries: Vec<AllowedService> = Vec.with_capacity(allowlist.entries.len())
+    let validated = ServiceAllowlist.new()
     for i in 0u64..allowlist.entries.len() {
-        entries.push(AllowedService {
-            name: allowlist.entries[i].name.clone(),
-            loopback_port: allowlist.entries[i].loopback_port,
-        })
+        validated.allow(allowlist.entries[i].name, allowlist.entries[i].loopback_port)?
     }
+    let (fd, port) = listen_tcp_loopback()?
     .Ok(ForwardServer {
         tcp_port: port,
-        allowlist: ServiceAllowlist { entries: entries },
+        allowlist: validated,
         forwarded_count: 0u64,
         refused_count: 0u64,
         bytes_forwarded: 0u64,
@@ -511,17 +559,22 @@ pub fn LoopbackBackend.bind_loopback(banner: str) -> Result<LoopbackBackend, For
 }
 
 pub fn LoopbackBackend.serve_once(mut be: LoopbackBackend, timeout_ms: u64) -> Result<Vec<u8>, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if be.closed { return .Err(.SocketClosed) }
-    let cfd = accept_tcp_wait(be.listener_fd, timeout_ms)?
-    let req = match read_len_payload(cfd, timeout_ms) {
+    if be.closed || be.listener_fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let cfd = accept_tcp_wait_deadline(be.listener_fd, deadline_ns)?
+    let req = match read_len_payload_deadline(cfd, deadline_ns) {
         .Ok(v) => v,
         .Err(e) => { close_raw_fd(cfd); return .Err(e) },
+    }
+    if be.banner.len() >= MAX_SPLICE_BYTES || req.len() > MAX_SPLICE_BYTES - be.banner.len() - 1u64 {
+        close_raw_fd(cfd)
+        return .Err(.PayloadTooLarge)
     }
     let resp: Vec<u8> = Vec.with_capacity(be.banner.len() + 1u64 + req.len())
     for i in 0u64..be.banner.len() { resp.push(be.banner.byte(i)) }
     resp.push(58u8)
     for i in 0u64..req.len() { resp.push(req[i]) }
-    let wr = write_len_payload(cfd, resp.view_of(), timeout_ms)
+    let wr = write_len_payload_deadline(cfd, resp.view_of(), deadline_ns)
     close_raw_fd(cfd)
     wr?
     be.handled += 1u64
@@ -550,13 +603,16 @@ pub fn ForwardClientConn.start_proxy(
     payload: [u8],
     timeout_ms: u64,
 ) -> Result<ForwardClientConn, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if forward_port == 0u16 { return .Err(.InvalidPort) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let hdr = encode_service_header(service)?
-    let fd = connect_tcp_loopback(forward_port, timeout_ms)?
-    match write_all_tcp(fd, hdr.view_of(), timeout_ms) {
+    if payload.len() > MAX_SPLICE_BYTES { return .Err(.PayloadTooLarge) }
+    let fd = connect_tcp_loopback_deadline(forward_port, deadline_ns)?
+    match write_all_tcp_deadline(fd, hdr.view_of(), deadline_ns) {
         .Ok(()) => {},
         .Err(e) => { close_raw_fd(fd); return .Err(e) },
     }
-    match write_len_payload(fd, payload, timeout_ms) {
+    match write_len_payload_deadline(fd, payload, deadline_ns) {
         .Ok(()) => {},
         .Err(e) => { close_raw_fd(fd); return .Err(e) },
     }
@@ -568,23 +624,30 @@ pub fn ForwardClientConn.finish_proxy(
     mut conn: ForwardClientConn,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if conn.closed { return .Err(.SocketClosed) }
-    let st = match read_exact_tcp(conn.raw_fd, 1u64, timeout_ms) {
+    if conn.closed || conn.raw_fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = match deadline_from_ms(timeout_ms) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let st = match read_exact_tcp_deadline(conn.raw_fd, 1u64, deadline_ns) {
         .Ok(v) => v,
-        .Err(e) => { close_raw_fd(conn.raw_fd); conn.closed = true; return .Err(e) },
+        .Err(e) => { close_raw_fd(conn.raw_fd); conn.raw_fd = -1i32; conn.closed = true; return .Err(e) },
     }
     if st[0u64] == RESP_REFUSED {
         close_raw_fd(conn.raw_fd)
+        conn.raw_fd = -1i32
         conn.closed = true
         return .Err(.Refused)
     }
     if st[0u64] != RESP_OK {
         close_raw_fd(conn.raw_fd)
+        conn.raw_fd = -1i32
         conn.closed = true
         return .Err(.InvalidFrame)
     }
-    let resp = read_len_payload(conn.raw_fd, timeout_ms)
+    let resp = read_len_payload_deadline(conn.raw_fd, deadline_ns)
     close_raw_fd(conn.raw_fd)
+    conn.raw_fd = -1i32
     conn.closed = true
     resp
 }
@@ -603,46 +666,66 @@ pub fn ForwardServer.accept_and_dial(
     mut srv: ForwardServer,
     timeout_ms: u64,
 ) -> Result<ActiveForwardSplice, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if srv.closed { return .Err(.SocketClosed) }
-    let cfd = accept_tcp_wait(srv.listener_fd, timeout_ms)?
-    let len_b = match read_exact_tcp(cfd, 1u64, timeout_ms) {
+    if srv.closed || srv.listener_fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let cfd = accept_tcp_wait_deadline(srv.listener_fd, deadline_ns)?
+    let len_b = match read_exact_tcp_deadline(cfd, 1u64, deadline_ns) {
         .Ok(v) => v,
         .Err(e) => { close_raw_fd(cfd); return .Err(e) },
     }
     let slen = len_b[0u64].to_u64()
     if slen == 0u64 || slen > MAX_SERVICE_NAME {
         let rej: Vec<u8> = [RESP_REFUSED]
-        let _ = write_all_tcp(cfd, rej.view_of(), timeout_ms)
+        let _ = write_all_tcp_deadline(cfd, rej.view_of(), deadline_ns)
         close_raw_fd(cfd)
         srv.refused_count += 1u64
         return .Err(.InvalidServiceName)
     }
-    let name_bytes = match read_exact_tcp(cfd, slen, timeout_ms) {
+    let name_bytes = match read_exact_tcp_deadline(cfd, slen, deadline_ns) {
         .Ok(v) => v,
         .Err(e) => { close_raw_fd(cfd); return .Err(e) },
     }
     let nb = std.bytes.Bytes.with_capacity(slen)
     for i in 0u64..slen { nb.push_byte(name_bytes[i]) }
-    let svc_name = nb.into_str_lossy()
+    let svc_res: Result<str, ForwardError> = try { .Ok(nb.to_str()?) } catch { std.Malformed { .. } => .Err(.InvalidServiceName) }
+    let svc_name = match svc_res {
+        .Ok(s) => {
+            if !validate_service_name(s) {
+                let rej: Vec<u8> = [RESP_REFUSED]
+                let _ = write_all_tcp_deadline(cfd, rej.view_of(), deadline_ns)
+                close_raw_fd(cfd)
+                srv.refused_count += 1u64
+                return .Err(.InvalidServiceName)
+            }
+            s
+        },
+        .Err(e) => {
+            let rej: Vec<u8> = [RESP_REFUSED]
+            let _ = write_all_tcp_deadline(cfd, rej.view_of(), deadline_ns)
+            close_raw_fd(cfd)
+            srv.refused_count += 1u64
+            return .Err(e)
+        },
+    }
     let target_port = match srv.allowlist.resolve(svc_name) {
         .Ok(p) => p,
         .Err(_) => {
             let rej: Vec<u8> = [RESP_REFUSED]
-            let _ = write_all_tcp(cfd, rej.view_of(), timeout_ms)
+            let _ = write_all_tcp_deadline(cfd, rej.view_of(), deadline_ns)
             close_raw_fd(cfd)
             srv.refused_count += 1u64
             return .Err(.Refused)
         },
     }
-    let up_payload = match read_len_payload(cfd, timeout_ms) {
+    let up_payload = match read_len_payload_deadline(cfd, deadline_ns) {
         .Ok(v) => v,
         .Err(e) => { close_raw_fd(cfd); return .Err(e) },
     }
-    let bfd = match connect_tcp_loopback(target_port, timeout_ms) {
+    let bfd = match connect_tcp_loopback_deadline(target_port, deadline_ns) {
         .Ok(fd) => fd,
         .Err(e) => { close_raw_fd(cfd); return .Err(e) },
     }
-    match write_len_payload(bfd, up_payload.view_of(), timeout_ms) {
+    match write_len_payload_deadline(bfd, up_payload.view_of(), deadline_ns) {
         .Ok(()) => {},
         .Err(e) => { close_raw_fd(bfd); close_raw_fd(cfd); return .Err(e) },
     }
@@ -660,22 +743,31 @@ pub fn ForwardServer.finish_splice(
     splice: ActiveForwardSplice,
     timeout_ms: u64,
 ) -> Result<u64, ForwardError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let down = match read_len_payload(splice.backend_fd, timeout_ms) {
+    if srv.closed || splice.backend_fd < 0i32 || splice.client_fd < 0i32 {
+        close_raw_fd(splice.backend_fd)
+        close_raw_fd(splice.client_fd)
+        return .Err(.SocketClosed)
+    }
+    let deadline_ns = match deadline_from_ms(timeout_ms) {
+        .Ok(d) => d,
+        .Err(e) => { close_raw_fd(splice.backend_fd); close_raw_fd(splice.client_fd); return .Err(e) },
+    }
+    let down = match read_len_payload_deadline(splice.backend_fd, deadline_ns) {
         .Ok(v) => v,
         .Err(e) => { close_raw_fd(splice.backend_fd); close_raw_fd(splice.client_fd); return .Err(e) },
     }
     close_raw_fd(splice.backend_fd)
     let ok_b: Vec<u8> = [RESP_OK]
-    let wr1 = write_all_tcp(splice.client_fd, ok_b.view_of(), timeout_ms)
+    let wr1 = write_all_tcp_deadline(splice.client_fd, ok_b.view_of(), deadline_ns)
     let wr2: Result<(), ForwardError> = match wr1 {
-        .Ok(()) => write_len_payload(splice.client_fd, down.view_of(), timeout_ms),
+        .Ok(()) => write_len_payload_deadline(splice.client_fd, down.view_of(), deadline_ns),
         .Err(e) => .Err(e),
     }
     close_raw_fd(splice.client_fd)
     wr2?
-    let total = splice.up_bytes + down.len()
+    let total = splice.up_bytes.wrapping_add(down.len())
     srv.forwarded_count += 1u64
-    srv.bytes_forwarded += total
+    srv.bytes_forwarded = srv.bytes_forwarded.wrapping_add(total)
     .Ok(total)
 }
 

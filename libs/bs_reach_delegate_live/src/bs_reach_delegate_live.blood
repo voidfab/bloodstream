@@ -44,6 +44,9 @@ pub const FRAMING_ONLY_DISCLAIMER: str = "ed25519_verified: delegation signature
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const POLL_TOKEN: u64 = 1u64
 priv const TCP_BACKLOG: i32 = 32i32
+priv const IO_CHUNK_BYTES: u64 = 16384u64
+priv const MAX_U64: u64 = 0xffff_ffff_ffff_ffffu64
+priv const MAX_RESUME_SECRET_LEN: u64 = 64u64
 
 @derive(Copy, Eq)
 pub enum DelegateRefusal {
@@ -229,18 +232,31 @@ priv fn read_u64_le(s: [u8], off: u64) -> u64 {
     acc
 }
 
-priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
-    out.push((v >> 24u32).to_u8())
-    out.push(((v >> 16u32) & 0xffu32).to_u8())
-    out.push(((v >> 8u32) & 0xffu32).to_u8())
-    out.push((v & 0xffu32).to_u8())
+priv fn read_u32_be_bytes(s: std.bytes.Bytes, off: u64) -> u32 {
+    (s.byte(off).to_u32() << 24u32)
+        | (s.byte(off + 1u64).to_u32() << 16u32)
+        | (s.byte(off + 2u64).to_u32() << 8u32)
+        | s.byte(off + 3u64).to_u32()
 }
 
-priv fn read_u32_be(s: [u8], off: u64) -> u32 {
-    (s[off].to_u32() << 24u32)
-        | (s[off + 1u64].to_u32() << 16u32)
-        | (s[off + 2u64].to_u32() << 8u32)
-        | s[off + 3u64].to_u32()
+priv fn ascii_printable_ok(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+priv fn has_invalid_frame_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b < 32u8 && b != 9u8) || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn strict_bytes_to_str(b: std.bytes.Bytes) -> Result<str, DelegateError> {
+    try { .Ok(b.to_str()?) } catch { std.Malformed { .. } => .Err(.InvalidWire) }
 }
 
 /// Validates MCP session kind word.
@@ -349,7 +365,9 @@ pub fn Delegation.signing_bytes(d: Delegation) -> Result<Vec<u8>, DelegateError>
         || d.audience.len() != ID_LEN
         || d.alpn.len() == 0u64
         || d.alpn.len() > MAX_ALPN_LEN
+        || !ascii_printable_ok(d.alpn)
         || d.service.len() > MAX_SERVICE_LEN
+        || !ascii_printable_ok(d.service)
         || d.nonce.len() != NONCE_LEN
     {
         return .Err(.InvalidWire)
@@ -457,6 +475,8 @@ pub fn Delegation.decode(wire: [u8]) -> Result<Delegation, DelegateError> {
     let ab = std.bytes.Bytes.with_capacity(alpn_len)
     for i in 0u64..alpn_len { ab.push_byte(wire[off + i]) }
     off += alpn_len
+    let alpn_s = strict_bytes_to_str(ab)?
+    if !ascii_printable_ok(alpn_s) { return .Err(.InvalidWire) }
     let svc_len = wire[off].to_u64()
     off += 1u64
     if svc_len > MAX_SERVICE_LEN || off + svc_len + 16u64 + NONCE_LEN + SIGNATURE_LEN != wire.len() {
@@ -464,6 +484,8 @@ pub fn Delegation.decode(wire: [u8]) -> Result<Delegation, DelegateError> {
     }
     let sb = std.bytes.Bytes.with_capacity(svc_len)
     for i in 0u64..svc_len { sb.push_byte(wire[off + i]) }
+    let svc_s = strict_bytes_to_str(sb)?
+    if !ascii_printable_ok(svc_s) { return .Err(.InvalidWire) }
     off += svc_len
     let issued_at = read_u64_le(wire, off)
     off += 8u64
@@ -478,8 +500,8 @@ pub fn Delegation.decode(wire: [u8]) -> Result<Delegation, DelegateError> {
         signer: signer,
         ephemeral: ephemeral,
         audience: audience,
-        alpn: ab.into_str_lossy(),
-        service: sb.into_str_lossy(),
+        alpn: alpn_s,
+        service: svc_s,
         issued_at: issued_at,
         not_after: not_after,
         nonce: nonce,
@@ -517,6 +539,9 @@ pub fn DelegationLedger.register_signer(
     caps: SignerCaps,
 ) -> Result<(), DelegateError> {
     if signer_id.len() != ID_LEN { return .Err(.InvalidWire) }
+    if find_signer(ledger.signers.view_of(), signer_id) is .Some(_) {
+        return .Err(.Refused(.Role))
+    }
     ledger.signers.push(SignerGrant {
         signer_id: clone_vec(signer_id),
         active: true,
@@ -570,6 +595,9 @@ pub fn DelegationLedger.present(
     now_s: u64,
 ) -> Result<(), DelegateError> {
     if op != OP_PRESENT && op != OP_PRESENT_FOR { return .Err(.Refused(.Shape)) }
+    if (flags & (255u8 ^ FLAG_ROLLOVER)) != 0u8 { return .Err(.Refused(.Shape)) }
+    if op == OP_PRESENT && flags != 0u8 { return .Err(.Refused(.Shape)) }
+    if (flags & FLAG_ROLLOVER) != 0u8 && !str_eq(d.alpn, MCP_ALPN) { return .Err(.Refused(.Shape)) }
     if !vec_eq(d.audience.view_of(), ledger.audience.view_of()) {
         return .Err(.Refused(.Audience))
     }
@@ -602,8 +630,8 @@ pub fn DelegationLedger.present(
     }
     if d.not_after <= d.issued_at
         || d.not_after - d.issued_at > MAX_TTL_SECS
-        || d.issued_at > now_s + SKEW_SECS
-        || now_s > d.not_after + SKEW_SECS
+        || (d.issued_at > now_s && d.issued_at - now_s > SKEW_SECS)
+        || (now_s > d.not_after && now_s - d.not_after > SKEW_SECS)
     {
         return .Err(.Refused(.Time))
     }
@@ -621,6 +649,7 @@ pub fn DelegationLedger.present(
                 if ledger.leases[i].active
                     && !ledger.leases[i].rollover_pending
                     && vec_eq(ledger.leases[i].signer_id.view_of(), d.signer.view_of())
+                    && str_eq(ledger.leases[i].kind, d.service)
                 {
                     has_eligible = true
                     ledger.leases[i].rollover_pending = true
@@ -650,10 +679,21 @@ pub fn DelegationLedger.present(
             return .Err(.Refused(.Limit))
         }
     }
-    ledger.seen_nonces.push(NonceEntry {
+    let kept_nonces: Vec<NonceEntry> = []
+    for i in 0u64..ledger.seen_nonces.len() {
+        if now_s <= ledger.seen_nonces[i].purge_after {
+            kept_nonces.push(NonceEntry {
+                nonce: clone_vec(ledger.seen_nonces[i].nonce.view_of()),
+                purge_after: ledger.seen_nonces[i].purge_after,
+            })
+        }
+    }
+    let purge_after = if d.not_after > MAX_U64 - SKEW_SECS { MAX_U64 } else { d.not_after + SKEW_SECS }
+    kept_nonces.push(NonceEntry {
         nonce: clone_vec(d.nonce.view_of()),
-        purge_after: d.not_after + SKEW_SECS,
+        purge_after: purge_after,
     })
+    ledger.seen_nonces = kept_nonces
     ledger.admissions.push(PendingAdmission {
         signer_id: clone_vec(d.signer.view_of()),
         ephemeral_id: clone_vec(d.ephemeral.view_of()),
@@ -667,6 +707,19 @@ pub fn DelegationLedger.present(
     .Ok(())
 }
 
+priv fn clear_one_rollover_pending(mut leases: Vec<McpLease>, signer_id: [u8], kind: str) {
+    for i in 0u64..leases.len() {
+        if leases[i].active
+            && leases[i].rollover_pending
+            && vec_eq(leases[i].signer_id.view_of(), signer_id)
+            && str_eq(leases[i].kind, kind)
+        {
+            leases[i].rollover_pending = false
+            return
+        }
+    }
+}
+
 /// Revokes a single unspent delegation by nonce (`OP_REVOKE`).
 pub fn DelegationLedger.revoke_nonce(mut ledger: DelegationLedger, signer_id: [u8], nonce: [u8]) -> bool {
     for i in 0u64..ledger.admissions.len() {
@@ -675,6 +728,10 @@ pub fn DelegationLedger.revoke_nonce(mut ledger: DelegationLedger, signer_id: [u
             && vec_eq(ledger.admissions[i].nonce.view_of(), nonce)
         {
             ledger.admissions[i].spent = true
+            if ledger.admissions[i].rollover && str_eq(ledger.admissions[i].alpn, MCP_ALPN) {
+                let svc = ledger.admissions[i].service.clone()
+                clear_one_rollover_pending(mut ledger.leases, signer_id, svc)
+            }
             return true
         }
     }
@@ -707,7 +764,7 @@ pub fn DelegationLedger.revoke_signer(mut ledger: DelegationLedger, signer_id: [
 pub fn DelegationLedger.sweep_expired_leases(mut ledger: DelegationLedger, now_s: u64) -> u64 {
     let expired = 0u64
     for i in 0u64..ledger.leases.len() {
-        if ledger.leases[i].active && now_s > ledger.leases[i].not_after + ledger.max_live_s {
+        if ledger.leases[i].active && now_s > ledger.leases[i].not_after && now_s - ledger.leases[i].not_after > ledger.max_live_s {
             ledger.leases[i].active = false
             expired += 1u64
         }
@@ -716,9 +773,23 @@ pub fn DelegationLedger.sweep_expired_leases(mut ledger: DelegationLedger, now_s
     expired
 }
 
-priv fn mint_resume_secret(lease_id: u64, ephemeral: [u8]) -> str {
-    let seed: Vec<u8> = Vec.with_capacity(40u64)
+priv fn mint_resume_secret(
+    audience: [u8],
+    signer_id: [u8],
+    lease_id: u64,
+    not_after: u64,
+    nonce: [u8],
+    ephemeral: [u8],
+) -> str {
+    let domain: str = "reach-resume:1"
+    let seed: Vec<u8> = Vec.with_capacity(domain.len() + 1u64 + audience.len() + signer_id.len() + 16u64 + nonce.len() + ephemeral.len())
+    for i in 0u64..domain.len() { seed.push(domain.byte(i)) }
+    seed.push(0u8)
+    for i in 0u64..audience.len() { seed.push(audience[i]) }
+    for i in 0u64..signer_id.len() { seed.push(signer_id[i]) }
     push_u64_le(mut seed, lease_id)
+    push_u64_le(mut seed, not_after)
+    for i in 0u64..nonce.len() { seed.push(nonce[i]) }
     for i in 0u64..ephemeral.len() { seed.push(ephemeral[i]) }
     let digest = bm_aead_hkdf.sha256(seed.view_of())
     b64url_encode(digest.view_of())
@@ -756,19 +827,43 @@ pub fn DelegationLedger.open_mcp_lease(
     }
     ledger.admissions[idx].spent = true
     let signer_copy = clone_vec(ledger.admissions[idx].signer_id.view_of())
+    let nonce_copy = clone_vec(ledger.admissions[idx].nonce.view_of())
     let not_after = ledger.admissions[idx].not_after
     let is_rollover = ledger.admissions[idx].rollover
+    let sidx = match find_signer(ledger.signers.view_of(), signer_copy.view_of()) {
+        .Some(i) => i,
+        .None => return .Err(.Refused(.Role)),
+    }
+    if !ledger.signers[sidx].active {
+        if is_rollover { clear_one_rollover_pending(mut ledger.leases, signer_copy.view_of(), kind) }
+        return .Err(.Refused(.Role))
+    }
     match resume_secret {
         .Some(sec) => {
             if !is_rollover { return .Err(.ResumeMismatch) }
+            if sec.len() == 0u64 || sec.len() > MAX_RESUME_SECRET_LEN {
+                clear_one_rollover_pending(mut ledger.leases, signer_copy.view_of(), kind)
+                return .Err(.ResumeMismatch)
+            }
+            let b: Vec<u8> = Vec.with_capacity(sec.len())
+            for j in 0u64..sec.len() { b.push(sec.byte(j)) }
             for i in 0u64..ledger.leases.len() {
-                if ledger.leases[i].active && vec_eq(ledger.leases[i].signer_id.view_of(), signer_copy.view_of()) {
-                    let a: Vec<u8> = []
+                if ledger.leases[i].active
+                    && ledger.leases[i].rollover_pending
+                    && vec_eq(ledger.leases[i].signer_id.view_of(), signer_copy.view_of())
+                    && str_eq(ledger.leases[i].kind, kind)
+                {
+                    let a: Vec<u8> = Vec.with_capacity(ledger.leases[i].resume_secret.len())
                     for j in 0u64..ledger.leases[i].resume_secret.len() { a.push(ledger.leases[i].resume_secret.byte(j)) }
-                    let b: Vec<u8> = []
-                    for j in 0u64..sec.len() { b.push(sec.byte(j)) }
-                    if bm_aead_hkdf.ct_eq(a.view_of(), b.view_of()) {
-                        let next_sec = mint_resume_secret(ledger.leases[i].lease_id + 997u64, ephemeral_id)
+                    if a.len() == b.len() && bm_aead_hkdf.ct_eq(a.view_of(), b.view_of()) {
+                        let next_sec = mint_resume_secret(
+                            ledger.audience.view_of(),
+                            signer_copy.view_of(),
+                            ledger.leases[i].lease_id,
+                            not_after,
+                            nonce_copy.view_of(),
+                            ephemeral_id,
+                        )
                         ledger.leases[i].ephemeral_id = clone_vec(ephemeral_id)
                         ledger.leases[i].not_after = not_after
                         ledger.leases[i].rollover_pending = false
@@ -777,13 +872,24 @@ pub fn DelegationLedger.open_mcp_lease(
                     }
                 }
             }
+            clear_one_rollover_pending(mut ledger.leases, signer_copy.view_of(), kind)
             return .Err(.ResumeMismatch)
         },
         .None => {
-            if is_rollover { return .Err(.ResumeMismatch) }
+            if is_rollover {
+                clear_one_rollover_pending(mut ledger.leases, signer_copy.view_of(), kind)
+                return .Err(.ResumeMismatch)
+            }
             let lid = ledger.next_lease_id
             ledger.next_lease_id += 1u64
-            let sec = mint_resume_secret(lid, ephemeral_id)
+            let sec = mint_resume_secret(
+                ledger.audience.view_of(),
+                signer_copy.view_of(),
+                lid,
+                not_after,
+                nonce_copy.view_of(),
+                ephemeral_id,
+            )
             ledger.leases.push(McpLease {
                 lease_id: lid,
                 signer_id: signer_copy,
@@ -805,8 +911,14 @@ pub fn DelegationLedger.open_mcp_lease(
 
 // --- Live Loopback TCP MCP Framing (`len32` / `ndjson`) Carrier ---
 
-priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, DelegateError> {
+    if timeout_ms > MAX_TIMEOUT_MS { return .Err(.InvalidTimeout) }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> Result<u64, DelegateError> needs { std.sys.Clock } {
+    let ns = validate_timeout_ms(timeout_ms)?
+    .Ok(std.sys.Clock.now().wrapping_add(ns))
 }
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
@@ -827,8 +939,8 @@ priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, DelegateError> needs { std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn poll_fd_deadline(raw: i32, want_write: bool, deadline_ns: u64) -> Result<bool, DelegateError> needs { std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 { return .Err(.SocketClosed) }
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
     let token = std.sys.Token { raw: POLL_TOKEN }
     let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
@@ -849,9 +961,9 @@ priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, Del
     out
 }
 
-priv fn write_bytes_tcp(fd: i32, tx: std.bytes.Bytes, timeout_ms: u64) -> Result<(), DelegateError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn write_bytes_tcp_deadline(fd: i32, tx: std.bytes.Bytes, deadline_ns: u64) -> Result<(), DelegateError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fd < 0i32 { return .Err(.SocketClosed) }
     let total = tx.len()
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sent = 0u64
     while sent < total {
         let f = std.os.from_raw(fd)
@@ -861,20 +973,21 @@ priv fn write_bytes_tcp(fd: i32, tx: std.bytes.Bytes, timeout_ms: u64) -> Result
             .Ok(n) => { if n == 0u64 { return .Err(.NetworkError) }; sent += n },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, true, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, true, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
     .Ok(())
 }
 
-priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, DelegateError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
-    let out: Vec<u8> = Vec.with_capacity(want)
+priv fn read_exact_bytes_tcp_deadline(fd: i32, want: u64, deadline_ns: u64) -> Result<std.bytes.Bytes, DelegateError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fd < 0i32 { return .Err(.SocketClosed) }
+    let init_cap = if want < IO_CHUNK_BYTES { want } else { IO_CHUNK_BYTES }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
     while out.len() < want {
-        let need = want - out.len()
+        let rem = want - out.len()
+        let need = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
         let chunk = std.bytes.Bytes.with_capacity(need)
         let f = std.os.from_raw(fd)
         let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?) } catch { e => .Err(e) }
@@ -882,13 +995,12 @@ priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, D
         match res {
             .Ok(n) => {
                 if n == 0u64 { return .Err(.InvalidWire) }
-                for i in 0u64..chunk.len() { out.push(chunk.byte(i)) }
+                for i in 0u64..chunk.len() { out.push_byte(chunk.byte(i)) }
             },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
@@ -912,8 +1024,14 @@ pub fn write_mcp_frame(
     max_frame: u64,
     timeout_ms: u64,
 ) -> Result<(), DelegateError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if msg.len() > max_frame { return .Err(.FrameLimitExceeded) }
+    if fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    if max_frame == 0u64 || max_frame > MAX_FRAME_CAP || msg.len() > max_frame {
+        return .Err(.FrameLimitExceeded)
+    }
+    if msg.len() == 0u64 { return .Err(.InvalidWire) }
     if has_embedded_newline(msg) { return .Err(.EmbeddedNewlineRejected) }
+    if has_invalid_frame_byte(msg) { return .Err(.InvalidWire) }
     match framing {
         .Len32 => {
             let tx = std.bytes.Bytes.with_capacity(4u64 + msg.len())
@@ -923,13 +1041,13 @@ pub fn write_mcp_frame(
             tx.push_byte(((n32 >> 8u32) & 0xffu32).to_u8())
             tx.push_byte((n32 & 0xffu32).to_u8())
             tx.push_str(msg)
-            write_bytes_tcp(fd, tx, timeout_ms)
+            write_bytes_tcp_deadline(fd, tx, deadline_ns)
         },
         .Ndjson => {
             let tx = std.bytes.Bytes.with_capacity(msg.len() + 1u64)
             tx.push_str(msg)
             tx.push_byte(10u8)
-            write_bytes_tcp(fd, tx, timeout_ms)
+            write_bytes_tcp_deadline(fd, tx, deadline_ns)
         },
     }
 }
@@ -941,21 +1059,24 @@ pub fn read_mcp_frame(
     max_frame: u64,
     timeout_ms: u64,
 ) -> Result<str, DelegateError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    if max_frame == 0u64 || max_frame > MAX_FRAME_CAP { return .Err(.FrameLimitExceeded) }
     match framing {
         .Len32 => {
-            let hdr = read_exact_tcp(fd, 4u64, timeout_ms)?
-            let n = read_u32_be(hdr.view_of(), 0u64).to_u64()
+            let hdr = read_exact_bytes_tcp_deadline(fd, 4u64, deadline_ns)?
+            let n = read_u32_be_bytes(hdr, 0u64).to_u64()
+            if n == 0u64 { return .Err(.InvalidWire) }
             if n > max_frame { return .Err(.FrameLimitExceeded) }
-            let body = read_exact_tcp(fd, n, timeout_ms)?
-            let b = std.bytes.Bytes.with_capacity(n)
-            for i in 0u64..n { b.push_byte(body[i]) }
-            let s = b.into_str_lossy()
+            let body = read_exact_bytes_tcp_deadline(fd, n, deadline_ns)?
+            let s = strict_bytes_to_str(body)?
             if has_embedded_newline(s) { return .Err(.EmbeddedNewlineRejected) }
+            if has_invalid_frame_byte(s) { return .Err(.InvalidWire) }
             .Ok(s)
         },
         .Ndjson => {
-            let deadline_ns = deadline_from_ms(timeout_ms)
-            let out = std.bytes.Bytes.with_capacity(128u64)
+            let init_cap = if max_frame < 128u64 { max_frame } else { 128u64 }
+            let out = std.bytes.Bytes.with_capacity(init_cap)
             loop {
                 let chunk = std.bytes.Bytes.with_capacity(1u64)
                 let f = std.os.from_raw(fd)
@@ -965,16 +1086,19 @@ pub fn read_mcp_frame(
                     .Ok(n) => {
                         if n == 0u64 { return .Err(.InvalidWire) }
                         let byte = chunk.byte(0u64)
-                        if byte == 10u8 { return .Ok(out.into_str_lossy()) }
+                        if byte == 10u8 {
+                            if out.len() == 0u64 { return .Err(.InvalidWire) }
+                            return strict_bytes_to_str(out)
+                        }
                         if byte == 13u8 { return .Err(.EmbeddedNewlineRejected) }
+                        if (byte < 32u8 && byte != 9u8) || byte == 127u8 { return .Err(.InvalidWire) }
                         if out.len() >= max_frame { return .Err(.FrameLimitExceeded) }
                         out.push_byte(byte)
                     },
                     .Err(e) => {
                         if !is_retryable(e) { return .Err(.NetworkError) }
-                        let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                        if rem_ns == 0u64 { return .Err(.TimedOut) }
-                        if !poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                        if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                        if !poll_fd_deadline(fd, false, deadline_ns)? { return .Err(.TimedOut) }
                     },
                 }
             }
@@ -992,6 +1116,7 @@ pub struct LoopbackMcpPipe {
 }
 
 pub fn LoopbackMcpPipe.open(timeout_ms: u64) -> Result<LoopbackMcpPipe, DelegateError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let l = try {
         std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG })?
     } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
@@ -1005,12 +1130,13 @@ pub fn LoopbackMcpPipe.open(timeout_ms: u64) -> Result<LoopbackMcpPipe, Delegate
     } catch { std.sys.IoError { .. } => { close_raw_fd(lraw); return .Err(.NetworkError) } }
     let cfd = match started {
         .Connected { fd } => {
-            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            let ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { std.sys.Net.close_quiet(move fd); close_raw_fd(lraw); return .Err(.NetworkError) }
             std.os.into_raw(move fd)
         },
         .InProgress { fd } => {
             let raw = std.os.into_raw(move fd)
-            let ready = match poll_fd(raw, true, timeout_ms) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); close_raw_fd(lraw); return .Err(e) } }
+            let ready = match poll_fd_deadline(raw, true, deadline_ns) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); close_raw_fd(lraw); return .Err(e) } }
             if !ready { close_raw_fd(raw); close_raw_fd(lraw); return .Err(.TimedOut) }
             let f = std.os.from_raw(raw)
             let ok = try { std.sys.Net.connect_finish(f)?; std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
@@ -1020,21 +1146,19 @@ pub fn LoopbackMcpPipe.open(timeout_ms: u64) -> Result<LoopbackMcpPipe, Delegate
         },
     }
 
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sfd = loop {
         let lf = std.os.from_raw(lraw)
         let acc: Result<Option<i32>, DelegateError> = try {
             let s = std.sys.Net.accept_nonblocking(lf)?
-            let _ = try { std.sys.Net.set_nonblocking(s, true)?; true } catch { std.sys.IoError { .. } => false }
-            .Ok(.Some(std.os.into_raw(move s)))
+            let ok = try { std.sys.Net.set_nonblocking(s, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { std.sys.Net.close_quiet(move s); .Err(.NetworkError) } else { .Ok(.Some(std.os.into_raw(move s))) }
         } catch { e => if is_retryable(e) { .Ok(.None) } else { .Err(.NetworkError) } }
         let _ = std.os.into_raw(move lf)
         match acc {
             .Ok(.Some(fd)) => break fd,
             .Ok(.None) => {
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut) }
-                if !poll_fd(lraw, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? {
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut) }
+                if !poll_fd_deadline(lraw, false, deadline_ns)? {
                     close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut)
                 }
             },

@@ -34,6 +34,7 @@ pub const FRAMING_ONLY_DISCLAIMER: str = "framing_only: codec payload bytes are 
 priv const NS_PER_MS: u64 = 1_000_000u64
 priv const POLL_TOKEN: u64 = 1u64
 priv const TCP_BACKLOG: i32 = 32i32
+priv const IO_CHUNK_BYTES: u64 = 16384u64
 
 @derive(Copy, Eq)
 pub enum VoiceKind {
@@ -123,10 +124,19 @@ priv fn read_u32_be(s: [u8], off: u64) -> u32 {
         | s[off + 3u64].to_u32()
 }
 
-priv fn clone_vec(v: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(v.len())
-    for i in 0u64..v.len() { out.push(v[i]) }
-    out
+priv fn read_u32_be_bytes(s: std.bytes.Bytes, off: u64) -> u32 {
+    (s.byte(off).to_u32() << 24u32)
+        | (s.byte(off + 1u64).to_u32() << 16u32)
+        | (s.byte(off + 2u64).to_u32() << 8u32)
+        | s.byte(off + 3u64).to_u32()
+}
+
+priv fn has_invalid_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 { return true }
+    }
+    false
 }
 
 priv fn str_eq(a: str, b: str) -> bool {
@@ -398,13 +408,17 @@ pub fn VoiceJitterBuffer.push(
     }
     if slot < jb.next_slot {
         jb.counts.late += 1u64
-        if jb.counts.depth_ms + FRAME_MS <= jb.depths.ceiling_ms {
-            jb.counts.depth_ms += FRAME_MS
-            jb.counts.grew += 1u64
-        } else if jb.counts.depth_ms < jb.depths.ceiling_ms {
-            jb.counts.depth_ms = jb.depths.ceiling_ms
+        if jb.counts.depth_ms < jb.depths.ceiling_ms {
+            if jb.depths.ceiling_ms - jb.counts.depth_ms >= FRAME_MS {
+                jb.counts.depth_ms += FRAME_MS
+            } else {
+                jb.counts.depth_ms = jb.depths.ceiling_ms
+            }
             jb.counts.grew += 1u64
         }
+        return
+    }
+    if jb.epoch_done {
         return
     }
     if find_held_slot(jb.held.view_of(), slot) is .Some(_) {
@@ -441,8 +455,8 @@ pub fn VoiceJitterBuffer.poll(mut jb: VoiceJitterBuffer, now_ms: u64) -> Vec<Rel
     }
     loop {
         if jb.epoch_done { break }
-        let due_ms = jb.clock0_ms + jb.counts.depth_ms.to_u64() + jb.next_slot.to_u64() * FRAME_MS.to_u64()
-        if now_ms < due_ms {
+        let wait_ms = jb.counts.depth_ms.to_u64() + jb.next_slot.to_u64() * FRAME_MS.to_u64()
+        if now_ms < jb.clock0_ms || now_ms - jb.clock0_ms < wait_ms {
             break
         }
         let cur = jb.next_slot
@@ -455,9 +469,10 @@ pub fn VoiceJitterBuffer.poll(mut jb: VoiceJitterBuffer, now_ms: u64) -> Vec<Rel
                 if is_last { jb.epoch_done = true }
                 if h.rms < NEAR_SILENT_RMS
                     && jb.counts.depth_ms > jb.depths.floor_ms
-                    && now_ms >= jb.last_shrink_ms + SHRINK_EVERY_MS
+                    && now_ms >= jb.last_shrink_ms
+                    && now_ms - jb.last_shrink_ms >= SHRINK_EVERY_MS
                 {
-                    let next_d = if jb.counts.depth_ms >= jb.depths.floor_ms + FRAME_MS {
+                    let next_d = if jb.counts.depth_ms - jb.depths.floor_ms >= FRAME_MS {
                         jb.counts.depth_ms - FRAME_MS
                     } else {
                         jb.depths.floor_ms
@@ -497,8 +512,11 @@ pub fn VoiceJitterBuffer.poll(mut jb: VoiceJitterBuffer, now_ms: u64) -> Vec<Rel
                     jb.counts.concealed += 1u64
                     ReleaseKind.Concealed
                 }
-                if jb.counts.depth_ms > jb.depths.floor_ms && now_ms >= jb.last_shrink_ms + SHRINK_EVERY_MS {
-                    let next_d = if jb.counts.depth_ms >= jb.depths.floor_ms + FRAME_MS {
+                if jb.counts.depth_ms > jb.depths.floor_ms
+                    && now_ms >= jb.last_shrink_ms
+                    && now_ms - jb.last_shrink_ms >= SHRINK_EVERY_MS
+                {
+                    let next_d = if jb.counts.depth_ms - jb.depths.floor_ms >= FRAME_MS {
                         jb.counts.depth_ms - FRAME_MS
                     } else {
                         jb.depths.floor_ms
@@ -523,8 +541,14 @@ pub fn VoiceJitterBuffer.poll(mut jb: VoiceJitterBuffer, now_ms: u64) -> Vec<Rel
 
 // --- Live OS Loopback TCP Control + UDP Media Carrier ---
 
-priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().wrapping_add(timeout_ms.wrapping_mul(NS_PER_MS))
+priv fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, VoiceError> {
+    if timeout_ms > MAX_TIMEOUT_MS { return .Err(.InvalidTimeout) }
+    .Ok(timeout_ms * NS_PER_MS)
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> Result<u64, VoiceError> needs { std.sys.Clock } {
+    let ns = validate_timeout_ms(timeout_ms)?
+    .Ok(std.sys.Clock.now().wrapping_add(ns))
 }
 
 priv fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
@@ -545,8 +569,8 @@ priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn poll_fd(raw: i32, want_write: bool, timeout_ms: u64) -> Result<bool, VoiceError> needs { std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+priv fn poll_fd_deadline(raw: i32, want_write: bool, deadline_ns: u64) -> Result<bool, VoiceError> needs { std.sys.Poll, std.sys.Clock } {
+    if raw < 0i32 { return .Err(.SocketClosed) }
     let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
     let token = std.sys.Token { raw: POLL_TOKEN }
     let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
@@ -584,7 +608,11 @@ priv fn bind_udp_loopback() -> Result<(i32, u16), VoiceError> needs { std.sys.Ne
 
 /// Writes a `u32 BE length + JSON` control frame on `fd`.
 pub fn write_control_frame(fd: i32, json: str, timeout_ms: u64) -> Result<(), VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if json.len() == 0u64 || json.len() > MAX_CONTROL { return .Err(.ControlTooLarge) }
+    if fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    if json.len() == 0u64 { return .Err(.InvalidControl) }
+    if json.len() > MAX_CONTROL { return .Err(.ControlTooLarge) }
+    if has_invalid_control_byte(json) { return .Err(.InvalidControl) }
     let tx = std.bytes.Bytes.with_capacity(4u64 + json.len())
     let n32 = json.len().to_u32()
     tx.push_byte((n32 >> 24u32).to_u8())
@@ -593,7 +621,6 @@ pub fn write_control_frame(fd: i32, json: str, timeout_ms: u64) -> Result<(), Vo
     tx.push_byte((n32 & 0xffu32).to_u8())
     tx.push_str(json)
     let total = tx.len()
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sent = 0u64
     while sent < total {
         let f = std.os.from_raw(fd)
@@ -603,20 +630,21 @@ pub fn write_control_frame(fd: i32, json: str, timeout_ms: u64) -> Result<(), Vo
             .Ok(n) => { if n == 0u64 { return .Err(.NetworkError) }; sent += n },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, true, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, true, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
     .Ok(())
 }
 
-priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
-    let out: Vec<u8> = Vec.with_capacity(want)
+priv fn read_exact_bytes_tcp_deadline(fd: i32, want: u64, deadline_ns: u64) -> Result<std.bytes.Bytes, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fd < 0i32 { return .Err(.SocketClosed) }
+    let init_cap = if want < IO_CHUNK_BYTES { want } else { IO_CHUNK_BYTES }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
     while out.len() < want {
-        let need = want - out.len()
+        let rem = want - out.len()
+        let need = if rem < IO_CHUNK_BYTES { rem } else { IO_CHUNK_BYTES }
         let chunk = std.bytes.Bytes.with_capacity(need)
         let f = std.os.from_raw(fd)
         let res: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?) } catch { e => .Err(e) }
@@ -624,13 +652,12 @@ priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, V
         match res {
             .Ok(n) => {
                 if n == 0u64 { return .Err(.InvalidControl) }
-                for i in 0u64..chunk.len() { out.push(chunk.byte(i)) }
+                for i in 0u64..chunk.len() { out.push_byte(chunk.byte(i)) }
             },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
@@ -639,13 +666,16 @@ priv fn read_exact_tcp(fd: i32, want: u64, timeout_ms: u64) -> Result<Vec<u8>, V
 
 /// Reads a `u32 BE length + JSON` control frame on `fd`, checking `MAX_CONTROL` before allocating.
 pub fn read_control_frame(fd: i32, timeout_ms: u64) -> Result<str, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let hdr = read_exact_tcp(fd, 4u64, timeout_ms)?
-    let n = read_u32_be(hdr.view_of(), 0u64).to_u64()
-    if n == 0u64 || n > MAX_CONTROL { return .Err(.ControlTooLarge) }
-    let body = read_exact_tcp(fd, n, timeout_ms)?
-    let out = std.bytes.Bytes.with_capacity(n)
-    for i in 0u64..n { out.push_byte(body[i]) }
-    .Ok(out.into_str_lossy())
+    if fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
+    let hdr = read_exact_bytes_tcp_deadline(fd, 4u64, deadline_ns)?
+    let n = read_u32_be_bytes(hdr, 0u64).to_u64()
+    if n == 0u64 { return .Err(.InvalidControl) }
+    if n > MAX_CONTROL { return .Err(.ControlTooLarge) }
+    let body = read_exact_bytes_tcp_deadline(fd, n, deadline_ns)?
+    let s: str = try { body.to_str()? } catch { std.Malformed { .. } => return .Err(.InvalidControl) }
+    if has_invalid_control_byte(s) { return .Err(.InvalidControl) }
+    .Ok(s)
 }
 
 /// Live OS loopback voice session pair (TCP control + UDP media sockets).
@@ -661,10 +691,12 @@ pub struct VoiceLoopbackPair {
 }
 
 pub fn VoiceLoopbackPair.open(timeout_ms: u64) -> Result<VoiceLoopbackPair, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     let l = try {
         std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: TCP_BACKLOG })?
     } catch { std.sys.IoError { .. } => return .Err(.NetworkError) }
-    let _ = try { std.sys.Net.set_nonblocking(l, true)?; true } catch { std.sys.IoError { .. } => false }
+    let nb_ok = try { std.sys.Net.set_nonblocking(l, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { std.sys.Net.close_quiet(move l); return .Err(.NetworkError) }
     let tport = try { std.sys.Net.local_port(l)? } catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move l); return .Err(.NetworkError) } }
     let lraw = std.os.into_raw(move l)
 
@@ -673,12 +705,13 @@ pub fn VoiceLoopbackPair.open(timeout_ms: u64) -> Result<VoiceLoopbackPair, Voic
     } catch { std.sys.IoError { .. } => { close_raw_fd(lraw); return .Err(.NetworkError) } }
     let cfd = match started {
         .Connected { fd } => {
-            let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            let ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { std.sys.Net.close_quiet(move fd); close_raw_fd(lraw); return .Err(.NetworkError) }
             std.os.into_raw(move fd)
         },
         .InProgress { fd } => {
             let raw = std.os.into_raw(move fd)
-            let ready = match poll_fd(raw, true, timeout_ms) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); close_raw_fd(lraw); return .Err(e) } }
+            let ready = match poll_fd_deadline(raw, true, deadline_ns) { .Ok(r) => r, .Err(e) => { close_raw_fd(raw); close_raw_fd(lraw); return .Err(e) } }
             if !ready { close_raw_fd(raw); close_raw_fd(lraw); return .Err(.TimedOut) }
             let f = std.os.from_raw(raw)
             let ok = try { std.sys.Net.connect_finish(f)?; std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
@@ -688,21 +721,19 @@ pub fn VoiceLoopbackPair.open(timeout_ms: u64) -> Result<VoiceLoopbackPair, Voic
         },
     }
 
-    let deadline_ns = deadline_from_ms(timeout_ms)
     let sfd = loop {
         let lf = std.os.from_raw(lraw)
         let acc: Result<Option<i32>, VoiceError> = try {
             let s = std.sys.Net.accept_nonblocking(lf)?
-            let _ = try { std.sys.Net.set_nonblocking(s, true)?; true } catch { std.sys.IoError { .. } => false }
-            .Ok(.Some(std.os.into_raw(move s)))
+            let ok = try { std.sys.Net.set_nonblocking(s, true)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { std.sys.Net.close_quiet(move s); .Err(.NetworkError) } else { .Ok(.Some(std.os.into_raw(move s))) }
         } catch { e => if is_retryable(e) { .Ok(.None) } else { .Err(.NetworkError) } }
         let _ = std.os.into_raw(move lf)
         match acc {
             .Ok(.Some(fd)) => break fd,
             .Ok(.None) => {
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut) }
-                if !poll_fd(lraw, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? {
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut) }
+                if !poll_fd_deadline(lraw, false, deadline_ns)? {
                     close_raw_fd(cfd); close_raw_fd(lraw); return .Err(.TimedOut)
                 }
             },
@@ -737,6 +768,8 @@ pub fn VoiceLoopbackPair.send_udp_datagram(
     hdr: VoiceHeader,
     payload: [u8],
 ) -> Result<u64, VoiceError> needs { std.sys.Net } {
+    if from_fd < 0i32 { return .Err(.SocketClosed) }
+    if to_port == 0u16 { return .Err(.NetworkError) }
     let wire = encode_voice_datagram(hdr, payload)?
     let f = std.os.from_raw(from_fd)
     let res: Result<u64, VoiceError> = try {
@@ -750,7 +783,8 @@ pub fn VoiceLoopbackPair.recv_udp_datagram(
     recv_fd: i32,
     timeout_ms: u64,
 ) -> Result<VoiceDatagram, VoiceError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline_ns = deadline_from_ms(timeout_ms)
+    if recv_fd < 0i32 { return .Err(.SocketClosed) }
+    let deadline_ns = deadline_from_ms(timeout_ms)?
     loop {
         let buf = std.bytes.Bytes.with_capacity(2048u64)
         let f = std.os.from_raw(recv_fd)
@@ -760,15 +794,16 @@ pub fn VoiceLoopbackPair.recv_udp_datagram(
         let _ = std.os.into_raw(move f)
         match got {
             .Ok(info) => {
+                if info.len <= HEADER_LEN { return .Err(.ShortFrame) }
+                if info.len > HEADER_LEN + MAX_PACKET || info.len > buf.len() { return .Err(.PacketTooLarge) }
                 let raw: Vec<u8> = Vec.with_capacity(info.len)
                 for i in 0u64..info.len { raw.push(buf.byte(i)) }
                 return decode_voice_datagram(raw.view_of())
             },
             .Err(e) => {
                 if !is_retryable(e) { return .Err(.NetworkError) }
-                let rem_ns = remaining_ns(deadline_ns, std.sys.Clock.now())
-                if rem_ns == 0u64 { return .Err(.TimedOut) }
-                if !poll_fd(recv_fd, false, (rem_ns + NS_PER_MS - 1u64) / NS_PER_MS)? { return .Err(.TimedOut) }
+                if remaining_ns(deadline_ns, std.sys.Clock.now()) == 0u64 { return .Err(.TimedOut) }
+                if !poll_fd_deadline(recv_fd, false, deadline_ns)? { return .Err(.TimedOut) }
             },
         }
     }
