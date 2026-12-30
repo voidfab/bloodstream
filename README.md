@@ -2,7 +2,7 @@
 
 Real OS, network, media, and hardware connection adapters written in **Blood 0.0.26**, wired directly to pure parsers, codecs, and DSP engines in [voidfab/bloodmagic](https://github.com/voidfab/bloodmagic).
 
-Keeping live I/O adapters in `bloodstream` preserves a strict capability boundary: `bloodmagic` remains a portable, low-permission UI/graphics/DSP/protocol library (`caps: []` for core crates), while `bloodstream` explicitly owns OS sockets, subprocess pipes, platform FFI shims, and hardware access.
+[voidfab/bloodmagic](https://github.com/voidfab/bloodmagic) is for what people see, hear, or touch — UI, graphics, sound, and the libraries those need. Everything else lives here in `bloodstream`: OS, network, media, and hardware adapters, plus standalone command-line operations, security, and developer tools and their supporting libraries.
 
 ## Adapters
 
@@ -174,6 +174,75 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 | `examples/bs_ai_runtime_cli` | `[.Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{tensor_file,bpe_vocab,vector_store,sandbox_exec}_live` | `blood run bs_ai_runtime_cli.main -- self-test` (`bench`/`vector`/`sandbox`) |
 | `examples/bs_net_ops_cli` | `[.Net, .Fs, .Process, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_{raft_udp,tls_probe,rtp_rtcp_live,syslog_live,pcap_live,dns_server,ws_server,process_live}` | `blood run bs_net_ops_cli.main -- self-test` (`raft`/`tls`/`rtp`/`syslog`/`pcap`/`ws-bridge`) |
 | `examples/bs_channel_code_cli` | `[.Net, .Fs, .Clock, .Env, .Stdio]` | `bs_io_core`, `bs_channel_code_live` | `blood run bs_channel_code_cli.main -- self-test` (`ldpc`/`polar`/`turbo`/`fountain`) |
+
+## Tools
+
+Standalone command-line security, operations, and developer tools (`blood --frozen run <tool>.main -- --self-test`):
+
+| Package | Blood Capabilities | Dependencies | Purpose |
+| --- | --- | --- | --- |
+| `tools/bs_agent_doctor` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_build_dag`, `bm_terminal` | Workspace diagnostic cockpit (toolchain, cache, lockfile, fallow) |
+| `tools/bs_agent_preflight` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_build_dag`, `bm_perf_lab` | Config-driven preflight gate (hygiene, WASM, perf, hands-off) |
+| `tools/bs_bench_gate` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_geo`, `bm_media_ingest`, `bm_patch_diff`, `bm_wasm_fuel` (+) | Deterministic hot-path benchmark & regression budget gate |
+| `tools/bs_bin_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_bin_inspect` | Binary magic sniffer, Shannon entropy profiler & hexdump |
+| `tools/bs_cbor_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_cbor_cose` | RFC 8949 CBOR & RFC 9052 COSE_Sign1 dissector & canonical auditor |
+| `tools/bs_containerfile_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_containerfile_lint` | Dockerfile/Containerfile layer graph & CIS security linter |
+| `tools/bs_cron_sim` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_cron_sched`, `bm_terminal` | Cron expression simulator, collision detector & stagger planner |
+| `tools/bs_csv_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_table_csv` | RFC 4180 CSV/TSV schema profiler, query & data-quality gate |
+| `tools/bs_dns_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_dns_audit` | DNS zone file, SPF/DMARC/DKIM email-auth & DNSSEC auditor |
+| `tools/bs_doc_lint` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_doc_compose` | Markdown/GFM TOC generator, heading-anchor & relative-link auditor |
+| `tools/bs_env_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_config_toml` | `.env`/TOML schema validator, drift diff & secret redaction audit |
+| `tools/bs_fallow` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_build_dag` | Unused `.blood` file and unused package dependency detector |
+| `tools/bs_fleet_report` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_term_chart`, `bs_sbom_license`, `bs_otel_metrics`, `bm_build_dag` | Cross-repo manifest, SBOM, SLO & build-DAG telemetry cockpit |
+| `tools/bs_git_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_git_inspect` | Git object, SSH signature, Conventional Commit & PACK auditor |
+| `tools/bs_jq` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_json_query` | JSON query, projection, 80-col ASCII table & CI assertion CLI |
+| `tools/bs_log_sieve` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_syslog_cef` | Structured log clustering, Z-score burst detection & secret redaction |
+| `tools/bs_merkle_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_merkle_cas` | Content-addressed Merkle snapshot, inclusion-proof & tamper verifier |
+| `tools/bs_openapi_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_openapi_route` | HTTP route-collision auditor, typed matcher & OpenAPI 3.1 generator |
+| `tools/bs_otel_slo` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_otel_metrics` | Prometheus/OpenMetrics scrape, W3C traceparent & SRE SLO burn-rate gate |
+| `tools/bs_patch_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_patch_diff` | Unified diff/apply & binary signature/delta/sync integrity CLI |
+| `tools/bs_pcap_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_pcap_inspect` | PCAP/PCAPNG packet dissector, flow summary & anomaly auditor |
+| `tools/bs_pdf_report` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_pdf_mini` | Zero-dependency PDF 1.4 telemetry & release report generator |
+| `tools/bs_petri_check` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_petri_net` | Bounded Petri-net deadlock & invariant model checker |
+| `tools/bs_policy_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_policy_eval` | RBAC/ABAC policy evaluator, shadow-rule & explicit-deny auditor |
+| `tools/bs_proto_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_proto_codec` | Protobuf v3 wire dissector & `.proto` schema validator |
+| `tools/bs_release_plan` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_semver_release` | SemVer range solver, Conventional Commits bump & changelog planner |
+| `tools/bs_repo_pulse` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_build_dag`, `bm_terminal` | Workspace manifest, DAG cycle & build-graph telemetry pulse |
+| `tools/bs_route_check` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_glob_match`, `bm_terminal` | Glob/gitignore routing coverage & shadowed-rule auditor |
+| `tools/bs_sbom_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_sbom_license` | SPDX 2.3 / CycloneDX 1.5 SBOM & license-policy auditor |
+| `tools/bs_sec_scan_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_sec_scan` | Static CWE security rule scanner & SARIF 2.1.0 emitter |
+| `tools/bs_session_replay` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_event_replay`, `bm_terminal` | Trace event replay, regression diff & SVG flamegraph generator |
+| `tools/bs_sql_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_sql_lite`, `bm_sql_parse` | Zero-dependency SQL query runner, EXPLAIN planner & schema linter |
+| `tools/bs_ssh_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_ssh_wire` | SSH transport/KEX, `sshd_config` & `authorized_keys` auditor |
+| `tools/bs_template_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_template_ast` | Deterministic template syntax checker, renderer & codegen CLI |
+| `tools/bs_tls_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_tls_record` | TLS 1.2/1.3 record, cipher-suite, SNI/ALPN & downgrade auditor |
+| `tools/bs_wasm_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_wasm_validate`, `bm_wasm_fuel` | WebAssembly validator, zero-import gate, fuel & section-budget auditor |
+| `tools/bs_webhook_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_webhook_hmac` | HMAC-SHA256 webhook signature, replay & JWT verifier/signer |
+| `tools/bs_wire_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_wire_rpc` | CRC32C framed wire RPC dissector & priority-mux simulator |
+| `tools/bs_workflow_run` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_agent_workflow` | DAG workflow planner, retry/circuit-breaker runner & receipt ledger |
+| `tools/bs_x509_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_asn1_x509` | X.509 PEM/DER certificate chain, SAN & expiry auditor |
+
+### Pure Supporting Libraries (`caps: []`)
+
+| Package | Blood Capabilities | Purpose |
+| --- | --- | --- |
+| `libs/bs_bin_inspect` | `[]` | 19-format binary magic sniffer, Shannon entropy profiler & hexdump |
+| `libs/bs_ci_yaml_lint` | `[]` | YAML 1.2 subset parser & CI workflow SHA-pinning/injection linter |
+| `libs/bs_containerfile_lint` | `[]` | Containerfile/Dockerfile parser, stage DAG & CIS security linter |
+| `libs/bs_dns_audit` | `[]` | RFC 1035 zone-file parser, SPF/DMARC/DKIM & DNSSEC policy auditor |
+| `libs/bs_doc_compose` | `[]` | GFM document builder, fence-aware anchor & relative-link auditor |
+| `libs/bs_firewall_audit` | `[]` | macOS `pf.conf` & Linux `nftables` CIDR shadow-rule & packet auditor |
+| `libs/bs_git_inspect` | `[]` | Git object, SSH/PGP sig, PACK/pkt-line & attributes/ignore parser |
+| `libs/bs_iam_policy_lint` | `[]` | IAM & bucket policy JSON security & condition-safety linter |
+| `libs/bs_openapi_route` | `[]` | Typed HTTP param router, collision auditor & OpenAPI 3.1 generator |
+| `libs/bs_otel_metrics` | `[]` | Prometheus/OpenMetrics codec, W3C traceparent & SRE burn-rate evaluator |
+| `libs/bs_proto_codec` | `[]` | Protobuf v3 wire encoder/decoder & `.proto` schema validator |
+| `libs/bs_sbom_license` | `[]` | SPDX 2.3 boolean parser, license policy & CycloneDX 1.5/SPDX emitter |
+| `libs/bs_sec_scan` | `[]` | Static CWE security scanner with suppression tracking & SARIF 2.1.0 |
+| `libs/bs_semver_release` | `[]` | SemVer 2.0.0 range solver, Conventional Commits & bump engine |
+| `libs/bs_service_unit` | `[]` | macOS `launchd` `.plist` & Linux `systemd` unit linter & converter |
+| `libs/bs_table_csv` | `[]` | RFC 4180 CSV/TSV codec, type-inferring schema profiler & query engine |
+| `libs/bs_webhook_hmac` | `[]` | Constant-time HMAC-SHA256 webhook verification, replay window & JWT |
 
 ## Requirements
 
