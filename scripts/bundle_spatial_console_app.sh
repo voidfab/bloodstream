@@ -188,9 +188,9 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.63.2</string>
+    <string>0.63.3</string>
     <key>CFBundleVersion</key>
-    <string>113</string>
+    <string>114</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
