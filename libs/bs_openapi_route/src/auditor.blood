@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT
+namespace bs_openapi_route
+
+pub struct AuditFinding {
+    pub severity: Severity,
+    pub code: FindingCode,
+    pub route_index: u64,
+    pub method: HttpMethod,
+    pub path: str,
+    pub operation_id: str,
+    pub detail: str,
+}
+
+pub struct RouteSummaryRow {
+    pub route_index: u64,
+    pub method: HttpMethod,
+    pub template: str,
+    pub openapi_path: str,
+    pub operation_id: str,
+    pub auth_label: str,
+    pub status_label: str,
+    pub crit_count: u64,
+    pub warn_count: u64,
+}
+
+pub struct RouteAuditReport {
+    pub schema_version: str,
+    pub route_table_sha256: str,
+    pub route_count: u64,
+    pub static_route_count: u64,
+    pub param_route_count: u64,
+    pub wildcard_route_count: u64,
+    pub crit_count: u64,
+    pub warn_count: u64,
+    pub score: u64,
+    pub passed: bool,
+    pub rows: Vec<RouteSummaryRow>,
+    pub findings: Vec<AuditFinding>,
+}
+
+priv fn compute_route_table_digest(table: RouteTable) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(SCHEMA_VERSION)
+    buf.push_byte(B_LF)
+    for i in 0u64..table.routes.len() {
+        let r = table.routes[i]
+        buf.push_str(HttpMethod.as_str(r.method))
+        buf.push_str("|")
+        buf.push_str(r.template)
+        buf.push_str("|")
+        buf.push_str(r.operation_id)
+        buf.push_str("|")
+        buf.push_str(r.summary)
+        buf.push_str("|")
+        buf.push_str(r.description)
+        buf.push_str("|tags:")
+        for t in 0u64..r.tags.len() {
+            if t > 0u64 { buf.push_byte(B_COMMA) }
+            buf.push_str(r.tags[t])
+        }
+        buf.push_str("|sec:")
+        for s in 0u64..r.security.len() {
+            if s > 0u64 { buf.push_byte(B_COMMA) }
+            buf.push_str(r.security[s])
+        }
+        buf.push_str("|qp:")
+        for q in 0u64..r.query_params.len() {
+            if q > 0u64 { buf.push_byte(B_COMMA) }
+            let qp = r.query_params[q]
+            buf.push_str(qp.name)
+            buf.push_byte(B_COLON)
+            buf.push_str(ParamType.as_str(qp.param_type))
+            buf.push_byte(B_COLON)
+            if qp.required { buf.push_str("1") } else { buf.push_str("0") }
+        }
+        buf.push_str("|resp:")
+        for rp in 0u64..r.responses.len() {
+            if rp > 0u64 { buf.push_byte(B_COMMA) }
+            let resp = r.responses[rp]
+            buf.push_u64(resp.status_code)
+            buf.push_byte(B_COLON)
+            buf.push_str(resp.content_type)
+            buf.push_byte(B_COLON)
+            buf.push_str(resp.description)
+        }
+        if r.deprecated { buf.push_str("|dep:1") } else { buf.push_str("|dep:0") }
+        buf.push_byte(B_LF)
+    }
+    sha256_hex_str(or_bytes_to_str(buf))
+}
+
+priv fn format_auth_label(security: [str]) -> str {
+    if security.is_empty() {
+        return "NONE"
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..security.len() {
+        if i > 0u64 { out.push_byte(B_COMMA) }
+        out.push_str(security[i])
+    }
+    or_bytes_to_str(out)
+}
+
+priv fn find_param_conflict_index(a: [Segment], b: [Segment]) -> i64 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for k in 0u64..min_len {
+        let sa = a[k]
+        let sb = b[k]
+        if sa.kind == .Static && sb.kind == .Static {
+            if sa.literal != sb.literal {
+                return -1i64
+            }
+        } else if sa.kind == .Static || sb.kind == .Static {
+            return -1i64
+        } else {
+            if sa.name != sb.name {
+                return k.to_i64()
+            }
+        }
+    }
+    -1i64
+}
+
+pub fn audit_routes(table: RouteTable) -> RouteAuditReport {
+    let n = table.routes.len()
+    let parsed: Vec<Vec<Segment>> = Vec.with_capacity(n)
+    let shapes: Vec<str> = Vec.with_capacity(n)
+    let openapi_paths: Vec<str> = Vec.with_capacity(n)
+    let static_count = 0u64
+    let param_count = 0u64
+    let wildcard_count = 0u64
+
+    for i in 0u64..n {
+        let segs = parse_template_segments(table.routes[i].template)
+        let has_param = false
+        let has_wc = false
+        for k in 0u64..segs.len() {
+            match segs[k].kind {
+                .Static => {}
+                .Param => { has_param = true }
+                .Wildcard => { has_wc = true }
+            }
+        }
+        if has_wc {
+            wildcard_count += 1u64
+        } else if has_param {
+            param_count += 1u64
+        } else {
+            static_count += 1u64
+        }
+        shapes.push(canonical_typed_shape(segs))
+        openapi_paths.push(canonical_openapi_path(segs))
+        parsed.push(segs)
+    }
+
+    let findings: Vec<AuditFinding> = []
+    let route_crits: Vec<u64> = Vec.with_capacity(n)
+    let route_warns: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        route_crits.push(0u64)
+        route_warns.push(0u64)
+    }
+
+    // Rule 1: DUPLICATE_ROUTE (identical method + canonical typed path shape)
+    for i in 0u64..n {
+        let ri = table.routes[i]
+        for j in 0u64..i {
+            let rj = table.routes[j]
+            if ri.method == rj.method && shapes[i] == shapes[j] {
+                findings.push(AuditFinding {
+                    severity: FindingCode.severity(.DuplicateRoute),
+                    code: .DuplicateRoute,
+                    route_index: i,
+                    method: ri.method,
+                    path: ri.template.clone(),
+                    operation_id: ri.operation_id.clone(),
+                    detail: "duplicates route #${j} (${HttpMethod.as_str(rj.method)} ${rj.template})",
+                })
+                route_crits[i] += 1u64
+                break
+            }
+        }
+    }
+
+    // Rule 2: PARAM_NAME_CONFLICT (same prefix & position with conflicting param names)
+    for i in 0u64..n {
+        let ri = table.routes[i]
+        for j in 0u64..i {
+            let conflict_pos = find_param_conflict_index(parsed[j], parsed[i])
+            if conflict_pos >= 0i64 {
+                let pos = conflict_pos.to_u64()
+                let prev_name = parsed[j][pos].name
+                let curr_name = parsed[i][pos].name
+                findings.push(AuditFinding {
+                    severity: FindingCode.severity(.ParamNameConflict),
+                    code: .ParamNameConflict,
+                    route_index: i,
+                    method: ri.method,
+                    path: ri.template.clone(),
+                    operation_id: ri.operation_id.clone(),
+                    detail: "segment ${pos} param '${curr_name}' conflicts with '${prev_name}' on route #${j}",
+                })
+                route_crits[i] += 1u64
+                break
+            }
+        }
+    }
+
+    // Rule 3: WILDCARD_NOT_TERMINAL ({*rest} in non-final segment)
+    for i in 0u64..n {
+        let ri = table.routes[i]
+        let segs = parsed[i]
+        for k in 0u64..segs.len() {
+            if segs[k].kind == .Wildcard && k + 1u64 < segs.len() {
+                findings.push(AuditFinding {
+                    severity: FindingCode.severity(.WildcardNotTerminal),
+                    code: .WildcardNotTerminal,
+                    route_index: i,
+                    method: ri.method,
+                    path: ri.template.clone(),
+                    operation_id: ri.operation_id.clone(),
+                    detail: "wildcard '{*${segs[k].name}}' at segment ${k} is not terminal",
+                })
+                route_crits[i] += 1u64
+                break
+            }
+        }
+    }
+
+    // Rule 4: DUPLICATE_OPERATION_ID (two routes claiming same non-empty operationId)
+    for i in 0u64..n {
+        let ri = table.routes[i]
+        let op_i = or_trim(ri.operation_id)
+        if op_i.is_empty() {
+            continue
+        }
+        for j in 0u64..i {
+            let op_j = or_trim(table.routes[j].operation_id)
+            if op_i == op_j {
+                findings.push(AuditFinding {
+                    severity: FindingCode.severity(.DuplicateOperationId),
+                    code: .DuplicateOperationId,
+                    route_index: i,
+                    method: ri.method,
+                    path: ri.template.clone(),
+                    operation_id: ri.operation_id.clone(),
+                    detail: "operationId '${op_i}' already claimed by route #${j}",
+                })
+                route_crits[i] += 1u64
+                break
+            }
+        }
+    }
+
+    // Rule 5: MISSING_SUMMARY_OR_RESPONSE (WARN: undocumented route)
+    for i in 0u64..n {
+        let ri = table.routes[i]
+        let missing_sum = or_trim(ri.summary).is_empty()
+        let missing_resp = ri.responses.is_empty()
+        if missing_sum || missing_resp {
+            let detail = if missing_sum && missing_resp {
+                "route is missing both summary and responses"
+            } else if missing_sum {
+                "route is missing summary"
+            } else {
+                "route declares no responses"
+            }
+            findings.push(AuditFinding {
+                severity: FindingCode.severity(.MissingSummaryOrResponse),
+                code: .MissingSummaryOrResponse,
+                route_index: i,
+                method: ri.method,
+                path: ri.template.clone(),
+                operation_id: ri.operation_id.clone(),
+                detail,
+            })
+            route_warns[i] += 1u64
+        }
+    }
+
+    // Rule 6: UNPROTECTED_MUTATING_ROUTE (WARN: POST/PUT/PATCH/DELETE with empty security)
+    for i in 0u64..n {
+        let ri = table.routes[i]
+        if HttpMethod.is_mutating(ri.method) && ri.security.is_empty() {
+            findings.push(AuditFinding {
+                severity: FindingCode.severity(.UnprotectedMutatingRoute),
+                code: .UnprotectedMutatingRoute,
+                route_index: i,
+                method: ri.method,
+                path: ri.template.clone(),
+                operation_id: ri.operation_id.clone(),
+                detail: "mutating ${HttpMethod.as_str(ri.method)} route has no security scheme",
+            })
+            route_warns[i] += 1u64
+        }
+    }
+
+    let crit_count = 0u64
+    let warn_count = 0u64
+    let penalty_total = 0u64
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        match f.severity {
+            .Crit => { crit_count += 1u64 }
+            .Warn => { warn_count += 1u64 }
+        }
+        penalty_total += FindingCode.penalty(f.code)
+    }
+
+    let score = if penalty_total >= 100u64 { 0u64 } else { 100u64 - penalty_total }
+    let passed = crit_count == 0u64
+
+    let rows: Vec<RouteSummaryRow> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let ri = table.routes[i]
+        let status_label = if route_crits[i] > 0u64 {
+            "CRIT"
+        } else if route_warns[i] > 0u64 {
+            "WARN"
+        } else {
+            "OK"
+        }
+        rows.push(RouteSummaryRow {
+            route_index: i,
+            method: ri.method,
+            template: ri.template.clone(),
+            openapi_path: openapi_paths[i].clone(),
+            operation_id: ri.operation_id.clone(),
+            auth_label: format_auth_label(ri.security),
+            status_label,
+            crit_count: route_crits[i],
+            warn_count: route_warns[i],
+        })
+    }
+
+    RouteAuditReport {
+        schema_version: SCHEMA_VERSION,
+        route_table_sha256: compute_route_table_digest(table),
+        route_count: n,
+        static_route_count: static_count,
+        param_route_count: param_count,
+        wildcard_route_count: wildcard_count,
+        crit_count,
+        warn_count,
+        score,
+        passed,
+        rows,
+        findings,
+    }
+}

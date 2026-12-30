@@ -1,0 +1,148 @@
+namespace bs_cron_sim
+
+const USAGE: str = "BS_CRON_SIM // INDUSTRIAL-PUNK CRON & SYSTEMD FLEET SIMULATOR CLI\nUsage: blood run bs_cron_sim.main -- [OPTIONS]\n\nSingle-Expression Mode:\n  --expr <spec>              Parse cron5/cron6/macro or systemd OnCalendar expression\n  --next <n>                 Number of upcoming UTC firings to list (default: 5, max: 256)\n  --from <epoch>             Start UTC Unix epoch seconds (default: current wall clock)\n\nFleet Simulation Mode:\n  --fleet <file>             Load fleet manifest (JOB_ID | SPEC | JITTER_SEC | skip|defer|urgent)\n  --demo                     Run built-in multi-agent overnight fleet fixture offline\n  --date <YYYY-MM-DD>        UTC simulation date (default: 2026-06-15 for --demo, today UTC for --fleet)\n  --quiet <HH:MM..HH:MM>     Apply quiet window (supports midnight wrap, e.g. 23:00..05:00 or 00:55..04:05)\n  --stagger                  Compute staggered phase offsets to relieve collision hotspots\n  --max-stagger <sec>        Max stagger search window in seconds (60..3600, default: 900)\n  --fail-on-collisions       Exit 1 fail-closed if unresolved collision hotspots remain\n\nCommon Options:\n  --json                     Emit deterministic JSON (schema: bm.cron_sim.v1)\n  --self-test                Run offline self-test suite (expr, fleet, quiet, stagger, matrix, JSON)\n  -h, --help                 Show this help sheet\n"
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("[ERR] bs_cron_sim: failed to write stdout")
+        }
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    std.bytes.Bytes.from_vec(move raw).into_str_lossy()
+}
+
+priv fn wall_epoch_sec() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        return 0i64
+    }
+    let sec = ns / 1_000_000_000i64
+    if sec > bm_cron_sched.MAX_EPOCH_S {
+        bm_cron_sched.MAX_EPOCH_S
+    } else {
+        sec
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = parse_cli_args(std.os.args())
+    if !cfg.error.is_empty() {
+        std.sys.Stdio.eprintln("[ERR] bs_cron_sim: ${cfg.error}")
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+    if cfg.show_help {
+        write_stdout(USAGE)
+        return 0u8
+    }
+    if cfg.self_test {
+        let timer = std.time.Timer.start()
+        let res = run_embedded_self_test()
+        let elapsed_ms = timer.elapsed_ns() / 1_000_000u64
+        if res.passed {
+            write_stdout("[PASS] BS_CRON_SIM SELF-TEST (${res.checks_verified}/6 checks) in ${elapsed_ms} ms // ${res.detail}\n")
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("[FAIL] BS_CRON_SIM SELF-TEST (${elapsed_ms} ms) // ${res.detail}")
+        return 1u8
+    }
+
+    if cfg.has_expr {
+        let from_ep = if cfg.has_from { cfg.from_epoch } else { wall_epoch_sec() }
+        let rep = match simulate_single_expr(cfg.expr, from_ep, cfg.next_count) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[ERR] bs_cron_sim: ${msg}")
+                return 2u8
+            },
+        }
+        if cfg.json {
+            write_stdout(format_expr_json(rep))
+        } else {
+            write_stdout(format_expr_report(rep))
+        }
+        return 0u8
+    }
+
+    if !cfg.demo && cfg.fleet_path.is_empty() {
+        std.sys.Stdio.eprintln("[ERR] bs_cron_sim: specify --expr <spec>, --fleet <file>, --demo, or --self-test")
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+
+    let (fleet_name, source, manifest_text) = if cfg.demo {
+        ("demo-overnight", "embedded:demo", demo_fleet_manifest())
+    } else {
+        let raw = try {
+            read_text_file(cfg.fleet_path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("[ERR] bs_cron_sim: failed to read --fleet file: ${cfg.fleet_path}")
+                return 2u8
+            }
+        }
+        (cfg.fleet_path.clone(), cfg.fleet_path.clone(), raw)
+    }
+
+    let quiet = if cfg.has_quiet {
+        match parse_quiet_spec(cfg.quiet_str) {
+            .Ok(q) => q,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[ERR] bs_cron_sim: ${msg}")
+                return 2u8
+            },
+        }
+    } else {
+        QuietWindowSpec.none()
+    }
+
+    let now_ep = wall_epoch_sec()
+    let day_ep = if cfg.has_date {
+        match parse_date_utc(cfg.date_str) {
+            .Ok(d) => d,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[ERR] bs_cron_sim: ${msg}")
+                return 2u8
+            },
+        }
+    } else if cfg.demo {
+        DEMO_DAY_EPOCH
+    } else {
+        (now_ep / bm_cron_sched.SECONDS_PER_DAY) * bm_cron_sched.SECONDS_PER_DAY
+    }
+    let ref_ep = if cfg.has_date || cfg.demo { day_ep } else { now_ep }
+
+    let rep = match simulate_fleet(
+        fleet_name,
+        source,
+        manifest_text,
+        FleetSimOptions {
+            day_start_epoch: day_ep,
+            ref_now_epoch: ref_ep,
+            quiet: quiet,
+            stagger: cfg.stagger,
+            max_stagger_sec: cfg.max_stagger_sec,
+            fail_on_collisions: cfg.fail_on_collisions,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[ERR] bs_cron_sim: ${msg}")
+            return 2u8
+        },
+    }
+
+    if cfg.json {
+        write_stdout(format_fleet_json(rep))
+    } else {
+        write_stdout(format_fleet_report(rep))
+    }
+
+    if rep.verdict_ok { 0u8 } else { 1u8 }
+}

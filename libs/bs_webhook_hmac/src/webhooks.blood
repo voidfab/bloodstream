@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: MIT
+namespace bs_webhook_hmac
+
+// ===========================================================================
+// Bounded Sans-IO Sliding-Window Nonce / Delivery-ID / JTI Replay Cache
+// ===========================================================================
+
+pub struct ReplayEntry {
+    pub id: str,
+    pub expires_at: i64,
+}
+
+pub struct ReplayWindow {
+    pub ttl_sec: i64,
+    pub max_entries: u64,
+    pub entries: Vec<ReplayEntry>,
+}
+
+pub fn ReplayWindow.new(ttl_sec: i64, max_entries: u64) -> ReplayWindow {
+    let safe_ttl = if ttl_sec < 1i64 { 1i64 } else { ttl_sec }
+    let safe_cap = if max_entries == 0u64 {
+        1u64
+    } else if max_entries > MAX_REPLAY_ENTRIES {
+        MAX_REPLAY_ENTRIES
+    } else {
+        max_entries
+    }
+    ReplayWindow {
+        ttl_sec: safe_ttl,
+        max_entries: safe_cap,
+        entries: [],
+    }
+}
+
+pub fn ReplayWindow.len(w: ReplayWindow) -> u64 {
+    w.entries.len()
+}
+
+pub fn ReplayWindow.evict_expired(mut w: ReplayWindow, now_sec: i64) -> u64 {
+    let kept: Vec<ReplayEntry> = []
+    let evicted = 0u64
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        if e.expires_at > now_sec {
+            kept.push(ReplayEntry { id: e.id.clone(), expires_at: e.expires_at })
+        } else {
+            evicted = evicted + 1u64
+        }
+    }
+    w.entries = kept
+    evicted
+}
+
+pub fn ReplayWindow.contains(w: ReplayWindow, id: str, now_sec: i64) -> bool {
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
+        if e.expires_at > now_sec && e.id == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ReplayWindow.check_and_record(
+    mut w: ReplayWindow,
+    id: str,
+    now_sec: i64,
+) -> Result<(), AuthFailure> {
+    if id.is_empty() || id.len() > MAX_HEADER_BYTES {
+        return .Err(.MalformedHeader)
+    }
+    let _ = ReplayWindow.evict_expired(mut w, now_sec)
+    for i in 0u64..w.entries.len() {
+        if w.entries[i].id == id {
+            return .Err(.ReplayDetected)
+        }
+    }
+    if w.entries.len() >= w.max_entries {
+        let oldest_idx = 0u64
+        let oldest_exp = w.entries[0u64].expires_at
+        for i in 1u64..w.entries.len() {
+            if w.entries[i].expires_at < oldest_exp {
+                oldest_exp = w.entries[i].expires_at
+                oldest_idx = i
+            }
+        }
+        let trimmed: Vec<ReplayEntry> = []
+        for i in 0u64..w.entries.len() {
+            if i != oldest_idx {
+                let e = w.entries[i]
+                trimmed.push(ReplayEntry { id: e.id.clone(), expires_at: e.expires_at })
+            }
+        }
+        w.entries = trimmed
+    }
+    let expires_at = wh_saturating_add_i64(now_sec, w.ttl_sec)
+    w.entries.push(ReplayEntry { id: id.clone(), expires_at })
+    .Ok(())
+}
+
+// ===========================================================================
+// Shared Webhook Helpers
+// ===========================================================================
+
+priv fn make_rejected_verdict(
+    protocol: AuthProtocol,
+    algorithm: AuthAlgorithm,
+    payload_sha256: str,
+    failure: AuthFailure,
+    detail: str,
+    timestamp_sec: Option<i64>,
+    now_sec: Option<i64>,
+    skew_sec: Option<i64>,
+    tolerance_sec: Option<i64>,
+    replay_status: ReplayStatus,
+    replay_id: Option<str>,
+) -> AuthVerdict {
+    let rid: Option<str> = match replay_id {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    AuthVerdict {
+        verified: false,
+        protocol,
+        algorithm,
+        key_slot: .None,
+        key_id: .None,
+        timestamp_sec,
+        now_sec,
+        skew_sec,
+        tolerance_sec,
+        replay_status,
+        replay_id: rid,
+        payload_sha256: payload_sha256.clone(),
+        failure: .Some(failure),
+        detail: detail.clone(),
+    }
+}
+
+priv fn check_timestamp_window(
+    ts: i64,
+    now_sec: i64,
+    tolerance_sec: i64,
+) -> Result<i64, AuthFailure> {
+    if tolerance_sec < 0i64 {
+        return .Err(.InvalidTimestamp)
+    }
+    let skew = wh_saturating_sub_i64(now_sec, ts)
+    if skew > tolerance_sec {
+        return .Err(.TimestampExpired)
+    }
+    let lead = wh_saturating_sub_i64(ts, now_sec)
+    if lead > tolerance_sec {
+        return .Err(.TimestampFuture)
+    }
+    .Ok(skew)
+}
+
+priv fn has_usable_secret(secrets: [str]) -> bool {
+    if secrets.is_empty() || secrets.len() > MAX_SECRETS {
+        return false
+    }
+    for i in 0u64..secrets.len() {
+        if !secrets[i].is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_hmac_across_secrets(
+    secrets: [str],
+    signed_bytes: [u8],
+    candidate_tags: [Vec<u8>],
+) -> Option<u64> {
+    let matched_slot: Option<u64> = .None
+    // Scan every secret and candidate tag without short-circuiting to avoid slot-timing leaks.
+    for si in 0u64..secrets.len() {
+        let sec = secrets[si]
+        if !sec.is_empty() {
+            let expected = std.slice.to_vec(hmac_sha256(std.bytes.of_str(sec), signed_bytes))
+            for ti in 0u64..candidate_tags.len() {
+                let ok = ct_eq_bytes(expected, candidate_tags[ti])
+                if ok && matched_slot.is_none() {
+                    matched_slot = .Some(si)
+                }
+            }
+        }
+    }
+    matched_slot
+}
+
+// ===========================================================================
+// 1. GitHub Webhook (X-Hub-Signature-256: sha256=<64 lower hex>)
+// ===========================================================================
+
+pub fn sign_github_webhook(secret: str, payload: [u8]) -> Result<str, AuthFailure> {
+    if secret.is_empty() {
+        return .Err(.EmptySecret)
+    }
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let mac = hmac_sha256_hex(std.bytes.of_str(secret), payload)
+    .Ok("sha256=${mac}")
+}
+
+pub fn verify_github_webhook(
+    secrets: [str],
+    signature_header: str,
+    payload: [u8],
+) -> AuthVerdict {
+    let digest = sha256_hex(payload)
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return make_rejected_verdict(
+            .GitHub, .HmacSha256, digest, .InputTooLarge, "payload exceeds size limit",
+            .None, .None, .None, .None, .Unchecked, .None,
+        )
+    }
+    if !has_usable_secret(secrets) {
+        return make_rejected_verdict(
+            .GitHub, .HmacSha256, digest, .EmptySecret, "no non-empty signing secret configured",
+            .None, .None, .None, .None, .Unchecked, .None,
+        )
+    }
+    if signature_header.is_empty() {
+        return make_rejected_verdict(
+            .GitHub, .HmacSha256, digest, .MissingSignature, "missing X-Hub-Signature-256 header",
+            .None, .None, .None, .None, .Unchecked, .None,
+        )
+    }
+    if signature_header.len() > MAX_HEADER_BYTES {
+        return make_rejected_verdict(
+            .GitHub, .HmacSha256, digest, .InputTooLarge, "signature header exceeds limit",
+            .None, .None, .None, .None, .Unchecked, .None,
+        )
+    }
+    if !wh_starts_with(signature_header, "sha256=") {
+        return make_rejected_verdict(
+            .GitHub, .HmacSha256, digest, .MalformedHeader, "expected sha256= signature prefix",
+            .None, .None, .None, .None, .Unchecked, .None,
+        )
+    }
+    let hex_part = wh_slice_str(signature_header, 7u64, signature_header.len())
+    let tag = match hex_decode_32_lower_strict(hex_part) {
+        .Ok(b) => b,
+        .Err(e) => {
+            return make_rejected_verdict(
+                .GitHub, .HmacSha256, digest, e, "signature must be 64 lowercase hex chars",
+                .None, .None, .None, .None, .Unchecked, .None,
+            )
+        }
+    }
+    let tags: Vec<Vec<u8>> = [tag]
+    match match_hmac_across_secrets(secrets, payload, tags) {
+        .Some(slot) => AuthVerdict {
+            verified: true,
+            protocol: .GitHub,
+            algorithm: .HmacSha256,
+            key_slot: .Some(slot),
+            key_id: .None,
+            timestamp_sec: .None,
+            now_sec: .None,
+            skew_sec: .None,
+            tolerance_sec: .None,
+            replay_status: .Unchecked,
+            replay_id: .None,
+            payload_sha256: digest,
+            failure: .None,
+            detail: "github hmac-sha256 signature verified",
+        },
+        .None => make_rejected_verdict(
+            .GitHub, .HmacSha256, digest, .SignatureMismatch, "hmac-sha256 signature mismatch",
+            .None, .None, .None, .None, .Unchecked, .None,
+        ),
+    }
+}
+
+pub fn verify_github_webhook_with_replay(
+    secrets: [str],
+    signature_header: str,
+    payload: [u8],
+    delivery_id: str,
+    now_sec: i64,
+    mut replay: ReplayWindow,
+) -> AuthVerdict {
+    let verdict = verify_github_webhook(secrets, signature_header, payload)
+    if !verdict.verified {
+        return verdict
+    }
+    if delivery_id.is_empty() {
+        return make_rejected_verdict(
+            .GitHub, .HmacSha256, verdict.payload_sha256, .MalformedHeader,
+            "missing github delivery id for replay check",
+            .None, .Some(now_sec), .None, .Some(replay.ttl_sec), .Unchecked, .None,
+        )
+    }
+    match ReplayWindow.check_and_record(mut replay, delivery_id, now_sec) {
+        .Ok(()) => AuthVerdict {
+            verified: true,
+            protocol: .GitHub,
+            algorithm: .HmacSha256,
+            key_slot: verdict.key_slot,
+            key_id: .None,
+            timestamp_sec: .None,
+            now_sec: .Some(now_sec),
+            skew_sec: .None,
+            tolerance_sec: .Some(replay.ttl_sec),
+            replay_status: .Fresh,
+            replay_id: .Some(delivery_id.clone()),
+            payload_sha256: verdict.payload_sha256,
+            failure: .None,
+            detail: "github hmac-sha256 verified and delivery recorded",
+        },
+        .Err(err) => make_rejected_verdict(
+            .GitHub, .HmacSha256, verdict.payload_sha256, err,
+            "duplicate github delivery id rejected",
+            .None, .Some(now_sec), .None, .Some(replay.ttl_sec),
+            .ReplayDetected, .Some(delivery_id.clone()),
+        ),
+    }
+}
+
+// ===========================================================================
+// 2. Stripe Webhook (Stripe-Signature: t=<sec>,v1=<64hex>[,v1=<64hex>...])
+// ===========================================================================
+
+priv fn build_stripe_signed_payload(timestamp_raw: str, payload: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(timestamp_raw.len() + 1u64 + payload.len())
+    buf.push_str(timestamp_raw)
+    buf.push_byte(B_DOT)
+    for i in 0u64..payload.len() {
+        buf.push_byte(payload[i])
+    }
+    buf.into_vec()
+}
+
+pub fn sign_stripe_webhook(
+    secret: str,
+    timestamp_sec: i64,
+    payload: [u8],
+) -> Result<str, AuthFailure> {
+    if secret.is_empty() {
+        return .Err(.EmptySecret)
+    }
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let ts_str = "${timestamp_sec}"
+    let signed_payload = build_stripe_signed_payload(ts_str, payload)
+    let mac = hmac_sha256_hex(std.bytes.of_str(secret), signed_payload)
+    .Ok("t=${ts_str},v1=${mac}")
+}
+
+pub fn sign_stripe_webhook_multi(
+    secrets: [str],
+    timestamp_sec: i64,
+    payload: [u8],
+) -> Result<str, AuthFailure> {
+    if !has_usable_secret(secrets) {
+        return .Err(.EmptySecret)
+    }
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let ts_str = "${timestamp_sec}"
+    let signed_payload = build_stripe_signed_payload(ts_str, payload)
+    let out = std.bytes.Bytes.new()
+    out.push_str("t=")
+    out.push_str(ts_str)
+    let count = 0u64
+    for i in 0u64..secrets.len() {
+        if !secrets[i].is_empty() {
+            let mac = hmac_sha256_hex(std.bytes.of_str(secrets[i]), signed_payload)
+            out.push_str(",v1=")
+            out.push_str(mac)
+            count = count + 1u64
+        }
+    }
+    if count == 0u64 {
+        return .Err(.EmptySecret)
+    }
+    .Ok(wh_bytes_to_str(out))
+}
+
+priv struct ParsedStripeHeader {
+    ts_raw: str,
+    ts_sec: i64,
+    v1_tags: Vec<Vec<u8>>,
+}
+
+priv fn parse_stripe_signature_header(header: str) -> Result<ParsedStripeHeader, AuthFailure> {
+    if header.is_empty() {
+        return .Err(.MissingSignature)
+    }
+    if header.len() > MAX_HEADER_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let ts_raw_opt: Option<str> = .None
+    let ts_sec = 0i64
+    let v1_tags: Vec<Vec<u8>> = []
+    let start = 0u64
+    let n = header.len()
+    while start <= n {
+        let end = start
+        while end < n && header.byte(end) != B_COMMA {
+            end = end + 1u64
+        }
+        let seg = wh_trim_ascii_spaces(wh_slice_str(header, start, end))
+        if seg.is_empty() {
+            return .Err(.MalformedHeader)
+        }
+        let eq_opt: Option<u64> = for j in 0u64..seg.len() {
+            if seg.byte(j) == B_EQ {
+                break .Some(j)
+            }
+        } else {
+            .None
+        }
+        let eq_pos = match eq_opt {
+            .Some(pos) => pos,
+            .None => { return .Err(.MalformedHeader) }
+        }
+        if eq_pos == 0u64 || eq_pos + 1u64 >= seg.len() {
+            return .Err(.MalformedHeader)
+        }
+        let key = wh_trim_ascii_spaces(wh_slice_str(seg, 0u64, eq_pos))
+        let val = wh_trim_ascii_spaces(wh_slice_str(seg, eq_pos + 1u64, seg.len()))
+        if key == "t" {
+            if ts_raw_opt.is_some() {
+                return .Err(.MalformedHeader)
+            }
+            let parsed_ts = match wh_parse_i64_strict(val) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            ts_raw_opt = .Some(val)
+            ts_sec = parsed_ts
+        } else if key == "v1" {
+            let decoded = match hex_decode_32_lower_strict(val) {
+                .Ok(b) => b,
+                .Err(e) => { return .Err(e) }
+            }
+            v1_tags.push(decoded)
+        }
+        if end >= n {
+            break
+        }
+        start = end + 1u64
+    }
+    let ts_raw = match ts_raw_opt {
+        .Some(s) => s,
+        .None => { return .Err(.MissingTimestamp) }
+    }
+    if v1_tags.is_empty() {
+        return .Err(.MissingSignature)
+    }
+    .Ok(ParsedStripeHeader { ts_raw, ts_sec, v1_tags })
+}
+
+pub fn verify_stripe_webhook(
+    secrets: [str],
+    signature_header: str,
+    payload: [u8],
+    now_sec: i64,
+    tolerance_sec: i64,
+) -> AuthVerdict {
+    let digest = sha256_hex(payload)
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return make_rejected_verdict(
+            .Stripe, .HmacSha256, digest, .InputTooLarge, "payload exceeds size limit",
+            .None, .Some(now_sec), .None, .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    if !has_usable_secret(secrets) {
+        return make_rejected_verdict(
+            .Stripe, .HmacSha256, digest, .EmptySecret, "no non-empty signing secret configured",
+            .None, .Some(now_sec), .None, .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    let parsed = match parse_stripe_signature_header(signature_header) {
+        .Ok(p) => p,
+        .Err(e) => {
+            return make_rejected_verdict(
+                .Stripe, .HmacSha256, digest, e, "invalid Stripe-Signature header",
+                .None, .Some(now_sec), .None, .Some(tolerance_sec), .Unchecked, .None,
+            )
+        }
+    }
+    let raw_skew = wh_saturating_sub_i64(now_sec, parsed.ts_sec)
+    let skew = match check_timestamp_window(parsed.ts_sec, now_sec, tolerance_sec) {
+        .Ok(s) => s,
+        .Err(e) => {
+            return make_rejected_verdict(
+                .Stripe, .HmacSha256, digest, e, "stripe timestamp outside tolerance window",
+                .Some(parsed.ts_sec), .Some(now_sec), .Some(raw_skew), .Some(tolerance_sec),
+                .Unchecked, .None,
+            )
+        }
+    }
+    let signed_payload = build_stripe_signed_payload(parsed.ts_raw, payload)
+    match match_hmac_across_secrets(secrets, signed_payload, parsed.v1_tags) {
+        .Some(slot) => AuthVerdict {
+            verified: true,
+            protocol: .Stripe,
+            algorithm: .HmacSha256,
+            key_slot: .Some(slot),
+            key_id: .None,
+            timestamp_sec: .Some(parsed.ts_sec),
+            now_sec: .Some(now_sec),
+            skew_sec: .Some(skew),
+            tolerance_sec: .Some(tolerance_sec),
+            replay_status: .Unchecked,
+            replay_id: .None,
+            payload_sha256: digest,
+            failure: .None,
+            detail: "stripe v1 hmac-sha256 signature verified",
+        },
+        .None => make_rejected_verdict(
+            .Stripe, .HmacSha256, digest, .SignatureMismatch, "stripe v1 hmac-sha256 signature mismatch",
+            .Some(parsed.ts_sec), .Some(now_sec), .Some(skew), .Some(tolerance_sec),
+            .Unchecked, .None,
+        ),
+    }
+}
+
+pub fn verify_stripe_webhook_with_replay(
+    secrets: [str],
+    signature_header: str,
+    payload: [u8],
+    now_sec: i64,
+    tolerance_sec: i64,
+    replay_id: str,
+    mut replay: ReplayWindow,
+) -> AuthVerdict {
+    let verdict = verify_stripe_webhook(secrets, signature_header, payload, now_sec, tolerance_sec)
+    if !verdict.verified {
+        return verdict
+    }
+    let eff_id = if replay_id.is_empty() {
+        let ts_s = match verdict.timestamp_sec {
+            .Some(t) => "${t}",
+            .None => "0",
+        }
+        "stripe:${ts_s}:${verdict.payload_sha256}"
+    } else {
+        replay_id.clone()
+    }
+    match ReplayWindow.check_and_record(mut replay, eff_id, now_sec) {
+        .Ok(()) => AuthVerdict {
+            verified: true,
+            protocol: .Stripe,
+            algorithm: .HmacSha256,
+            key_slot: verdict.key_slot,
+            key_id: .None,
+            timestamp_sec: verdict.timestamp_sec,
+            now_sec: verdict.now_sec,
+            skew_sec: verdict.skew_sec,
+            tolerance_sec: verdict.tolerance_sec,
+            replay_status: .Fresh,
+            replay_id: .Some(eff_id),
+            payload_sha256: verdict.payload_sha256,
+            failure: .None,
+            detail: "stripe v1 hmac-sha256 verified and nonce recorded",
+        },
+        .Err(err) => make_rejected_verdict(
+            .Stripe, .HmacSha256, verdict.payload_sha256, err,
+            "duplicate stripe event replay rejected",
+            verdict.timestamp_sec, verdict.now_sec, verdict.skew_sec, verdict.tolerance_sec,
+            .ReplayDetected, .Some(eff_id),
+        ),
+    }
+}
+
+// ===========================================================================
+// 3. Slack Webhook (X-Slack-Signature: v0=<64hex> + X-Slack-Request-Timestamp)
+// ===========================================================================
+
+priv fn build_slack_basestring(timestamp_raw: str, payload: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(4u64 + timestamp_raw.len() + payload.len())
+    buf.push_str("v0:")
+    buf.push_str(timestamp_raw)
+    buf.push_byte(B_COLON)
+    for i in 0u64..payload.len() {
+        buf.push_byte(payload[i])
+    }
+    buf.into_vec()
+}
+
+pub fn sign_slack_webhook(
+    secret: str,
+    timestamp_sec: i64,
+    payload: [u8],
+) -> Result<str, AuthFailure> {
+    if secret.is_empty() {
+        return .Err(.EmptySecret)
+    }
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return .Err(.InputTooLarge)
+    }
+    let ts_str = "${timestamp_sec}"
+    let basestring = build_slack_basestring(ts_str, payload)
+    let mac = hmac_sha256_hex(std.bytes.of_str(secret), basestring)
+    .Ok("v0=${mac}")
+}
+
+pub fn verify_slack_webhook(
+    secrets: [str],
+    signature_header: str,
+    timestamp_header: str,
+    payload: [u8],
+    now_sec: i64,
+    tolerance_sec: i64,
+) -> AuthVerdict {
+    let digest = sha256_hex(payload)
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return make_rejected_verdict(
+            .Slack, .HmacSha256, digest, .InputTooLarge, "payload exceeds size limit",
+            .None, .Some(now_sec), .None, .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    if !has_usable_secret(secrets) {
+        return make_rejected_verdict(
+            .Slack, .HmacSha256, digest, .EmptySecret, "no non-empty signing secret configured",
+            .None, .Some(now_sec), .None, .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    if timestamp_header.is_empty() {
+        return make_rejected_verdict(
+            .Slack, .HmacSha256, digest, .MissingTimestamp, "missing X-Slack-Request-Timestamp header",
+            .None, .Some(now_sec), .None, .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    let ts_sec = match wh_parse_i64_strict(timestamp_header) {
+        .Ok(v) => v,
+        .Err(e) => {
+            return make_rejected_verdict(
+                .Slack, .HmacSha256, digest, e, "invalid X-Slack-Request-Timestamp integer",
+                .None, .Some(now_sec), .None, .Some(tolerance_sec), .Unchecked, .None,
+            )
+        }
+    }
+    let raw_skew = wh_saturating_sub_i64(now_sec, ts_sec)
+    let skew = match check_timestamp_window(ts_sec, now_sec, tolerance_sec) {
+        .Ok(s) => s,
+        .Err(e) => {
+            return make_rejected_verdict(
+                .Slack, .HmacSha256, digest, e, "slack timestamp outside tolerance window",
+                .Some(ts_sec), .Some(now_sec), .Some(raw_skew), .Some(tolerance_sec),
+                .Unchecked, .None,
+            )
+        }
+    }
+    if signature_header.is_empty() {
+        return make_rejected_verdict(
+            .Slack, .HmacSha256, digest, .MissingSignature, "missing X-Slack-Signature header",
+            .Some(ts_sec), .Some(now_sec), .Some(skew), .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    if signature_header.len() > MAX_HEADER_BYTES {
+        return make_rejected_verdict(
+            .Slack, .HmacSha256, digest, .InputTooLarge, "signature header exceeds limit",
+            .Some(ts_sec), .Some(now_sec), .Some(skew), .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    if !wh_starts_with(signature_header, "v0=") {
+        return make_rejected_verdict(
+            .Slack, .HmacSha256, digest, .MalformedHeader, "expected v0= signature prefix",
+            .Some(ts_sec), .Some(now_sec), .Some(skew), .Some(tolerance_sec), .Unchecked, .None,
+        )
+    }
+    let hex_part = wh_slice_str(signature_header, 3u64, signature_header.len())
+    let tag = match hex_decode_32_lower_strict(hex_part) {
+        .Ok(b) => b,
+        .Err(e) => {
+            return make_rejected_verdict(
+                .Slack, .HmacSha256, digest, e, "slack signature must be 64 lowercase hex chars",
+                .Some(ts_sec), .Some(now_sec), .Some(skew), .Some(tolerance_sec), .Unchecked, .None,
+            )
+        }
+    }
+    let basestring = build_slack_basestring(timestamp_header, payload)
+    let tags: Vec<Vec<u8>> = [tag]
+    match match_hmac_across_secrets(secrets, basestring, tags) {
+        .Some(slot) => AuthVerdict {
+            verified: true,
+            protocol: .Slack,
+            algorithm: .HmacSha256,
+            key_slot: .Some(slot),
+            key_id: .None,
+            timestamp_sec: .Some(ts_sec),
+            now_sec: .Some(now_sec),
+            skew_sec: .Some(skew),
+            tolerance_sec: .Some(tolerance_sec),
+            replay_status: .Unchecked,
+            replay_id: .None,
+            payload_sha256: digest,
+            failure: .None,
+            detail: "slack v0 hmac-sha256 signature verified",
+        },
+        .None => make_rejected_verdict(
+            .Slack, .HmacSha256, digest, .SignatureMismatch, "slack v0 hmac-sha256 signature mismatch",
+            .Some(ts_sec), .Some(now_sec), .Some(skew), .Some(tolerance_sec), .Unchecked, .None,
+        ),
+    }
+}
+
+pub fn verify_slack_webhook_with_replay(
+    secrets: [str],
+    signature_header: str,
+    timestamp_header: str,
+    payload: [u8],
+    now_sec: i64,
+    tolerance_sec: i64,
+    replay_id: str,
+    mut replay: ReplayWindow,
+) -> AuthVerdict {
+    let verdict = verify_slack_webhook(
+        secrets, signature_header, timestamp_header, payload, now_sec, tolerance_sec,
+    )
+    if !verdict.verified {
+        return verdict
+    }
+    let eff_id = if replay_id.is_empty() {
+        "slack:${timestamp_header}:${verdict.payload_sha256}"
+    } else {
+        replay_id.clone()
+    }
+    match ReplayWindow.check_and_record(mut replay, eff_id, now_sec) {
+        .Ok(()) => AuthVerdict {
+            verified: true,
+            protocol: .Slack,
+            algorithm: .HmacSha256,
+            key_slot: verdict.key_slot,
+            key_id: .None,
+            timestamp_sec: verdict.timestamp_sec,
+            now_sec: verdict.now_sec,
+            skew_sec: verdict.skew_sec,
+            tolerance_sec: verdict.tolerance_sec,
+            replay_status: .Fresh,
+            replay_id: .Some(eff_id),
+            payload_sha256: verdict.payload_sha256,
+            failure: .None,
+            detail: "slack v0 hmac-sha256 verified and nonce recorded",
+        },
+        .Err(err) => make_rejected_verdict(
+            .Slack, .HmacSha256, verdict.payload_sha256, err,
+            "duplicate slack request replay rejected",
+            verdict.timestamp_sec, verdict.now_sec, verdict.skew_sec, verdict.tolerance_sec,
+            .ReplayDetected, .Some(eff_id),
+        ),
+    }
+}

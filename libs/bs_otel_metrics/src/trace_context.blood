@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: MIT
+namespace bs_otel_metrics
+
+// ===========================================================================
+// W3C Trace Context Level 1: traceparent & tracestate
+// ===========================================================================
+
+pub struct TraceParent {
+    pub version: u8,
+    pub trace_id: str,
+    pub parent_id: str,
+    pub trace_flags: u8,
+}
+
+priv fn validate_lower_hex_fixed(s: str, expected_len: u64) -> Result<bool, OtelError> {
+    if s.len() != expected_len {
+        return .Err(OtelError.new(.InvalidHex, 0u64, "unexpected hex length"))
+    }
+    let all_zero = true
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if !om_is_lower_hex(c) {
+            return .Err(OtelError.new(.InvalidHex, 0u64, "hex field must be lowercase [0-9a-f]"))
+        }
+        if c != B_ZERO {
+            all_zero = false
+        }
+    }
+    .Ok(all_zero)
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> Result<u8, OtelError> {
+    if !om_is_lower_hex(hi) || !om_is_lower_hex(lo) {
+        return .Err(OtelError.new(.InvalidHex, 0u64, "hex byte must be lowercase [0-9a-f]"))
+    }
+    .Ok((om_hex_val(hi) << 4u8) | om_hex_val(lo))
+}
+
+priv fn format_hex_byte(v: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte(om_hex_nibble((v.to_u32() >> 4u32) & 0xFu32))
+    out.push_byte(om_hex_nibble(v.to_u32() & 0xFu32))
+    om_bytes_to_str(out)
+}
+
+pub fn TraceParent.parse(raw: str) -> Result<TraceParent, OtelError> {
+    let s = om_trim_hws(raw)
+    if s.len() < 2u64 {
+        return .Err(OtelError.new(.InvalidTraceParent, 0u64, "traceparent too short"))
+    }
+    let version = parse_hex_byte(s.byte(0u64), s.byte(1u64))?
+    if version == 0xffu8 {
+        return .Err(OtelError.new(.InvalidTraceVersion, 0u64, "version ff is forbidden by W3C Trace Context"))
+    }
+    if version != 0x00u8 {
+        return .Err(OtelError.new(.InvalidTraceVersion, 0u64, "only W3C Trace Context Level 1 version 00 is supported"))
+    }
+    if s.len() != TRACEPARENT_V0_LEN {
+        return .Err(OtelError.new(.InvalidTraceParent, 0u64, "version 00 traceparent must be exactly 55 bytes"))
+    }
+    if s.byte(2u64) != B_MINUS || s.byte(35u64) != B_MINUS || s.byte(52u64) != B_MINUS {
+        return .Err(OtelError.new(.InvalidTraceParent, 0u64, "invalid '-' field separators in traceparent"))
+    }
+    let trace_id = om_slice(s, 3u64, 35u64)
+    let parent_id = om_slice(s, 36u64, 52u64)
+    let trace_zero = validate_lower_hex_fixed(trace_id, 32u64)?
+    if trace_zero {
+        return .Err(OtelError.new(.ZeroTraceId, 0u64, "all-zero trace-id is invalid"))
+    }
+    let parent_zero = validate_lower_hex_fixed(parent_id, 16u64)?
+    if parent_zero {
+        return .Err(OtelError.new(.ZeroParentId, 0u64, "all-zero parent-id is invalid"))
+    }
+    let trace_flags = parse_hex_byte(s.byte(53u64), s.byte(54u64))?
+    .Ok(TraceParent { version, trace_id, parent_id, trace_flags })
+}
+
+pub fn TraceParent.format(tp: TraceParent) -> str {
+    "${format_hex_byte(tp.version)}-${tp.trace_id}-${tp.parent_id}-${format_hex_byte(tp.trace_flags)}"
+}
+
+pub fn TraceParent.is_sampled(tp: TraceParent) -> bool {
+    (tp.trace_flags & TRACE_FLAG_SAMPLED) != 0u8
+}
+
+pub fn derive_child_span(parent: TraceParent, child_span_id: str) -> Result<TraceParent, OtelError> {
+    let is_zero = validate_lower_hex_fixed(child_span_id, 16u64)?
+    if is_zero {
+        return .Err(OtelError.new(.ZeroParentId, 0u64, "all-zero child span id is invalid"))
+    }
+    .Ok(TraceParent {
+        version: parent.version,
+        trace_id: parent.trace_id.clone(),
+        parent_id: child_span_id.clone(),
+        trace_flags: parent.trace_flags,
+    })
+}
+
+pub fn derive_child_span_deterministic(parent: TraceParent, operation: str, seq: u64) -> TraceParent {
+    let digest = sha256_hex_str("bm.otel.span|${parent.trace_id}|${parent.parent_id}|${operation}|${seq}")
+    let cand = om_slice(digest, 0u64, 16u64)
+    let all_zero = for i in 0u64..cand.len() {
+        if cand.byte(i) != B_ZERO {
+            break false
+        }
+    } else {
+        true
+    }
+    let sid = if all_zero { "0000000000000001" } else { cand }
+    TraceParent {
+        version: parent.version,
+        trace_id: parent.trace_id.clone(),
+        parent_id: sid,
+        trace_flags: parent.trace_flags,
+    }
+}
+
+// ===========================================================================
+// W3C tracestate
+// ===========================================================================
+
+pub struct TraceStateEntry {
+    pub key: str,
+    pub value: str,
+}
+
+pub struct TraceState {
+    pub entries: Vec<TraceStateEntry>,
+}
+
+pub fn TraceState.empty() -> TraceState {
+    TraceState { entries: [] }
+}
+
+priv fn is_ts_key_tail_char(c: u8) -> bool {
+    (c >= B_LOWER_A && c <= B_LOWER_Z)
+        || om_is_digit(c)
+        || c == B_UNDER
+        || c == B_MINUS
+        || c == B_STAR
+        || c == B_SLASH
+}
+
+priv fn is_valid_simple_ts_key(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false
+    }
+    let first = s.byte(0u64)
+    if !(first >= B_LOWER_A && first <= B_LOWER_Z) {
+        return false
+    }
+    for i in 1u64..s.len() {
+        if !is_ts_key_tail_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_tenant_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 241u64 {
+        return false
+    }
+    let first = s.byte(0u64)
+    if !((first >= B_LOWER_A && first <= B_LOWER_Z) || om_is_digit(first)) {
+        return false
+    }
+    for i in 1u64..s.len() {
+        if !is_ts_key_tail_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_tracestate_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256u64 {
+        return false
+    }
+    let at_pos = -1i64
+    for i in 0u64..key.len() {
+        if key.byte(i) == B_AT {
+            if at_pos >= 0i64 {
+                return false
+            }
+            at_pos = i.to_i64()
+        }
+    }
+    if at_pos < 0i64 {
+        return is_valid_simple_ts_key(key, 256u64)
+    }
+    let idx = at_pos.to_u64()
+    let tenant = om_slice(key, 0u64, idx)
+    let system = om_slice(key, idx + 1u64, key.len())
+    is_valid_tenant_id(tenant) && is_valid_simple_ts_key(system, 14u64)
+}
+
+pub fn is_valid_tracestate_value(val: str) -> bool {
+    if val.is_empty() || val.len() > 256u64 {
+        return false
+    }
+    let last = val.byte(val.len() - 1u64)
+    if last == B_SPACE {
+        return false
+    }
+    for i in 0u64..val.len() {
+        let c = val.byte(i)
+        if c < 32u8 || c > 126u8 || c == B_COMMA || c == B_EQ {
+            return false
+        }
+    }
+    true
+}
+
+pub fn TraceState.parse(raw: str) -> Result<TraceState, OtelError> {
+    let entries: Vec<TraceStateEntry> = []
+    let n = raw.len()
+    let start = 0u64
+    let i = 0u64
+
+    while i <= n {
+        if i == n || raw.byte(i) == B_COMMA {
+            let member = om_trim_hws(om_slice(raw, start, i))
+            if !member.is_empty() {
+                if entries.len() >= MAX_TRACESTATE_ENTRIES {
+                    return .Err(OtelError.new(.TooManyTraceStateEntries, 0u64, "tracestate exceeds 32 entries"))
+                }
+                let eq_pos = -1i64
+                for j in 0u64..member.len() {
+                    if member.byte(j) == B_EQ {
+                        eq_pos = j.to_i64()
+                        break
+                    }
+                }
+                if eq_pos < 0i64 {
+                    return .Err(OtelError.new(.InvalidTraceStateKey, 0u64, "missing '=' in tracestate member"))
+                }
+                let k = om_slice(member, 0u64, eq_pos.to_u64())
+                let v = om_slice(member, eq_pos.to_u64() + 1u64, member.len())
+                if !is_valid_tracestate_key(k) {
+                    return .Err(OtelError.new(.InvalidTraceStateKey, 0u64, "invalid tracestate key: ${k}"))
+                }
+                if !is_valid_tracestate_value(v) {
+                    return .Err(OtelError.new(.InvalidTraceStateValue, 0u64, "invalid tracestate value for key: ${k}"))
+                }
+                for ei in 0u64..entries.len() {
+                    if entries[ei].key == k {
+                        return .Err(OtelError.new(.DuplicateTraceStateKey, 0u64, "duplicate tracestate key: ${k}"))
+                    }
+                }
+                entries.push(TraceStateEntry { key: k, value: v })
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(TraceState { entries })
+}
+
+pub fn TraceState.get(ts: TraceState, key: str) -> Option<str> {
+    for i in 0u64..ts.entries.len() {
+        if ts.entries[i].key == key {
+            return .Some(ts.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn TraceState.update(mut ts: TraceState, key: str, value: str) -> Result<(), OtelError> {
+    if !is_valid_tracestate_key(key) {
+        return .Err(OtelError.new(.InvalidTraceStateKey, 0u64, "invalid tracestate key: ${key}"))
+    }
+    if !is_valid_tracestate_value(value) {
+        return .Err(OtelError.new(.InvalidTraceStateValue, 0u64, "invalid tracestate value"))
+    }
+    let next: Vec<TraceStateEntry> = [TraceStateEntry { key: key.clone(), value: value.clone() }]
+    for i in 0u64..ts.entries.len() {
+        if ts.entries[i].key == key {
+            continue
+        }
+        if next.len() >= MAX_TRACESTATE_ENTRIES {
+            break
+        }
+        next.push(TraceStateEntry {
+            key: ts.entries[i].key.clone(),
+            value: ts.entries[i].value.clone(),
+        })
+    }
+    ts.entries = next
+    .Ok(())
+}
+
+pub fn TraceState.delete(mut ts: TraceState, key: str) {
+    let next: Vec<TraceStateEntry> = []
+    for i in 0u64..ts.entries.len() {
+        if ts.entries[i].key != key {
+            next.push(TraceStateEntry {
+                key: ts.entries[i].key.clone(),
+                value: ts.entries[i].value.clone(),
+            })
+        }
+    }
+    ts.entries = next
+}
+
+pub fn TraceState.format(ts: TraceState) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..ts.entries.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        out.push_str(ts.entries[i].key)
+        out.push_byte(B_EQ)
+        out.push_str(ts.entries[i].value)
+    }
+    om_bytes_to_str(out)
+}
+
+// ===========================================================================
+// Deterministic In-Memory SpanRing Aggregator
+// ===========================================================================
+
+pub struct SpanRecord {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_id: str,
+    pub operation: str,
+    pub duration_ms: f64,
+    pub is_error: bool,
+    pub timestamp_ms: u64,
+}
+
+pub fn SpanRecord.from_trace(
+    tp: TraceParent,
+    operation: str,
+    duration_ms: f64,
+    is_error: bool,
+    timestamp_ms: u64,
+) -> SpanRecord {
+    SpanRecord {
+        trace_id: tp.trace_id.clone(),
+        span_id: tp.parent_id.clone(),
+        parent_id: "",
+        operation: operation.clone(),
+        duration_ms,
+        is_error,
+        timestamp_ms,
+    }
+}
+
+pub struct OperationRollup {
+    pub operation: str,
+    pub count: u64,
+    pub error_count: u64,
+    pub error_rate: f64,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub slowest_trace_id: str,
+}
+
+pub struct SpanRollup {
+    pub total_spans: u64,
+    pub total_errors: u64,
+    pub overall_error_rate: f64,
+    pub evicted_count: u64,
+    pub operations: Vec<OperationRollup>,
+}
+
+pub struct SpanRing {
+    pub capacity: u64,
+    pub write_pos: u64,
+    pub evicted_count: u64,
+    pub spans: Vec<SpanRecord>,
+}
+
+pub fn SpanRing.new(capacity: u64) -> Result<SpanRing, OtelError> {
+    if capacity == 0u64 || capacity > MAX_SPAN_RING_CAPACITY {
+        return .Err(OtelError.new(.InvalidSpan, 0u64, "span ring capacity must be in 1..=65536"))
+    }
+    .Ok(SpanRing {
+        capacity,
+        write_pos: 0u64,
+        evicted_count: 0u64,
+        spans: [],
+    })
+}
+
+pub fn SpanRing.record(mut ring: SpanRing, span: SpanRecord) -> Result<(), OtelError> {
+    if span.operation.is_empty() {
+        return .Err(OtelError.new(.InvalidSpan, 0u64, "span operation name cannot be empty"))
+    }
+    if !std.f64.is_finite(span.duration_ms) || span.duration_ms < 0.0f64 {
+        return .Err(OtelError.new(.InvalidSpan, 0u64, "span duration_ms must be finite and non-negative"))
+    }
+    let tz = validate_lower_hex_fixed(span.trace_id, 32u64)?
+    if tz {
+        return .Err(OtelError.new(.ZeroTraceId, 0u64, "span trace_id cannot be all zeros"))
+    }
+    let sz = validate_lower_hex_fixed(span.span_id, 16u64)?
+    if sz {
+        return .Err(OtelError.new(.ZeroParentId, 0u64, "span span_id cannot be all zeros"))
+    }
+    if !span.parent_id.is_empty() {
+        let pz = validate_lower_hex_fixed(span.parent_id, 16u64)?
+        if pz {
+            return .Err(OtelError.new(.ZeroParentId, 0u64, "span parent_id cannot be all zeros"))
+        }
+    }
+
+    let owned = SpanRecord {
+        trace_id: span.trace_id.clone(),
+        span_id: span.span_id.clone(),
+        parent_id: span.parent_id.clone(),
+        operation: span.operation.clone(),
+        duration_ms: span.duration_ms,
+        is_error: span.is_error,
+        timestamp_ms: span.timestamp_ms,
+    }
+    if ring.spans.len() < ring.capacity {
+        ring.spans.push(move owned)
+    } else {
+        ring.spans[ring.write_pos] = move owned
+        ring.evicted_count = ring.evicted_count + 1u64
+    }
+    ring.write_pos = (ring.write_pos + 1u64) % ring.capacity
+    .Ok(())
+}
+
+pub fn SpanRing.rollup(ring: SpanRing) -> SpanRollup {
+    let op_names: Vec<str> = []
+    let total_errors = 0u64
+    for i in 0u64..ring.spans.len() {
+        let s = ring.spans[i]
+        if s.is_error {
+            total_errors += 1u64
+        }
+        let exists = for oi in 0u64..op_names.len() {
+            if op_names[oi] == s.operation {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            op_names.push(s.operation.clone())
+        }
+    }
+    let op_order = sort_indices_by_keys(op_names)
+
+    let ops: Vec<OperationRollup> = []
+    for oi in 0u64..op_order.len() {
+        let op = op_names[op_order[oi]]
+        let durs: Vec<f64> = []
+        let err_cnt = 0u64
+        let max_d = -1.0f64
+        let slowest = ""
+        for i in 0u64..ring.spans.len() {
+            let s = ring.spans[i]
+            if s.operation == op {
+                durs.push(s.duration_ms)
+                if s.is_error {
+                    err_cnt += 1u64
+                }
+                if s.duration_ms > max_d || (s.duration_ms == max_d && (slowest.is_empty() || om_cmp_ascii(s.trace_id, slowest) < 0i32)) {
+                    max_d = s.duration_ms
+                    slowest = s.trace_id.clone()
+                }
+            }
+        }
+        let sorted = om_sort_f64_copy(durs)
+        let cnt = sorted.len()
+        let p50 = match om_sorted_quantile(sorted, 0.50f64) { .Some(v) => v, .None => 0.0f64 }
+        let p95 = match om_sorted_quantile(sorted, 0.95f64) { .Some(v) => v, .None => 0.0f64 }
+        let p99 = match om_sorted_quantile(sorted, 0.99f64) { .Some(v) => v, .None => 0.0f64 }
+        let min_d = if cnt > 0u64 { sorted[0u64] } else { 0.0f64 }
+        let actual_max = if cnt > 0u64 { sorted[cnt - 1u64] } else { 0.0f64 }
+        ops.push(OperationRollup {
+            operation: op.clone(),
+            count: cnt,
+            error_count: err_cnt,
+            error_rate: if cnt > 0u64 { err_cnt.to_f64() / cnt.to_f64() } else { 0.0f64 },
+            min_ms: min_d,
+            p50_ms: p50,
+            p95_ms: p95,
+            p99_ms: p99,
+            max_ms: actual_max,
+            slowest_trace_id: slowest,
+        })
+    }
+
+    let total = ring.spans.len()
+    let overall_err = if total > 0u64 { total_errors.to_f64() / total.to_f64() } else { 0.0f64 }
+    SpanRollup {
+        total_spans: total,
+        total_errors,
+        overall_error_rate: overall_err,
+        evicted_count: ring.evicted_count,
+        operations: ops,
+    }
+}

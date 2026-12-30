@@ -1,0 +1,248 @@
+namespace bs_cron_sim
+
+priv fn test_contains(hay: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let limit = hay.len() - needle.len()
+    for i in 0u64..=limit {
+        let ok = for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+test "single_expr: parses cron5 step and systemd OnCalendar weekday spec" {
+    let cron_rep = match simulate_single_expr("*/15 * * * *", DEMO_DAY_EPOCH, 4u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert cron_rep.kind == "cron5"
+    assert cron_rep.fires.len() == 4u64
+    assert cron_rep.fires[0u64].utc_text == "2026-06-15 00:15:00 UTC"
+    assert cron_rep.fires[1u64].utc_text == "2026-06-15 00:30:00 UTC"
+    assert cron_rep.fires[2u64].utc_text == "2026-06-15 00:45:00 UTC"
+    assert cron_rep.fires[3u64].utc_text == "2026-06-15 01:00:00 UTC"
+    assert test_contains(cron_rep.description, "Every 15 minutes")
+
+    let sys_rep = match simulate_single_expr("Mon..Fri *-*-* 09:00:00", DEMO_DAY_EPOCH, 6u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert sys_rep.kind == "systemd_calendar"
+    assert sys_rep.fires.len() == 6u64
+    assert sys_rep.fires[0u64].utc_text == "2026-06-15 09:00:00 UTC"
+    assert sys_rep.fires[0u64].weekday == "Mon"
+    assert sys_rep.fires[4u64].weekday == "Fri"
+    // Skips Sat/Sun and lands on next Monday
+    assert sys_rep.fires[5u64].utc_text == "2026-06-22 09:00:00 UTC"
+    assert sys_rep.fires[5u64].weekday == "Mon"
+
+    match simulate_single_expr("not a valid spec", DEMO_DAY_EPOCH, 3u64) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert test_contains(msg, "invalid expression"),
+    }
+}
+
+test "manifest: parses demo fleet with comments and rejects malformed lines" {
+    let rows = match parse_fleet_file(demo_fleet_manifest()) {
+        .Ok(rs) => rs,
+        .Err(_) => { assert false; return },
+    }
+    assert rows.len() == 5u64
+    assert rows[0u64].id == "heartbeat"
+    assert rows[0u64].urgent
+    assert rows[1u64].id == "batch-push"
+    assert rows[1u64].quiet_policy == .Skip
+    assert rows[2u64].id == "nightly-build"
+    assert rows[2u64].quiet_policy == .DeferToEnd
+    assert rows[4u64].id == "backup-sync"
+    assert rows[4u64].jitter_sec == 15u64
+
+    // Bad column count
+    match parse_fleet_file("bad-job | 0 * * * * | 10\n") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert test_contains(msg, "4 pipe-separated columns"),
+    }
+    // Duplicate job id
+    match parse_fleet_file("dup | 0 * * * * | 0 | skip\ndup | 30 * * * * | 0 | skip\n") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert test_contains(msg, "duplicate job id"),
+    }
+    // Invalid quiet policy
+    match parse_fleet_file("j1 | 0 * * * * | 0 | drop\n") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert test_contains(msg, "invalid quiet policy"),
+    }
+    // Empty manifest (comments only)
+    match parse_fleet_file("# comment only\n   \n") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert test_contains(msg, "zero job"),
+    }
+}
+
+test "quiet_window: overnight 00:55..04:05 and midnight-wrap 23:00..05:00" {
+    let q_overnight = match parse_quiet_spec("00:55..04:05") {
+        .Ok(q) => q,
+        .Err(_) => { assert false; return },
+    }
+    assert QuietWindowSpec.start_minute(q_overnight) == 55u16
+    assert QuietWindowSpec.end_minute(q_overnight) == 245u16
+    assert QuietWindowSpec.format_spec(q_overnight) == "00:55..04:05"
+
+    let q_wrap = match parse_quiet_spec("23:00..05:00") {
+        .Ok(q) => q,
+        .Err(_) => { assert false; return },
+    }
+    let w_wrap = match bm_cron_sched.QuietWindow.from_hm(
+        q_wrap.start_hour,
+        q_wrap.start_min,
+        q_wrap.end_hour,
+        q_wrap.end_min,
+        .Skip,
+    ) {
+        .Ok(w) => w,
+        .Err(_) => { assert false; return },
+    }
+    assert bm_cron_sched.QuietWindow.is_quiet_minute(w_wrap, 23u16 * 60u16 + 30u16)
+    assert bm_cron_sched.QuietWindow.is_quiet_minute(w_wrap, 1u16 * 60u16 + 15u16)
+    assert !bm_cron_sched.QuietWindow.is_quiet_minute(w_wrap, 12u16 * 60u16)
+
+    match parse_quiet_spec("04:00..04:00") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert test_contains(msg, "identical"),
+    }
+    match parse_quiet_spec("25:00..04:00") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert test_contains(msg, "out of range"),
+    }
+}
+
+test "fleet_sim: collision detection, stagger relief, and fail-on-collisions gate" {
+    let quiet = match parse_quiet_spec("00:55..04:05") {
+        .Ok(q) => q,
+        .Err(_) => { assert false; return },
+    }
+    let raw = match simulate_fleet(
+        "demo-overnight",
+        "embedded:demo",
+        demo_fleet_manifest(),
+        FleetSimOptions {
+            day_start_epoch: DEMO_DAY_EPOCH,
+            ref_now_epoch: DEMO_DAY_EPOCH,
+            quiet: quiet,
+            stagger: false,
+            max_stagger_sec: DEFAULT_MAX_STAGGER_SEC,
+            fail_on_collisions: true,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert raw.hotspots_before.len() > 0u64
+    assert raw.hotspots_after.len() == raw.hotspots_before.len()
+    assert !raw.verdict_ok
+    assert test_contains(raw.matrix_ascii, "[!]")
+    assert test_contains(raw.matrix_ascii, "[Q]")
+    assert test_contains(raw.matrix_ascii, "[D]")
+
+    let staggered = match simulate_fleet(
+        "demo-overnight",
+        "embedded:demo",
+        demo_fleet_manifest(),
+        FleetSimOptions {
+            day_start_epoch: DEMO_DAY_EPOCH,
+            ref_now_epoch: DEMO_DAY_EPOCH,
+            quiet: quiet,
+            stagger: true,
+            max_stagger_sec: DEFAULT_MAX_STAGGER_SEC,
+            fail_on_collisions: true,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert staggered.hotspots_before.len() == raw.hotspots_before.len()
+    assert staggered.hotspots_after.len() == 0u64
+    assert staggered.verdict_ok
+    assert staggered.stagger_plan.offsets.len() == 5u64
+    assert test_contains(staggered.matrix_ascii, "HOTSPOTS: NONE (CLEAR)")
+}
+
+test "output: ASCII matrix report and bm.cron_sim.v1 JSON are deterministic 7-bit ASCII" {
+    let quiet = match parse_quiet_spec("00:55..04:05") {
+        .Ok(q) => q,
+        .Err(_) => { assert false; return },
+    }
+    let rep = match simulate_fleet(
+        "demo-overnight",
+        "embedded:demo",
+        demo_fleet_manifest(),
+        FleetSimOptions {
+            day_start_epoch: DEMO_DAY_EPOCH,
+            ref_now_epoch: DEMO_DAY_EPOCH,
+            quiet: quiet,
+            stagger: true,
+            max_stagger_sec: DEFAULT_MAX_STAGGER_SEC,
+            fail_on_collisions: true,
+        },
+    ) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let txt1 = format_fleet_report(rep)
+    let txt2 = format_fleet_report(rep)
+    assert txt1 == txt2
+    assert test_contains(txt1, "SCHEDULE MATRIX")
+    assert test_contains(txt1, "STAGGER PHASE OFFSET PLAN")
+    assert test_contains(txt1, "[GATE] FAIL-ON-COLLISIONS: PASS")
+    for i in 0u64..txt1.len() {
+        assert txt1.byte(i) < 128u8
+    }
+
+    let fj = format_fleet_json(rep)
+    assert test_contains(fj, "\"schema\":\"bm.cron_sim.v1\"")
+    assert test_contains(fj, "\"mode\":\"fleet\"")
+    assert test_contains(fj, "\"stagger_applied\":true")
+    assert test_contains(fj, "\"collisions_after\":0")
+
+    let erep = match simulate_single_expr("*/30 * * * *", DEMO_DAY_EPOCH, 5u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let ej = format_expr_json(erep)
+    assert test_contains(ej, "\"schema\":\"bm.cron_sim.v1\"")
+    assert test_contains(ej, "\"mode\":\"expr\"")
+    assert test_contains(ej, "\"count\":5")
+    let etxt = format_expr_report(erep)
+    assert test_contains(etxt, "2026-06-15 00:30:00 UTC")
+}
+
+test "cli_and_self_test: parse_cli_args flags and embedded self-test pass" {
+    let cfg = parse_cli_args(["--demo", "--date", "2026-06-15", "--quiet", "00:55..04:05", "--stagger", "--fail-on-collisions", "--json"])
+    assert cfg.error.is_empty()
+    assert cfg.demo
+    assert cfg.has_date && cfg.date_str == "2026-06-15"
+    assert cfg.has_quiet && cfg.quiet_str == "00:55..04:05"
+    assert cfg.stagger
+    assert cfg.fail_on_collisions
+    assert cfg.json
+
+    let bad = parse_cli_args(["--unknown-flag"])
+    assert test_contains(bad.error, "unknown argument")
+
+    let st = run_embedded_self_test()
+    assert st.passed
+    assert st.checks_verified == 6u64
+}
