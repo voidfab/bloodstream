@@ -1,6 +1,6 @@
 # bloodstream
 
-Real OS, network, media, and hardware connection adapters written in **Blood 0.0.24**, wired directly to pure parsers, codecs, and DSP engines in [voidfab/bloodmagic](https://github.com/voidfab/bloodmagic).
+Real OS, network, media, and hardware connection adapters written in **Blood 0.0.26**, wired directly to pure parsers, codecs, and DSP engines in [voidfab/bloodmagic](https://github.com/voidfab/bloodmagic).
 
 Keeping live I/O adapters in `bloodstream` preserves a strict capability boundary: `bloodmagic` remains a portable, low-permission UI/graphics/DSP/protocol library (`caps: []` for core crates), while `bloodstream` explicitly owns OS sockets, subprocess pipes, platform FFI shims, and hardware access.
 
@@ -177,7 +177,7 @@ Keeping live I/O adapters in `bloodstream` preserves a strict capability boundar
 
 ## Requirements
 
-- **Blood 0.0.24** (`blood` on `PATH`) and Clang 16+
+- **Blood 0.0.26** (`blood` on `PATH`) and Clang 16+
 - **`ffmpeg` and `ffprobe`** on `PATH` for `bs_video_live`
 - **macOS 15+ arm64** for `bs_audio_live`'s CoreAudio/AudioToolbox shim (non-Apple builds compile clean fallback stubs)
 
