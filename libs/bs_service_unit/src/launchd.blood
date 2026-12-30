@@ -1,0 +1,930 @@
+// SPDX-License-Identifier: MIT
+namespace bs_service_unit
+
+// ===========================================================================
+// macOS launchd XML .plist Parser & Deterministic Emitter
+// ===========================================================================
+
+@derive(Copy, Eq)
+priv enum XmlTagKind {
+    Open,
+    Close,
+    SelfClose,
+}
+
+priv struct XmlTag {
+    kind: XmlTagKind,
+    name: str,
+    next_pos: u64,
+}
+
+priv fn skip_xml_ws_and_prolog(s: str, pos: u64) -> Result<u64, str> {
+    let n = s.len()
+    let i = pos
+    while i < n {
+        while i < n && su_is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n { break }
+        if i + 4u64 <= n && su_slice_str(s, i, i + 4u64) == "<!--" {
+            match su_find_sub_from(s, "-->", i + 4u64) {
+                .Some(end_c) => {
+                    i = end_c + 3u64
+                    continue
+                },
+                .None => return .Err("unterminated XML comment"),
+            }
+        }
+        if i + 2u64 <= n && su_slice_str(s, i, i + 2u64) == "<?" {
+            match su_find_sub_from(s, "?>", i + 2u64) {
+                .Some(end_pi) => {
+                    i = end_pi + 2u64
+                    continue
+                },
+                .None => return .Err("unterminated XML processing instruction"),
+            }
+        }
+        if i + 2u64 <= n && su_slice_str(s, i, i + 2u64) == "<!" {
+            match su_find_byte_from(s, B_GT, i + 2u64) {
+                .Some(end_dt) => {
+                    i = end_dt + 1u64
+                    continue
+                },
+                .None => return .Err("unterminated XML declaration"),
+            }
+        }
+        break
+    }
+    .Ok(i)
+}
+
+priv fn read_xml_tag(s: str, pos: u64) -> Result<XmlTag, str> {
+    let p = match skip_xml_ws_and_prolog(s, pos) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let n = s.len()
+    if p >= n || s.byte(p) != B_LT {
+        return .Err("expected '<' at byte ${p}")
+    }
+    let gt = match su_find_byte_from(s, B_GT, p + 1u64) {
+        .Some(idx) => idx,
+        .None => return .Err("unterminated XML tag at byte ${p}"),
+    }
+    let raw = su_trim(su_slice_str(s, p + 1u64, gt))
+    if raw.is_empty() {
+        return .Err("empty XML tag at byte ${p}")
+    }
+    let kind = XmlTagKind.Open
+    let body = raw.clone()
+    if raw.byte(0u64) == B_SLASH {
+        kind = XmlTagKind.Close
+        body = su_trim(su_slice_str(raw, 1u64, raw.len()))
+    } else if raw.byte(raw.len() - 1u64) == B_SLASH {
+        kind = XmlTagKind.SelfClose
+        body = su_trim(su_slice_str(raw, 0u64, raw.len() - 1u64))
+    }
+    // Extract tag name up to first whitespace
+    let name_end = 0u64
+    while name_end < body.len() && !su_is_ws(body.byte(name_end)) {
+        name_end += 1u64
+    }
+    let name = su_slice_str(body, 0u64, name_end)
+    if name.is_empty() {
+        return .Err("missing XML tag name at byte ${p}")
+    }
+    .Ok(XmlTag {
+        kind,
+        name,
+        next_pos: gt + 1u64,
+    })
+}
+
+priv struct XmlTextResult {
+    text: str,
+    next_pos: u64,
+}
+
+priv fn read_xml_leaf_text(s: str, pos: u64, expected_tag: str) -> Result<XmlTextResult, str> {
+    let lt = match su_find_byte_from(s, B_LT, pos) {
+        .Some(idx) => idx,
+        .None => return .Err("missing closing tag </${expected_tag}>"),
+    }
+    let raw_text = su_slice_str(s, pos, lt)
+    let close_tag = match read_xml_tag(s, lt) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if close_tag.kind != .Close || close_tag.name != expected_tag {
+        return .Err("XML tag mismatch: expected </${expected_tag}>, got '${close_tag.name}'")
+    }
+    .Ok(XmlTextResult {
+        text: su_xml_unescape(raw_text),
+        next_pos: close_tag.next_pos,
+    })
+}
+
+priv fn skip_plist_value(s: str, pos: u64, depth: u64) -> Result<u64, str> {
+    if depth > MAX_PLIST_DEPTH {
+        return .Err("plist nesting exceeds max depth ${MAX_PLIST_DEPTH}")
+    }
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose {
+        if tag.name == "true" || tag.name == "false" || tag.name == "string"
+            || tag.name == "array" || tag.name == "dict" || tag.name == "data"
+        {
+            return .Ok(tag.next_pos)
+        }
+        return .Err("unexpected self-closing tag <${tag.name}/>")
+    }
+    if tag.kind == .Close {
+        return .Err("unexpected closing tag </${tag.name}>")
+    }
+    if tag.name == "string" || tag.name == "integer" || tag.name == "real"
+        || tag.name == "date" || tag.name == "data"
+    {
+        return match read_xml_leaf_text(s, tag.next_pos, tag.name) {
+            .Ok(r) => .Ok(r.next_pos),
+            .Err(e) => .Err(e),
+        }
+    }
+    if tag.name == "array" {
+        let cur = tag.next_pos
+        while cur < s.len() {
+            let p = match skip_xml_ws_and_prolog(s, cur) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let peek = match read_xml_tag(s, p) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if peek.kind == .Close {
+                if peek.name != "array" {
+                    return .Err("XML tag mismatch: expected </array>, got </${peek.name}>")
+                }
+                return .Ok(peek.next_pos)
+            }
+            cur = match skip_plist_value(s, p, depth + 1u64) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+        }
+        return .Err("unterminated <array>")
+    }
+    if tag.name == "dict" {
+        let cur = tag.next_pos
+        while cur < s.len() {
+            let p = match skip_xml_ws_and_prolog(s, cur) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let peek = match read_xml_tag(s, p) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if peek.kind == .Close {
+                if peek.name != "dict" {
+                    return .Err("XML tag mismatch: expected </dict>, got </${peek.name}>")
+                }
+                return .Ok(peek.next_pos)
+            }
+            if peek.kind != .Open || peek.name != "key" {
+                return .Err("expected <key> inside <dict>, got '${peek.name}'")
+            }
+            let kr = match read_xml_leaf_text(s, peek.next_pos, "key") {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            cur = match skip_plist_value(s, kr.next_pos, depth + 1u64) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+        }
+        return .Err("unterminated <dict>")
+    }
+    .Err("unsupported plist value tag <${tag.name}>")
+}
+
+priv fn read_plist_string(s: str, pos: u64) -> Result<XmlTextResult, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose && tag.name == "string" {
+        return .Ok(XmlTextResult { text: "", next_pos: tag.next_pos })
+    }
+    if tag.kind != .Open || tag.name != "string" {
+        return .Err("expected <string>, got '${tag.name}'")
+    }
+    read_xml_leaf_text(s, tag.next_pos, "string")
+}
+
+@derive(Copy)
+priv struct XmlIntResult {
+    value: i64,
+    next_pos: u64,
+}
+
+priv fn read_plist_int(s: str, pos: u64) -> Result<XmlIntResult, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind != .Open || tag.name != "integer" {
+        return .Err("expected <integer>, got '${tag.name}'")
+    }
+    let r = match read_xml_leaf_text(s, tag.next_pos, "integer") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match su_parse_i64(r.text) {
+        .Some(iv) => .Ok(XmlIntResult { value: iv, next_pos: r.next_pos }),
+        .None => .Err("invalid <integer> value '${r.text}'"),
+    }
+}
+
+@derive(Copy)
+priv struct XmlBoolResult {
+    value: bool,
+    next_pos: u64,
+}
+
+priv fn read_plist_bool(s: str, pos: u64) -> Result<XmlBoolResult, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose && tag.name == "true" {
+        return .Ok(XmlBoolResult { value: true, next_pos: tag.next_pos })
+    }
+    if tag.kind == .SelfClose && tag.name == "false" {
+        return .Ok(XmlBoolResult { value: false, next_pos: tag.next_pos })
+    }
+    .Err("expected <true/> or <false/>, got '${tag.name}'")
+}
+
+priv struct XmlStrArrResult {
+    items: Vec<str>,
+    next_pos: u64,
+}
+
+priv fn read_plist_string_array(s: str, pos: u64) -> Result<XmlStrArrResult, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose && tag.name == "array" {
+        return .Ok(XmlStrArrResult { items: [], next_pos: tag.next_pos })
+    }
+    if tag.kind != .Open || tag.name != "array" {
+        return .Err("expected <array>, got '${tag.name}'")
+    }
+    let items: Vec<str> = []
+    let cur = tag.next_pos
+    while cur < s.len() {
+        let p = match skip_xml_ws_and_prolog(s, cur) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let peek = match read_xml_tag(s, p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if peek.kind == .Close {
+            if peek.name != "array" {
+                return .Err("XML tag mismatch: expected </array>, got </${peek.name}>")
+            }
+            return .Ok(XmlStrArrResult { items, next_pos: peek.next_pos })
+        }
+        let sr = match read_plist_string(s, p) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        items.push(sr.text)
+        cur = sr.next_pos
+    }
+    .Err("unterminated <array>")
+}
+
+priv fn parse_env_dict(s: str, pos: u64, mut env: Vec<EnvVar>) -> Result<u64, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose && tag.name == "dict" {
+        return .Ok(tag.next_pos)
+    }
+    if tag.kind != .Open || tag.name != "dict" {
+        return .Err("expected <dict> for EnvironmentVariables, got '${tag.name}'")
+    }
+    let cur = tag.next_pos
+    while cur < s.len() {
+        let p = match skip_xml_ws_and_prolog(s, cur) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let peek = match read_xml_tag(s, p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if peek.kind == .Close {
+            if peek.name != "dict" {
+                return .Err("XML tag mismatch: expected </dict>, got </${peek.name}>")
+            }
+            return .Ok(peek.next_pos)
+        }
+        if peek.kind != .Open || peek.name != "key" {
+            return .Err("expected <key> in EnvironmentVariables <dict>")
+        }
+        let kr = match read_xml_leaf_text(s, peek.next_pos, "key") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let vr = match read_plist_string(s, kr.next_pos) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        env.push(EnvVar { key: kr.text, value: vr.text })
+        cur = vr.next_pos
+    }
+    .Err("unterminated EnvironmentVariables <dict>")
+}
+
+priv fn parse_keep_alive_value(s: str, pos: u64, mut spec: ServiceSpec) -> Result<u64, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose && tag.name == "true" {
+        spec.restart_policy = .Always
+        return .Ok(tag.next_pos)
+    }
+    if tag.kind == .SelfClose && tag.name == "false" {
+        spec.restart_policy = .No
+        return .Ok(tag.next_pos)
+    }
+    if tag.kind == .SelfClose && tag.name == "dict" {
+        spec.restart_policy = .No
+        return .Ok(tag.next_pos)
+    }
+    if tag.kind != .Open || tag.name != "dict" {
+        return .Err("expected boolean or <dict> for KeepAlive, got '${tag.name}'")
+    }
+    let cur = tag.next_pos
+    let saw_on_failure = false
+    let saw_always = false
+    while cur < s.len() {
+        let p = match skip_xml_ws_and_prolog(s, cur) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let peek = match read_xml_tag(s, p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if peek.kind == .Close {
+            if peek.name != "dict" {
+                return .Err("XML tag mismatch: expected </dict>, got </${peek.name}>")
+            }
+            if saw_on_failure {
+                spec.restart_policy = .OnFailure
+            } else if saw_always {
+                spec.restart_policy = .Always
+            } else {
+                spec.restart_policy = .OnFailure
+            }
+            return .Ok(peek.next_pos)
+        }
+        if peek.kind != .Open || peek.name != "key" {
+            return .Err("expected <key> in KeepAlive <dict>")
+        }
+        let kr = match read_xml_leaf_text(s, peek.next_pos, "key") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        if kr.text == "SuccessfulExit" {
+            let br = match read_plist_bool(s, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.keep_alive_successful_exit = br.value
+            if !br.value {
+                saw_on_failure = true
+            } else {
+                saw_always = true
+            }
+            cur = br.next_pos
+        } else if kr.text == "Crashed" {
+            let br = match read_plist_bool(s, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if br.value { saw_on_failure = true }
+            cur = br.next_pos
+        } else {
+            cur = match skip_plist_value(s, kr.next_pos, 2u64) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Err("unterminated KeepAlive <dict>")
+}
+
+priv fn parse_calendar_dict(s: str, pos: u64, mut out: Vec<CalendarInterval>) -> Result<u64, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose && tag.name == "dict" {
+        out.push(CalendarInterval.empty())
+        return .Ok(tag.next_pos)
+    }
+    if tag.kind != .Open || tag.name != "dict" {
+        return .Err("expected <dict> for StartCalendarInterval, got '${tag.name}'")
+    }
+    let ci = CalendarInterval.empty()
+    let cur = tag.next_pos
+    while cur < s.len() {
+        let p = match skip_xml_ws_and_prolog(s, cur) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let peek = match read_xml_tag(s, p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if peek.kind == .Close {
+            if peek.name != "dict" {
+                return .Err("XML tag mismatch: expected </dict>, got </${peek.name}>")
+            }
+            out.push(ci)
+            return .Ok(peek.next_pos)
+        }
+        if peek.kind != .Open || peek.name != "key" {
+            return .Err("expected <key> in StartCalendarInterval <dict>")
+        }
+        let kr = match read_xml_leaf_text(s, peek.next_pos, "key") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let ir = match read_plist_int(s, kr.next_pos) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        if kr.text == "Month" {
+            ci.has_month = true
+            ci.month = ir.value
+        } else if kr.text == "Day" {
+            ci.has_day = true
+            ci.day = ir.value
+        } else if kr.text == "Weekday" {
+            ci.has_weekday = true
+            ci.weekday = ir.value
+        } else if kr.text == "Hour" {
+            ci.has_hour = true
+            ci.hour = ir.value
+        } else if kr.text == "Minute" {
+            ci.has_minute = true
+            ci.minute = ir.value
+        }
+        cur = ir.next_pos
+    }
+    .Err("unterminated StartCalendarInterval <dict>")
+}
+
+priv fn parse_calendar_value(s: str, pos: u64, mut sched: ScheduleSpec) -> Result<u64, str> {
+    let peek = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if peek.name == "dict" {
+        return parse_calendar_dict(s, pos, mut sched.calendar_intervals)
+    }
+    if peek.kind == .SelfClose && peek.name == "array" {
+        return .Ok(peek.next_pos)
+    }
+    if peek.kind != .Open || peek.name != "array" {
+        return .Err("expected <dict> or <array> for StartCalendarInterval")
+    }
+    let cur = peek.next_pos
+    while cur < s.len() {
+        let p = match skip_xml_ws_and_prolog(s, cur) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let nt = match read_xml_tag(s, p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if nt.kind == .Close {
+            if nt.name != "array" {
+                return .Err("XML tag mismatch: expected </array>, got </${nt.name}>")
+            }
+            return .Ok(nt.next_pos)
+        }
+        cur = match parse_calendar_dict(s, p, mut sched.calendar_intervals) {
+            .Ok(np) => np,
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Err("unterminated StartCalendarInterval <array>")
+}
+
+priv fn parse_resource_limits_dict(s: str, pos: u64, mut limits: ResourceLimits) -> Result<u64, str> {
+    let tag = match read_xml_tag(s, pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if tag.kind == .SelfClose && tag.name == "dict" {
+        return .Ok(tag.next_pos)
+    }
+    if tag.kind != .Open || tag.name != "dict" {
+        return .Err("expected <dict> for SoftResourceLimits, got '${tag.name}'")
+    }
+    let cur = tag.next_pos
+    while cur < s.len() {
+        let p = match skip_xml_ws_and_prolog(s, cur) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let peek = match read_xml_tag(s, p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if peek.kind == .Close {
+            if peek.name != "dict" {
+                return .Err("XML tag mismatch: expected </dict>, got </${peek.name}>")
+            }
+            return .Ok(peek.next_pos)
+        }
+        if peek.kind != .Open || peek.name != "key" {
+            return .Err("expected <key> in ResourceLimits <dict>")
+        }
+        let kr = match read_xml_leaf_text(s, peek.next_pos, "key") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let ir = match read_plist_int(s, kr.next_pos) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let uv = if ir.value < 0i64 { 0u64 } else { ir.value.to_u64() }
+        if kr.text == "NumberOfFiles" {
+            limits.has_soft_number_of_files = true
+            limits.soft_number_of_files = uv
+            if !limits.has_limit_nofile {
+                limits.has_limit_nofile = true
+                limits.limit_nofile = uv
+            }
+        } else if kr.text == "ResidentSetSize" || kr.text == "MemoryLock" || kr.text == "Data" {
+            limits.has_soft_memory_bytes = true
+            limits.soft_memory_bytes = uv
+            if limits.memory_max.is_empty() && uv > 0u64 {
+                limits.memory_max = su_format_mem_bytes(uv)
+            }
+        }
+        cur = ir.next_pos
+    }
+    .Err("unterminated ResourceLimits <dict>")
+}
+
+pub fn parse_launchd_plist(xml: str) -> Result<ServiceSpec, str> {
+    let root = match read_xml_tag(xml, 0u64) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if root.kind != .Open || root.name != "plist" {
+        return .Err("expected root <plist> element, got '${root.name}'")
+    }
+    let top_dict = match read_xml_tag(xml, root.next_pos) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if top_dict.kind != .Open || top_dict.name != "dict" {
+        return .Err("expected top-level <dict> inside <plist>, got '${top_dict.name}'")
+    }
+
+    let spec = ServiceSpec.empty(.Launchd)
+    let cur = top_dict.next_pos
+    let closed_dict = false
+    while cur < xml.len() {
+        let p = match skip_xml_ws_and_prolog(xml, cur) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let peek = match read_xml_tag(xml, p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if peek.kind == .Close {
+            if peek.name != "dict" {
+                return .Err("XML tag mismatch: expected </dict>, got </${peek.name}>")
+            }
+            cur = peek.next_pos
+            closed_dict = true
+            break
+        }
+        if peek.kind != .Open || peek.name != "key" {
+            return .Err("expected <key> in top-level <dict>, got '${peek.name}'")
+        }
+        let kr = match read_xml_leaf_text(xml, peek.next_pos, "key") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        let k = kr.text
+        if k == "Label" {
+            let sr = match read_plist_string(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.label = sr.text
+            cur = sr.next_pos
+        } else if k == "Program" {
+            let sr = match read_plist_string(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if spec.program.is_empty() {
+                spec.program = sr.text
+            }
+            cur = sr.next_pos
+        } else if k == "ProgramArguments" {
+            let ar = match read_plist_string_array(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            if !ar.items.is_empty() {
+                spec.program = ar.items[0u64].clone()
+                let rest: Vec<str> = []
+                for i in 1u64..ar.items.len() {
+                    rest.push(ar.items[i].clone())
+                }
+                spec.args = rest
+            }
+            cur = ar.next_pos
+        } else if k == "WorkingDirectory" {
+            let sr = match read_plist_string(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.working_directory = sr.text
+            cur = sr.next_pos
+        } else if k == "UserName" {
+            let sr = match read_plist_string(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.user = sr.text
+            cur = sr.next_pos
+        } else if k == "GroupName" {
+            let sr = match read_plist_string(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.group = sr.text
+            cur = sr.next_pos
+        } else if k == "EnvironmentVariables" {
+            cur = match parse_env_dict(xml, kr.next_pos, mut spec.env) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+        } else if k == "KeepAlive" {
+            cur = match parse_keep_alive_value(xml, kr.next_pos, mut spec) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+        } else if k == "RunAtLoad" {
+            let br = match read_plist_bool(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.run_at_load = br.value
+            cur = br.next_pos
+        } else if k == "ThrottleInterval" {
+            let ir = match read_plist_int(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.has_throttle_interval = true
+            spec.throttle_interval_sec = if ir.value < 0i64 { 0u64 } else { ir.value.to_u64() }
+            cur = ir.next_pos
+        } else if k == "StandardOutPath" {
+            let sr = match read_plist_string(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.stdout_path = sr.text
+            cur = sr.next_pos
+        } else if k == "StandardErrorPath" {
+            let sr = match read_plist_string(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.stderr_path = sr.text
+            cur = sr.next_pos
+        } else if k == "StartInterval" {
+            let ir = match read_plist_int(xml, kr.next_pos) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            spec.schedule.has_start_interval = true
+            spec.schedule.start_interval_sec = if ir.value < 0i64 { 0u64 } else { ir.value.to_u64() }
+            cur = ir.next_pos
+        } else if k == "StartCalendarInterval" {
+            cur = match parse_calendar_value(xml, kr.next_pos, mut spec.schedule) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+            if !spec.schedule.calendar_intervals.is_empty() && spec.schedule.on_calendar.is_empty() {
+                spec.schedule.on_calendar = calendar_interval_to_on_calendar(spec.schedule.calendar_intervals[0u64])
+            }
+        } else if k == "SoftResourceLimits" || k == "HardResourceLimits" {
+            cur = match parse_resource_limits_dict(xml, kr.next_pos, mut spec.limits) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            cur = match skip_plist_value(xml, kr.next_pos, 1u64) {
+                .Ok(np) => np,
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    if !closed_dict {
+        return .Err("unterminated top-level <dict>")
+    }
+    let close_plist = match read_xml_tag(xml, cur) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if close_plist.kind != .Close || close_plist.name != "plist" {
+        return .Err("XML tag mismatch: expected </plist>, got '${close_plist.name}'")
+    }
+    let trailing = match skip_xml_ws_and_prolog(xml, close_plist.next_pos) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if trailing < xml.len() {
+        return .Err("unexpected trailing content after </plist>")
+    }
+    .Ok(spec)
+}
+
+priv fn push_plist_kv_str(mut out: std.bytes.Bytes, indent: str, k: str, v: str) {
+    out.push_str("${indent}<key>${su_xml_escape(k)}</key>\n")
+    out.push_str("${indent}<string>${su_xml_escape(v)}</string>\n")
+}
+
+priv fn push_plist_kv_int(mut out: std.bytes.Bytes, indent: str, k: str, v: i64) {
+    out.push_str("${indent}<key>${su_xml_escape(k)}</key>\n")
+    out.push_str("${indent}<integer>${v}</integer>\n")
+}
+
+priv fn push_plist_kv_u64(mut out: std.bytes.Bytes, indent: str, k: str, v: u64) {
+    out.push_str("${indent}<key>${su_xml_escape(k)}</key>\n")
+    out.push_str("${indent}<integer>${v}</integer>\n")
+}
+
+priv fn push_plist_kv_bool(mut out: std.bytes.Bytes, indent: str, k: str, v: bool) {
+    out.push_str("${indent}<key>${su_xml_escape(k)}</key>\n")
+    if v {
+        out.push_str("${indent}<true/>\n")
+    } else {
+        out.push_str("${indent}<false/>\n")
+    }
+}
+
+priv fn push_calendar_dict_xml(mut out: std.bytes.Bytes, indent: str, ci: CalendarInterval) {
+    let inner = "${indent}  "
+    out.push_str("${indent}<dict>\n")
+    if ci.has_month { push_plist_kv_int(mut out, inner, "Month", ci.month) }
+    if ci.has_day { push_plist_kv_int(mut out, inner, "Day", ci.day) }
+    if ci.has_weekday { push_plist_kv_int(mut out, inner, "Weekday", ci.weekday) }
+    if ci.has_hour { push_plist_kv_int(mut out, inner, "Hour", ci.hour) }
+    if ci.has_minute { push_plist_kv_int(mut out, inner, "Minute", ci.minute) }
+    out.push_str("${indent}</dict>\n")
+}
+
+pub fn emit_launchd_plist(spec: ServiceSpec) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+
+    if !spec.label.is_empty() {
+        push_plist_kv_str(mut out, "  ", "Label", spec.label)
+    }
+
+    if !spec.program.is_empty() {
+        out.push_str("  <key>ProgramArguments</key>\n")
+        out.push_str("  <array>\n")
+        out.push_str("    <string>${su_xml_escape(spec.program)}</string>\n")
+        for i in 0u64..spec.args.len() {
+            out.push_str("    <string>${su_xml_escape(spec.args[i])}</string>\n")
+        }
+        out.push_str("  </array>\n")
+    }
+
+    if !spec.working_directory.is_empty() {
+        push_plist_kv_str(mut out, "  ", "WorkingDirectory", spec.working_directory)
+    }
+    if !spec.user.is_empty() {
+        push_plist_kv_str(mut out, "  ", "UserName", spec.user)
+    }
+    if !spec.group.is_empty() {
+        push_plist_kv_str(mut out, "  ", "GroupName", spec.group)
+    }
+
+    if !spec.env.is_empty() {
+        out.push_str("  <key>EnvironmentVariables</key>\n")
+        out.push_str("  <dict>\n")
+        for i in 0u64..spec.env.len() {
+            push_plist_kv_str(mut out, "    ", spec.env[i].key, spec.env[i].value)
+        }
+        out.push_str("  </dict>\n")
+    }
+
+    let run_load = spec.run_at_load || !spec.wanted_by.is_empty()
+    push_plist_kv_bool(mut out, "  ", "RunAtLoad", run_load)
+
+    match spec.restart_policy {
+        .Always => {
+            push_plist_kv_bool(mut out, "  ", "KeepAlive", true)
+        },
+        .OnFailure => {
+            out.push_str("  <key>KeepAlive</key>\n")
+            out.push_str("  <dict>\n")
+            push_plist_kv_bool(mut out, "    ", "SuccessfulExit", false)
+            out.push_str("  </dict>\n")
+        },
+        .No => {
+            push_plist_kv_bool(mut out, "  ", "KeepAlive", false)
+        },
+    }
+
+    if spec.has_throttle_interval {
+        push_plist_kv_u64(mut out, "  ", "ThrottleInterval", spec.throttle_interval_sec)
+    }
+
+    if spec.schedule.has_start_interval {
+        push_plist_kv_u64(mut out, "  ", "StartInterval", spec.schedule.start_interval_sec)
+    }
+    if !spec.schedule.calendar_intervals.is_empty() {
+        out.push_str("  <key>StartCalendarInterval</key>\n")
+        if spec.schedule.calendar_intervals.len() == 1u64 {
+            push_calendar_dict_xml(mut out, "  ", spec.schedule.calendar_intervals[0u64])
+        } else {
+            out.push_str("  <array>\n")
+            for i in 0u64..spec.schedule.calendar_intervals.len() {
+                push_calendar_dict_xml(mut out, "    ", spec.schedule.calendar_intervals[i])
+            }
+            out.push_str("  </array>\n")
+        }
+    }
+
+    let nofile = if spec.limits.has_soft_number_of_files {
+        spec.limits.soft_number_of_files
+    } else if spec.limits.has_limit_nofile {
+        spec.limits.limit_nofile
+    } else {
+        0u64
+    }
+    let mem_bytes = if spec.limits.has_soft_memory_bytes {
+        spec.limits.soft_memory_bytes
+    } else if !spec.limits.memory_max.is_empty() {
+        match su_parse_mem_bytes(spec.limits.memory_max) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    if nofile > 0u64 || mem_bytes > 0u64 {
+        out.push_str("  <key>SoftResourceLimits</key>\n")
+        out.push_str("  <dict>\n")
+        if nofile > 0u64 {
+            push_plist_kv_u64(mut out, "    ", "NumberOfFiles", nofile)
+        }
+        if mem_bytes > 0u64 {
+            push_plist_kv_u64(mut out, "    ", "ResidentSetSize", mem_bytes)
+        }
+        out.push_str("  </dict>\n")
+    }
+
+    if !spec.stdout_path.is_empty() {
+        push_plist_kv_str(mut out, "  ", "StandardOutPath", spec.stdout_path)
+    }
+    if !spec.stderr_path.is_empty() {
+        push_plist_kv_str(mut out, "  ", "StandardErrorPath", spec.stderr_path)
+    }
+
+    out.push_str("</dict>\n")
+    out.push_str("</plist>\n")
+    su_bytes_to_str(out)
+}

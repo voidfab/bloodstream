@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: MIT
+namespace bs_firewall_audit
+
+// ===========================================================================
+// Canonical Firewall Ruleset, Dual Parser (PF + nftables) & Converter
+// ===========================================================================
+
+pub struct FirewallRule {
+    pub index: u64,
+    pub line_no: u64,
+    pub action: RuleAction,
+    pub direction: Direction,
+    pub quick: bool,
+    pub log: bool,
+    pub stateful_established: bool,
+    pub iface: str,
+    pub proto: Protocol,
+    pub src: Ipv4Cidr,
+    pub dst: Ipv4Cidr,
+    pub dst_port: PortRange,
+    pub src_raw: str,
+    pub dst_raw: str,
+    pub port_raw: str,
+    pub raw_line: str,
+}
+
+pub struct FirewallRuleset {
+    pub label: str,
+    pub dialect: FirewallDialect,
+    pub table_name: str,
+    pub default_in_policy: DefaultPolicy,
+    pub default_out_policy: DefaultPolicy,
+    pub has_explicit_in_policy: bool,
+    pub has_explicit_out_policy: bool,
+    pub skip_loopback: bool,
+    pub loopback_iface: str,
+    pub rules: Vec<FirewallRule>,
+    pub parse_warnings: Vec<str>,
+}
+
+priv fn is_loopback_iface(iface: str) -> bool {
+    let low = fw_ascii_lower(fw_strip_quotes(iface))
+    low == "lo" || low == "lo0"
+}
+
+priv fn parse_proto_tok(tok: str) -> Option<Protocol> {
+    let low = fw_ascii_lower(tok)
+    if low == "tcp" { return .Some(.Tcp) }
+    if low == "udp" { return .Some(.Udp) }
+    if low == "icmp" { return .Some(.Icmp) }
+    if low == "any" || low == "all" { return .Some(.Any) }
+    .None
+}
+
+priv fn is_base_catchall_drop(r: FirewallRule, dir: Direction) -> bool {
+    if !RuleAction.is_deny(r.action) { return false }
+    let dir_ok = r.direction == .Any || r.direction == dir
+    dir_ok
+        && r.iface.is_empty()
+        && r.proto == .Any
+        && cidr_is_any(r.src)
+        && cidr_is_any(r.dst)
+        && r.dst_port.is_any
+}
+
+// ---------------------------------------------------------------------------
+// macOS / BSD pf.conf Parser
+// ---------------------------------------------------------------------------
+
+pub fn parse_pf_conf(label: str, text: str) -> Result<FirewallRuleset, str> {
+    let lines = fw_split_lines(text)
+    let rules: Vec<FirewallRule> = []
+    let warnings: Vec<str> = []
+    let skip_loopback = false
+    let loopback_iface = ""
+    let default_in = DefaultPolicy.Accept
+    let default_out = DefaultPolicy.Accept
+    let has_in_pol = false
+    let has_out_pol = false
+
+    for li in 0u64..lines.len() {
+        let line_no = li + 1u64
+        let stripped = fw_trim(fw_strip_comment(lines[li]))
+        if stripped.is_empty() { continue }
+        let toks = fw_tokenize_ws(stripped)
+        if toks.is_empty() { continue }
+        let head = fw_ascii_lower(toks[0u64])
+
+        if head == "set" {
+            if toks.len() >= 4u64
+                && fw_ascii_lower(toks[1u64]) == "skip"
+                && fw_ascii_lower(toks[2u64]) == "on" {
+                let ifn = fw_strip_quotes(toks[3u64])
+                if is_loopback_iface(ifn) {
+                    skip_loopback = true
+                    loopback_iface = ifn
+                }
+            }
+            continue
+        }
+        if head == "scrub" || head == "table" || head == "anchor" || head == "nat" || head == "rdr" {
+            continue
+        }
+        if head != "pass" && head != "block" {
+            warnings.push("line ${line_no}: unrecognized pf directive '${toks[0u64]}'")
+            continue
+        }
+
+        let action = if head == "pass" { RuleAction.Allow } else { RuleAction.Drop }
+        let dir = Direction.Any
+        let quick = false
+        let log = false
+        let iface = ""
+        let proto = Protocol.Any
+        let src = cidr_any()
+        let dst = cidr_any()
+        let dst_port = port_range_any()
+        let src_raw = "any"
+        let dst_raw = "any"
+        let port_raw = "any"
+        let in_from = false
+
+        let idx = 1u64
+        while idx < toks.len() {
+            let tk = fw_ascii_lower(toks[idx])
+            if tk == "drop" {
+                action = .Drop
+                idx += 1u64
+            } else if tk == "return" || tk == "return-rst" || tk == "return-icmp" {
+                action = .Reject
+                idx += 1u64
+            } else if tk == "in" {
+                dir = .In
+                idx += 1u64
+            } else if tk == "out" {
+                dir = .Out
+                idx += 1u64
+            } else if tk == "quick" {
+                quick = true
+                idx += 1u64
+            } else if tk == "log" || tk == "log-all" {
+                log = true
+                idx += 1u64
+                if idx < toks.len() && toks[idx].len() > 0u64 && toks[idx].byte(0u64) == 40u8 {
+                    idx += 1u64
+                }
+            } else if tk == "on" && idx + 1u64 < toks.len() {
+                iface = fw_strip_quotes(toks[idx + 1u64])
+                if is_loopback_iface(iface) && action == .Allow {
+                    skip_loopback = true
+                    loopback_iface = iface.clone()
+                }
+                idx += 2u64
+            } else if tk == "inet" || tk == "inet6" || tk == "all" {
+                idx += 1u64
+            } else if tk == "proto" && idx + 1u64 < toks.len() {
+                match parse_proto_tok(toks[idx + 1u64]) {
+                    .Some(p) => { proto = p },
+                    .None => {
+                        warnings.push("line ${line_no}: unknown proto '${toks[idx + 1u64]}'")
+                    },
+                }
+                idx += 2u64
+            } else if tk == "from" && idx + 1u64 < toks.len() {
+                in_from = true
+                let next_low = fw_ascii_lower(toks[idx + 1u64])
+                if next_low == "port" {
+                    src_raw = "any"
+                    src = cidr_any()
+                    idx += 1u64
+                } else {
+                    src_raw = toks[idx + 1u64].clone()
+                    src = parse_cidr_lenient(src_raw)
+                    idx += 2u64
+                }
+            } else if tk == "to" && idx + 1u64 < toks.len() {
+                in_from = false
+                let next_low = fw_ascii_lower(toks[idx + 1u64])
+                if next_low == "port" {
+                    dst_raw = "any"
+                    dst = cidr_any()
+                    idx += 1u64
+                } else {
+                    dst_raw = toks[idx + 1u64].clone()
+                    dst = parse_cidr_lenient(dst_raw)
+                    idx += 2u64
+                }
+            } else if tk == "port" && idx + 1u64 < toks.len() {
+                let p_idx = idx + 1u64
+                if toks[p_idx] == "=" && p_idx + 1u64 < toks.len() {
+                    p_idx += 1u64
+                }
+                let p_raw = toks[p_idx].clone()
+                if !in_from {
+                    port_raw = p_raw
+                    dst_port = parse_port_range_lenient(port_raw)
+                }
+                idx = p_idx + 1u64
+            } else if tk == "keep" || tk == "modulate" || tk == "synproxy" || tk == "no" {
+                idx += 2u64
+            } else if tk == "flags" {
+                idx += 2u64
+            } else {
+                idx += 1u64
+            }
+        }
+
+        let rule_index = rules.len() + 1u64
+        let rule = FirewallRule {
+            index: rule_index,
+            line_no,
+            action,
+            direction: dir,
+            quick,
+            log,
+            stateful_established: false,
+            iface,
+            proto,
+            src,
+            dst,
+            dst_port,
+            src_raw,
+            dst_raw,
+            port_raw,
+            raw_line: stripped,
+        }
+        if !rule.quick && is_base_catchall_drop(rule, .In) {
+            default_in = .Drop
+            has_in_pol = true
+        }
+        if !rule.quick && is_base_catchall_drop(rule, .Out) {
+            default_out = .Drop
+            has_out_pol = true
+        }
+        rules.push(move rule)
+    }
+
+    .Ok(FirewallRuleset {
+        label: label.clone(),
+        dialect: .Pf,
+        table_name: "filter",
+        default_in_policy: default_in,
+        default_out_policy: default_out,
+        has_explicit_in_policy: has_in_pol,
+        has_explicit_out_policy: has_out_pol,
+        skip_loopback,
+        loopback_iface,
+        rules,
+        parse_warnings: warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Linux nftables Parser
+// ---------------------------------------------------------------------------
+
+priv struct NftStmt {
+    pub line_no: u64,
+    pub text: str,
+}
+
+priv fn nft_split_statements(text: str) -> Vec<NftStmt> {
+    let stmts: Vec<NftStmt> = []
+    let lines = fw_split_lines(text)
+    for li in 0u64..lines.len() {
+        let line_no = li + 1u64
+        let clean = fw_strip_comment(lines[li])
+        let cur = std.bytes.Bytes.new()
+        let in_quote = false
+        for i in 0u64..clean.len() {
+            let b = clean.byte(i)
+            if b == B_DQUOTE {
+                in_quote = !in_quote
+                cur.push_byte(b)
+            } else if !in_quote && (b == B_SEMI || b == B_LBRACE || b == B_RBRACE) {
+                let s = fw_trim(fw_bytes_to_str(cur))
+                if !s.is_empty() {
+                    stmts.push(NftStmt { line_no, text: s })
+                }
+                cur = std.bytes.Bytes.new()
+                if b == B_LBRACE {
+                    stmts.push(NftStmt { line_no, text: "{" })
+                } else if b == B_RBRACE {
+                    stmts.push(NftStmt { line_no, text: "}" })
+                }
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        let rem = fw_trim(fw_bytes_to_str(cur))
+        if !rem.is_empty() {
+            stmts.push(NftStmt { line_no, text: rem })
+        }
+    }
+    stmts
+}
+
+pub fn parse_nftables(label: str, text: str) -> Result<FirewallRuleset, str> {
+    let stmts = nft_split_statements(text)
+    let rules: Vec<FirewallRule> = []
+    let warnings: Vec<str> = []
+    let table_name = "filter"
+    let default_in = DefaultPolicy.Accept
+    let default_out = DefaultPolicy.Accept
+    let has_in_pol = false
+    let has_out_pol = false
+    let skip_loopback = false
+    let loopback_iface = ""
+
+    let depth = 0u64
+    let in_chain = false
+    let chain_dir = Direction.In
+    let saw_table_or_chain = false
+
+    for si in 0u64..stmts.len() {
+        let st = stmts[si]
+        if st.text == "{" {
+            depth += 1u64
+            continue
+        }
+        if st.text == "}" {
+            if depth > 0u64 { depth -= 1u64 }
+            if depth <= 1u64 {
+                in_chain = false
+            }
+            continue
+        }
+        let toks = fw_tokenize_ws(st.text)
+        if toks.is_empty() { continue }
+        let head = fw_ascii_lower(toks[0u64])
+
+        if head == "flush" {
+            continue
+        }
+        if head == "table" {
+            saw_table_or_chain = true
+            if toks.len() >= 3u64 {
+                table_name = toks[2u64].clone()
+            } else if toks.len() >= 2u64 {
+                table_name = toks[1u64].clone()
+            }
+            continue
+        }
+        if head == "chain" {
+            saw_table_or_chain = true
+            in_chain = true
+            if toks.len() >= 2u64 {
+                let cname = fw_ascii_lower(toks[1u64])
+                if cname == "output" {
+                    chain_dir = .Out
+                } else if cname == "input" {
+                    chain_dir = .In
+                } else {
+                    chain_dir = .Any
+                }
+            }
+            continue
+        }
+
+        if head == "type" || head == "policy" {
+            let idx = 0u64
+            while idx < toks.len() {
+                let tk = fw_ascii_lower(toks[idx])
+                if tk == "hook" && idx + 1u64 < toks.len() {
+                    let hk = fw_ascii_lower(toks[idx + 1u64])
+                    if hk == "input" {
+                        chain_dir = .In
+                    } else if hk == "output" {
+                        chain_dir = .Out
+                    } else {
+                        chain_dir = .Any
+                    }
+                    idx += 2u64
+                } else if tk == "policy" && idx + 1u64 < toks.len() {
+                    let pol_s = fw_ascii_lower(toks[idx + 1u64])
+                    let pol = if pol_s == "drop" { DefaultPolicy.Drop } else { DefaultPolicy.Accept }
+                    if chain_dir == .In {
+                        default_in = pol
+                        has_in_pol = true
+                    } else if chain_dir == .Out {
+                        default_out = pol
+                        has_out_pol = true
+                    }
+                    idx += 2u64
+                } else {
+                    idx += 1u64
+                }
+            }
+            continue
+        }
+
+        if !in_chain {
+            warnings.push("line ${st.line_no}: statement outside chain ignored")
+            continue
+        }
+
+        let has_verdict = false
+        let action = RuleAction.Drop
+        let log = false
+        let stateful_established = false
+        let iface = ""
+        let proto = Protocol.Any
+        let src = cidr_any()
+        let dst = cidr_any()
+        let dst_port = port_range_any()
+        let src_raw = "any"
+        let dst_raw = "any"
+        let port_raw = "any"
+
+        let idx = 0u64
+        while idx < toks.len() {
+            let tk = fw_ascii_lower(toks[idx])
+            if (tk == "iifname" || tk == "iif" || tk == "oifname" || tk == "oif") && idx + 1u64 < toks.len() {
+                iface = fw_strip_quotes(toks[idx + 1u64])
+                idx += 2u64
+            } else if tk == "ip" && idx + 2u64 < toks.len() {
+                let sub = fw_ascii_lower(toks[idx + 1u64])
+                if sub == "saddr" {
+                    src_raw = toks[idx + 2u64].clone()
+                    src = parse_cidr_lenient(src_raw)
+                    idx += 3u64
+                } else if sub == "daddr" {
+                    dst_raw = toks[idx + 2u64].clone()
+                    dst = parse_cidr_lenient(dst_raw)
+                    idx += 3u64
+                } else if sub == "protocol" {
+                    match parse_proto_tok(toks[idx + 2u64]) {
+                        .Some(p) => { proto = p },
+                        .None => {},
+                    }
+                    idx += 3u64
+                } else {
+                    idx += 1u64
+                }
+            } else if tk == "meta" && idx + 2u64 < toks.len() {
+                let sub = fw_ascii_lower(toks[idx + 1u64])
+                if sub == "l4proto" {
+                    match parse_proto_tok(toks[idx + 2u64]) {
+                        .Some(p) => { proto = p },
+                        .None => {},
+                    }
+                    idx += 3u64
+                } else {
+                    idx += 1u64
+                }
+            } else if tk == "tcp" || tk == "udp" {
+                proto = if tk == "tcp" { Protocol.Tcp } else { Protocol.Udp }
+                if idx + 2u64 < toks.len() && fw_ascii_lower(toks[idx + 1u64]) == "dport" {
+                    port_raw = toks[idx + 2u64].clone()
+                    dst_port = parse_port_range_lenient(port_raw)
+                    idx += 3u64
+                } else if idx + 2u64 < toks.len() && fw_ascii_lower(toks[idx + 1u64]) == "sport" {
+                    idx += 3u64
+                } else {
+                    idx += 1u64
+                }
+            } else if tk == "icmp" {
+                proto = .Icmp
+                if idx + 2u64 < toks.len() && fw_ascii_lower(toks[idx + 1u64]) == "type" {
+                    idx += 3u64
+                } else {
+                    idx += 1u64
+                }
+            } else if tk == "ct" && idx + 2u64 < toks.len() {
+                if fw_ascii_lower(toks[idx + 1u64]) == "state" {
+                    let st_val = fw_ascii_lower(toks[idx + 2u64])
+                    if fw_contains(st_val, "established") || fw_contains(st_val, "related") {
+                        stateful_established = true
+                    }
+                    idx += 3u64
+                } else {
+                    idx += 1u64
+                }
+            } else if tk == "log" {
+                log = true
+                idx += 1u64
+                if idx + 1u64 < toks.len() && fw_ascii_lower(toks[idx]) == "prefix" {
+                    idx += 2u64
+                }
+            } else if tk == "counter" {
+                idx += 1u64
+            } else if tk == "accept" {
+                action = .Allow
+                has_verdict = true
+                idx += 1u64
+            } else if tk == "drop" {
+                action = .Drop
+                has_verdict = true
+                idx += 1u64
+            } else if tk == "reject" {
+                action = .Reject
+                has_verdict = true
+                idx += 1u64
+            } else {
+                idx += 1u64
+            }
+        }
+
+        if !has_verdict {
+            warnings.push("line ${st.line_no}: nft rule without verdict ignored")
+            continue
+        }
+        if is_loopback_iface(iface) && action == .Allow {
+            skip_loopback = true
+            loopback_iface = iface.clone()
+        }
+
+        let rule_index = rules.len() + 1u64
+        rules.push(FirewallRule {
+            index: rule_index,
+            line_no: st.line_no,
+            action,
+            direction: chain_dir,
+            quick: true,
+            log,
+            stateful_established,
+            iface,
+            proto,
+            src,
+            dst,
+            dst_port,
+            src_raw,
+            dst_raw,
+            port_raw,
+            raw_line: st.text.clone(),
+        })
+    }
+
+    if !saw_table_or_chain {
+        return .Err("missing nftables table or chain declaration")
+    }
+
+    .Ok(FirewallRuleset {
+        label: label.clone(),
+        dialect: .Nftables,
+        table_name,
+        default_in_policy: default_in,
+        default_out_policy: default_out,
+        has_explicit_in_policy: has_in_pol,
+        has_explicit_out_policy: has_out_pol,
+        skip_loopback,
+        loopback_iface,
+        rules,
+        parse_warnings: warnings,
+    })
+}
+
+pub fn parse_firewall(label: str, text: str) -> Result<FirewallRuleset, str> {
+    let low = fw_ascii_lower(text)
+    if (fw_contains(low, "table ") && fw_contains(low, "chain "))
+        || fw_contains(low, "type filter hook ") {
+        return parse_nftables(label, text)
+    }
+    parse_pf_conf(label, text)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Platform Converters: emit_pf_conf & emit_nftables
+// ---------------------------------------------------------------------------
+
+priv fn push_pf_rule_line(mut out: std.bytes.Bytes, r: FirewallRule) {
+    match r.action {
+        .Allow => { out.push_str("pass") },
+        .Drop => { out.push_str("block drop") },
+        .Reject => { out.push_str("block return") },
+    }
+    match r.direction {
+        .In => { out.push_str(" in") },
+        .Out => { out.push_str(" out") },
+        .Any => {},
+    }
+    if r.log {
+        out.push_str(" log")
+    }
+    if r.quick {
+        out.push_str(" quick")
+    }
+    if !r.iface.is_empty() {
+        let ifn = if fw_ascii_lower(r.iface) == "lo" { "lo0" } else { r.iface }
+        out.push_str(" on ")
+        out.push_str(ifn)
+    }
+    match r.proto {
+        .Any => {},
+        .Tcp => { out.push_str(" proto tcp") },
+        .Udp => { out.push_str(" proto udp") },
+        .Icmp => { out.push_str(" proto icmp") },
+    }
+    out.push_str(" from ")
+    out.push_str(format_cidr_pf(r.src))
+    out.push_str(" to ")
+    out.push_str(format_cidr_pf(r.dst))
+    if !r.dst_port.is_any {
+        out.push_str(" port ")
+        out.push_str(format_port_range_pf(r.dst_port))
+    }
+    out.push_byte(B_LF)
+}
+
+pub fn emit_pf_conf(rs: FirewallRuleset) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Generated by bs_firewall_audit (PF)\n")
+    if rs.skip_loopback {
+        out.push_str("set skip on lo0\n")
+    }
+
+    let has_base_in_drop = false
+    let has_base_out_drop = false
+    for i in 0u64..rs.rules.len() {
+        let r = rs.rules[i]
+        if !r.quick && is_base_catchall_drop(r, .In) {
+            has_base_in_drop = true
+        }
+        if !r.quick && is_base_catchall_drop(r, .Out) {
+            has_base_out_drop = true
+        }
+    }
+
+    if rs.default_in_policy == .Drop && !has_base_in_drop {
+        out.push_str("block drop in log all\n")
+    }
+    if rs.default_out_policy == .Drop && !has_base_out_drop {
+        out.push_str("block drop out log all\n")
+    }
+
+    for i in 0u64..rs.rules.len() {
+        let r = rs.rules[i]
+        if r.stateful_established { continue }
+        if rs.skip_loopback && is_loopback_iface(r.iface) && r.action == .Allow && cidr_is_any(r.src) && cidr_is_any(r.dst) {
+            continue
+        }
+        push_pf_rule_line(mut out, r)
+    }
+    fw_bytes_to_str(out)
+}
+
+priv fn push_nft_rule_line(mut out: std.bytes.Bytes, r: FirewallRule, dir: Direction) {
+    out.push_str("        ")
+    if !r.iface.is_empty() {
+        let ifn = if fw_ascii_lower(r.iface) == "lo0" { "lo" } else { r.iface }
+        if dir == .Out {
+            out.push_str("oifname \"")
+        } else {
+            out.push_str("iifname \"")
+        }
+        out.push_str(ifn)
+        out.push_str("\" ")
+    }
+    if r.stateful_established {
+        out.push_str("ct state established,related ")
+    }
+    if !cidr_is_any(r.src) {
+        out.push_str("ip saddr ")
+        out.push_str(format_cidr(r.src))
+        out.push_byte(B_SPACE)
+    }
+    if !cidr_is_any(r.dst) {
+        out.push_str("ip daddr ")
+        out.push_str(format_cidr(r.dst))
+        out.push_byte(B_SPACE)
+    }
+    match r.proto {
+        .Any => {
+            if !r.dst_port.is_any {
+                out.push_str("tcp dport ")
+                out.push_str(format_port_range_nft(r.dst_port))
+                out.push_byte(B_SPACE)
+            }
+        },
+        .Tcp => {
+            if !r.dst_port.is_any {
+                out.push_str("tcp dport ")
+                out.push_str(format_port_range_nft(r.dst_port))
+                out.push_byte(B_SPACE)
+            } else {
+                out.push_str("meta l4proto tcp ")
+            }
+        },
+        .Udp => {
+            if !r.dst_port.is_any {
+                out.push_str("udp dport ")
+                out.push_str(format_port_range_nft(r.dst_port))
+                out.push_byte(B_SPACE)
+            } else {
+                out.push_str("meta l4proto udp ")
+            }
+        },
+        .Icmp => {
+            out.push_str("meta l4proto icmp ")
+        },
+    }
+    if r.log {
+        out.push_str("log ")
+    }
+    match r.action {
+        .Allow => { out.push_str("accept") },
+        .Drop => { out.push_str("drop") },
+        .Reject => { out.push_str("reject") },
+    }
+    out.push_byte(B_LF)
+}
+
+pub fn emit_nftables(rs: FirewallRuleset) -> str {
+    let out = std.bytes.Bytes.new()
+    let tname = if rs.table_name.is_empty() { "filter" } else { rs.table_name }
+    out.push_str("# Generated by bs_firewall_audit (NFTABLES)\n")
+    out.push_str("table inet ")
+    out.push_str(tname)
+    out.push_str(" {\n")
+
+    out.push_str("    chain input {\n")
+    out.push_str("        type filter hook input priority 0; policy ")
+    out.push_str(DefaultPolicy.as_str(rs.default_in_policy))
+    out.push_str(";\n")
+
+    let has_lo_rule = false
+    for i in 0u64..rs.rules.len() {
+        let r = rs.rules[i]
+        if (r.direction == .In || r.direction == .Any) && is_loopback_iface(r.iface) && r.action == .Allow {
+            has_lo_rule = true
+        }
+    }
+    if rs.skip_loopback && !has_lo_rule {
+        out.push_str("        iifname \"lo\" accept\n")
+    }
+
+    for i in 0u64..rs.rules.len() {
+        let r = rs.rules[i]
+        if r.direction != .In && r.direction != .Any { continue }
+        if !r.quick && rs.default_in_policy == .Drop && is_base_catchall_drop(r, .In) {
+            continue
+        }
+        push_nft_rule_line(mut out, r, .In)
+    }
+    out.push_str("    }\n")
+
+    out.push_str("    chain output {\n")
+    out.push_str("        type filter hook output priority 0; policy ")
+    out.push_str(DefaultPolicy.as_str(rs.default_out_policy))
+    out.push_str(";\n")
+    for i in 0u64..rs.rules.len() {
+        let r = rs.rules[i]
+        if r.direction != .Out { continue }
+        if !r.quick && rs.default_out_policy == .Drop && is_base_catchall_drop(r, .Out) {
+            continue
+        }
+        push_nft_rule_line(mut out, r, .Out)
+    }
+    out.push_str("    }\n")
+    out.push_str("}\n")
+    fw_bytes_to_str(out)
+}

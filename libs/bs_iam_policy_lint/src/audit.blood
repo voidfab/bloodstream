@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: MIT
+namespace bs_iam_policy_lint
+
+pub struct AuditFinding {
+    pub rule_id: str,
+    pub severity: AuditSeverity,
+    pub statement_ref: str,
+    pub message: str,
+    pub penalty: u64,
+}
+
+@derive(Copy)
+pub struct AuditConfig {
+    pub min_pass_score: u64,
+    pub require_sid: bool,
+    pub enforce_s3_tls: bool,
+}
+
+pub fn AuditConfig.default() -> AuditConfig {
+    AuditConfig {
+        min_pass_score: DEFAULT_MIN_PASS_SCORE,
+        require_sid: true,
+        enforce_s3_tls: true,
+    }
+}
+
+pub struct IamAuditReport {
+    pub schema_version: str,
+    pub label: str,
+    pub policy_kind: PolicyKind,
+    pub policy_version: str,
+    pub policy_id: str,
+    pub score: u64,
+    pub verdict: AuditVerdict,
+    pub statement_count: u64,
+    pub allow_count: u64,
+    pub deny_count: u64,
+    pub action_wildcard_count: u64,
+    pub resource_wildcard_count: u64,
+    pub principal_wildcard_count: u64,
+    pub duplicate_sid_count: u64,
+    pub confused_deputy_safe: bool,
+    pub condition_safety_ok: bool,
+    pub s3_tls_applicable: bool,
+    pub s3_tls_enforced: bool,
+    pub findings: Vec<AuditFinding>,
+    pub receipt_sha256: str,
+}
+
+priv fn stmt_ref(stmt: IamStatement) -> str {
+    if stmt.has_sid && !stmt.sid.is_empty() {
+        stmt.sid.clone()
+    } else {
+        "stmt#${stmt.index}"
+    }
+}
+
+priv fn stmt_has_star_action(stmt: IamStatement) -> bool {
+    for i in 0u64..stmt.actions.len() {
+        let a = stmt.actions[i]
+        if a == "*" || a == "*:*" { return true }
+    }
+    false
+}
+
+priv fn stmt_has_star_resource(stmt: IamStatement) -> bool {
+    for i in 0u64..stmt.resources.len() {
+        if stmt.resources[i] == "*" { return true }
+    }
+    false
+}
+
+priv fn is_broad_wildcard_resource(r: str) -> bool {
+    if r == "*" { return true }
+    let low = ip_ascii_lower(r)
+    ip_ends_with_ci(low, ":*")
+        || ip_ends_with_ci(low, ":::*")
+        || ip_ends_with_ci(low, ":key/*")
+        || ip_ends_with_ci(low, ":secret/*")
+}
+
+priv fn stmt_has_broad_wildcard_resource(stmt: IamStatement) -> bool {
+    for i in 0u64..stmt.resources.len() {
+        if is_broad_wildcard_resource(stmt.resources[i]) { return true }
+    }
+    false
+}
+
+priv fn is_privesc_action(action: str) -> bool {
+    ip_eq_ascii_ci(action, "iam:passrole")
+        || ip_eq_ascii_ci(action, "iam:putrolepolicy")
+        || ip_eq_ascii_ci(action, "iam:attachrolepolicy")
+        || ip_eq_ascii_ci(action, "iam:createaccesskey")
+        || ip_eq_ascii_ci(action, "sts:assumerole")
+}
+
+priv fn is_service_write_wildcard(action: str) -> bool {
+    ip_eq_ascii_ci(action, "s3:*")
+        || ip_eq_ascii_ci(action, "iam:*")
+        || ip_eq_ascii_ci(action, "kms:*")
+        || ip_eq_ascii_ci(action, "ec2:*")
+        || ip_eq_ascii_ci(action, "sts:*")
+}
+
+priv fn is_exfil_or_destructive_action(action: str) -> bool {
+    ip_eq_ascii_ci(action, "s3:putbucketpolicy")
+        || ip_eq_ascii_ci(action, "kms:decrypt")
+        || ip_eq_ascii_ci(action, "secretsmanager:getsecretvalue")
+}
+
+priv fn stmt_has_service_principal(stmt: IamStatement) -> bool {
+    if !stmt.has_principal { return false }
+    for i in 0u64..stmt.principals.len() {
+        if ip_eq_ascii_ci(stmt.principals[i].kind, "Service") { return true }
+    }
+    false
+}
+
+priv fn stmt_has_confused_deputy_guard(stmt: IamStatement) -> bool {
+    for i in 0u64..stmt.conditions.len() {
+        let k = stmt.conditions[i].key_lower
+        if k == "aws:sourceaccount" || k == "aws:sourcearn" { return true }
+    }
+    false
+}
+
+priv fn stmt_has_null_guard(stmt: IamStatement, key_lower: str, require_false: bool) -> bool {
+    for i in 0u64..stmt.conditions.len() {
+        let c = stmt.conditions[i]
+        if ip_eq_ascii_ci(c.operator, "Null") && c.key_lower == key_lower {
+            if !require_false { return true }
+            for j in 0u64..c.values.len() {
+                if ip_eq_ascii_ci(c.values[j], "false") { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn strip_set_prefix(op: str) -> str {
+    if ip_starts_with_ci(op, "ForAllValues:") {
+        return ip_slice_str(op, 13u64, op.len())
+    }
+    if ip_starts_with_ci(op, "ForAnyValue:") {
+        return ip_slice_str(op, 12u64, op.len())
+    }
+    op.clone()
+}
+
+priv fn is_negated_operator_without_ifexists(op: str) -> bool {
+    let base = strip_set_prefix(op)
+    if ip_ends_with_ci(base, "IfExists") { return false }
+    ip_eq_ascii_ci(base, "StringNotEquals")
+        || ip_eq_ascii_ci(base, "StringNotEqualsIgnoreCase")
+        || ip_eq_ascii_ci(base, "StringNotLike")
+        || ip_eq_ascii_ci(base, "ArnNotEquals")
+        || ip_eq_ascii_ci(base, "ArnNotLike")
+        || ip_eq_ascii_ci(base, "NumericNotEquals")
+        || ip_eq_ascii_ci(base, "NotIpAddress")
+}
+
+priv fn policy_enforces_s3_tls(pol: IamPolicy) -> bool {
+    for i in 0u64..pol.statements.len() {
+        let st = pol.statements[i]
+        if st.effect != .Deny { continue }
+        for j in 0u64..st.conditions.len() {
+            let c = st.conditions[j]
+            if ip_eq_ascii_ci(c.operator, "Bool") && c.key_lower == "aws:securetransport" {
+                for k in 0u64..c.values.len() {
+                    if ip_eq_ascii_ci(c.values[k], "false") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_receipt_digest(
+    label: str,
+    kind: PolicyKind,
+    version: str,
+    score: u64,
+    verdict: AuditVerdict,
+    stmt_count: u64,
+    allow_count: u64,
+    deny_count: u64,
+    act_wc: u64,
+    res_wc: u64,
+    prin_wc: u64,
+    dup_sids: u64,
+    cd_safe: bool,
+    cond_ok: bool,
+    s3_tls: bool,
+    findings: [AuditFinding],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SCHEMA_VERSION)
+    out.push_str("|label=")
+    out.push_str(label)
+    out.push_str("|kind=")
+    out.push_str(PolicyKind.as_str(kind))
+    out.push_str("|ver=")
+    out.push_str(version)
+    out.push_str("|score=")
+    out.push_u64(score)
+    out.push_str("|verdict=")
+    out.push_str(AuditVerdict.as_str(verdict))
+    out.push_str("|s=")
+    out.push_u64(stmt_count)
+    out.push_byte(B_COMMA)
+    out.push_u64(allow_count)
+    out.push_byte(B_COMMA)
+    out.push_u64(deny_count)
+    out.push_str("|wc=")
+    out.push_u64(act_wc)
+    out.push_byte(B_COMMA)
+    out.push_u64(res_wc)
+    out.push_byte(B_COMMA)
+    out.push_u64(prin_wc)
+    out.push_str("|dup=")
+    out.push_u64(dup_sids)
+    out.push_str("|g=")
+    out.push_str(if cd_safe { "1" } else { "0" })
+    out.push_str(if cond_ok { "1" } else { "0" })
+    out.push_str(if s3_tls { "1" } else { "0" })
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        out.push_str("|f=")
+        out.push_str(f.rule_id)
+        out.push_byte(B_COLON)
+        out.push_str(AuditSeverity.as_str(f.severity))
+        out.push_byte(B_COLON)
+        out.push_str(f.statement_ref)
+        out.push_byte(B_COLON)
+        out.push_str(f.message)
+    }
+    sha256_hex_str(ip_bytes_to_str(out))
+}
+
+pub fn audit_policy(label: str, policy: IamPolicy, cfg: AuditConfig) -> IamAuditReport {
+    let findings: Vec<AuditFinding> = []
+    let allow_count = 0u64
+    let deny_count = 0u64
+    let action_wildcard_count = 0u64
+    let resource_wildcard_count = 0u64
+    let principal_wildcard_count = 0u64
+    let confused_deputy_safe = true
+    let condition_safety_ok = true
+
+    if policy.version != "2012-10-17" {
+        findings.push(AuditFinding {
+            rule_id: "IAM-009",
+            severity: .Med,
+            statement_ref: "policy",
+            message: "outdated policy Version '${policy.version}' (expected 2012-10-17)",
+            penalty: AuditSeverity.penalty(.Med),
+        })
+    }
+
+    for i in 0u64..policy.duplicate_sids.len() {
+        let dup = policy.duplicate_sids[i]
+        findings.push(AuditFinding {
+            rule_id: "IAM-010",
+            severity: .Med,
+            statement_ref: dup.clone(),
+            message: "duplicate Sid '${dup}' across statements",
+            penalty: AuditSeverity.penalty(.Med),
+        })
+    }
+
+    for i in 0u64..policy.statements.len() {
+        let st = policy.statements[i]
+        let sref = stmt_ref(st)
+        match st.effect {
+            .Allow => { allow_count += 1u64 },
+            .Deny => { deny_count += 1u64 },
+        }
+        if st.principal_wildcard { principal_wildcard_count += 1u64 }
+        let has_star_act = stmt_has_star_action(st)
+        let has_star_res = stmt_has_star_resource(st)
+        let has_broad_res = stmt_has_broad_wildcard_resource(st)
+        if has_star_act { action_wildcard_count += 1u64 }
+        if has_star_res { resource_wildcard_count += 1u64 }
+
+        // IAM-010: Missing Sid
+        if cfg.require_sid && (!st.has_sid || st.sid.is_empty()) {
+            findings.push(AuditFinding {
+                rule_id: "IAM-010",
+                severity: .Med,
+                statement_ref: sref.clone(),
+                message: "statement missing non-empty Sid identifier",
+                penalty: AuditSeverity.penalty(.Med),
+            })
+        }
+
+        // IAM-001: Full admin wildcard
+        if st.effect == .Allow && has_star_act && has_star_res {
+            findings.push(AuditFinding {
+                rule_id: "IAM-001",
+                severity: .Crit,
+                statement_ref: sref.clone(),
+                message: "full admin wildcard Allow Action:* on Resource:*",
+                penalty: AuditSeverity.penalty(.Crit),
+            })
+        }
+
+        // IAM-002: Public unconditioned Principal:* on Allow
+        if st.effect == .Allow && st.principal_wildcard && st.conditions.is_empty() {
+            findings.push(AuditFinding {
+                rule_id: "IAM-002",
+                severity: .Crit,
+                statement_ref: sref.clone(),
+                message: "public unconditioned Principal:* on Allow statement",
+                penalty: AuditSeverity.penalty(.Crit),
+            })
+        }
+
+        // IAM-003: Privilege-escalation action with Resource:*
+        if st.effect == .Allow && has_star_res {
+            for j in 0u64..st.actions.len() {
+                let act = st.actions[j]
+                if is_privesc_action(act) {
+                    findings.push(AuditFinding {
+                        rule_id: "IAM-003",
+                        severity: .Crit,
+                        statement_ref: sref.clone(),
+                        message: "privilege-escalation action '${act}' granted on Resource:*",
+                        penalty: AuditSeverity.penalty(.Crit),
+                    })
+                }
+            }
+        }
+
+        // IAM-004: Service trust-policy confused deputy risk
+        if st.effect == .Allow && stmt_has_service_principal(st) && !stmt_has_confused_deputy_guard(st) {
+            confused_deputy_safe = false
+            findings.push(AuditFinding {
+                rule_id: "IAM-004",
+                severity: .High,
+                statement_ref: sref.clone(),
+                message: "Service Principal Allow missing aws:SourceAccount or aws:SourceArn",
+                penalty: AuditSeverity.penalty(.High),
+            })
+        }
+
+        // IAM-005 & IAM-006: Condition set-operator & negation safety
+        for j in 0u64..st.conditions.len() {
+            let cond = st.conditions[j]
+            if st.effect == .Allow && ip_starts_with_ci(cond.operator, "ForAllValues:") {
+                if !stmt_has_null_guard(st, cond.key_lower, true) {
+                    condition_safety_ok = false
+                    findings.push(AuditFinding {
+                        rule_id: "IAM-005",
+                        severity: .High,
+                        statement_ref: sref.clone(),
+                        message: "${cond.operator} on '${cond.key}' lacks paired Null=false guard",
+                        penalty: AuditSeverity.penalty(.High),
+                    })
+                }
+            }
+            if st.effect == .Deny && ip_starts_with_ci(cond.operator, "ForAnyValue:") {
+                condition_safety_ok = false
+                findings.push(AuditFinding {
+                    rule_id: "IAM-006",
+                    severity: .High,
+                    statement_ref: sref.clone(),
+                    message: "${cond.operator} on Deny for '${cond.key}' risks empty-set bypass",
+                    penalty: AuditSeverity.penalty(.High),
+                })
+            } else if is_negated_operator_without_ifexists(cond.operator)
+                && !stmt_has_null_guard(st, cond.key_lower, false)
+            {
+                condition_safety_ok = false
+                findings.push(AuditFinding {
+                    rule_id: "IAM-006",
+                    severity: .High,
+                    statement_ref: sref.clone(),
+                    message: "negated ${cond.operator} on '${cond.key}' lacks IfExists or Null guard",
+                    penalty: AuditSeverity.penalty(.High),
+                })
+            }
+        }
+
+        // IAM-007: NotAction or NotResource paired with Allow
+        if st.effect == .Allow && (st.has_not_action || st.has_not_resource) {
+            let which = if st.has_not_action && st.has_not_resource {
+                "NotAction and NotResource"
+            } else if st.has_not_action {
+                "NotAction"
+            } else {
+                "NotResource"
+            }
+            findings.push(AuditFinding {
+                rule_id: "IAM-007",
+                severity: .High,
+                statement_ref: sref.clone(),
+                message: "${which} paired with Allow grants overly broad implicit access",
+                penalty: AuditSeverity.penalty(.High),
+            })
+        }
+
+        // IAM-008: Service-wide write wildcard on Resource:*
+        if st.effect == .Allow && has_star_res {
+            for j in 0u64..st.actions.len() {
+                let act = st.actions[j]
+                if is_service_write_wildcard(act) {
+                    action_wildcard_count += 1u64
+                    findings.push(AuditFinding {
+                        rule_id: "IAM-008",
+                        severity: .High,
+                        statement_ref: sref.clone(),
+                        message: "service-wide wildcard '${act}' granted on Resource:*",
+                        penalty: AuditSeverity.penalty(.High),
+                    })
+                }
+            }
+        }
+
+        // IAM-011: Data-exfil / destructive action with wildcard resource
+        if st.effect == .Allow && has_broad_res {
+            for j in 0u64..st.actions.len() {
+                let act = st.actions[j]
+                if is_exfil_or_destructive_action(act) {
+                    findings.push(AuditFinding {
+                        rule_id: "IAM-011",
+                        severity: .Med,
+                        statement_ref: sref.clone(),
+                        message: "sensitive action '${act}' paired with wildcard Resource",
+                        penalty: AuditSeverity.penalty(.Med),
+                    })
+                }
+            }
+        }
+    }
+
+    // IAM-012: Missing aws:SecureTransport Deny on S3 bucket policy
+    let s3_tls_applicable = policy.kind == .Bucket
+    let s3_tls_enforced = if s3_tls_applicable { policy_enforces_s3_tls(policy) } else { false }
+    if cfg.enforce_s3_tls && s3_tls_applicable && !s3_tls_enforced {
+        findings.push(AuditFinding {
+            rule_id: "IAM-012",
+            severity: .Low,
+            statement_ref: "policy",
+            message: "S3 bucket policy missing Deny aws:SecureTransport=false TLS guard",
+            penalty: AuditSeverity.penalty(.Low),
+        })
+    }
+
+    let total_penalty = 0u64
+    let has_blocking = false
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        total_penalty += f.penalty
+        if f.severity == .Crit || f.severity == .High {
+            has_blocking = true
+        }
+    }
+    let score = if total_penalty >= 100u64 { 0u64 } else { 100u64 - total_penalty }
+    let verdict = if score >= cfg.min_pass_score && !has_blocking {
+        AuditVerdict.Pass
+    } else {
+        AuditVerdict.Fail
+    }
+
+    let receipt = compute_receipt_digest(
+        label,
+        policy.kind,
+        policy.version,
+        score,
+        verdict,
+        policy.statements.len(),
+        allow_count,
+        deny_count,
+        action_wildcard_count,
+        resource_wildcard_count,
+        principal_wildcard_count,
+        policy.duplicate_sids.len(),
+        confused_deputy_safe,
+        condition_safety_ok,
+        s3_tls_enforced,
+        findings,
+    )
+
+    IamAuditReport {
+        schema_version: SCHEMA_VERSION,
+        label: label.clone(),
+        policy_kind: policy.kind,
+        policy_version: policy.version.clone(),
+        policy_id: policy.id.clone(),
+        score,
+        verdict,
+        statement_count: policy.statements.len(),
+        allow_count,
+        deny_count,
+        action_wildcard_count,
+        resource_wildcard_count,
+        principal_wildcard_count,
+        duplicate_sid_count: policy.duplicate_sids.len(),
+        confused_deputy_safe,
+        condition_safety_ok,
+        s3_tls_applicable,
+        s3_tls_enforced,
+        findings,
+        receipt_sha256: receipt,
+    }
+}
+
+pub fn audit_policy_default(label: str, policy: IamPolicy) -> IamAuditReport {
+    audit_policy(label, policy, AuditConfig.default())
+}
+
+pub fn audit_policy_json(label: str, raw: str, cfg: AuditConfig) -> Result<IamAuditReport, str> {
+    match parse_iam_policy(raw) {
+        .Ok(pol) => .Ok(audit_policy(label, pol, cfg)),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn audit_policy_json_default(label: str, raw: str) -> Result<IamAuditReport, str> {
+    audit_policy_json(label, raw, AuditConfig.default())
+}

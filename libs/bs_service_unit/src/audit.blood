@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: MIT
+namespace bs_service_unit
+
+// ===========================================================================
+// Security & Reliability Hardening Auditor (SVC-001 .. SVC-008)
+// ===========================================================================
+
+pub struct AuditFinding {
+    pub rule_id: str,
+    pub severity: AuditSeverity,
+    pub target: str,
+    pub message: str,
+    pub penalty: u64,
+}
+
+@derive(Copy)
+pub struct AuditConfig {
+    pub min_pass_score: u64,
+    pub min_throttle_sec: u64,
+    pub require_non_root: bool,
+    pub require_systemd_sandbox: bool,
+    pub require_resource_limits: bool,
+    pub require_launchd_logs: bool,
+}
+
+pub fn AuditConfig.default() -> AuditConfig {
+    AuditConfig {
+        min_pass_score: DEFAULT_MIN_PASS_SCORE,
+        min_throttle_sec: DEFAULT_MIN_THROTTLE_SEC,
+        require_non_root: true,
+        require_systemd_sandbox: true,
+        require_resource_limits: true,
+        require_launchd_logs: true,
+    }
+}
+
+pub struct RedactedEnvVar {
+    pub key: str,
+    pub value: str,
+    pub redacted: bool,
+}
+
+@derive(Copy, Eq)
+pub struct HardeningBadges {
+    pub user_ok: bool,
+    pub secrets_clean: bool,
+    pub exec_safe: bool,
+    pub throttle_ok: bool,
+    pub sandbox_ok: bool,
+    pub limits_ok: bool,
+    pub logs_ok: bool,
+    pub syntax_ok: bool,
+}
+
+pub struct ServiceAuditReport {
+    pub schema_version: str,
+    pub label: str,
+    pub platform: ServicePlatform,
+    pub score: u64,
+    pub verdict: AuditVerdict,
+    pub program: str,
+    pub user: str,
+    pub restart_policy: RestartPolicy,
+    pub throttle_sec: u64,
+    pub env_count: u64,
+    pub secret_leak_count: u64,
+    pub redacted_env: Vec<RedactedEnvVar>,
+    pub badges: HardeningBadges,
+    pub findings: Vec<AuditFinding>,
+    pub receipt_sha256: str,
+}
+
+priv fn push_finding(
+    mut findings: Vec<AuditFinding>,
+    rule_id: str,
+    severity: AuditSeverity,
+    target: str,
+    message: str,
+) {
+    findings.push(AuditFinding {
+        rule_id: rule_id.clone(),
+        severity,
+        target: target.clone(),
+        message: message.clone(),
+        penalty: AuditSeverity.penalty(severity),
+    })
+}
+
+priv fn is_safe_protect_system(val: str) -> bool {
+    let lo = su_ascii_lower(su_trim(val))
+    lo == "strict" || lo == "full"
+}
+
+priv fn has_any_resource_limit(limits: ResourceLimits) -> bool {
+    !su_trim(limits.memory_max).is_empty()
+        || limits.has_limit_nofile
+        || limits.has_soft_number_of_files
+        || limits.has_soft_memory_bytes
+}
+
+priv fn compute_receipt_digest(
+    label: str,
+    platform: ServicePlatform,
+    score: u64,
+    verdict: AuditVerdict,
+    program: str,
+    user: str,
+    restart_policy: RestartPolicy,
+    throttle_sec: u64,
+    badges: HardeningBadges,
+    redacted_env: [RedactedEnvVar],
+    findings: [AuditFinding],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SCHEMA_VERSION)
+    out.push_str("|label=")
+    out.push_str(label)
+    out.push_str("|plat=")
+    out.push_str(ServicePlatform.json_str(platform))
+    out.push_str("|score=")
+    out.push_u64(score)
+    out.push_str("|verdict=")
+    out.push_str(AuditVerdict.as_str(verdict))
+    out.push_str("|prog=")
+    out.push_str(program)
+    out.push_str("|user=")
+    out.push_str(user)
+    out.push_str("|rst=")
+    out.push_str(RestartPolicy.as_str(restart_policy))
+    out.push_str("|thr=")
+    out.push_u64(throttle_sec)
+    out.push_str("|b=")
+    out.push_str(if badges.user_ok { "1" } else { "0" })
+    out.push_str(if badges.secrets_clean { "1" } else { "0" })
+    out.push_str(if badges.exec_safe { "1" } else { "0" })
+    out.push_str(if badges.throttle_ok { "1" } else { "0" })
+    out.push_str(if badges.sandbox_ok { "1" } else { "0" })
+    out.push_str(if badges.limits_ok { "1" } else { "0" })
+    out.push_str(if badges.logs_ok { "1" } else { "0" })
+    out.push_str(if badges.syntax_ok { "1" } else { "0" })
+    for i in 0u64..redacted_env.len() {
+        out.push_str("|e=")
+        out.push_str(redacted_env[i].key)
+        out.push_byte(B_EQ)
+        out.push_str(redacted_env[i].value)
+    }
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        out.push_str("|f=")
+        out.push_str(f.rule_id)
+        out.push_byte(B_COLON)
+        out.push_str(AuditSeverity.as_str(f.severity))
+        out.push_byte(B_COLON)
+        out.push_str(f.target)
+        out.push_byte(B_COLON)
+        out.push_str(f.message)
+    }
+    sha256_hex_str(su_bytes_to_str(out))
+}
+
+priv fn finalize_report(
+    label: str,
+    platform: ServicePlatform,
+    program: str,
+    user: str,
+    restart_policy: RestartPolicy,
+    throttle_sec: u64,
+    secret_leak_count: u64,
+    move redacted_env: Vec<RedactedEnvVar>,
+    badges: HardeningBadges,
+    move findings: Vec<AuditFinding>,
+    cfg: AuditConfig,
+) -> ServiceAuditReport {
+    let total_penalty = 0u64
+    let has_blocking = false
+    for i in 0u64..findings.len() {
+        total_penalty += findings[i].penalty
+        if findings[i].severity == .Crit || findings[i].severity == .High {
+            has_blocking = true
+        }
+    }
+    let score = if total_penalty >= 100u64 { 0u64 } else { 100u64 - total_penalty }
+    let verdict = if score >= cfg.min_pass_score && !has_blocking {
+        AuditVerdict.Pass
+    } else {
+        AuditVerdict.Fail
+    }
+    let receipt = compute_receipt_digest(
+        label,
+        platform,
+        score,
+        verdict,
+        program,
+        user,
+        restart_policy,
+        throttle_sec,
+        badges,
+        redacted_env,
+        findings,
+    )
+    let env_count = redacted_env.len()
+    ServiceAuditReport {
+        schema_version: SCHEMA_VERSION,
+        label: label.clone(),
+        platform,
+        score,
+        verdict,
+        program: program.clone(),
+        user: user.clone(),
+        restart_policy,
+        throttle_sec,
+        env_count,
+        secret_leak_count,
+        redacted_env,
+        badges,
+        findings,
+        receipt_sha256: receipt,
+    }
+}
+
+pub fn audit_service_spec(spec: ServiceSpec, cfg: AuditConfig) -> ServiceAuditReport {
+    let findings: Vec<AuditFinding> = []
+    let redacted_env: Vec<RedactedEnvVar> = []
+    let secret_leak_count = 0u64
+    let badges = HardeningBadges {
+        user_ok: true,
+        secrets_clean: true,
+        exec_safe: true,
+        throttle_ok: true,
+        sandbox_ok: true,
+        limits_ok: true,
+        logs_ok: true,
+        syntax_ok: true,
+    }
+
+    // SVC-008: Required structural metadata (Label / ProgramArguments / ExecStart / Timer trigger)
+    if spec.platform == .Launchd {
+        if su_trim(spec.label).is_empty() {
+            badges.syntax_ok = false
+            push_finding(
+                mut findings,
+                "SVC-008",
+                .High,
+                "plist:Label",
+                "missing required Launchd <key>Label</key>",
+            )
+        }
+        if su_trim(spec.program).is_empty() {
+            badges.syntax_ok = false
+            push_finding(
+                mut findings,
+                "SVC-008",
+                .High,
+                "plist:Program",
+                "missing required ProgramArguments or Program",
+            )
+        }
+    } else if spec.platform == .SystemdTimer || spec.is_timer_unit {
+        if !has_timer_schedule(spec) {
+            badges.syntax_ok = false
+            push_finding(
+                mut findings,
+                "SVC-008",
+                .High,
+                "Timer:Schedule",
+                "timer unit missing OnCalendar, OnBootSec, or OnUnitActiveSec",
+            )
+        }
+    } else if spec.platform == .Systemd {
+        if su_trim(spec.program).is_empty() {
+            badges.syntax_ok = false
+            push_finding(
+                mut findings,
+                "SVC-008",
+                .High,
+                "Service:ExecStart",
+                "missing required ExecStart executable in [Service]",
+            )
+        }
+    }
+
+    // SVC-002: Hardcoded secret in Environment / EnvironmentVariables (always redact via SHA-256)
+    for i in 0u64..spec.env.len() {
+        let ev = spec.env[i]
+        if is_secret_env_key(ev.key) && !is_indirect_secret_ref(ev.value) {
+            let masked = redact_secret_value(ev.value)
+            secret_leak_count += 1u64
+            badges.secrets_clean = false
+            redacted_env.push(RedactedEnvVar {
+                key: ev.key.clone(),
+                value: masked.clone(),
+                redacted: true,
+            })
+            push_finding(
+                mut findings,
+                "SVC-002",
+                .Crit,
+                "env:${ev.key}",
+                "hardcoded secret in env ${ev.key}=${masked}",
+            )
+        } else {
+            redacted_env.push(RedactedEnvVar {
+                key: ev.key.clone(),
+                value: ev.value.clone(),
+                redacted: false,
+            })
+        }
+    }
+
+    if !spec.is_timer_unit && spec.platform != .SystemdTimer {
+        // SVC-001: Running as root or missing explicit non-root User / UserName
+        if cfg.require_non_root {
+            let u = su_trim(spec.user)
+            let u_lo = su_ascii_lower(u)
+            if u.is_empty() {
+                badges.user_ok = false
+                push_finding(
+                    mut findings,
+                    "SVC-001",
+                    .Crit,
+                    "identity:user",
+                    "missing explicit non-root User/UserName directive",
+                )
+            } else if u_lo == "root" || u == "0" {
+                badges.user_ok = false
+                push_finding(
+                    mut findings,
+                    "SVC-001",
+                    .Crit,
+                    "identity:user",
+                    "service runs as privileged root user '${u}'",
+                )
+            }
+        }
+
+        // SVC-003: Relative or world-writable executable path
+        let prog = su_trim(spec.program)
+        if !prog.is_empty() {
+            if !su_starts_with(prog, "/") || su_contains(prog, "/../") || su_ends_with(prog, "/..") {
+                badges.exec_safe = false
+                push_finding(
+                    mut findings,
+                    "SVC-003",
+                    .High,
+                    "exec:path",
+                    "relative or non-canonical executable path '${prog}'",
+                )
+            } else if is_world_writable_path(prog) {
+                badges.exec_safe = false
+                push_finding(
+                    mut findings,
+                    "SVC-003",
+                    .High,
+                    "exec:path",
+                    "executable resides in world-writable dir '${prog}'",
+                )
+            }
+        }
+
+        // SVC-004: Unthrottled KeepAlive / Restart=always crash-loop risk
+        if spec.restart_policy == .Always || spec.restart_policy == .OnFailure {
+            if spec.platform == .Launchd {
+                if !spec.has_throttle_interval || spec.throttle_interval_sec < cfg.min_throttle_sec {
+                    badges.throttle_ok = false
+                    push_finding(
+                        mut findings,
+                        "SVC-004",
+                        .High,
+                        "restart:throttle",
+                        "unthrottled KeepAlive crash-loop risk (ThrottleInterval < ${cfg.min_throttle_sec}s)",
+                    )
+                }
+            } else if spec.platform == .Systemd {
+                let bad_sec = !spec.has_throttle_interval || spec.throttle_interval_sec < cfg.min_throttle_sec
+                let bad_burst = !spec.has_start_limit_burst || spec.start_limit_burst == 0u64
+                if bad_sec || bad_burst {
+                    badges.throttle_ok = false
+                    let detail = if bad_sec && bad_burst {
+                        "missing/low RestartSec (<${cfg.min_throttle_sec}s) and StartLimitBurst"
+                    } else if bad_sec {
+                        "missing or low RestartSec (<${cfg.min_throttle_sec}s) for Restart=${RestartPolicy.as_str(spec.restart_policy)}"
+                    } else {
+                        "missing StartLimitBurst crash-loop guard for Restart=${RestartPolicy.as_str(spec.restart_policy)}"
+                    }
+                    push_finding(
+                        mut findings,
+                        "SVC-004",
+                        .High,
+                        "restart:throttle",
+                        detail,
+                    )
+                }
+            }
+        }
+
+        // SVC-005: Missing systemd sandboxing
+        if cfg.require_systemd_sandbox && spec.platform == .Systemd {
+            let missing: Vec<str> = []
+            if !spec.sandbox.has_no_new_privileges || !spec.sandbox.no_new_privileges {
+                missing.push("NoNewPrivileges=yes")
+            }
+            if !is_safe_protect_system(spec.sandbox.protect_system) {
+                missing.push("ProtectSystem=strict")
+            }
+            if !spec.sandbox.has_private_tmp || !spec.sandbox.private_tmp {
+                missing.push("PrivateTmp=yes")
+            }
+            if !missing.is_empty() {
+                badges.sandbox_ok = false
+                let joined = std.bytes.Bytes.new()
+                for i in 0u64..missing.len() {
+                    if i > 0u64 { joined.push_str(", ") }
+                    joined.push_str(missing[i])
+                }
+                push_finding(
+                    mut findings,
+                    "SVC-005",
+                    .High,
+                    "systemd:sandbox",
+                    "missing sandbox flags: ${su_bytes_to_str(joined)}",
+                )
+            }
+        }
+
+        // SVC-006: Missing memory / file-descriptor ceiling
+        if cfg.require_resource_limits && !has_any_resource_limit(spec.limits) {
+            badges.limits_ok = false
+            push_finding(
+                mut findings,
+                "SVC-006",
+                .Med,
+                "limits:ceiling",
+                "missing memory or file-descriptor ceiling (MemoryMax / SoftResourceLimits)",
+            )
+        }
+
+        // SVC-007: World-writable /tmp/ log path or missing stdout/stderr on launchd
+        let out_p = su_trim(spec.stdout_path)
+        let err_p = su_trim(spec.stderr_path)
+        let world_log = is_world_writable_path(out_p) || is_world_writable_path(err_p)
+        if world_log {
+            badges.logs_ok = false
+            push_finding(
+                mut findings,
+                "SVC-007",
+                .Med,
+                "logging:path",
+                "stdout/stderr log path points into world-writable /tmp directory",
+            )
+        } else if cfg.require_launchd_logs && spec.platform == .Launchd && (out_p.is_empty() || err_p.is_empty()) {
+            badges.logs_ok = false
+            push_finding(
+                mut findings,
+                "SVC-007",
+                .Med,
+                "logging:launchd",
+                "missing explicit StandardOutPath or StandardErrorPath on launchd",
+            )
+        }
+    }
+
+    let lbl = if !spec.label.is_empty() {
+        spec.label.clone()
+    } else if !spec.description.is_empty() {
+        spec.description.clone()
+    } else {
+        "<unnamed>"
+    }
+
+    finalize_report(
+        lbl,
+        spec.platform,
+        spec.program,
+        spec.user,
+        spec.restart_policy,
+        spec.throttle_interval_sec,
+        secret_leak_count,
+        move redacted_env,
+        badges,
+        move findings,
+        cfg,
+    )
+}
+
+pub fn audit_service_spec_default(spec: ServiceSpec) -> ServiceAuditReport {
+    audit_service_spec(spec, AuditConfig.default())
+}
+
+priv fn make_parse_error_report(
+    label: str,
+    platform: ServicePlatform,
+    target: str,
+    err_msg: str,
+    cfg: AuditConfig,
+) -> ServiceAuditReport {
+    let findings: Vec<AuditFinding> = []
+    push_finding(
+        mut findings,
+        "SVC-008",
+        .High,
+        target,
+        err_msg,
+    )
+    let badges = HardeningBadges {
+        user_ok: false,
+        secrets_clean: true,
+        exec_safe: false,
+        throttle_ok: false,
+        sandbox_ok: false,
+        limits_ok: false,
+        logs_ok: false,
+        syntax_ok: false,
+    }
+    let empty_env: Vec<RedactedEnvVar> = []
+    let lbl = if label.is_empty() { "<malformed>" } else { label.clone() }
+    finalize_report(
+        lbl,
+        platform,
+        "",
+        "",
+        .No,
+        0u64,
+        0u64,
+        move empty_env,
+        badges,
+        move findings,
+        cfg,
+    )
+}
+
+pub fn audit_launchd_plist(xml: str, cfg: AuditConfig) -> ServiceAuditReport {
+    match parse_launchd_plist(xml) {
+        .Ok(spec) => audit_service_spec(spec, cfg),
+        .Err(msg) => make_parse_error_report("<plist>", .Launchd, "plist:xml", msg, cfg),
+    }
+}
+
+pub fn audit_launchd_plist_default(xml: str) -> ServiceAuditReport {
+    audit_launchd_plist(xml, AuditConfig.default())
+}
+
+pub fn audit_systemd_unit(unit_name: str, ini: str, cfg: AuditConfig) -> ServiceAuditReport {
+    match parse_systemd_unit_named(unit_name, ini) {
+        .Ok(spec) => audit_service_spec(spec, cfg),
+        .Err(msg) => make_parse_error_report(unit_name, .Systemd, "systemd:ini", msg, cfg),
+    }
+}
+
+pub fn audit_systemd_unit_default(unit_name: str, ini: str) -> ServiceAuditReport {
+    audit_systemd_unit(unit_name, ini, AuditConfig.default())
+}
+
+pub fn detect_platform(raw: str) -> ServicePlatform {
+    let t = su_trim(raw)
+    if su_contains(t, "<plist") || su_starts_with(t, "<?xml") {
+        return .Launchd
+    }
+    if su_contains(t, "[Timer]") && !su_contains(t, "[Service]") {
+        return .SystemdTimer
+    }
+    if su_contains(t, "[Unit]") || su_contains(t, "[Service]") || su_contains(t, "[Install]") {
+        return .Systemd
+    }
+    .Unknown
+}
+
+pub fn audit_auto(unit_name: str, raw: str, cfg: AuditConfig) -> ServiceAuditReport {
+    let p = detect_platform(raw)
+    match p {
+        .Launchd => audit_launchd_plist(raw, cfg),
+        .Systemd => audit_systemd_unit(unit_name, raw, cfg),
+        .SystemdTimer => audit_systemd_unit(unit_name, raw, cfg),
+        .Unknown => make_parse_error_report(
+            unit_name,
+            .Unknown,
+            "unit:format",
+            "unrecognized service unit format (expected launchd XML plist or systemd INI)",
+            cfg,
+        ),
+    }
+}
+
+pub fn audit_auto_default(unit_name: str, raw: str) -> ServiceAuditReport {
+    audit_auto(unit_name, raw, AuditConfig.default())
+}

@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: MIT
+namespace bs_containerfile_lint
+
+pub struct AuditFinding {
+    pub rule_id: str,
+    pub severity: AuditSeverity,
+    pub line: u64,
+    pub stage_index: u64,
+    pub stage_name: str,
+    pub message: str,
+    pub penalty: u64,
+}
+
+@derive(Copy)
+pub struct AuditConfig {
+    pub min_pass_score: u64,
+    pub max_consecutive_runs: u64,
+    pub require_digest_pin: bool,
+    pub require_non_root: bool,
+    pub require_healthcheck: bool,
+}
+
+pub fn AuditConfig.default() -> AuditConfig {
+    AuditConfig {
+        min_pass_score: DEFAULT_MIN_PASS_SCORE,
+        max_consecutive_runs: DEFAULT_MAX_CONSECUTIVE_RUNS,
+        require_digest_pin: true,
+        require_non_root: true,
+        require_healthcheck: true,
+    }
+}
+
+pub struct StageSummary {
+    pub index: u64,
+    pub alias: str,
+    pub base_image: str,
+    pub pinned_digest: bool,
+    pub base_is_local_stage: bool,
+    pub layer_count: u64,
+    pub run_count: u64,
+    pub max_consecutive_runs: u64,
+    pub final_user: str,
+    pub has_healthcheck: bool,
+    pub reachable_from_final: bool,
+}
+
+pub struct ContainerfileReport {
+    pub schema_version: str,
+    pub label: str,
+    pub score: u64,
+    pub verdict: AuditVerdict,
+    pub syntax_directive: str,
+    pub total_lines: u64,
+    pub total_instructions: u64,
+    pub total_layers: u64,
+    pub has_cycle: bool,
+    pub unreachable_stages: Vec<u64>,
+    pub suppressed_count: u64,
+    pub stages: Vec<StageSummary>,
+    pub edges: Vec<StageEdge>,
+    pub findings: Vec<AuditFinding>,
+    pub receipt_sha256: str,
+}
+
+priv fn stage_display_name(st: BuildStage) -> str {
+    if !st.alias.is_empty() {
+        st.alias.clone()
+    } else {
+        "stage${st.index}"
+    }
+}
+
+priv fn is_suppressed_inst(inst: Instruction, global_supps: [str], rule_id: str) -> bool {
+    cf_vec_contains_str(inst.suppressed_rules, rule_id)
+        || cf_vec_contains_str(inst.suppressed_rules, "ALL")
+        || cf_vec_contains_str(global_supps, rule_id)
+        || cf_vec_contains_str(global_supps, "ALL")
+}
+
+priv fn is_suppressed_stage(st: BuildStage, global_supps: [str], rule_id: str) -> bool {
+    cf_vec_contains_str(st.stage_suppressions, rule_id)
+        || cf_vec_contains_str(st.stage_suppressions, "ALL")
+        || cf_vec_contains_str(global_supps, rule_id)
+        || cf_vec_contains_str(global_supps, "ALL")
+}
+
+priv fn push_finding(
+    mut findings: Vec<AuditFinding>,
+    mut suppressed_count: u64,
+    suppressed: bool,
+    rule_id: str,
+    severity: AuditSeverity,
+    line: u64,
+    stage_index: u64,
+    stage_name: str,
+    message: str,
+) {
+    if suppressed {
+        suppressed_count += 1u64
+        return
+    }
+    findings.push(AuditFinding {
+        rule_id: rule_id.clone(),
+        severity,
+        line,
+        stage_index,
+        stage_name: stage_name.clone(),
+        message: message.clone(),
+        penalty: AuditSeverity.penalty(severity),
+    })
+}
+
+priv fn is_secret_key(key: str) -> bool {
+    let u = cf_ascii_upper(key)
+    cf_contains(u, "PASSWORD")
+        || cf_contains(u, "PASSWD")
+        || cf_contains(u, "SECRET")
+        || cf_contains(u, "API_KEY")
+        || cf_contains(u, "APIKEY")
+        || cf_contains(u, "PRIVATE_KEY")
+        || cf_contains(u, "TOKEN")
+}
+
+priv fn is_literal_secret_value(val: str) -> bool {
+    let t = cf_trim(val)
+    if t.is_empty() { return false }
+    if t.byte(0u64) == B_DOLLAR { return false }
+    true
+}
+
+priv fn is_root_user(user_spec: str) -> bool {
+    let t = cf_trim(user_spec)
+    if t.is_empty() { return true }
+    let user_part = match cf_find_byte_from(t, B_COLON, 0u64) {
+        .Some(c) => cf_trim(cf_slice_str(t, 0u64, c)),
+        .None => t,
+    }
+    if user_part.is_empty() { return true }
+    cf_eq_ascii_ci(user_part, "root") || user_part == "0"
+}
+
+priv fn effective_stage_user(stages: [BuildStage], stage_idx: u64) -> str {
+    let cur = stage_idx
+    let hops = 0u64
+    while hops <= stages.len() {
+        let st = stages[cur]
+        if !st.final_user.is_empty() {
+            return st.final_user.clone()
+        }
+        match st.base_stage_idx {
+            .Some(parent) => {
+                if parent >= stages.len() || parent == cur { return "" }
+                cur = parent
+                hops += 1u64
+            },
+            .None => { return "" },
+        }
+    }
+    ""
+}
+
+priv fn effective_stage_healthcheck(stages: [BuildStage], stage_idx: u64) -> bool {
+    let cur = stage_idx
+    let hops = 0u64
+    while hops <= stages.len() {
+        let st = stages[cur]
+        if st.has_healthcheck { return true }
+        if st.healthcheck_none { return false }
+        match st.base_stage_idx {
+            .Some(parent) => {
+                if parent >= stages.len() || parent == cur { return false }
+                cur = parent
+                hops += 1u64
+            },
+            .None => { return false },
+        }
+    }
+    false
+}
+
+priv fn run_command_text(inst: Instruction) -> str {
+    if inst.form == .ExecJson {
+        let out = std.bytes.Bytes.new()
+        for i in 0u64..inst.exec_args.len() {
+            if i > 0u64 { out.push_byte(B_SPACE) }
+            out.push_str(inst.exec_args[i])
+        }
+        return cf_bytes_to_str(out)
+    }
+    inst.raw_args.clone()
+}
+
+priv fn is_shell_binary(tok: str) -> bool {
+    let low = cf_ascii_lower(tok)
+    low == "sh"
+        || low == "bash"
+        || low == "ash"
+        || low == "dash"
+        || low == "zsh"
+        || low == "ksh"
+        || cf_starts_with(low, "/bin/sh")
+        || cf_starts_with(low, "/bin/bash")
+        || cf_starts_with(low, "/usr/bin/sh")
+        || cf_starts_with(low, "/usr/bin/bash")
+}
+
+priv fn has_pipe_to_shell(cmd: str) -> bool {
+    let low = cf_ascii_lower(cmd)
+    if !cf_contains(low, "curl") && !cf_contains(low, "wget") {
+        return false
+    }
+    // Split on single '|' (not '||')
+    let n = low.len()
+    let i = 0u64
+    let seen_downloader = false
+    let seg_start = 0u64
+    while i <= n {
+        let is_single_pipe = false
+        if i < n && low.byte(i) == B_PIPE {
+            let prev_pipe = i > 0u64 && low.byte(i - 1u64) == B_PIPE
+            let next_pipe = i + 1u64 < n && low.byte(i + 1u64) == B_PIPE
+            if !prev_pipe && !next_pipe {
+                is_single_pipe = true
+            }
+        }
+        if is_single_pipe || i == n {
+            let seg = cf_trim(cf_slice_str(low, seg_start, i))
+            let toks = cf_split_ws(seg)
+            if seen_downloader {
+                for t in 0u64..toks.len() {
+                    let w = toks[t]
+                    if w == "sudo" || w == "env" || w == "/usr/bin/env" || cf_starts_with(w, "-") {
+                        continue
+                    }
+                    if is_shell_binary(w) {
+                        return true
+                    }
+                    break
+                }
+            }
+            for t in 0u64..toks.len() {
+                let w = toks[t]
+                if w == "curl" || w == "wget" || cf_starts_with(w, "/usr/bin/curl") || cf_starts_with(w, "/usr/bin/wget") {
+                    seen_downloader = true
+                }
+                if w == "&&" || w == "||" || w == ";" {
+                    seen_downloader = false
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn check_apt_get_bloat(cmd: str) -> Option<str> {
+    let low = cf_ascii_lower(cmd)
+    match cf_find_sub_from(low, "apt-get", 0u64) {
+        .None => .None,
+        .Some(ap) => {
+            let after = cf_slice_str(low, ap + 7u64, low.len())
+            if !cf_contains(after, "install") {
+                return .None
+            }
+            let has_no_rec = cf_contains(low, "--no-install-recommends")
+            let has_clean = cf_contains(low, "/var/lib/apt/lists")
+            if !has_no_rec && !has_clean {
+                return .Some("apt-get install missing --no-install-recommends and /var/lib/apt/lists cleanup")
+            }
+            if !has_no_rec {
+                return .Some("apt-get install missing --no-install-recommends")
+            }
+            if !has_clean {
+                return .Some("apt-get install missing /var/lib/apt/lists cleanup in same RUN")
+            }
+            .None
+        },
+    }
+}
+
+priv fn has_chmod_777(cmd: str) -> bool {
+    let low = cf_ascii_lower(cmd)
+    let toks = cf_split_ws(low)
+    let i = 0u64
+    while i < toks.len() {
+        let w = toks[i]
+        if w == "chmod" || cf_starts_with(w, "/bin/chmod") || cf_starts_with(w, "/usr/bin/chmod") {
+            let j = i + 1u64
+            while j < toks.len() {
+                let arg = toks[j]
+                if arg == "&&" || arg == "||" || arg == ";" || arg == "|" {
+                    break
+                }
+                if arg == "777" || arg == "0777" || arg == "a+rwx" || arg == "ugo+rwx" || arg == "+rwx" {
+                    return true
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn check_add_remote_url(inst: Instruction) -> Option<str> {
+    if inst.form == .ExecJson {
+        for i in 0u64..inst.exec_args.len() {
+            let a = cf_ascii_lower(inst.exec_args[i])
+            if cf_starts_with(a, "http://") || cf_starts_with(a, "https://") || cf_starts_with(a, "ftp://") {
+                return .Some(inst.exec_args[i].clone())
+            }
+        }
+        return .None
+    }
+    let toks = cf_split_ws(inst.raw_args)
+    for i in 0u64..toks.len() {
+        let a = cf_ascii_lower(toks[i])
+        if cf_starts_with(a, "http://") || cf_starts_with(a, "https://") || cf_starts_with(a, "ftp://") {
+            return .Some(toks[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn clone_edge(e: StageEdge) -> StageEdge {
+    StageEdge {
+        from_stage_idx: e.from_stage_idx,
+        target_ref: e.target_ref.clone(),
+        target_stage_idx: e.target_stage_idx,
+        edge_kind: e.edge_kind.clone(),
+        line: e.line,
+        valid: e.valid,
+    }
+}
+
+priv fn compute_receipt_digest(
+    label: str,
+    score: u64,
+    verdict: AuditVerdict,
+    total_lines: u64,
+    total_instructions: u64,
+    total_layers: u64,
+    has_cycle: bool,
+    suppressed_count: u64,
+    stages: [StageSummary],
+    edges: [StageEdge],
+    unreachable_stages: [u64],
+    findings: [AuditFinding],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SCHEMA_VERSION)
+    out.push_str("|label=")
+    out.push_str(label)
+    out.push_str("|score=")
+    out.push_u64(score)
+    out.push_str("|verdict=")
+    out.push_str(AuditVerdict.as_str(verdict))
+    out.push_str("|lines=")
+    out.push_u64(total_lines)
+    out.push_str("|insts=")
+    out.push_u64(total_instructions)
+    out.push_str("|layers=")
+    out.push_u64(total_layers)
+    out.push_str("|cycle=")
+    out.push_str(if has_cycle { "1" } else { "0" })
+    out.push_str("|supp=")
+    out.push_u64(suppressed_count)
+    for i in 0u64..stages.len() {
+        let s = stages[i]
+        out.push_str("|st=")
+        out.push_u64(s.index)
+        out.push_byte(B_COLON)
+        out.push_str(s.alias)
+        out.push_byte(B_COLON)
+        out.push_str(s.base_image)
+        out.push_byte(B_COLON)
+        out.push_u64(s.layer_count)
+    }
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        out.push_str("|e=")
+        out.push_u64(e.from_stage_idx)
+        out.push_str("->")
+        out.push_str(e.target_ref)
+        out.push_byte(B_COLON)
+        out.push_str(if e.valid { "1" } else { "0" })
+    }
+    for i in 0u64..unreachable_stages.len() {
+        out.push_str("|unreach=")
+        out.push_u64(unreachable_stages[i])
+    }
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        out.push_str("|f=")
+        out.push_str(f.rule_id)
+        out.push_byte(B_COLON)
+        out.push_str(AuditSeverity.as_str(f.severity))
+        out.push_byte(B_COLON)
+        out.push_u64(f.line)
+        out.push_byte(B_COLON)
+        out.push_str(f.stage_name)
+        out.push_byte(B_COLON)
+        out.push_str(f.message)
+    }
+    sha256_hex_str(cf_bytes_to_str(out))
+}
+
+pub fn audit_doc(label: str, doc: ContainerfileDoc, cfg: AuditConfig) -> ContainerfileReport {
+    let findings: Vec<AuditFinding> = []
+    let suppressed_count = 0u64
+
+    // Check global ARG secrets (CNT-003)
+    for i in 0u64..doc.global_args.len() {
+        let inst = doc.global_args[i]
+        if inst.kind == .Arg || inst.kind == .Env {
+            let pairs = parse_kv_pairs(inst.raw_args, inst.kind == .Env)
+            for p in 0u64..pairs.len() {
+                let kv = pairs[p]
+                if kv.has_value && is_secret_key(kv.key) && is_literal_secret_value(kv.value) {
+                    let red = redact_secret_value(kv.value)
+                    let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-003")
+                    push_finding(
+                        mut findings,
+                        mut suppressed_count,
+                        supp,
+                        "CNT-003",
+                        .Crit,
+                        inst.line_start,
+                        0u64,
+                        "global",
+                        "hardcoded secret in ${inst.opcode} ${kv.key}=${red}",
+                    )
+                }
+            }
+        }
+    }
+
+    // Per-stage checks
+    for si in 0u64..doc.stages.len() {
+        let st = doc.stages[si]
+        let sname = stage_display_name(st)
+
+        // CNT-001: Base image pinning
+        if cfg.require_digest_pin && !st.base_image.is_scratch && !st.base_is_local_stage {
+            let from_inst = st.instructions[0u64]
+            let is_latest = cf_eq_ascii_ci(st.base_image.tag, "latest")
+            let unpinned = !st.base_image.has_digest || !st.base_image.is_valid_sha256_digest || is_latest
+            if unpinned {
+                let reason = if is_latest {
+                    "mutable ':latest' tag on base image '${st.base_image.raw}' (pin @sha256: digest)"
+                } else if !st.base_image.has_tag && !st.base_image.has_digest {
+                    "untagged base image '${st.base_image.raw}' missing @sha256: digest"
+                } else {
+                    "base image '${st.base_image.raw}' missing valid @sha256: digest pin"
+                }
+                let supp = is_suppressed_inst(from_inst, doc.global_suppressions, "CNT-001")
+                push_finding(
+                    mut findings,
+                    mut suppressed_count,
+                    supp,
+                    "CNT-001",
+                    .High,
+                    st.from_line,
+                    si,
+                    sname,
+                    reason,
+                )
+            }
+        }
+
+        let consec_runs = 0u64
+        let reported_streak = false
+
+        for ii in 0u64..st.instructions.len() {
+            let inst = st.instructions[ii]
+
+            // CNT-012: consecutive RUN counter
+            if inst.kind == .Run {
+                consec_runs += 1u64
+                if consec_runs >= cfg.max_consecutive_runs && !reported_streak {
+                    reported_streak = true
+                    let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-012")
+                        || is_suppressed_stage(st, doc.global_suppressions, "CNT-012")
+                    push_finding(
+                        mut findings,
+                        mut suppressed_count,
+                        supp,
+                        "CNT-012",
+                        .Low,
+                        inst.line_start,
+                        si,
+                        sname,
+                        "${consec_runs}+ consecutive RUN layers in stage '${sname}' (coalesce with &&)",
+                    )
+                }
+            } else {
+                consec_runs = 0u64
+                reported_streak = false
+            }
+
+            // CNT-003: hardcoded secret in ENV / ARG
+            if inst.kind == .Env || inst.kind == .Arg {
+                let pairs = parse_kv_pairs(inst.raw_args, inst.kind == .Env)
+                for p in 0u64..pairs.len() {
+                    let kv = pairs[p]
+                    if kv.has_value && is_secret_key(kv.key) && is_literal_secret_value(kv.value) {
+                        let red = redact_secret_value(kv.value)
+                        let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-003")
+                        push_finding(
+                            mut findings,
+                            mut suppressed_count,
+                            supp,
+                            "CNT-003",
+                            .Crit,
+                            inst.line_start,
+                            si,
+                            sname,
+                            "hardcoded secret in ${inst.opcode} ${kv.key}=${red}",
+                        )
+                    }
+                }
+            }
+
+            // CNT-004: remote ADD http:// / https://
+            if inst.kind == .Add {
+                match check_add_remote_url(inst) {
+                    .Some(url) => {
+                        let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-004")
+                        push_finding(
+                            mut findings,
+                            mut suppressed_count,
+                            supp,
+                            "CNT-004",
+                            .High,
+                            inst.line_start,
+                            si,
+                            sname,
+                            "unsafe remote ADD '${url}' (use COPY or verified curl+sha256)",
+                        )
+                    },
+                    .None => {},
+                }
+            }
+
+            // CNT-005, CNT-006, CNT-010 (chmod 777) on RUN
+            if inst.kind == .Run {
+                let cmd = run_command_text(inst)
+                if has_pipe_to_shell(cmd) {
+                    let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-005")
+                    push_finding(
+                        mut findings,
+                        mut suppressed_count,
+                        supp,
+                        "CNT-005",
+                        .High,
+                        inst.line_start,
+                        si,
+                        sname,
+                        "piping remote download into shell (curl/wget | sh/bash)",
+                    )
+                }
+                match check_apt_get_bloat(cmd) {
+                    .Some(msg) => {
+                        let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-006")
+                        push_finding(
+                            mut findings,
+                            mut suppressed_count,
+                            supp,
+                            "CNT-006",
+                            .Med,
+                            inst.line_start,
+                            si,
+                            sname,
+                            msg,
+                        )
+                    },
+                    .None => {},
+                }
+                if has_chmod_777(cmd) {
+                    let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-010")
+                    push_finding(
+                        mut findings,
+                        mut suppressed_count,
+                        supp,
+                        "CNT-010",
+                        .High,
+                        inst.line_start,
+                        si,
+                        sname,
+                        "world-writable chmod 777 / a+rwx in RUN layer",
+                    )
+                }
+            }
+
+            // CNT-008: relative WORKDIR
+            if inst.kind == .Workdir {
+                let wd = cf_unquote(inst.raw_args)
+                if wd.is_empty() || wd.byte(0u64) != B_SLASH {
+                    let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-008")
+                    push_finding(
+                        mut findings,
+                        mut suppressed_count,
+                        supp,
+                        "CNT-008",
+                        .Med,
+                        inst.line_start,
+                        si,
+                        sname,
+                        "relative WORKDIR '${wd}' (must be absolute '/...')",
+                    )
+                }
+            }
+
+            // CNT-009: shell-form ENTRYPOINT / CMD
+            if inst.kind == .Entrypoint || inst.kind == .Cmd {
+                if inst.form != .ExecJson {
+                    let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-009")
+                    push_finding(
+                        mut findings,
+                        mut suppressed_count,
+                        supp,
+                        "CNT-009",
+                        .Med,
+                        inst.line_start,
+                        si,
+                        sname,
+                        "shell-form ${inst.opcode} breaks PID 1 SIGTERM delivery (use JSON exec array)",
+                    )
+                }
+            }
+
+            // CNT-010: privileged / dangerous EXPOSE port
+            if inst.kind == .Expose {
+                let toks = cf_split_ws(inst.raw_args)
+                for t in 0u64..toks.len() {
+                    let ptok = toks[t]
+                    let port_part = match cf_find_byte_from(ptok, B_SLASH, 0u64) {
+                        .Some(sl) => cf_slice_str(ptok, 0u64, sl),
+                        .None => ptok.clone(),
+                    }
+                    match cf_parse_u64(port_part) {
+                        .Some(port) => {
+                            if port == 22u64 || port == 23u64 || (port > 0u64 && port < 1024u64) {
+                                let detail = if port == 22u64 {
+                                    "dangerous SSH port EXPOSE 22"
+                                } else if port == 23u64 {
+                                    "dangerous telnet port EXPOSE 23"
+                                } else {
+                                    "privileged port EXPOSE ${port} (< 1024)"
+                                }
+                                let supp = is_suppressed_inst(inst, doc.global_suppressions, "CNT-010")
+                                push_finding(
+                                    mut findings,
+                                    mut suppressed_count,
+                                    supp,
+                                    "CNT-010",
+                                    .High,
+                                    inst.line_start,
+                                    si,
+                                    sname,
+                                    detail,
+                                )
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+
+    // CNT-011: invalid COPY --from=<missing> or cyclic stage graph
+    for ei in 0u64..doc.edges.len() {
+        let e = doc.edges[ei]
+        if !e.valid {
+            let st = doc.stages[e.from_stage_idx]
+            let sname = stage_display_name(st)
+            let supp = is_suppressed_stage(st, doc.global_suppressions, "CNT-011")
+            // Also check instruction-level suppression on matching line
+            for ii in 0u64..st.instructions.len() {
+                if st.instructions[ii].line_start == e.line {
+                    if is_suppressed_inst(st.instructions[ii], doc.global_suppressions, "CNT-011") {
+                        supp = true
+                    }
+                }
+            }
+            let detail = if e.edge_kind == "from" {
+                "invalid forward/self FROM stage reference '${e.target_ref}'"
+            } else {
+                "invalid COPY --from='${e.target_ref}' stage reference"
+            }
+            push_finding(
+                mut findings,
+                mut suppressed_count,
+                supp,
+                "CNT-011",
+                .High,
+                e.line,
+                e.from_stage_idx,
+                sname,
+                detail,
+            )
+        }
+    }
+    if doc.has_cycle {
+        let supp = cf_vec_contains_str(doc.global_suppressions, "CNT-011")
+            || cf_vec_contains_str(doc.global_suppressions, "ALL")
+        push_finding(
+            mut findings,
+            mut suppressed_count,
+            supp,
+            "CNT-011",
+            .High,
+            1u64,
+            0u64,
+            "dag",
+            "cyclic multi-stage dependency graph detected",
+        )
+    }
+
+    // Final stage checks: CNT-002 (non-root USER) and CNT-007 (HEALTHCHECK)
+    if !doc.stages.is_empty() {
+        let final_idx = doc.stages.len() - 1u64
+        let final_st = doc.stages[final_idx]
+        let fname = stage_display_name(final_st)
+        let eff_user = effective_stage_user(doc.stages, final_idx)
+        if cfg.require_non_root && is_root_user(eff_user) {
+            let supp = is_suppressed_stage(final_st, doc.global_suppressions, "CNT-002")
+            push_finding(
+                mut findings,
+                mut suppressed_count,
+                supp,
+                "CNT-002",
+                .Crit,
+                final_st.from_line,
+                final_idx,
+                fname,
+                "final runtime stage '${fname}' runs as root (add non-root USER)",
+            )
+        }
+        let eff_hc = effective_stage_healthcheck(doc.stages, final_idx)
+        if cfg.require_healthcheck && !eff_hc {
+            let supp = is_suppressed_stage(final_st, doc.global_suppressions, "CNT-007")
+            push_finding(
+                mut findings,
+                mut suppressed_count,
+                supp,
+                "CNT-007",
+                .Med,
+                final_st.from_line,
+                final_idx,
+                fname,
+                "final runtime stage missing HEALTHCHECK instruction",
+            )
+        }
+    }
+
+    let stage_summaries: Vec<StageSummary> = []
+    for i in 0u64..doc.stages.len() {
+        let st = doc.stages[i]
+        let eff_user = effective_stage_user(doc.stages, i)
+        let eff_hc = effective_stage_healthcheck(doc.stages, i)
+        let pinned = st.base_image.is_scratch
+            || st.base_is_local_stage
+            || (st.base_image.is_valid_sha256_digest && !cf_eq_ascii_ci(st.base_image.tag, "latest"))
+        stage_summaries.push(StageSummary {
+            index: st.index,
+            alias: st.alias.clone(),
+            base_image: st.base_image.raw.clone(),
+            pinned_digest: pinned,
+            base_is_local_stage: st.base_is_local_stage,
+            layer_count: st.layer_count,
+            run_count: st.run_count,
+            max_consecutive_runs: st.max_consecutive_runs,
+            final_user: eff_user,
+            has_healthcheck: eff_hc,
+            reachable_from_final: st.reachable_from_final,
+        })
+    }
+
+    let out_edges: Vec<StageEdge> = []
+    for i in 0u64..doc.edges.len() {
+        out_edges.push(clone_edge(doc.edges[i]))
+    }
+
+    let out_unreach: Vec<u64> = []
+    for i in 0u64..doc.unreachable_stages.len() {
+        out_unreach.push(doc.unreachable_stages[i])
+    }
+
+    let total_penalty = 0u64
+    let has_blocking = false
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        total_penalty += f.penalty
+        if f.severity == .Crit || f.severity == .High {
+            has_blocking = true
+        }
+    }
+    let score = if total_penalty >= 100u64 { 0u64 } else { 100u64 - total_penalty }
+    let verdict = if score >= cfg.min_pass_score && !has_blocking {
+        AuditVerdict.Pass
+    } else {
+        AuditVerdict.Fail
+    }
+
+    let receipt = compute_receipt_digest(
+        label,
+        score,
+        verdict,
+        doc.total_lines,
+        doc.total_instructions,
+        doc.total_layers,
+        doc.has_cycle,
+        suppressed_count,
+        stage_summaries,
+        out_edges,
+        out_unreach,
+        findings,
+    )
+
+    ContainerfileReport {
+        schema_version: SCHEMA_VERSION,
+        label: label.clone(),
+        score,
+        verdict,
+        syntax_directive: doc.syntax_directive.clone(),
+        total_lines: doc.total_lines,
+        total_instructions: doc.total_instructions,
+        total_layers: doc.total_layers,
+        has_cycle: doc.has_cycle,
+        unreachable_stages: move out_unreach,
+        suppressed_count,
+        stages: move stage_summaries,
+        edges: move out_edges,
+        findings: move findings,
+        receipt_sha256: receipt,
+    }
+}
+
+pub fn lint_containerfile(label: str, src: str, cfg: AuditConfig) -> ContainerfileReport {
+    let doc = parse_containerfile(src)
+    audit_doc(label, doc, cfg)
+}
+
+pub fn lint_containerfile_default(label: str, src: str) -> ContainerfileReport {
+    lint_containerfile(label, src, AuditConfig.default())
+}

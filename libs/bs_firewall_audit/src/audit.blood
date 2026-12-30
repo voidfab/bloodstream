@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: MIT
+namespace bs_firewall_audit
+
+// ===========================================================================
+// Packet Evaluator & Security / Shadow-Rule Auditor (FW-001 .. FW-010)
+// ===========================================================================
+
+@derive(Copy, Eq)
+pub struct PacketEvalResult {
+    pub verdict: RuleAction,
+    pub matched: bool,
+    pub matched_rule_idx: u64,
+    pub via_quick: bool,
+    pub via_default_policy: bool,
+    pub logged: bool,
+}
+
+pub struct AuditFinding {
+    pub rule_id: str,
+    pub severity: AuditSeverity,
+    pub rule_index: u64,
+    pub shadowed_by: u64,
+    pub target: str,
+    pub message: str,
+    pub penalty: u64,
+}
+
+@derive(Copy)
+pub struct AuditConfig {
+    pub min_pass_score: u64,
+    pub wide_port_threshold: u64,
+    pub require_loopback: bool,
+    pub strict_logging: bool,
+}
+
+pub fn AuditConfig.default() -> AuditConfig {
+    AuditConfig {
+        min_pass_score: DEFAULT_MIN_PASS_SCORE,
+        wide_port_threshold: DEFAULT_WIDE_PORT_THRESHOLD,
+        require_loopback: true,
+        strict_logging: false,
+    }
+}
+
+pub fn AuditConfig.strict() -> AuditConfig {
+    AuditConfig {
+        min_pass_score: DEFAULT_MIN_PASS_SCORE,
+        wide_port_threshold: DEFAULT_WIDE_PORT_THRESHOLD,
+        require_loopback: true,
+        strict_logging: true,
+    }
+}
+
+pub struct FirewallAuditReport {
+    pub schema_version: str,
+    pub label: str,
+    pub dialect: FirewallDialect,
+    pub default_in_policy: DefaultPolicy,
+    pub default_out_policy: DefaultPolicy,
+    pub skip_loopback: bool,
+    pub score: u64,
+    pub verdict: AuditVerdict,
+    pub rule_count: u64,
+    pub shadowed_count: u64,
+    pub conflict_count: u64,
+    pub redundant_count: u64,
+    pub exposed_count: u64,
+    pub invalid_count: u64,
+    pub findings: Vec<AuditFinding>,
+    pub receipt_sha256: str,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Packet Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn rule_matches_packet(
+    r: FirewallRule,
+    dir: Direction,
+    proto: Protocol,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> bool {
+    if !r.src.valid || !r.dst.valid || !r.dst_port.valid { return false }
+    if r.stateful_established { return false }
+    if is_loopback_iface(r.iface) {
+        if classify_ipv4(src_ip) != .Loopback || classify_ipv4(dst_ip) != .Loopback {
+            return false
+        }
+    }
+    if r.direction != .Any && r.direction != dir { return false }
+    if r.proto != .Any && r.proto != proto { return false }
+    if !cidr_contains_ip(r.src, src_ip) { return false }
+    if !cidr_contains_ip(r.dst, dst_ip) { return false }
+    if !port_range_contains_port(r.dst_port, dst_port) { return false }
+    true
+}
+
+pub fn eval_packet(
+    rs: FirewallRuleset,
+    dir: Direction,
+    proto: Protocol,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+) -> PacketEvalResult {
+    if rs.skip_loopback && classify_ipv4(src_ip) == .Loopback && classify_ipv4(dst_ip) == .Loopback {
+        return PacketEvalResult {
+            verdict: .Allow,
+            matched: false,
+            matched_rule_idx: 0u64,
+            via_quick: true,
+            via_default_policy: false,
+            logged: false,
+        }
+    }
+
+    let has_last = false
+    let last_verdict = RuleAction.Drop
+    let last_idx = 0u64
+    let last_log = false
+
+    for i in 0u64..rs.rules.len() {
+        let r = rs.rules[i]
+        if rule_matches_packet(r, dir, proto, src_ip, dst_ip, dst_port) {
+            if r.quick || rs.dialect == .Nftables {
+                return PacketEvalResult {
+                    verdict: r.action,
+                    matched: true,
+                    matched_rule_idx: r.index,
+                    via_quick: true,
+                    via_default_policy: false,
+                    logged: r.log,
+                }
+            }
+            has_last = true
+            last_verdict = r.action
+            last_idx = r.index
+            last_log = r.log
+        }
+    }
+
+    if has_last {
+        return PacketEvalResult {
+            verdict: last_verdict,
+            matched: true,
+            matched_rule_idx: last_idx,
+            via_quick: false,
+            via_default_policy: false,
+            logged: last_log,
+        }
+    }
+
+    let pol = if dir == .Out { rs.default_out_policy } else { rs.default_in_policy }
+    let act = if pol == .Drop { RuleAction.Drop } else { RuleAction.Allow }
+    PacketEvalResult {
+        verdict: act,
+        matched: false,
+        matched_rule_idx: 0u64,
+        via_quick: false,
+        via_default_policy: true,
+        logged: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dominance & Sensitive Port Helpers
+// ---------------------------------------------------------------------------
+
+priv fn rule_dominates(a: FirewallRule, b: FirewallRule) -> bool {
+    if !a.src.valid || !a.dst.valid || !a.dst_port.valid { return false }
+    if !b.src.valid || !b.dst.valid || !b.dst_port.valid { return false }
+    if a.stateful_established || b.stateful_established { return false }
+    if a.direction != .Any && a.direction != b.direction { return false }
+    if !a.iface.is_empty() && a.iface != b.iface { return false }
+    if a.proto != .Any && a.proto != b.proto { return false }
+    if !cidr_contains(a.src, b.src) { return false }
+    if !cidr_contains(a.dst, b.dst) { return false }
+    if !port_range_contains(a.dst_port, b.dst_port) { return false }
+    true
+}
+
+priv fn rule_identical_match(a: FirewallRule, b: FirewallRule) -> bool {
+    rule_dominates(a, b) && rule_dominates(b, a)
+}
+
+priv fn sensitive_port_name(port: u16) -> Option<str> {
+    if port == 22u16 { return .Some("22/SSH") }
+    if port == 2375u16 { return .Some("2375/Docker") }
+    if port == 3306u16 { return .Some("3306/MySQL") }
+    if port == 3389u16 { return .Some("3389/RDP") }
+    if port == 5432u16 { return .Some("5432/Postgres") }
+    if port == 6379u16 { return .Some("6379/Redis") }
+    if port == 27017u16 { return .Some("27017/Mongo") }
+    .None
+}
+
+priv fn exposed_sensitive_ports(r: PortRange) -> Vec<str> {
+    let ports: Vec<u16> = [22u16, 2375u16, 3306u16, 3389u16, 5432u16, 6379u16, 27017u16]
+    let hits: Vec<str> = []
+    if !r.valid || r.is_any { return hits }
+    for i in 0u64..ports.len() {
+        let p = ports[i]
+        if port_range_contains_port(r, p) {
+            match sensitive_port_name(p) {
+                .Some(lbl) => { hits.push(lbl) },
+                .None => {},
+            }
+        }
+    }
+    hits
+}
+
+priv fn join_str_list(xs: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(xs[i])
+    }
+    fw_bytes_to_str(out)
+}
+
+priv fn has_inbound_catchall_drop(rs: FirewallRuleset) -> bool {
+    if rs.default_in_policy == .Drop { return true }
+    let n = rs.rules.len()
+    if n == 0u64 { return false }
+    // Check trailing catch-all drop (any dialect) or non-quick base drop (PF)
+    let last = rs.rules[n - 1u64]
+    if is_base_catchall_drop(last, .In) { return true }
+    for i in 0u64..n {
+        let r = rs.rules[i]
+        if is_base_catchall_drop(r, .In) {
+            if rs.dialect == .Pf && !r.quick { return true }
+            if i == n - 1u64 { return true }
+        }
+    }
+    false
+}
+
+priv fn compute_receipt_digest(
+    label: str,
+    dialect: FirewallDialect,
+    in_pol: DefaultPolicy,
+    out_pol: DefaultPolicy,
+    skip_lo: bool,
+    score: u64,
+    verdict: AuditVerdict,
+    rule_count: u64,
+    shadowed_count: u64,
+    conflict_count: u64,
+    redundant_count: u64,
+    exposed_count: u64,
+    invalid_count: u64,
+    findings: [AuditFinding],
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SCHEMA_VERSION)
+    out.push_str("|label=")
+    out.push_str(label)
+    out.push_str("|dialect=")
+    out.push_str(FirewallDialect.as_str(dialect))
+    out.push_str("|in=")
+    out.push_str(DefaultPolicy.as_str(in_pol))
+    out.push_str("|out=")
+    out.push_str(DefaultPolicy.as_str(out_pol))
+    out.push_str("|lo=")
+    out.push_str(if skip_lo { "1" } else { "0" })
+    out.push_str("|score=")
+    out.push_u64(score)
+    out.push_str("|verdict=")
+    out.push_str(AuditVerdict.as_str(verdict))
+    out.push_str("|r=")
+    out.push_u64(rule_count)
+    out.push_str("|sh=")
+    out.push_u64(shadowed_count)
+    out.push_str("|cf=")
+    out.push_u64(conflict_count)
+    out.push_str("|rd=")
+    out.push_u64(redundant_count)
+    out.push_str("|ex=")
+    out.push_u64(exposed_count)
+    out.push_str("|iv=")
+    out.push_u64(invalid_count)
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        out.push_str("|f=")
+        out.push_str(f.rule_id)
+        out.push_byte(B_COLON)
+        out.push_str(AuditSeverity.as_str(f.severity))
+        out.push_byte(B_COLON)
+        out.push_u64(f.rule_index)
+        out.push_byte(B_COLON)
+        out.push_u64(f.shadowed_by)
+        out.push_byte(B_COLON)
+        out.push_str(f.target)
+        out.push_byte(B_COLON)
+        out.push_str(f.message)
+    }
+    sha256_hex_str(fw_bytes_to_str(out))
+}
+
+// ---------------------------------------------------------------------------
+// Main Ruleset Auditor (FW-001 .. FW-010)
+// ---------------------------------------------------------------------------
+
+pub fn audit_ruleset(rs: FirewallRuleset, cfg: AuditConfig) -> FirewallAuditReport {
+    let findings: Vec<AuditFinding> = []
+    let shadowed_count = 0u64
+    let conflict_count = 0u64
+    let redundant_count = 0u64
+    let exposed_count = 0u64
+    let invalid_count = 0u64
+
+    // FW-001 (CRIT): Permissive default policy accept on inbound without catch-all drop
+    if !has_inbound_catchall_drop(rs) {
+        findings.push(AuditFinding {
+            rule_id: "FW-001",
+            severity: .Crit,
+            rule_index: 0u64,
+            shadowed_by: 0u64,
+            target: "chain:input",
+            message: "permissive inbound policy accept without catch-all drop",
+            penalty: AuditSeverity.penalty(.Crit),
+        })
+    }
+
+    // Per-rule checks: FW-002, FW-003, FW-007, FW-008, FW-010
+    for i in 0u64..rs.rules.len() {
+        let r = rs.rules[i]
+        let tgt = "rule#${r.index}"
+
+        // FW-007 (HIGH): Invalid CIDR, non-zero host bits, or inverted port range
+        if !r.src.valid {
+            invalid_count += 1u64
+            findings.push(AuditFinding {
+                rule_id: "FW-007",
+                severity: .High,
+                rule_index: r.index,
+                shadowed_by: 0u64,
+                target: tgt.clone(),
+                message: "invalid source CIDR '${r.src_raw}'",
+                penalty: AuditSeverity.penalty(.High),
+            })
+        } else if r.src.has_host_bits {
+            invalid_count += 1u64
+            findings.push(AuditFinding {
+                rule_id: "FW-007",
+                severity: .High,
+                rule_index: r.index,
+                shadowed_by: 0u64,
+                target: tgt.clone(),
+                message: "source CIDR '${r.src_raw}' has non-zero host bits (use ${format_cidr(r.src)})",
+                penalty: AuditSeverity.penalty(.High),
+            })
+        }
+
+        if !r.dst.valid {
+            invalid_count += 1u64
+            findings.push(AuditFinding {
+                rule_id: "FW-007",
+                severity: .High,
+                rule_index: r.index,
+                shadowed_by: 0u64,
+                target: tgt.clone(),
+                message: "invalid destination CIDR '${r.dst_raw}'",
+                penalty: AuditSeverity.penalty(.High),
+            })
+        } else if r.dst.has_host_bits {
+            invalid_count += 1u64
+            findings.push(AuditFinding {
+                rule_id: "FW-007",
+                severity: .High,
+                rule_index: r.index,
+                shadowed_by: 0u64,
+                target: tgt.clone(),
+                message: "destination CIDR '${r.dst_raw}' has non-zero host bits (use ${format_cidr(r.dst)})",
+                penalty: AuditSeverity.penalty(.High),
+            })
+        }
+
+        if !r.dst_port.valid {
+            invalid_count += 1u64
+            let detail = if port_range_is_inverted(r.dst_port) {
+                "inverted port range '${r.port_raw}' (lo > hi)"
+            } else {
+                "invalid port range '${r.port_raw}'"
+            }
+            findings.push(AuditFinding {
+                rule_id: "FW-007",
+                severity: .High,
+                rule_index: r.index,
+                shadowed_by: 0u64,
+                target: tgt.clone(),
+                message: detail,
+                penalty: AuditSeverity.penalty(.High),
+            })
+        }
+
+        let is_inbound_allow = r.action == .Allow
+            && (r.direction == .In || r.direction == .Any)
+            && !r.stateful_established
+            && !is_loopback_iface(r.iface)
+
+        if is_inbound_allow && r.src.valid && r.dst.valid && r.dst_port.valid {
+            // FW-003 (CRIT): Overly broad pass in from any to any (allow-all inbound)
+            if cidr_is_any(r.src) && cidr_is_any(r.dst) && r.dst_port.is_any && r.proto != .Icmp {
+                exposed_count += 1u64
+                findings.push(AuditFinding {
+                    rule_id: "FW-003",
+                    severity: .Crit,
+                    rule_index: r.index,
+                    shadowed_by: 0u64,
+                    target: tgt.clone(),
+                    message: "overly broad allow-all inbound rule (from any to any)",
+                    penalty: AuditSeverity.penalty(.Crit),
+                })
+            }
+
+            // FW-002 (CRIT): Public 0.0.0.0/0 allow to sensitive management/DB ports
+            if cidr_is_any(r.src) && r.proto != .Icmp && !r.dst_port.is_any {
+                let hits = exposed_sensitive_ports(r.dst_port)
+                if !hits.is_empty() {
+                    exposed_count += 1u64
+                    let plist = join_str_list(hits, ",")
+                    findings.push(AuditFinding {
+                        rule_id: "FW-002",
+                        severity: .Crit,
+                        rule_index: r.index,
+                        shadowed_by: 0u64,
+                        target: tgt.clone(),
+                        message: "public 0.0.0.0/0 allow to sensitive port(s): ${plist}",
+                        penalty: AuditSeverity.penalty(.Crit),
+                    })
+                }
+            }
+
+            // FW-008 (MED): Wide exposed port range (>= 1000 ports open to 0.0.0.0/0)
+            if cidr_is_any(r.src) && r.proto != .Icmp && !r.dst_port.is_any {
+                let span = port_range_len(r.dst_port)
+                if span >= cfg.wide_port_threshold {
+                    exposed_count += 1u64
+                    findings.push(AuditFinding {
+                        rule_id: "FW-008",
+                        severity: .Med,
+                        rule_index: r.index,
+                        shadowed_by: 0u64,
+                        target: tgt.clone(),
+                        message: "wide port range ${format_port_range_pf(r.dst_port)} (${span} ports) exposed to 0.0.0.0/0",
+                        penalty: AuditSeverity.penalty(.Med),
+                    })
+                }
+            }
+        }
+
+        // FW-010 (LOW, strict mode): Missing logging on drop or sensitive-port allow rules
+        if cfg.strict_logging && !r.log && !r.stateful_established && !is_loopback_iface(r.iface) {
+            let needs_log = RuleAction.is_deny(r.action)
+                || (r.action == .Allow && r.dst_port.valid && !r.dst_port.is_any && !exposed_sensitive_ports(r.dst_port).is_empty())
+            if needs_log {
+                findings.push(AuditFinding {
+                    rule_id: "FW-010",
+                    severity: .Low,
+                    rule_index: r.index,
+                    shadowed_by: 0u64,
+                    target: tgt.clone(),
+                    message: "missing log action on drop or sensitive-port allow rule",
+                    penalty: AuditSeverity.penalty(.Low),
+                })
+            }
+        }
+    }
+
+    // Pairwise dominance checks: FW-004 (shadowed), FW-005 (conflicting), FW-006 (redundant)
+    for j in 1u64..rs.rules.len() {
+        let later = rs.rules[j]
+        for i in 0u64..j {
+            let earlier = rs.rules[i]
+            let terminating = earlier.quick || rs.dialect == .Nftables
+            if terminating && rule_dominates(earlier, later) {
+                let same_disp = RuleAction.is_deny(earlier.action) == RuleAction.is_deny(later.action)
+                let identical = rule_identical_match(earlier, later)
+                if !same_disp {
+                    shadowed_count += 1u64
+                    conflict_count += 1u64
+                    findings.push(AuditFinding {
+                        rule_id: "FW-005",
+                        severity: .High,
+                        rule_index: later.index,
+                        shadowed_by: earlier.index,
+                        target: "rule#${later.index}<-#${earlier.index}",
+                        message: "conflicting rule: earlier terminating ${RuleAction.as_str(earlier.action)} #${earlier.index} blocks ${RuleAction.as_str(later.action)} #${later.index}",
+                        penalty: AuditSeverity.penalty(.High),
+                    })
+                    break
+                } else if identical && earlier.action == later.action {
+                    shadowed_count += 1u64
+                    redundant_count += 1u64
+                    findings.push(AuditFinding {
+                        rule_id: "FW-006",
+                        severity: .Med,
+                        rule_index: later.index,
+                        shadowed_by: earlier.index,
+                        target: "rule#${later.index}<-#${earlier.index}",
+                        message: "redundant duplicate of earlier rule #${earlier.index}",
+                        penalty: AuditSeverity.penalty(.Med),
+                    })
+                    break
+                } else {
+                    shadowed_count += 1u64
+                    findings.push(AuditFinding {
+                        rule_id: "FW-004",
+                        severity: .High,
+                        rule_index: later.index,
+                        shadowed_by: earlier.index,
+                        target: "rule#${later.index}<-#${earlier.index}",
+                        message: "shadowed unreachable rule dominated by earlier terminating rule #${earlier.index}",
+                        penalty: AuditSeverity.penalty(.High),
+                    })
+                    break
+                }
+            } else if !terminating && !later.quick && rule_identical_match(earlier, later) && earlier.action == later.action {
+                redundant_count += 1u64
+                findings.push(AuditFinding {
+                    rule_id: "FW-006",
+                    severity: .Med,
+                    rule_index: later.index,
+                    shadowed_by: earlier.index,
+                    target: "rule#${later.index}<-#${earlier.index}",
+                    message: "redundant duplicate of earlier rule #${earlier.index}",
+                    penalty: AuditSeverity.penalty(.Med),
+                })
+                break
+            }
+        }
+    }
+
+    // FW-009 (LOW): Missing loopback skip/allow
+    if cfg.require_loopback && !rs.skip_loopback {
+        findings.push(AuditFinding {
+            rule_id: "FW-009",
+            severity: .Low,
+            rule_index: 0u64,
+            shadowed_by: 0u64,
+            target: "loopback",
+            message: "missing loopback skip/allow rule (lo0 / lo)",
+            penalty: AuditSeverity.penalty(.Low),
+        })
+    }
+
+    let total_penalty = 0u64
+    let has_blocking = false
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        total_penalty += f.penalty
+        if f.severity == .Crit || f.severity == .High {
+            has_blocking = true
+        }
+    }
+    let score = if total_penalty >= 100u64 { 0u64 } else { 100u64 - total_penalty }
+    let verdict = if score >= cfg.min_pass_score && !has_blocking {
+        AuditVerdict.Pass
+    } else {
+        AuditVerdict.Fail
+    }
+
+    let receipt = compute_receipt_digest(
+        rs.label,
+        rs.dialect,
+        rs.default_in_policy,
+        rs.default_out_policy,
+        rs.skip_loopback,
+        score,
+        verdict,
+        rs.rules.len(),
+        shadowed_count,
+        conflict_count,
+        redundant_count,
+        exposed_count,
+        invalid_count,
+        findings,
+    )
+
+    FirewallAuditReport {
+        schema_version: SCHEMA_VERSION,
+        label: rs.label.clone(),
+        dialect: rs.dialect,
+        default_in_policy: rs.default_in_policy,
+        default_out_policy: rs.default_out_policy,
+        skip_loopback: rs.skip_loopback,
+        score,
+        verdict,
+        rule_count: rs.rules.len(),
+        shadowed_count,
+        conflict_count,
+        redundant_count,
+        exposed_count,
+        invalid_count,
+        findings,
+        receipt_sha256: receipt,
+    }
+}
+
+pub fn audit_ruleset_default(rs: FirewallRuleset) -> FirewallAuditReport {
+    audit_ruleset(rs, AuditConfig.default())
+}
