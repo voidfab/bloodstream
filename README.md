@@ -186,6 +186,7 @@ Standalone command-line security, operations, and developer tools (`blood --froz
 | `tools/bs_bench_gate` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_geo`, `bm_media_ingest`, `bm_patch_diff`, `bm_wasm_fuel` (+) | Deterministic hot-path benchmark & regression budget gate |
 | `tools/bs_bin_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_bin_inspect` | Binary magic sniffer, Shannon entropy profiler & hexdump |
 | `tools/bs_cbor_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_cbor_cose` | RFC 8949 CBOR & RFC 9052 COSE_Sign1 dissector & canonical auditor |
+| `tools/bs_ci_lint_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_ci_yaml_lint` | CI workflow YAML SHA-pinning, permissions & injection linter |
 | `tools/bs_containerfile_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_containerfile_lint` | Dockerfile/Containerfile layer graph & CIS security linter |
 | `tools/bs_cron_sim` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_cron_sched`, `bm_terminal` | Cron expression simulator, collision detector & stagger planner |
 | `tools/bs_csv_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_table_csv` | RFC 4180 CSV/TSV schema profiler, query & data-quality gate |
@@ -193,6 +194,7 @@ Standalone command-line security, operations, and developer tools (`blood --froz
 | `tools/bs_doc_lint` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_doc_compose` | Markdown/GFM TOC generator, heading-anchor & relative-link auditor |
 | `tools/bs_env_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_config_toml` | `.env`/TOML schema validator, drift diff & secret redaction audit |
 | `tools/bs_fallow` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_build_dag` | Unused `.blood` file and unused package dependency detector |
+| `tools/bs_firewall_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_firewall_audit` | macOS `pf.conf` & Linux `nftables` CIDR shadow-rule & policy auditor |
 | `tools/bs_fleet_report` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_term_chart`, `bs_sbom_license`, `bs_otel_metrics`, `bm_build_dag` | Cross-repo manifest, SBOM, SLO & build-DAG telemetry cockpit |
 | `tools/bs_git_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_git_inspect` | Git object, SSH signature, Conventional Commit & PACK auditor |
 | `tools/bs_jq` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_json_query` | JSON query, projection, 80-col ASCII table & CI assertion CLI |
@@ -211,6 +213,7 @@ Standalone command-line security, operations, and developer tools (`blood --froz
 | `tools/bs_route_check` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_glob_match`, `bm_terminal` | Glob/gitignore routing coverage & shadowed-rule auditor |
 | `tools/bs_sbom_audit` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_sbom_license` | SPDX 2.3 / CycloneDX 1.5 SBOM & license-policy auditor |
 | `tools/bs_sec_scan_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_sec_scan` | Static CWE security rule scanner & SARIF 2.1.0 emitter |
+| `tools/bs_service_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bs_service_unit` | macOS `launchd` `.plist` & Linux `systemd` hardening auditor & converter |
 | `tools/bs_session_replay` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_event_replay`, `bm_terminal` | Trace event replay, regression diff & SVG flamegraph generator |
 | `tools/bs_sql_cli` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_sql_lite`, `bm_sql_parse` | Zero-dependency SQL query runner, EXPLAIN planner & schema linter |
 | `tools/bs_ssh_inspect` | `[.Clock, .Env, .Fs, .Stdio]` | `bm_ssh_wire` | SSH transport/KEX, `sshd_config` & `authorized_keys` auditor |
