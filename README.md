@@ -127,6 +127,7 @@ Real OS, network, media, and hardware connection adapters written in **Blood 0.0
 [1;31m[K+|[m[K `libs/bs_wasm_fuel_live` | `[.Fs, .Clock]` | `bm_wasm_fuel`, `bs_io_core` | Pure-Blood fail-closed fuel-metered WebAssembly sandbox runner (`O_NOFOLLOW`, traversal/symlink/size/fuel/memory caps), pure `HostSandbox` I/O capture (`exec_report.json`, `stdout.bin`, `stderr.bin`) & CRC32C/FNV-1a-64 `wasm_manifest.json` verifier with path-redacted JSON receipts |
 [1;31m[K+|[m[K `libs/bs_retained_ui_live` | `[.Fs, .Clock]` | `bm_retained_ui`, `bm_agent_control`, `bs_io_core` | Pure-Blood fail-closed retained UI session driver (WCAG 2.1 AA contrast gate, synchronized `ControlRegistry`, typed macro/script dispatch, modal focus trap) & atomic `a11y_tree.json`/`controls_snapshot.json`/`session_log.json`/`ui_manifest.json` snapshot verifier (`O_NOFOLLOW`, traversal/symlink guards, CRC32C/FNV-1a-64 digests & path-redacted JSON receipts) |
 [1;31m[K+|[m[K `libs/bs_tv_pipe_live` | `[.Net, .Fs, .Clock]` | `bm_agent_control`, `bm_code_video`, `bs_agent_control_live`, `bs_code_video_live`, `bs_io_core` | Pure-Blood loopback-default TV / Cast receiver HTTP/1.1 media bridge (RFC 9110 byte-range `206`/`416` `.mp4`, HLS VOD `.m3u8`, live PPM `P6` frame snapshot, `O_NOFOLLOW` guards) and D-pad remote (`/remote`) + constant-time bearer-auth JSON-RPC 2.0 (`/rpc`) agent-control bridge with atomic `0600` redacted receipts |
+| `libs/bs_notify_router` | `[.Net, .Clock, .Process]` | `std.crypto` | SSRF-guarded, SHA-256-redacted Webhook / ntfy / Pushover notification router with severity/source/category/tag filters, cooldown suppression, live loopback TCP `127.0.0.1` HTTP/1.1 POST delivery & safe-argv `https://` curl dispatch |
 
 ## Runnable CLI Examples
 
@@ -237,6 +238,7 @@ Standalone command-line security, operations, and developer tools (`blood --froz
 | `libs/bs_firewall_audit` | `[]` | macOS `pf.conf` & Linux `nftables` CIDR shadow-rule & packet auditor |
 | `libs/bs_git_inspect` | `[]` | Git object, SSH/PGP sig, PACK/pkt-line & attributes/ignore parser |
 | `libs/bs_iam_policy_lint` | `[]` | IAM & bucket policy JSON security & condition-safety linter |
+| `libs/bs_onvif_ptz` | `[]` | ONVIF Profile S/T PTZ pose clamping, preset routing, deadzone autotracking & XML-escaped SOAP 1.2 builders |
 | `libs/bs_openapi_route` | `[]` | Typed HTTP param router, collision auditor & OpenAPI 3.1 generator |
 | `libs/bs_otel_metrics` | `[]` | Prometheus/OpenMetrics codec, W3C traceparent & SRE burn-rate evaluator |
 | `libs/bs_proto_codec` | `[]` | Protobuf v3 wire encoder/decoder & `.proto` schema validator |
