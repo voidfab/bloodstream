@@ -243,6 +243,7 @@ Standalone command-line security, operations, and developer tools (`blood --froz
 | `libs/bs_openapi_route` | `[]` | Typed HTTP param router, collision auditor & OpenAPI 3.1 generator |
 | `libs/bs_otel_metrics` | `[]` | Prometheus/OpenMetrics codec, W3C traceparent & SRE burn-rate evaluator |
 | `libs/bs_proto_codec` | `[]` | Protobuf v3 wire encoder/decoder & `.proto` schema validator |
+| `libs/bs_rtsp_probe` | `[]` | RFC 2326 RTSP 1.0 & RFC 4566 SDP codec, Digest/Basic challenge parser, URL credential redactor & SSRF IPv4 helper |
 | `libs/bs_sbom_license` | `[]` | SPDX 2.3 boolean parser, license policy & CycloneDX 1.5/SPDX emitter |
 | `libs/bs_sec_scan` | `[]` | Static CWE security scanner with suppression tracking & SARIF 2.1.0 |
 | `libs/bs_semver_release` | `[]` | SemVer 2.0.0 range solver, Conventional Commits & bump engine |
