@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: MIT
+namespace bs_plugin_host
+
+priv fn pbrk_test_policy() -> PluginBreakerPolicy {
+    PluginBreakerPolicy {
+        failure_threshold: 2u64,
+        base_cooldown_ms: 1_000u64,
+        max_cooldown_ms: 8_000u64,
+        slow_call_ms: 200u64,
+        half_open_probes: 1u64,
+    }
+}
+
+test "11_plugin_breaker_closed_open_backoff_halfopen_and_reset" {
+    let reg = PluginBreakerRegistry.new(pbrk_test_policy())
+
+    // Healthy -> trips to Open on 2nd failure (1000ms cooldown)
+    assert PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 5_000u64) == .Allow
+    PluginBreakerRegistry.record_failure_at(mut reg, "plug_alpha", 5_010u64)
+    assert PluginBreakerRegistry.state_of(reg, "plug_alpha") == .Healthy
+
+    assert PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 5_020u64) == .Allow
+    PluginBreakerRegistry.record_timeout_at(mut reg, "plug_alpha", 5_030u64)
+    assert PluginBreakerRegistry.state_of(reg, "plug_alpha") == .Open
+
+    // Fast-fails with PluginCircuitOpen while cooldown active (and on backwards clock skew)
+    match PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 5_400u64) {
+        .PluginCircuitOpen { retry_after_ms } => assert retry_after_ms == 630u64,
+        _ => assert false,
+    }
+    match PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 4_900u64) {
+        .PluginCircuitOpen { retry_after_ms } => assert retry_after_ms == 1_000u64,
+        _ => assert false,
+    }
+
+    // Cooldown expires -> HalfOpen probe admitted; concurrent second call rejected
+    assert PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 6_030u64) == .AllowProbe
+    assert PluginBreakerRegistry.state_of(reg, "plug_alpha") == .HalfOpen
+    assert PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 6_035u64) is .PluginCircuitOpen { .. }
+
+    // Probe failure doubles cooldown to 2000ms
+    PluginBreakerRegistry.record_failure_at(mut reg, "plug_alpha", 6_040u64)
+    assert PluginBreakerRegistry.state_of(reg, "plug_alpha") == .Open
+    match PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 7_040u64) {
+        .PluginCircuitOpen { retry_after_ms } => assert retry_after_ms == 1_000u64,
+        _ => assert false,
+    }
+
+    // Second probe failure doubles cooldown to 4000ms
+    assert PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 8_040u64) == .AllowProbe
+    PluginBreakerRegistry.record_timeout_at(mut reg, "plug_alpha", 8_050u64)
+    match PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 8_050u64) {
+        .PluginCircuitOpen { retry_after_ms } => assert retry_after_ms == 4_000u64,
+        _ => assert false,
+    }
+
+    // Recovery probe succeeds -> Healthy and backoff resets to base_cooldown_ms
+    assert PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 12_050u64) == .AllowProbe
+    PluginBreakerRegistry.record_success_at(mut reg, "plug_alpha", 12_060u64, 30u64)
+    assert PluginBreakerRegistry.state_of(reg, "plug_alpha") == .Healthy
+
+    PluginBreakerRegistry.record_failure_at(mut reg, "plug_alpha", 13_000u64)
+    PluginBreakerRegistry.record_failure_at(mut reg, "plug_alpha", 13_010u64)
+    match PluginBreakerRegistry.allow_at(mut reg, "plug_alpha", 13_010u64) {
+        .PluginCircuitOpen { retry_after_ms } => assert retry_after_ms == 1_000u64,
+        _ => assert false,
+    }
+
+    match PluginBreakerRegistry.get_plugin(reg, "plug_alpha") {
+        .Some(e) => {
+            assert e.total_timeouts == 2u64
+            assert e.total_trips == 4u64
+            assert e.total_successes == 1u64
+        },
+        .None => assert false,
+    }
+}
+
+test "12_plugin_breaker_slow_invocations_isolation_and_redacted_health_json" {
+    let reg = PluginBreakerRegistry.new(pbrk_test_policy())
+
+    // Slow invocations (> 200ms) trip failing_plug while healthy_plug stays unaffected
+    PluginBreakerRegistry.record_success_at(mut reg, "failing_plug", 1_000u64, 250u64)
+    assert PluginBreakerRegistry.state_of(reg, "failing_plug") == .Healthy
+    PluginBreakerRegistry.record_success_at(mut reg, "failing_plug", 1_100u64, 400u64)
+    assert PluginBreakerRegistry.state_of(reg, "failing_plug") == .Open
+
+    assert PluginBreakerRegistry.allow_at(mut reg, "healthy_plug", 1_150u64) == .Allow
+    PluginBreakerRegistry.record_success_at(mut reg, "healthy_plug", 1_160u64, 15u64)
+    assert PluginBreakerRegistry.state_of(reg, "healthy_plug") == .Healthy
+
+    // Untrusted/path-like or secret-bearing IDs are hashed in telemetry JSON
+    PluginBreakerRegistry.record_failure_at(mut reg, "/Users/admin/plugins/secret_token=xyz", 1_200u64)
+
+    let js = plugin_health_json(reg, 1_300u64)
+    assert bm_json_query.parse_json(js) is .Ok(_)
+    assert js.contains("\"schema\":\"bs.plugin_health.v1\"")
+    assert js.contains("\"plugin_count\":3")
+    assert js.contains("\"open_count\":1")
+    assert js.contains("\"healthy_count\":2")
+    assert js.contains("\"plugin_id\":\"failing_plug\"")
+    assert js.contains("\"plugin_id\":\"healthy_plug\"")
+    assert js.contains("\"plugin_id\":\"plugin:")
+    assert !js.contains("/Users/")
+    assert !js.contains("secret_token")
+    assert !js.contains("xyz")
+}
+
+priv fn pbrk_read_line_from_child(mut child: std.sys.IoChild) -> Result<str, str> {
+    let acc = std.bytes.Bytes.with_capacity(64u64)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0u64..16u64 {
+        buf.clear()
+        let got = try {
+            child.read_stdout_within(mut buf, 3_000_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err(kind.message()) }
+        }
+        if got == 0u64 { break }
+        let view: [u8] = buf.view_of()
+        for i in 0u64..view.len() {
+            if view[i] == 10u8 {
+                return .Ok(acc.into_str_lossy())
+            }
+            acc.push_byte(view[i])
+        }
+    }
+    .Err("child exited before reporting ports")
+}
+
+priv fn pbrk_close_child(move child: std.sys.IoChild) -> Result<u8, str> needs { std.sys.Process } {
+    try {
+        let out = child.close()?
+        match out.status {
+            std.sys.Exit.Code { code } => .Ok(code),
+            _ => .Err("child terminated by signal"),
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+    }
+}
+
+test "13_live_loopback_plugin_fault_injection_isolates_hung_or_failing_plugin_from_healthy_plugin" {
+    provide { std.sys.Host } {
+        // Loopback plugin A fails with HTTP 500 twice, fails 1st HalfOpen probe, then recovers 200 OK.
+        // Loopback plugin B always serves HTTP 200 OK even while plugin A is tripped Open.
+        let py_srv = "import socket\nsa = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsa.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsa.bind(('127.0.0.1', 0))\nsa.listen(8)\nsa.settimeout(5.0)\nsb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsb.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsb.bind(('127.0.0.1', 0))\nsb.listen(8)\nsb.settimeout(5.0)\nprint(f'{sa.getsockname()[1]}:{sb.getsockname()[1]}', flush=True)\nfor code in [500, 500]:\n    c, _ = sa.accept()\n    while c.recv(4096): pass\n    body = b'{\"error\":\"crash\"}'\n    c.sendall(f'HTTP/1.1 {code} Err\\r\\nContent-Type: application/json\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n'.encode() + body)\n    c.close()\nc, _ = sb.accept()\nwhile c.recv(4096): pass\nbody_b = b'{\"ok\":true,\"plugin\":\"healthy_b\"}'\nc.sendall(f'HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {len(body_b)}\\r\\nConnection: close\\r\\n\\r\\n'.encode() + body_b)\nc.close()\nfor code in [500, 200]:\n    c, _ = sa.accept()\n    while c.recv(4096): pass\n    body = b'{\"recovered\":true}' if code == 200 else b'{\"error\":\"still_down\"}'\n    c.sendall(f'HTTP/1.1 {code} X\\r\\nContent-Type: application/json\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n'.encode() + body)\n    c.close()\nsa.close()\nsb.close()\n"
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, py_srv)
+        let spawned: Result<std.sys.IoChild, str> = try {
+            .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+        }
+        let child = match spawned {
+            .Ok(c) => c,
+            .Err(e) => { assert e.is_empty(); return },
+        }
+
+        let line = match pbrk_read_line_from_child(mut child) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = pbrk_close_child(move child)
+                assert e.is_empty()
+                return
+            },
+        }
+        let colon_pos = match find_byte_from(line, 58u8, 0u64) {
+            .Some(p) => p,
+            .None => {
+                let _ = pbrk_close_child(move child)
+                assert false
+                return
+            },
+        }
+        let port_a = match parse_u64_strict(slice_str(line, 0u64, colon_pos)) {
+            .Some(p) => p.to_u16(),
+            .None => {
+                let _ = pbrk_close_child(move child)
+                assert false
+                return
+            },
+        }
+        let port_b = match parse_u64_strict(ascii_trim(slice_str(line, colon_pos + 1u64, line.len()))) {
+            .Some(p) => p.to_u16(),
+            .None => {
+                let _ = pbrk_close_child(move child)
+                assert false
+                return
+            },
+        }
+
+        let ma = match parse_plugin_manifest("{\"schema_version\":\"bs.plugin.v1\",\"id\":\"flaky_a\",\"kind\":\"enricher\",\"transport\":\"http_loopback\",\"endpoint\":\"http://127.0.0.1:${port_a}/invoke\",\"hooks\":[\"enrich\"],\"timeout_ms\":3000,\"enabled\":true}") {
+            .Ok(m) => m,
+            .Err(_) => {
+                let _ = pbrk_close_child(move child)
+                assert false
+                return
+            },
+        }
+        let mb = match parse_plugin_manifest("{\"schema_version\":\"bs.plugin.v1\",\"id\":\"healthy_b\",\"kind\":\"enricher\",\"transport\":\"http_loopback\",\"endpoint\":\"http://127.0.0.1:${port_b}/invoke\",\"hooks\":[\"enrich\"],\"timeout_ms\":3000,\"enabled\":true}") {
+            .Ok(m) => m,
+            .Err(_) => {
+                let _ = pbrk_close_child(move child)
+                assert false
+                return
+            },
+        }
+        let plug_a = DiscoveredPlugin {
+            manifest: ma,
+            plugin_dir: "/tmp/ignored_a",
+            manifest_rel: "flaky_a/plugin.json",
+            valid: true,
+            error: "",
+        }
+        let plug_b = DiscoveredPlugin {
+            manifest: mb,
+            plugin_dir: "/tmp/ignored_b",
+            manifest_rel: "healthy_b/plugin.json",
+            valid: true,
+            error: "",
+        }
+
+        let reg = PluginBreakerRegistry.new(pbrk_test_policy())
+
+        // 2 consecutive 500s trip flaky_a Open (cooldown 1000ms)
+        let r1 = invoke_plugin_with_breaker(mut reg, plug_a, "enrich", "{}", 20_000u64, 20u64)
+        assert !r1.ok && r1.status_code == 500u16
+        let r2 = invoke_plugin_with_breaker(mut reg, plug_a, "enrich", "{}", 20_100u64, 20u64)
+        assert !r2.ok && r2.status_code == 500u16
+
+        // 3rd call fast-fails with PluginCircuitOpen without touching socket A
+        let r3 = invoke_plugin_with_breaker(mut reg, plug_a, "enrich", "{}", 20_500u64, 20u64)
+        assert !r3.ok
+        assert r3.status_code == 503u16
+        assert r3.latency_ms == 0u64
+        assert r3.error.contains("PluginCircuitOpen:retry_after_ms=600")
+
+        // Meanwhile healthy_b succeeds unaffected
+        let rb = invoke_plugin_with_breaker(mut reg, plug_b, "enrich", "{}", 20_550u64, 20u64)
+        assert rb.ok && rb.status_code == 200u16
+        assert rb.response_json.contains("healthy_b")
+
+        // HalfOpen probe fails at t=21100 -> re-opens with doubled 2000ms cooldown
+        let r4 = invoke_plugin_with_breaker(mut reg, plug_a, "enrich", "{}", 21_100u64, 21u64)
+        assert !r4.ok && r4.status_code == 500u16
+        let r5 = invoke_plugin_with_breaker(mut reg, plug_a, "enrich", "{}", 22_100u64, 22u64)
+        assert !r5.ok && r5.status_code == 503u16
+        assert r5.error.contains("PluginCircuitOpen:retry_after_ms=1000")
+
+        // HalfOpen probe succeeds at t=23100 -> recovers to Healthy
+        let r6 = invoke_plugin_with_breaker(mut reg, plug_a, "enrich", "{}", 23_100u64, 23u64)
+        assert r6.ok && r6.status_code == 200u16
+        assert r6.response_json.contains("recovered")
+        assert PluginBreakerRegistry.state_of(reg, "flaky_a") == .Healthy
+
+        // Telemetry JSON is valid, bounded, and leaks zero host paths or endpoints
+        let hjson = plugin_health_json(reg, 23_200u64)
+        assert bm_json_query.parse_json(hjson) is .Ok(_)
+        assert hjson.contains("\"plugin_count\":2")
+        assert hjson.contains("\"open_count\":0")
+        assert !hjson.contains("/tmp/")
+        assert !hjson.contains("/Users/")
+        assert !hjson.contains("127.0.0.1")
+
+        child.close_stdin()
+        match pbrk_close_child(move child) {
+            .Ok(code) => assert code == 0u8,
+            .Err(err) => assert err.is_empty(),
+        }
+    }
+}

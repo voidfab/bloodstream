@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: MIT
+namespace bs_notify_router
+
+pub const MAX_BREAKER_TARGETS: u64 = 256u64
+pub const BREAKER_MAX_BACKOFF_SHIFT: u64 = 6u64
+pub const BREAKER_STATUS_SCHEMA: str = "bs.notify_breaker.v1"
+
+@derive(Copy, Eq)
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+pub fn BreakerState.as_str(s: BreakerState) -> str {
+    match s {
+        .Closed => "closed",
+        .Open => "open",
+        .HalfOpen => "half_open",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BreakerDecision {
+    Admit,
+    AdmitProbe,
+    RejectOpen { retry_after_ms: u64 },
+}
+
+@derive(Copy, Eq)
+pub struct BreakerPolicy {
+    pub failure_threshold: u64,
+    pub base_cooldown_ms: u64,
+    pub max_cooldown_ms: u64,
+    pub slow_call_ms: u64,
+    pub half_open_probes: u64,
+}
+
+pub fn default_breaker_policy() -> BreakerPolicy {
+    BreakerPolicy {
+        failure_threshold: 3u64,
+        base_cooldown_ms: 5_000u64,
+        max_cooldown_ms: 300_000u64,
+        slow_call_ms: 2_500u64,
+        half_open_probes: 1u64,
+    }
+}
+
+pub struct TargetBreaker {
+    pub target_id: str,
+    pub target_hash: str,
+    pub state: BreakerState,
+    pub consecutive_failures: u64,
+    pub consecutive_trips: u64,
+    pub total_trips: u64,
+    pub total_successes: u64,
+    pub total_failures: u64,
+    pub total_slow_calls: u64,
+    pub total_rejected: u64,
+    pub opened_at_ms: u64,
+    pub open_until_ms: u64,
+    pub current_cooldown_ms: u64,
+    pub half_open_in_flight: u64,
+    pub half_open_successes: u64,
+    pub last_transition_ms: u64,
+}
+
+pub struct TargetBreakerPool {
+    pub policy: BreakerPolicy,
+    pub targets: Vec<TargetBreaker>,
+}
+
+priv fn brk_sanitize_policy(p: BreakerPolicy) -> BreakerPolicy {
+    let threshold = if p.failure_threshold == 0u64 { 1u64 } else { p.failure_threshold }
+    let base = if p.base_cooldown_ms == 0u64 { 1u64 } else { p.base_cooldown_ms }
+    let max_cd = if p.max_cooldown_ms < base { base } else { p.max_cooldown_ms }
+    let probes = if p.half_open_probes == 0u64 { 1u64 } else { p.half_open_probes }
+    BreakerPolicy {
+        failure_threshold: threshold,
+        base_cooldown_ms: base,
+        max_cooldown_ms: max_cd,
+        slow_call_ms: p.slow_call_ms,
+        half_open_probes: probes,
+    }
+}
+
+priv fn brk_saturating_add(a: u64, b: u64) -> u64 {
+    let max_u64 = 18_446_744_073_709_551_615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
+priv fn brk_compute_cooldown_ms(policy: BreakerPolicy, prior_trips: u64) -> u64 {
+    let p = brk_sanitize_policy(policy)
+    let shift = if prior_trips > BREAKER_MAX_BACKOFF_SHIFT {
+        BREAKER_MAX_BACKOFF_SHIFT
+    } else {
+        prior_trips
+    }
+    let mult = 1u64
+    for _ in 0u64..shift {
+        mult = mult * 2u64
+    }
+    if p.base_cooldown_ms > p.max_cooldown_ms / mult {
+        p.max_cooldown_ms
+    } else {
+        let cd = p.base_cooldown_ms * mult
+        if cd > p.max_cooldown_ms { p.max_cooldown_ms } else { cd }
+    }
+}
+
+priv fn brk_sha256_hex(raw: str) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        buf.push(raw.byte(i))
+    }
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
+priv fn brk_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else if end < a { a } else { end }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn brk_is_safe_target_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 64u64 { return false }
+    if s.contains("..") || s.contains("://") { return false }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 58u8
+            || b == 35u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn brk_redacted_target_id(raw: str, full_hash: str) -> str {
+    if brk_is_safe_target_id(raw) {
+        raw.clone()
+    } else {
+        let tag12 = brk_slice(full_hash, 0u64, 12u64)
+        "target:${tag12}"
+    }
+}
+
+priv fn brk_hex_nib(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn brk_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(brk_hex_nib((b >> 4u8) & 15u8))
+            out.push_byte(brk_hex_nib(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn brk_str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { return ba < bb }
+    }
+    a.len() < b.len()
+}
+
+priv fn brk_retry_after_ms(b: TargetBreaker, policy: BreakerPolicy, now_ms: u64) -> u64 {
+    match b.state {
+        .Closed => 0u64,
+        .Open => {
+            if now_ms < b.opened_at_ms {
+                if b.current_cooldown_ms > 0u64 { b.current_cooldown_ms } else { brk_sanitize_policy(policy).base_cooldown_ms }
+            } else if now_ms < b.open_until_ms {
+                b.open_until_ms - now_ms
+            } else {
+                0u64
+            }
+        },
+        .HalfOpen => {
+            let p = brk_sanitize_policy(policy)
+            if b.half_open_successes + b.half_open_in_flight < p.half_open_probes {
+                0u64
+            } else if p.base_cooldown_ms < 1_000u64 {
+                p.base_cooldown_ms
+            } else {
+                1_000u64
+            }
+        },
+    }
+}
+
+priv fn brk_trip_open(mut b: TargetBreaker, policy: BreakerPolicy, now_ms: u64) {
+    let cd = brk_compute_cooldown_ms(policy, b.consecutive_trips)
+    b.state = .Open
+    b.consecutive_trips += 1u64
+    b.total_trips += 1u64
+    b.opened_at_ms = now_ms
+    b.open_until_ms = brk_saturating_add(now_ms, cd)
+    b.current_cooldown_ms = cd
+    b.half_open_in_flight = 0u64
+    b.half_open_successes = 0u64
+    b.last_transition_ms = now_ms
+}
+
+priv fn brk_close_reset(mut b: TargetBreaker, now_ms: u64) {
+    b.state = .Closed
+    b.consecutive_failures = 0u64
+    b.consecutive_trips = 0u64
+    b.opened_at_ms = 0u64
+    b.open_until_ms = 0u64
+    b.current_cooldown_ms = 0u64
+    b.half_open_in_flight = 0u64
+    b.half_open_successes = 0u64
+    b.last_transition_ms = now_ms
+}
+
+pub fn TargetBreaker.new(target_id: str) -> TargetBreaker {
+    let full_hash = brk_sha256_hex(target_id)
+    let safe_id = brk_redacted_target_id(target_id, full_hash)
+    TargetBreaker {
+        target_id: safe_id,
+        target_hash: full_hash,
+        state: .Closed,
+        consecutive_failures: 0u64,
+        consecutive_trips: 0u64,
+        total_trips: 0u64,
+        total_successes: 0u64,
+        total_failures: 0u64,
+        total_slow_calls: 0u64,
+        total_rejected: 0u64,
+        opened_at_ms: 0u64,
+        open_until_ms: 0u64,
+        current_cooldown_ms: 0u64,
+        half_open_in_flight: 0u64,
+        half_open_successes: 0u64,
+        last_transition_ms: 0u64,
+    }
+}
+
+pub fn TargetBreaker.allow_at(mut b: TargetBreaker, policy: BreakerPolicy, now_ms: u64) -> BreakerDecision {
+    let p = brk_sanitize_policy(policy)
+    match b.state {
+        .Closed => .Admit,
+        .Open => {
+            if now_ms < b.opened_at_ms || now_ms < b.open_until_ms {
+                b.total_rejected += 1u64
+                let wait_ms = brk_retry_after_ms(b, p, now_ms)
+                return .RejectOpen { retry_after_ms: if wait_ms == 0u64 { 1u64 } else { wait_ms } }
+            }
+            b.state = .HalfOpen
+            b.half_open_in_flight = 1u64
+            b.half_open_successes = 0u64
+            b.last_transition_ms = now_ms
+            .AdmitProbe
+        },
+        .HalfOpen => {
+            if b.half_open_successes + b.half_open_in_flight < p.half_open_probes {
+                b.half_open_in_flight += 1u64
+                .AdmitProbe
+            } else {
+                b.total_rejected += 1u64
+                let wait_ms = brk_retry_after_ms(b, p, now_ms)
+                .RejectOpen { retry_after_ms: if wait_ms == 0u64 { 1u64 } else { wait_ms } }
+            }
+        },
+    }
+}
+
+pub fn TargetBreaker.record_success_at(mut b: TargetBreaker, policy: BreakerPolicy, now_ms: u64, elapsed_ms: u64) {
+    let p = brk_sanitize_policy(policy)
+    let is_slow = p.slow_call_ms > 0u64 && elapsed_ms > p.slow_call_ms
+    if is_slow {
+        b.total_slow_calls += 1u64
+        match b.state {
+            .Closed => {
+                b.consecutive_failures += 1u64
+                if b.consecutive_failures >= p.failure_threshold {
+                    brk_trip_open(mut b, p, now_ms)
+                }
+            },
+            .HalfOpen => {
+                if b.half_open_in_flight > 0u64 { b.half_open_in_flight -= 1u64 }
+                b.consecutive_failures += 1u64
+                brk_trip_open(mut b, p, now_ms)
+            },
+            .Open => {},
+        }
+        return
+    }
+    b.total_successes += 1u64
+    match b.state {
+        .Closed => {
+            b.consecutive_failures = 0u64
+        },
+        .HalfOpen => {
+            if b.half_open_in_flight > 0u64 { b.half_open_in_flight -= 1u64 }
+            b.half_open_successes += 1u64
+            if b.half_open_successes >= p.half_open_probes {
+                brk_close_reset(mut b, now_ms)
+            }
+        },
+        .Open => {},
+    }
+}
+
+pub fn TargetBreaker.record_failure_at(mut b: TargetBreaker, policy: BreakerPolicy, now_ms: u64) {
+    let p = brk_sanitize_policy(policy)
+    b.total_failures += 1u64
+    match b.state {
+        .Closed => {
+            b.consecutive_failures += 1u64
+            if b.consecutive_failures >= p.failure_threshold {
+                brk_trip_open(mut b, p, now_ms)
+            }
+        },
+        .HalfOpen => {
+            if b.half_open_in_flight > 0u64 { b.half_open_in_flight -= 1u64 }
+            b.consecutive_failures += 1u64
+            brk_trip_open(mut b, p, now_ms)
+        },
+        .Open => {
+            b.consecutive_failures += 1u64
+        },
+    }
+}
+
+pub fn TargetBreaker.reset(mut b: TargetBreaker, now_ms: u64) {
+    brk_close_reset(mut b, now_ms)
+}
+
+pub fn TargetBreakerPool.new(policy: BreakerPolicy) -> TargetBreakerPool {
+    TargetBreakerPool {
+        policy: brk_sanitize_policy(policy),
+        targets: Vec.new(),
+    }
+}
+
+priv fn brk_pool_find_index(pool: TargetBreakerPool, target_hash: str) -> Option<u64> {
+    for i in 0u64..pool.targets.len() {
+        if pool.targets[i].target_hash == target_hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn brk_pool_ensure_index(mut pool: TargetBreakerPool, target_id: str) -> Option<u64> {
+    let h = brk_sha256_hex(target_id)
+    match brk_pool_find_index(pool, h) {
+        .Some(idx) => return .Some(idx),
+        .None => {},
+    }
+    if pool.targets.len() < MAX_BREAKER_TARGETS {
+        pool.targets.push(TargetBreaker.new(target_id))
+        return .Some(pool.targets.len() - 1u64)
+    }
+    // Evict an idle Closed entry to enforce bounded pool memory without dropping Open circuits.
+    for i in 0u64..pool.targets.len() {
+        if pool.targets[i].state == .Closed && pool.targets[i].consecutive_failures == 0u64 {
+            pool.targets[i] = TargetBreaker.new(target_id)
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn brk_clone_target(b: TargetBreaker) -> TargetBreaker {
+    TargetBreaker {
+        target_id: b.target_id.clone(),
+        target_hash: b.target_hash.clone(),
+        state: b.state,
+        consecutive_failures: b.consecutive_failures,
+        consecutive_trips: b.consecutive_trips,
+        total_trips: b.total_trips,
+        total_successes: b.total_successes,
+        total_failures: b.total_failures,
+        total_slow_calls: b.total_slow_calls,
+        total_rejected: b.total_rejected,
+        opened_at_ms: b.opened_at_ms,
+        open_until_ms: b.open_until_ms,
+        current_cooldown_ms: b.current_cooldown_ms,
+        half_open_in_flight: b.half_open_in_flight,
+        half_open_successes: b.half_open_successes,
+        last_transition_ms: b.last_transition_ms,
+    }
+}
+
+pub fn TargetBreakerPool.allow_at(mut pool: TargetBreakerPool, target_id: str, now_ms: u64) -> BreakerDecision {
+    let policy = brk_sanitize_policy(pool.policy)
+    match brk_pool_ensure_index(mut pool, target_id) {
+        .Some(idx) => {
+            let b = brk_clone_target(pool.targets[idx])
+            let dec = TargetBreaker.allow_at(mut b, policy, now_ms)
+            pool.targets[idx] = b
+            dec
+        },
+        .None => .RejectOpen { retry_after_ms: policy.base_cooldown_ms },
+    }
+}
+
+pub fn TargetBreakerPool.record_success_at(mut pool: TargetBreakerPool, target_id: str, now_ms: u64, elapsed_ms: u64) {
+    let policy = brk_sanitize_policy(pool.policy)
+    match brk_pool_ensure_index(mut pool, target_id) {
+        .Some(idx) => {
+            let b = brk_clone_target(pool.targets[idx])
+            TargetBreaker.record_success_at(mut b, policy, now_ms, elapsed_ms)
+            pool.targets[idx] = b
+        },
+        .None => {},
+    }
+}
+
+pub fn TargetBreakerPool.record_failure_at(mut pool: TargetBreakerPool, target_id: str, now_ms: u64) {
+    let policy = brk_sanitize_policy(pool.policy)
+    match brk_pool_ensure_index(mut pool, target_id) {
+        .Some(idx) => {
+            let b = brk_clone_target(pool.targets[idx])
+            TargetBreaker.record_failure_at(mut b, policy, now_ms)
+            pool.targets[idx] = b
+        },
+        .None => {},
+    }
+}
+
+pub fn TargetBreakerPool.state_of(pool: TargetBreakerPool, target_id: str) -> BreakerState {
+    let h = brk_sha256_hex(target_id)
+    match brk_pool_find_index(pool, h) {
+        .Some(idx) => pool.targets[idx].state,
+        .None => .Closed,
+    }
+}
+
+pub fn TargetBreakerPool.get_target(pool: TargetBreakerPool, target_id: str) -> Option<TargetBreaker> {
+    let h = brk_sha256_hex(target_id)
+    match brk_pool_find_index(pool, h) {
+        .Some(idx) => .Some(brk_clone_target(pool.targets[idx])),
+        .None => .None,
+    }
+}
+
+pub fn TargetBreakerPool.len(pool: TargetBreakerPool) -> u64 {
+    pool.targets.len()
+}
+
+pub fn breaker_target_id_for_rule(rule: NotifyRule) -> str {
+    let url_hash12 = brk_slice(brk_sha256_hex(rule.url), 0u64, 12u64)
+    if brk_is_safe_target_id(rule.name) && rule.name.len() <= 48u64 {
+        "${rule.name}#${url_hash12}"
+    } else {
+        "rule:${url_hash12}"
+    }
+}
+
+pub fn breaker_pool_status_json(pool: TargetBreakerPool, now_ms: u64) -> str {
+    let p = brk_sanitize_policy(pool.policy)
+    let n = pool.targets.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    let i = 1u64
+    while i < n {
+        let cur = order[i]
+        let cur_id = pool.targets[cur].target_id
+        let cur_hash = pool.targets[cur].target_hash
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let prev_id = pool.targets[prev].target_id
+            let prev_hash = pool.targets[prev].target_hash
+            let less = if cur_id == prev_id {
+                brk_str_less(cur_hash, prev_hash)
+            } else {
+                brk_str_less(cur_id, prev_id)
+            }
+            if less {
+                order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+        i += 1u64
+    }
+
+    let open_count = 0u64
+    let half_open_count = 0u64
+    for k in 0u64..n {
+        match pool.targets[k].state {
+            .Open => { open_count += 1u64 },
+            .HalfOpen => { half_open_count += 1u64 },
+            .Closed => {},
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(192u64 + n * 224u64)
+    out.push_str("{\"schema\":")
+    brk_push_json_str(mut out, BREAKER_STATUS_SCHEMA)
+    out.push_str(",\"now_ms\":")
+    out.push_u64(now_ms)
+    out.push_str(",\"target_count\":")
+    out.push_u64(n)
+    out.push_str(",\"open_count\":")
+    out.push_u64(open_count)
+    out.push_str(",\"half_open_count\":")
+    out.push_u64(half_open_count)
+    out.push_str(",\"targets\":[")
+    for k in 0u64..n {
+        if k > 0u64 { out.push_byte(44u8) }
+        let b = pool.targets[order[k]]
+        let hash12 = brk_slice(b.target_hash, 0u64, 12u64)
+        let retry_ms = brk_retry_after_ms(b, p, now_ms)
+        out.push_str("{\"target_id\":")
+        brk_push_json_str(mut out, b.target_id)
+        out.push_str(",\"target_hash\":")
+        brk_push_json_str(mut out, hash12)
+        out.push_str(",\"state\":")
+        brk_push_json_str(mut out, BreakerState.as_str(b.state))
+        out.push_str(",\"consecutive_failures\":")
+        out.push_u64(b.consecutive_failures)
+        out.push_str(",\"consecutive_trips\":")
+        out.push_u64(b.consecutive_trips)
+        out.push_str(",\"total_trips\":")
+        out.push_u64(b.total_trips)
+        out.push_str(",\"total_successes\":")
+        out.push_u64(b.total_successes)
+        out.push_str(",\"total_failures\":")
+        out.push_u64(b.total_failures)
+        out.push_str(",\"total_slow_calls\":")
+        out.push_u64(b.total_slow_calls)
+        out.push_str(",\"total_rejected\":")
+        out.push_u64(b.total_rejected)
+        out.push_str(",\"current_cooldown_ms\":")
+        out.push_u64(b.current_cooldown_ms)
+        out.push_str(",\"retry_after_ms\":")
+        out.push_u64(retry_ms)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+pub fn deliver_with_breaker(
+    mut pool: TargetBreakerPool,
+    target_id: str,
+    url: str,
+    payload: str,
+    now_ms: u64,
+    now_epoch: u64,
+) -> NotifyDelivery needs { std.sys.Net, std.sys.Clock } {
+    let redacted = redact_notify_url(url)
+    match TargetBreakerPool.allow_at(mut pool, target_id, now_ms) {
+        .RejectOpen { retry_after_ms } => {
+            return NotifyDelivery {
+                rule_name: "",
+                event_id: "",
+                status_code: 503u16,
+                delivered: false,
+                skipped_cooldown: true,
+                latency_ms: 0u64,
+                epoch: now_epoch,
+                redacted_url: redacted,
+                error: "circuit_open:retry_after_ms=${retry_after_ms}",
+            }
+        },
+        .Admit => {},
+        .AdmitProbe => {},
+    }
+    let res = deliver_loopback_http_post(url, payload, now_epoch)
+    if res.delivered {
+        TargetBreakerPool.record_success_at(mut pool, target_id, now_ms, res.latency_ms)
+    } else {
+        TargetBreakerPool.record_failure_at(mut pool, target_id, now_ms)
+    }
+    res
+}
+
+pub fn route_with_breaker(
+    mut pool: TargetBreakerPool,
+    rule: NotifyRule,
+    ev: NotifyEvent,
+    last_sent_epoch: u64,
+    now_ms: u64,
+    now_epoch: u64,
+    force: bool,
+) -> NotifyDelivery needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    if !force && !should_dispatch_rule(rule, ev, last_sent_epoch, now_epoch) {
+        return dispatch_notification(rule, ev, last_sent_epoch, now_epoch, false)
+    }
+    let redacted = redact_notify_url(rule.url)
+    match validate_notify_url(rule.url) {
+        .Ok(_) => {},
+        .Err(e) => {
+            return NotifyDelivery {
+                rule_name: rule.name.clone(),
+                event_id: ev.event_id.clone(),
+                status_code: 0u16,
+                delivered: false,
+                skipped_cooldown: false,
+                latency_ms: 0u64,
+                epoch: now_epoch,
+                redacted_url: redacted,
+                error: e,
+            }
+        },
+    }
+    let tid = breaker_target_id_for_rule(rule)
+    match TargetBreakerPool.allow_at(mut pool, tid, now_ms) {
+        .RejectOpen { retry_after_ms } => {
+            return NotifyDelivery {
+                rule_name: rule.name.clone(),
+                event_id: ev.event_id.clone(),
+                status_code: 503u16,
+                delivered: false,
+                skipped_cooldown: true,
+                latency_ms: 0u64,
+                epoch: now_epoch,
+                redacted_url: redacted,
+                error: "circuit_open:retry_after_ms=${retry_after_ms}",
+            }
+        },
+        .Admit => {},
+        .AdmitProbe => {},
+    }
+    let res = dispatch_notification(rule, ev, last_sent_epoch, now_epoch, true)
+    if res.delivered {
+        TargetBreakerPool.record_success_at(mut pool, tid, now_ms, res.latency_ms)
+    } else {
+        TargetBreakerPool.record_failure_at(mut pool, tid, now_ms)
+    }
+    res
+}

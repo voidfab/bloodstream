@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MIT
+namespace bs_notify_router
+
+priv fn brk_test_policy() -> BreakerPolicy {
+    BreakerPolicy {
+        failure_threshold: 2u64,
+        base_cooldown_ms: 1_000u64,
+        max_cooldown_ms: 8_000u64,
+        slow_call_ms: 250u64,
+        half_open_probes: 1u64,
+    }
+}
+
+priv fn brk_test_event(id: str) -> NotifyEvent {
+    NotifyEvent {
+        event_id: id.clone(),
+        source: "edge-node-01",
+        category: "threshold",
+        title: "Alert",
+        message: "Loopback breaker check",
+        tags: ["prod"],
+        severity: .Critical,
+        timestamp_ms: 1735689600000u64,
+    }
+}
+
+priv fn brk_test_rule(name: str, url: str) -> NotifyRule {
+    NotifyRule {
+        name: name.clone(),
+        kind: .Webhook,
+        url: url.clone(),
+        sources: ["edge-node-01"],
+        categories: ["threshold"],
+        tags: ["prod"],
+        min_severity: .Warning,
+        cooldown_sec: 0u64,
+        enabled: true,
+    }
+}
+
+priv fn brk_read_line_from_child(mut child: std.sys.IoChild) -> Result<str, str> {
+    let acc = std.bytes.Bytes.with_capacity(64u64)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0u64..16u64 {
+        buf.clear()
+        let got = try {
+            child.read_stdout_within(mut buf, 3_000_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => { return .Err(kind.message()) }
+        }
+        if got == 0u64 { break }
+        let view: [u8] = buf.view_of()
+        for i in 0u64..view.len() {
+            if view[i] == 10u8 {
+                return .Ok(acc.into_str_lossy())
+            }
+            acc.push_byte(view[i])
+        }
+    }
+    .Err("child exited before reporting ports")
+}
+
+test "breaker_state_machine_closed_open_exponential_backoff_halfopen_and_reset" {
+    let pol = brk_test_policy()
+    let pool = TargetBreakerPool.new(pol)
+
+    // Closed -> admits and trips on 2nd consecutive failure (base cooldown = 1000ms)
+    assert TargetBreakerPool.allow_at(mut pool, "wh_primary", 1_000u64) == .Admit
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 1_010u64)
+    assert TargetBreakerPool.state_of(pool, "wh_primary") == .Closed
+
+    assert TargetBreakerPool.allow_at(mut pool, "wh_primary", 1_020u64) == .Admit
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 1_030u64)
+    assert TargetBreakerPool.state_of(pool, "wh_primary") == .Open
+
+    // Fast-fails while cooldown active and fails closed on backwards clock skew
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 1_500u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms == 530u64,
+        _ => assert false,
+    }
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 900u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms == 1_000u64,
+        _ => assert false,
+    }
+
+    // Cooldown expires at 2030ms -> transitions Open -> HalfOpen and admits 1 probe
+    assert TargetBreakerPool.allow_at(mut pool, "wh_primary", 2_030u64) == .AdmitProbe
+    assert TargetBreakerPool.state_of(pool, "wh_primary") == .HalfOpen
+
+    // Second concurrent call during HalfOpen is rejected while probe is in flight
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 2_035u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms > 0u64,
+        _ => assert false,
+    }
+
+    // HalfOpen probe failure re-opens with doubled cooldown (2000ms)
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 2_040u64)
+    assert TargetBreakerPool.state_of(pool, "wh_primary") == .Open
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 3_040u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms == 1_000u64,
+        _ => assert false,
+    }
+
+    // Another probe failure doubles cooldown to 4000ms, then 8000ms, then clamped at 8000ms
+    assert TargetBreakerPool.allow_at(mut pool, "wh_primary", 4_040u64) == .AdmitProbe
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 4_050u64)
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 4_050u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms == 4_000u64,
+        _ => assert false,
+    }
+
+    assert TargetBreakerPool.allow_at(mut pool, "wh_primary", 8_050u64) == .AdmitProbe
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 8_060u64)
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 8_060u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms == 8_000u64,
+        _ => assert false,
+    }
+
+    assert TargetBreakerPool.allow_at(mut pool, "wh_primary", 16_060u64) == .AdmitProbe
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 16_070u64)
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 16_070u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms == 8_000u64,
+        _ => assert false,
+    }
+
+    // HalfOpen probe success resets back to Closed and resets backoff exponent to base_cooldown_ms
+    assert TargetBreakerPool.allow_at(mut pool, "wh_primary", 24_070u64) == .AdmitProbe
+    TargetBreakerPool.record_success_at(mut pool, "wh_primary", 24_080u64, 40u64)
+    assert TargetBreakerPool.state_of(pool, "wh_primary") == .Closed
+
+    // Verify backoff reset: next trip uses base_cooldown_ms (1000ms)
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 25_000u64)
+    TargetBreakerPool.record_failure_at(mut pool, "wh_primary", 25_010u64)
+    match TargetBreakerPool.allow_at(mut pool, "wh_primary", 25_010u64) {
+        .RejectOpen { retry_after_ms } => assert retry_after_ms == 1_000u64,
+        _ => assert false,
+    }
+}
+
+test "breaker_slow_call_tripping_and_multi_target_isolation" {
+    let pol = BreakerPolicy {
+        failure_threshold: 2u64,
+        base_cooldown_ms: 2_000u64,
+        max_cooldown_ms: 32_000u64,
+        slow_call_ms: 100u64,
+        half_open_probes: 2u64,
+    }
+    let pool = TargetBreakerPool.new(pol)
+
+    // Fast call resets consecutive streak; two slow calls (> 100ms) trip target_a
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 1_000u64, 150u64)
+    assert TargetBreakerPool.state_of(pool, "target_a") == .Closed
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 1_100u64, 100u64)
+    assert TargetBreakerPool.state_of(pool, "target_a") == .Closed
+
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 1_200u64, 101u64)
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 1_300u64, 300u64)
+    assert TargetBreakerPool.state_of(pool, "target_a") == .Open
+
+    // Healthy target_b remains completely unaffected while target_a is Open
+    assert TargetBreakerPool.allow_at(mut pool, "target_b", 1_350u64) == .Admit
+    TargetBreakerPool.record_success_at(mut pool, "target_b", 1_360u64, 25u64)
+    assert TargetBreakerPool.state_of(pool, "target_b") == .Closed
+    assert TargetBreakerPool.allow_at(mut pool, "target_a", 1_360u64) is .RejectOpen { .. }
+
+    // HalfOpen requires 2 fast probe successes before closing; a slow probe re-opens immediately
+    assert TargetBreakerPool.allow_at(mut pool, "target_a", 3_300u64) == .AdmitProbe
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 3_320u64, 40u64)
+    assert TargetBreakerPool.state_of(pool, "target_a") == .HalfOpen
+    assert TargetBreakerPool.allow_at(mut pool, "target_a", 3_330u64) == .AdmitProbe
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 3_350u64, 200u64)
+    assert TargetBreakerPool.state_of(pool, "target_a") == .Open
+
+    // After doubled 4000ms cooldown, 2 fast probes close target_a
+    assert TargetBreakerPool.allow_at(mut pool, "target_a", 7_350u64) == .AdmitProbe
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 7_360u64, 10u64)
+    assert TargetBreakerPool.state_of(pool, "target_a") == .HalfOpen
+    assert TargetBreakerPool.allow_at(mut pool, "target_a", 7_370u64) == .AdmitProbe
+    TargetBreakerPool.record_success_at(mut pool, "target_a", 7_380u64, 15u64)
+    assert TargetBreakerPool.state_of(pool, "target_a") == .Closed
+
+    match TargetBreakerPool.get_target(pool, "target_a") {
+        .Some(t) => {
+            assert t.total_slow_calls == 4u64
+            assert t.total_trips == 2u64
+            assert t.total_successes == 4u64
+        },
+        .None => assert false,
+    }
+}
+
+test "breaker_pool_status_json_redacts_urls_secrets_and_paths" {
+    let pool = TargetBreakerPool.new(brk_test_policy())
+    let secret_url = "https://alice:hunter2@hooks.example.com/wh?token=tok_live_9999&api_key=k_secret"
+    let path_target = "/Users/dev/secrets/hook.json"
+    TargetBreakerPool.record_failure_at(mut pool, secret_url, 5_000u64)
+    TargetBreakerPool.record_failure_at(mut pool, secret_url, 5_010u64)
+    TargetBreakerPool.record_success_at(mut pool, "ops_safe_target", 5_020u64, 10u64)
+    TargetBreakerPool.record_failure_at(mut pool, path_target, 5_030u64)
+
+    let js = breaker_pool_status_json(pool, 5_200u64)
+    assert js.contains("\"schema\":\"bs.notify_breaker.v1\"")
+    assert js.contains("\"target_count\":3")
+    assert js.contains("\"open_count\":1")
+    assert js.contains("\"target_id\":\"ops_safe_target\"")
+    assert js.contains("\"target_id\":\"target:")
+    assert !js.contains("alice")
+    assert !js.contains("hunter2")
+    assert !js.contains("hooks.example.com")
+    assert !js.contains("tok_live_9999")
+    assert !js.contains("k_secret")
+    assert !js.contains("/Users/")
+    assert !js.contains("hook.json")
+}
+
+priv fn brk_close_child(move child: std.sys.IoChild) -> Result<u8, str> needs { std.sys.Process } {
+    try {
+        let out = child.close()?
+        match out.status {
+            std.sys.Exit.Code { code } => .Ok(code),
+            _ => .Err("child terminated by signal"),
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+    }
+}
+
+test "live_loopback_fault_injection_trips_failing_endpoint_and_isolates_healthy_endpoint" {
+    provide { std.sys.Host } {
+        // Server A: returns 500 twice, then 500 on first HalfOpen probe, then 200 on recovery probe.
+        // Server B: always returns 200 OK concurrently while Server A's circuit is open.
+        let py_script = "import socket\nsa = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsa.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsa.bind(('127.0.0.1', 0))\nsa.listen(8)\nsa.settimeout(5.0)\nsb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsb.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsb.bind(('127.0.0.1', 0))\nsb.listen(8)\nsb.settimeout(5.0)\nprint(f'{sa.getsockname()[1]}:{sb.getsockname()[1]}', flush=True)\nfor code in [500, 500]:\n    c, _ = sa.accept()\n    while c.recv(4096): pass\n    c.sendall(f'HTTP/1.1 {code} Err\\r\\nContent-Length: 3\\r\\nConnection: close\\r\\n\\r\\nerr'.encode())\n    c.close()\nfor _ in range(2):\n    c, _ = sb.accept()\n    while c.recv(4096): pass\n    c.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok')\n    c.close()\nfor code in [500, 200]:\n    c, _ = sa.accept()\n    while c.recv(4096): pass\n    body = b'ok' if code == 200 else b'err'\n    c.sendall(f'HTTP/1.1 {code} X\\r\\nContent-Length: {len(body)}\\r\\nConnection: close\\r\\n\\r\\n'.encode() + body)\n    c.close()\nsa.close()\nsb.close()\n"
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-u")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, py_script)
+        let spawned: Result<std.sys.IoChild, str> = try {
+            .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+        }
+        let child = match spawned {
+            .Ok(c) => c,
+            .Err(e) => { assert e.is_empty(); return },
+        }
+
+        let line = match brk_read_line_from_child(mut child) {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = brk_close_child(move child)
+                assert e.is_empty()
+                return
+            },
+        }
+        let colon_pos = match find_byte_from(line, 58u8, 0u64) {
+            .Some(p) => p,
+            .None => {
+                let _ = brk_close_child(move child)
+                assert false
+                return
+            },
+        }
+        let port_a = match parse_u64_strict(slice_str(line, 0u64, colon_pos)) {
+            .Some(p) => p.to_u16(),
+            .None => {
+                let _ = brk_close_child(move child)
+                assert false
+                return
+            },
+        }
+        let port_b = match parse_u64_strict(ascii_trim(slice_str(line, colon_pos + 1u64, line.len()))) {
+            .Some(p) => p.to_u16(),
+            .None => {
+                let _ = brk_close_child(move child)
+                assert false
+                return
+            },
+        }
+
+        let url_a = "http://127.0.0.1:${port_a}/hook?token=secret_target_a"
+        let url_b = "http://127.0.0.1:${port_b}/hook?token=secret_target_b"
+        let rule_a = brk_test_rule("hook_a", url_a)
+        let rule_b = brk_test_rule("hook_b", url_b)
+        let ev = brk_test_event("evt-live-1")
+        let pool = TargetBreakerPool.new(brk_test_policy())
+
+        // 2 consecutive 500s on A trip circuit A Open (cooldown 1000ms)
+        let a1 = route_with_breaker(mut pool, rule_a, ev, 0u64, 10_000u64, 10u64, false)
+        assert !a1.delivered && a1.status_code == 500u16
+        let a2 = route_with_breaker(mut pool, rule_a, ev, 0u64, 10_100u64, 10u64, false)
+        assert !a2.delivered && a2.status_code == 500u16
+
+        // 3rd call to A fast-fails locally without hitting socket A!
+        let a3 = route_with_breaker(mut pool, rule_a, ev, 0u64, 10_500u64, 10u64, false)
+        assert !a3.delivered
+        assert a3.status_code == 503u16
+        assert a3.skipped_cooldown
+        assert a3.error.contains("circuit_open:retry_after_ms=600")
+        assert !a3.redacted_url.contains("secret_target_a")
+
+        // Meanwhile healthy endpoint B delivers HTTP 200 OK unaffected (both route_with_breaker & deliver_with_breaker)
+        let b1 = route_with_breaker(mut pool, rule_b, ev, 0u64, 10_550u64, 10u64, false)
+        assert b1.delivered && b1.status_code == 200u16
+        assert !b1.redacted_url.contains("secret_target_b")
+        let b2 = deliver_with_breaker(mut pool, breaker_target_id_for_rule(rule_b), url_b, "{\"ping\":true}", 10_560u64, 10u64)
+        assert b2.delivered && b2.status_code == 200u16
+        assert !b2.redacted_url.contains("secret_target_b")
+
+        // After 1000ms cooldown (t=11100ms), HalfOpen probe on A hits 500 -> re-opens with doubled 2000ms cooldown
+        let a4 = route_with_breaker(mut pool, rule_a, ev, 0u64, 11_100u64, 11u64, false)
+        assert !a4.delivered && a4.status_code == 500u16
+        let a5 = route_with_breaker(mut pool, rule_a, ev, 0u64, 12_100u64, 12u64, false)
+        assert !a5.delivered && a5.status_code == 503u16
+        assert a5.error.contains("circuit_open:retry_after_ms=1000")
+
+        // After doubled 2000ms cooldown (t=13100ms), HalfOpen probe hits 200 OK -> closes circuit A!
+        let a6 = route_with_breaker(mut pool, rule_a, ev, 0u64, 13_100u64, 13u64, false)
+        assert a6.delivered && a6.status_code == 200u16
+        assert TargetBreakerPool.state_of(pool, breaker_target_id_for_rule(rule_a)) == .Closed
+
+        // Status JSON never leaks tokens or raw URLs
+        let status = breaker_pool_status_json(pool, 13_200u64)
+        assert status.contains("\"target_count\":2")
+        assert status.contains("\"open_count\":0")
+        assert !status.contains("secret_target_a")
+        assert !status.contains("secret_target_b")
+        assert !status.contains("127.0.0.1")
+
+        child.close_stdin()
+        match brk_close_child(move child) {
+            .Ok(code) => assert code == 0u8,
+            .Err(err) => assert err.is_empty(),
+        }
+    }
+}

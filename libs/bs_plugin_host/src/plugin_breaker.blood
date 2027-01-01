@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: MIT
+namespace bs_plugin_host
+
+pub const MAX_PLUGIN_BREAKERS: u64 = 128u64
+pub const PLUGIN_BREAKER_MAX_SHIFT: u64 = 6u64
+pub const PLUGIN_HEALTH_SCHEMA: str = "bs.plugin_health.v1"
+
+@derive(Copy, Eq)
+pub enum PluginHealthState {
+    Healthy,
+    Open,
+    HalfOpen,
+}
+
+pub fn PluginHealthState.as_str(s: PluginHealthState) -> str {
+    match s {
+        .Healthy => "healthy",
+        .Open => "open",
+        .HalfOpen => "half_open",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PluginBreakerDecision {
+    Allow,
+    AllowProbe,
+    PluginCircuitOpen { retry_after_ms: u64 },
+}
+
+@derive(Copy, Eq)
+pub struct PluginBreakerPolicy {
+    pub failure_threshold: u64,
+    pub base_cooldown_ms: u64,
+    pub max_cooldown_ms: u64,
+    pub slow_call_ms: u64,
+    pub half_open_probes: u64,
+}
+
+pub fn default_plugin_breaker_policy() -> PluginBreakerPolicy {
+    PluginBreakerPolicy {
+        failure_threshold: 3u64,
+        base_cooldown_ms: 5_000u64,
+        max_cooldown_ms: 300_000u64,
+        slow_call_ms: 2_000u64,
+        half_open_probes: 1u64,
+    }
+}
+
+pub struct PluginHealthEntry {
+    pub plugin_id: str,
+    pub plugin_hash: str,
+    pub state: PluginHealthState,
+    pub consecutive_failures: u64,
+    pub consecutive_trips: u64,
+    pub total_trips: u64,
+    pub total_successes: u64,
+    pub total_failures: u64,
+    pub total_timeouts: u64,
+    pub total_slow_calls: u64,
+    pub total_rejected: u64,
+    pub opened_at_ms: u64,
+    pub open_until_ms: u64,
+    pub current_cooldown_ms: u64,
+    pub half_open_in_flight: u64,
+    pub half_open_successes: u64,
+    pub last_transition_ms: u64,
+}
+
+pub struct PluginBreakerRegistry {
+    pub policy: PluginBreakerPolicy,
+    pub entries: Vec<PluginHealthEntry>,
+}
+
+priv fn pbrk_sanitize_policy(p: PluginBreakerPolicy) -> PluginBreakerPolicy {
+    let threshold = if p.failure_threshold == 0u64 { 1u64 } else { p.failure_threshold }
+    let base = if p.base_cooldown_ms == 0u64 { 1u64 } else { p.base_cooldown_ms }
+    let max_cd = if p.max_cooldown_ms < base { base } else { p.max_cooldown_ms }
+    let probes = if p.half_open_probes == 0u64 { 1u64 } else { p.half_open_probes }
+    PluginBreakerPolicy {
+        failure_threshold: threshold,
+        base_cooldown_ms: base,
+        max_cooldown_ms: max_cd,
+        slow_call_ms: p.slow_call_ms,
+        half_open_probes: probes,
+    }
+}
+
+priv fn pbrk_saturating_add(a: u64, b: u64) -> u64 {
+    let max_u64 = 18_446_744_073_709_551_615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
+priv fn pbrk_compute_cooldown_ms(policy: PluginBreakerPolicy, prior_trips: u64) -> u64 {
+    let p = pbrk_sanitize_policy(policy)
+    let shift = if prior_trips > PLUGIN_BREAKER_MAX_SHIFT {
+        PLUGIN_BREAKER_MAX_SHIFT
+    } else {
+        prior_trips
+    }
+    let mult = 1u64
+    for _ in 0u64..shift {
+        mult = mult * 2u64
+    }
+    if p.base_cooldown_ms > p.max_cooldown_ms / mult {
+        p.max_cooldown_ms
+    } else {
+        let cd = p.base_cooldown_ms * mult
+        if cd > p.max_cooldown_ms { p.max_cooldown_ms } else { cd }
+    }
+}
+
+priv fn pbrk_sha256_hex(raw: str) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        buf.push(raw.byte(i))
+    }
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+
+priv fn pbrk_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else if end < a { a } else { end }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn pbrk_safe_plugin_id(raw_id: str, full_hash: str) -> str {
+    if validate_plugin_id(raw_id) {
+        raw_id.clone()
+    } else {
+        let tag12 = pbrk_slice(full_hash, 0u64, 12u64)
+        "plugin:${tag12}"
+    }
+}
+
+priv fn pbrk_hex_nib(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn pbrk_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(pbrk_hex_nib((b >> 4u8) & 15u8))
+            out.push_byte(pbrk_hex_nib(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn pbrk_str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { return ba < bb }
+    }
+    a.len() < b.len()
+}
+
+priv fn pbrk_retry_after_ms(e: PluginHealthEntry, policy: PluginBreakerPolicy, now_ms: u64) -> u64 {
+    match e.state {
+        .Healthy => 0u64,
+        .Open => {
+            if now_ms < e.opened_at_ms {
+                if e.current_cooldown_ms > 0u64 { e.current_cooldown_ms } else { pbrk_sanitize_policy(policy).base_cooldown_ms }
+            } else if now_ms < e.open_until_ms {
+                e.open_until_ms - now_ms
+            } else {
+                0u64
+            }
+        },
+        .HalfOpen => {
+            let p = pbrk_sanitize_policy(policy)
+            if e.half_open_successes + e.half_open_in_flight < p.half_open_probes {
+                0u64
+            } else if p.base_cooldown_ms < 1_000u64 {
+                p.base_cooldown_ms
+            } else {
+                1_000u64
+            }
+        },
+    }
+}
+
+priv fn pbrk_trip_open(mut e: PluginHealthEntry, policy: PluginBreakerPolicy, now_ms: u64) {
+    let cd = pbrk_compute_cooldown_ms(policy, e.consecutive_trips)
+    e.state = .Open
+    e.consecutive_trips += 1u64
+    e.total_trips += 1u64
+    e.opened_at_ms = now_ms
+    e.open_until_ms = pbrk_saturating_add(now_ms, cd)
+    e.current_cooldown_ms = cd
+    e.half_open_in_flight = 0u64
+    e.half_open_successes = 0u64
+    e.last_transition_ms = now_ms
+}
+
+priv fn pbrk_recover_healthy(mut e: PluginHealthEntry, now_ms: u64) {
+    e.state = .Healthy
+    e.consecutive_failures = 0u64
+    e.consecutive_trips = 0u64
+    e.opened_at_ms = 0u64
+    e.open_until_ms = 0u64
+    e.current_cooldown_ms = 0u64
+    e.half_open_in_flight = 0u64
+    e.half_open_successes = 0u64
+    e.last_transition_ms = now_ms
+}
+
+priv fn pbrk_new_entry(raw_id: str) -> PluginHealthEntry {
+    let full_hash = pbrk_sha256_hex(raw_id)
+    let safe_id = pbrk_safe_plugin_id(raw_id, full_hash)
+    PluginHealthEntry {
+        plugin_id: safe_id,
+        plugin_hash: full_hash,
+        state: .Healthy,
+        consecutive_failures: 0u64,
+        consecutive_trips: 0u64,
+        total_trips: 0u64,
+        total_successes: 0u64,
+        total_failures: 0u64,
+        total_timeouts: 0u64,
+        total_slow_calls: 0u64,
+        total_rejected: 0u64,
+        opened_at_ms: 0u64,
+        open_until_ms: 0u64,
+        current_cooldown_ms: 0u64,
+        half_open_in_flight: 0u64,
+        half_open_successes: 0u64,
+        last_transition_ms: 0u64,
+    }
+}
+
+pub fn PluginBreakerRegistry.new(policy: PluginBreakerPolicy) -> PluginBreakerRegistry {
+    PluginBreakerRegistry {
+        policy: pbrk_sanitize_policy(policy),
+        entries: Vec.new(),
+    }
+}
+
+priv fn pbrk_find_index(reg: PluginBreakerRegistry, plugin_hash: str) -> Option<u64> {
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].plugin_hash == plugin_hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pbrk_ensure_index(mut reg: PluginBreakerRegistry, plugin_id: str) -> Option<u64> {
+    let h = pbrk_sha256_hex(plugin_id)
+    match pbrk_find_index(reg, h) {
+        .Some(idx) => return .Some(idx),
+        .None => {},
+    }
+    if reg.entries.len() < MAX_PLUGIN_BREAKERS {
+        reg.entries.push(pbrk_new_entry(plugin_id))
+        return .Some(reg.entries.len() - 1u64)
+    }
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].state == .Healthy && reg.entries[i].consecutive_failures == 0u64 {
+            reg.entries[i] = pbrk_new_entry(plugin_id)
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pbrk_clone_entry(e: PluginHealthEntry) -> PluginHealthEntry {
+    PluginHealthEntry {
+        plugin_id: e.plugin_id.clone(),
+        plugin_hash: e.plugin_hash.clone(),
+        state: e.state,
+        consecutive_failures: e.consecutive_failures,
+        consecutive_trips: e.consecutive_trips,
+        total_trips: e.total_trips,
+        total_successes: e.total_successes,
+        total_failures: e.total_failures,
+        total_timeouts: e.total_timeouts,
+        total_slow_calls: e.total_slow_calls,
+        total_rejected: e.total_rejected,
+        opened_at_ms: e.opened_at_ms,
+        open_until_ms: e.open_until_ms,
+        current_cooldown_ms: e.current_cooldown_ms,
+        half_open_in_flight: e.half_open_in_flight,
+        half_open_successes: e.half_open_successes,
+        last_transition_ms: e.last_transition_ms,
+    }
+}
+
+pub fn PluginBreakerRegistry.allow_at(
+    mut reg: PluginBreakerRegistry,
+    plugin_id: str,
+    now_ms: u64,
+) -> PluginBreakerDecision {
+    let p = pbrk_sanitize_policy(reg.policy)
+    let idx = match pbrk_ensure_index(mut reg, plugin_id) {
+        .Some(i) => i,
+        .None => { return .PluginCircuitOpen { retry_after_ms: p.base_cooldown_ms } },
+    }
+    let e = pbrk_clone_entry(reg.entries[idx])
+    let dec = match e.state {
+        .Healthy => .Allow,
+        .Open => {
+            if now_ms < e.opened_at_ms || now_ms < e.open_until_ms {
+                e.total_rejected += 1u64
+                let wait_ms = pbrk_retry_after_ms(e, p, now_ms)
+                .PluginCircuitOpen { retry_after_ms: if wait_ms == 0u64 { 1u64 } else { wait_ms } }
+            } else {
+                e.state = .HalfOpen
+                e.half_open_in_flight = 1u64
+                e.half_open_successes = 0u64
+                e.last_transition_ms = now_ms
+                .AllowProbe
+            }
+        },
+        .HalfOpen => {
+            if e.half_open_successes + e.half_open_in_flight < p.half_open_probes {
+                e.half_open_in_flight += 1u64
+                .AllowProbe
+            } else {
+                e.total_rejected += 1u64
+                let wait_ms = pbrk_retry_after_ms(e, p, now_ms)
+                .PluginCircuitOpen { retry_after_ms: if wait_ms == 0u64 { 1u64 } else { wait_ms } }
+            }
+        },
+    }
+    reg.entries[idx] = e
+    dec
+}
+
+pub fn PluginBreakerRegistry.record_success_at(
+    mut reg: PluginBreakerRegistry,
+    plugin_id: str,
+    now_ms: u64,
+    elapsed_ms: u64,
+) {
+    let p = pbrk_sanitize_policy(reg.policy)
+    let idx = match pbrk_ensure_index(mut reg, plugin_id) {
+        .Some(i) => i,
+        .None => { return },
+    }
+    let e = pbrk_clone_entry(reg.entries[idx])
+    let is_slow = p.slow_call_ms > 0u64 && elapsed_ms > p.slow_call_ms
+    if is_slow {
+        e.total_slow_calls += 1u64
+        match e.state {
+            .Healthy => {
+                e.consecutive_failures += 1u64
+                if e.consecutive_failures >= p.failure_threshold {
+                    pbrk_trip_open(mut e, p, now_ms)
+                }
+            },
+            .HalfOpen => {
+                if e.half_open_in_flight > 0u64 { e.half_open_in_flight -= 1u64 }
+                e.consecutive_failures += 1u64
+                pbrk_trip_open(mut e, p, now_ms)
+            },
+            .Open => {},
+        }
+        reg.entries[idx] = e
+        return
+    }
+    e.total_successes += 1u64
+    match e.state {
+        .Healthy => {
+            e.consecutive_failures = 0u64
+        },
+        .HalfOpen => {
+            if e.half_open_in_flight > 0u64 { e.half_open_in_flight -= 1u64 }
+            e.half_open_successes += 1u64
+            if e.half_open_successes >= p.half_open_probes {
+                pbrk_recover_healthy(mut e, now_ms)
+            }
+        },
+        .Open => {},
+    }
+    reg.entries[idx] = e
+}
+
+priv fn pbrk_apply_failure(mut e: PluginHealthEntry, p: PluginBreakerPolicy, now_ms: u64, is_timeout: bool) {
+    e.total_failures += 1u64
+    if is_timeout {
+        e.total_timeouts += 1u64
+    }
+    match e.state {
+        .Healthy => {
+            e.consecutive_failures += 1u64
+            if e.consecutive_failures >= p.failure_threshold {
+                pbrk_trip_open(mut e, p, now_ms)
+            }
+        },
+        .HalfOpen => {
+            if e.half_open_in_flight > 0u64 { e.half_open_in_flight -= 1u64 }
+            e.consecutive_failures += 1u64
+            pbrk_trip_open(mut e, p, now_ms)
+        },
+        .Open => {
+            e.consecutive_failures += 1u64
+        },
+    }
+}
+
+pub fn PluginBreakerRegistry.record_failure_at(
+    mut reg: PluginBreakerRegistry,
+    plugin_id: str,
+    now_ms: u64,
+) {
+    let p = pbrk_sanitize_policy(reg.policy)
+    let idx = match pbrk_ensure_index(mut reg, plugin_id) {
+        .Some(i) => i,
+        .None => { return },
+    }
+    let e = pbrk_clone_entry(reg.entries[idx])
+    pbrk_apply_failure(mut e, p, now_ms, false)
+    reg.entries[idx] = e
+}
+
+pub fn PluginBreakerRegistry.record_timeout_at(
+    mut reg: PluginBreakerRegistry,
+    plugin_id: str,
+    now_ms: u64,
+) {
+    let p = pbrk_sanitize_policy(reg.policy)
+    let idx = match pbrk_ensure_index(mut reg, plugin_id) {
+        .Some(i) => i,
+        .None => { return },
+    }
+    let e = pbrk_clone_entry(reg.entries[idx])
+    pbrk_apply_failure(mut e, p, now_ms, true)
+    reg.entries[idx] = e
+}
+
+pub fn PluginBreakerRegistry.state_of(reg: PluginBreakerRegistry, plugin_id: str) -> PluginHealthState {
+    let h = pbrk_sha256_hex(plugin_id)
+    match pbrk_find_index(reg, h) {
+        .Some(idx) => reg.entries[idx].state,
+        .None => .Healthy,
+    }
+}
+
+pub fn PluginBreakerRegistry.get_plugin(reg: PluginBreakerRegistry, plugin_id: str) -> Option<PluginHealthEntry> {
+    let h = pbrk_sha256_hex(plugin_id)
+    match pbrk_find_index(reg, h) {
+        .Some(idx) => .Some(pbrk_clone_entry(reg.entries[idx])),
+        .None => .None,
+    }
+}
+
+pub fn PluginBreakerRegistry.reset_plugin(mut reg: PluginBreakerRegistry, plugin_id: str, now_ms: u64) {
+    let h = pbrk_sha256_hex(plugin_id)
+    match pbrk_find_index(reg, h) {
+        .Some(idx) => {
+            let e = pbrk_clone_entry(reg.entries[idx])
+            pbrk_recover_healthy(mut e, now_ms)
+            reg.entries[idx] = e
+        },
+        .None => {},
+    }
+}
+
+pub fn PluginBreakerRegistry.len(reg: PluginBreakerRegistry) -> u64 {
+    reg.entries.len()
+}
+
+pub fn plugin_health_json(reg: PluginBreakerRegistry, now_ms: u64) -> str {
+    let p = pbrk_sanitize_policy(reg.policy)
+    let n = reg.entries.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    let i = 1u64
+    while i < n {
+        let cur = order[i]
+        let cur_id = reg.entries[cur].plugin_id
+        let cur_hash = reg.entries[cur].plugin_hash
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let prev_id = reg.entries[prev].plugin_id
+            let prev_hash = reg.entries[prev].plugin_hash
+            let less = if cur_id == prev_id {
+                pbrk_str_less(cur_hash, prev_hash)
+            } else {
+                pbrk_str_less(cur_id, prev_id)
+            }
+            if less {
+                order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+        i += 1u64
+    }
+
+    let healthy_count = 0u64
+    let open_count = 0u64
+    let half_open_count = 0u64
+    for k in 0u64..n {
+        match reg.entries[k].state {
+            .Healthy => { healthy_count += 1u64 },
+            .Open => { open_count += 1u64 },
+            .HalfOpen => { half_open_count += 1u64 },
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(224u64 + n * 256u64)
+    out.push_str("{\"schema\":")
+    pbrk_push_json_str(mut out, PLUGIN_HEALTH_SCHEMA)
+    out.push_str(",\"now_ms\":")
+    out.push_u64(now_ms)
+    out.push_str(",\"plugin_count\":")
+    out.push_u64(n)
+    out.push_str(",\"healthy_count\":")
+    out.push_u64(healthy_count)
+    out.push_str(",\"open_count\":")
+    out.push_u64(open_count)
+    out.push_str(",\"half_open_count\":")
+    out.push_u64(half_open_count)
+    out.push_str(",\"plugins\":[")
+    for k in 0u64..n {
+        if k > 0u64 { out.push_byte(44u8) }
+        let e = reg.entries[order[k]]
+        let hash12 = pbrk_slice(e.plugin_hash, 0u64, 12u64)
+        let retry_ms = pbrk_retry_after_ms(e, p, now_ms)
+        out.push_str("{\"plugin_id\":")
+        pbrk_push_json_str(mut out, e.plugin_id)
+        out.push_str(",\"plugin_hash\":")
+        pbrk_push_json_str(mut out, hash12)
+        out.push_str(",\"state\":")
+        pbrk_push_json_str(mut out, PluginHealthState.as_str(e.state))
+        out.push_str(",\"consecutive_failures\":")
+        out.push_u64(e.consecutive_failures)
+        out.push_str(",\"consecutive_trips\":")
+        out.push_u64(e.consecutive_trips)
+        out.push_str(",\"total_trips\":")
+        out.push_u64(e.total_trips)
+        out.push_str(",\"total_successes\":")
+        out.push_u64(e.total_successes)
+        out.push_str(",\"total_failures\":")
+        out.push_u64(e.total_failures)
+        out.push_str(",\"total_timeouts\":")
+        out.push_u64(e.total_timeouts)
+        out.push_str(",\"total_slow_calls\":")
+        out.push_u64(e.total_slow_calls)
+        out.push_str(",\"total_rejected\":")
+        out.push_u64(e.total_rejected)
+        out.push_str(",\"current_cooldown_ms\":")
+        out.push_u64(e.current_cooldown_ms)
+        out.push_str(",\"retry_after_ms\":")
+        out.push_u64(retry_ms)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+pub fn invoke_plugin_with_breaker(
+    mut reg: PluginBreakerRegistry,
+    plugin: DiscoveredPlugin,
+    hook: str,
+    payload_json: str,
+    now_ms: u64,
+    now_epoch: u64,
+) -> PluginInvokeResult needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if !plugin.valid || !plugin.manifest.enabled {
+        return invoke_plugin(plugin, hook, payload_json, now_epoch)
+    }
+    let pid = plugin.manifest.id.clone()
+    match PluginBreakerRegistry.allow_at(mut reg, pid, now_ms) {
+        .PluginCircuitOpen { retry_after_ms } => {
+            return PluginInvokeResult {
+                plugin_id: pid,
+                hook: hook.clone(),
+                ok: false,
+                status_code: 503u16,
+                latency_ms: 0u64,
+                response_json: "",
+                error: "PluginCircuitOpen:retry_after_ms=${retry_after_ms}",
+                epoch: now_epoch,
+            }
+        },
+        .Allow => {},
+        .AllowProbe => {},
+    }
+    let res = invoke_plugin(plugin, hook, payload_json, now_epoch)
+    if res.ok {
+        PluginBreakerRegistry.record_success_at(mut reg, pid, now_ms, res.latency_ms)
+    } else if res.status_code == 504u16 {
+        PluginBreakerRegistry.record_timeout_at(mut reg, pid, now_ms)
+    } else {
+        PluginBreakerRegistry.record_failure_at(mut reg, pid, now_ms)
+    }
+    res
+}
