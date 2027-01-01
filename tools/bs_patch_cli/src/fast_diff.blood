@@ -1,0 +1,914 @@
+namespace bs_patch_cli
+
+priv const FD_FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const FD_FNV_PRIME: u64 = 0x100000001b3u64
+priv const FD_LF: u8 = 10u8
+priv const FD_CR: u8 = 13u8
+priv const FD_SPACE: u8 = 32u8
+priv const FD_PLUS: u8 = 43u8
+priv const FD_MINUS: u8 = 45u8
+priv const FD_MAX_FWD_D: u64 = 256u64
+
+/// Telemetry summary produced alongside a fast unified diff.
+pub struct FastDiffStats {
+    pub identical_fast_path: bool,
+    pub old_lines: u64,
+    pub new_lines: u64,
+    pub prefix_lines: u64,
+    pub suffix_lines: u64,
+    pub core_old_lines: u64,
+    pub core_new_lines: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub hunks: u64,
+}
+
+/// Output of `fast_unified_diff`: standard unified diff text plus fast-path stats.
+pub struct FastUnifiedResult {
+    pub unified: str,
+    pub stats: FastDiffStats,
+}
+
+@derive(Copy, Eq)
+priv enum FastEditKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+@derive(Copy, Eq)
+priv struct FastEditOp {
+    kind: FastEditKind,
+    old_idx: u64,
+    new_idx: u64,
+}
+
+@derive(Copy, Eq)
+priv struct LineSpan {
+    start: u64,
+    end: u64,
+}
+
+priv struct CoreCtx {
+    old_text: str,
+    new_text: str,
+    old_spans: Vec<LineSpan>,
+    new_spans: Vec<LineSpan>,
+    old_hashes: Vec<u64>,
+    new_hashes: Vec<u64>,
+    prefix: u64,
+}
+
+// ============================================================================
+// Zero-Allocation 8-Byte Chunked Equality Fast-Path
+// ============================================================================
+
+/// Zero-allocation string equality check using 8-byte unrolled chunk comparisons.
+pub fn fast_str_eq(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i + 8u64 <= n {
+        let diff = (a.byte(i) ^ b.byte(i))
+            | (a.byte(i + 1u64) ^ b.byte(i + 1u64))
+            | (a.byte(i + 2u64) ^ b.byte(i + 2u64))
+            | (a.byte(i + 3u64) ^ b.byte(i + 3u64))
+            | (a.byte(i + 4u64) ^ b.byte(i + 4u64))
+            | (a.byte(i + 5u64) ^ b.byte(i + 5u64))
+            | (a.byte(i + 6u64) ^ b.byte(i + 6u64))
+            | (a.byte(i + 7u64) ^ b.byte(i + 7u64))
+        if diff != 0u8 {
+            return false
+        }
+        i += 8u64
+    }
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation byte-slice equality check using 8-byte unrolled chunk comparisons.
+pub fn fast_bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i + 8u64 <= n {
+        let diff = (a[i] ^ b[i])
+            | (a[i + 1u64] ^ b[i + 1u64])
+            | (a[i + 2u64] ^ b[i + 2u64])
+            | (a[i + 3u64] ^ b[i + 3u64])
+            | (a[i + 4u64] ^ b[i + 4u64])
+            | (a[i + 5u64] ^ b[i + 5u64])
+            | (a[i + 6u64] ^ b[i + 6u64])
+            | (a[i + 7u64] ^ b[i + 7u64])
+        if diff != 0u8 {
+            return false
+        }
+        i += 8u64
+    }
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn line_span_eq(a: str, sa: LineSpan, b: str, sb: LineSpan) -> bool {
+    let len = sa.end - sa.start
+    if len != sb.end - sb.start {
+        return false
+    }
+    let pa = sa.start
+    let pb = sb.start
+    let i = 0u64
+    while i + 8u64 <= len {
+        let diff = (a.byte(pa + i) ^ b.byte(pb + i))
+            | (a.byte(pa + i + 1u64) ^ b.byte(pb + i + 1u64))
+            | (a.byte(pa + i + 2u64) ^ b.byte(pb + i + 2u64))
+            | (a.byte(pa + i + 3u64) ^ b.byte(pb + i + 3u64))
+            | (a.byte(pa + i + 4u64) ^ b.byte(pb + i + 4u64))
+            | (a.byte(pa + i + 5u64) ^ b.byte(pb + i + 5u64))
+            | (a.byte(pa + i + 6u64) ^ b.byte(pb + i + 6u64))
+            | (a.byte(pa + i + 7u64) ^ b.byte(pb + i + 7u64))
+        if diff != 0u8 {
+            return false
+        }
+        i += 8u64
+    }
+    while i < len {
+        if a.byte(pa + i) != b.byte(pb + i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hash_line_span(s: str, sp: LineSpan) -> u64 {
+    let h = FD_FNV_OFFSET
+    for i in sp.start..sp.end {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(FD_FNV_PRIME)
+    }
+    h
+}
+
+priv fn split_line_spans(text: str) -> Vec<LineSpan> {
+    let n = text.len()
+    if n == 0u64 {
+        return []
+    }
+    let est = n / 32u64 + 8u64
+    let spans: Vec<LineSpan> = Vec.with_capacity(est)
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == FD_LF {
+            let line_end = if i > start && text.byte(i - 1u64) == FD_CR { i - 1u64 } else { i }
+            spans.push(LineSpan { start: start, end: line_end })
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let line_end = if n > start && text.byte(n - 1u64) == FD_CR { n - 1u64 } else { n }
+        spans.push(LineSpan { start: start, end: line_end })
+    }
+    spans
+}
+
+priv fn core_lines_eq(ctx: CoreCtx, x: u64, y: u64) -> bool {
+    if ctx.old_hashes[x] != ctx.new_hashes[y] {
+        return false
+    }
+    line_span_eq(
+        ctx.old_text,
+        ctx.old_spans[ctx.prefix + x],
+        ctx.new_text,
+        ctx.new_spans[ctx.prefix + y],
+    )
+}
+
+// ============================================================================
+// Myers O(ND) Forward-SES + Linear-Space Middle-Snake Core
+// ============================================================================
+
+priv fn try_myers_forward_ses(
+    ctx: CoreCtx,
+    n: u64,
+    m: u64,
+    max_d_cap: u64,
+    mut out_ops: Vec<FastEditOp>,
+) -> bool {
+    let max_d = std.num.min(n + m, max_d_cap)
+    let v_len = 2u64 * max_d + 3u64
+    let off = (max_d + 1u64).to_i64()
+    let v: Vec<i64> = Vec.with_capacity(v_len)
+    for _i in 0u64..v_len {
+        v.push(0i64)
+    }
+    let trace_cap = (max_d + 1u64) * (max_d + 1u64)
+    let trace: Vec<i64> = Vec.with_capacity(trace_cap)
+    let found_d: Option<u64> = .None
+    let n_i = n.to_i64()
+    let m_i = m.to_i64()
+
+    for d in 0u64..=max_d {
+        let d_i = d.to_i64()
+        let k = 0i64 - d_i
+        while k <= d_i {
+            let k_idx = (k + off).to_u64()
+            let x = if k == 0i64 - d_i || (k != d_i && v[k_idx - 1u64] < v[k_idx + 1u64]) {
+                v[k_idx + 1u64]
+            } else {
+                v[k_idx - 1u64] + 1i64
+            }
+            let y = x - k
+            while x >= 0i64 && y >= 0i64 && x < n_i && y < m_i && core_lines_eq(ctx, x.to_u64(), y.to_u64()) {
+                x += 1i64
+                y += 1i64
+            }
+            v[k_idx] = x
+            if x >= n_i && y >= m_i {
+                found_d = .Some(d)
+                break
+            }
+            k += 2i64
+        }
+        // Snapshot v[-d..=d] (2*d + 1 entries at base d*d)
+        let s_k = 0i64 - d_i
+        while s_k <= d_i {
+            trace.push(v[(s_k + off).to_u64()])
+            s_k += 1i64
+        }
+        match found_d {
+            .Some(_) => { break }
+            .None => {}
+        }
+    }
+
+    let final_d = match found_d {
+        .Some(d) => d,
+        .None => { return false }
+    }
+
+    let rev: Vec<FastEditOp> = Vec.with_capacity(n + m)
+    let x = n_i
+    let y = m_i
+    let d = final_d
+    while d > 0u64 {
+        let prev_d = d - 1u64
+        let prev_base = prev_d * prev_d
+        let prev_d_i = prev_d.to_i64()
+        let d_i = d.to_i64()
+        let k = x - y
+        let prev_k = if k == 0i64 - d_i {
+            k + 1i64
+        } else if k == d_i {
+            k - 1i64
+        } else {
+            let left_x = trace[prev_base + (k - 1i64 + prev_d_i).to_u64()]
+            let right_x = trace[prev_base + (k + 1i64 + prev_d_i).to_u64()]
+            if left_x < right_x { k + 1i64 } else { k - 1i64 }
+        }
+        let prev_x = trace[prev_base + (prev_k + prev_d_i).to_u64()]
+        let prev_y = prev_x - prev_k
+        while x > prev_x && y > prev_y {
+            x -= 1i64
+            y -= 1i64
+            rev.push(FastEditOp {
+                kind: .Equal,
+                old_idx: ctx.prefix + x.to_u64(),
+                new_idx: ctx.prefix + y.to_u64(),
+            })
+        }
+        if x > prev_x {
+            x -= 1i64
+            rev.push(FastEditOp {
+                kind: .Delete,
+                old_idx: ctx.prefix + x.to_u64(),
+                new_idx: ctx.prefix + y.to_u64(),
+            })
+        } else {
+            y -= 1i64
+            rev.push(FastEditOp {
+                kind: .Insert,
+                old_idx: ctx.prefix + x.to_u64(),
+                new_idx: ctx.prefix + y.to_u64(),
+            })
+        }
+        d -= 1u64
+    }
+    while x > 0i64 && y > 0i64 {
+        x -= 1i64
+        y -= 1i64
+        rev.push(FastEditOp {
+            kind: .Equal,
+            old_idx: ctx.prefix + x.to_u64(),
+            new_idx: ctx.prefix + y.to_u64(),
+        })
+    }
+    let idx = rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out_ops.push(rev[idx])
+    }
+    true
+}
+
+@derive(Copy)
+priv struct MidSnake {
+    px: u64,
+    py: u64,
+    x_start: u64,
+    y_start: u64,
+    x_end: u64,
+    y_end: u64,
+    from_forward: bool,
+}
+
+priv fn find_middle_snake(
+    ctx: CoreCtx,
+    a0: u64,
+    a1: u64,
+    b0: u64,
+    b1: u64,
+    mut vf: Vec<i64>,
+    mut vb: Vec<i64>,
+) -> MidSnake {
+    let n = a1 - a0
+    let m = b1 - b0
+    let n_i = n.to_i64()
+    let m_i = m.to_i64()
+    let delta = n_i - m_i
+    let odd = (delta & 1i64) != 0i64
+    let max_d = (n + m + 1u64) / 2u64
+    let off = (max_d + 1u64).to_i64()
+    vf[(off + 1i64).to_u64()] = 0i64
+    vb[(off + 1i64).to_u64()] = 0i64
+
+    for d in 0u64..=max_d {
+        let d_i = d.to_i64()
+        let k = 0i64 - d_i
+        while k <= d_i {
+            let k_idx = (k + off).to_u64()
+            let down = k == 0i64 - d_i || (k != d_i && vf[k_idx - 1u64] < vf[k_idx + 1u64])
+            let px = if down { vf[k_idx + 1u64] } else { vf[k_idx - 1u64] }
+            let py = if down { px - (k + 1i64) } else { px - (k - 1i64) }
+            let x_start = if down { px } else { px + 1i64 }
+            let y_start = x_start - k
+            let x = x_start
+            let y = y_start
+            while x >= 0i64 && y >= 0i64 && x < n_i && y < m_i && core_lines_eq(ctx, a0 + x.to_u64(), b0 + y.to_u64()) {
+                x += 1i64
+                y += 1i64
+            }
+            vf[k_idx] = x
+            if odd && d > 0u64 && x >= 0i64 && y >= 0i64 && x <= n_i && y <= m_i {
+                let c = delta - k
+                let lim = d_i - 1i64
+                if c >= 0i64 - lim && c <= lim {
+                    let rx = vb[(c + off).to_u64()]
+                    let ry = rx - c
+                    if rx >= 0i64 && ry >= 0i64 && rx <= n_i && ry <= m_i && x + rx >= n_i {
+                        return MidSnake {
+                            px: px.to_u64(),
+                            py: py.to_u64(),
+                            x_start: x_start.to_u64(),
+                            y_start: y_start.to_u64(),
+                            x_end: x.to_u64(),
+                            y_end: y.to_u64(),
+                            from_forward: true,
+                        }
+                    }
+                }
+            }
+            k += 2i64
+        }
+
+        let c = 0i64 - d_i
+        while c <= d_i {
+            let c_idx = (c + off).to_u64()
+            let down = c == 0i64 - d_i || (c != d_i && vb[c_idx - 1u64] < vb[c_idx + 1u64])
+            let prx = if down { vb[c_idx + 1u64] } else { vb[c_idx - 1u64] }
+            let pry = if down { prx - (c + 1i64) } else { prx - (c - 1i64) }
+            let rx_start = if down { prx } else { prx + 1i64 }
+            let ry_start = rx_start - c
+            let rx = rx_start
+            let ry = ry_start
+            while rx >= 0i64 && ry >= 0i64 && rx < n_i && ry < m_i
+                && core_lines_eq(ctx, a1 - 1u64 - rx.to_u64(), b1 - 1u64 - ry.to_u64())
+            {
+                rx += 1i64
+                ry += 1i64
+            }
+            vb[c_idx] = rx
+            if !odd && rx >= 0i64 && ry >= 0i64 && rx <= n_i && ry <= m_i {
+                let fk = delta - c
+                if fk >= 0i64 - d_i && fk <= d_i {
+                    let fx = vf[(fk + off).to_u64()]
+                    let fy = fx - fk
+                    if fx >= 0i64 && fy >= 0i64 && fx <= n_i && fy <= m_i && fx + rx >= n_i {
+                        return MidSnake {
+                            px: (n_i - prx).to_u64(),
+                            py: (m_i - pry).to_u64(),
+                            x_start: (n_i - rx_start).to_u64(),
+                            y_start: (m_i - ry_start).to_u64(),
+                            x_end: (n_i - rx).to_u64(),
+                            y_end: (m_i - ry).to_u64(),
+                            from_forward: false,
+                        }
+                    }
+                }
+            }
+            c += 2i64
+        }
+    }
+
+    MidSnake {
+        px: 0u64,
+        py: 0u64,
+        x_start: 1u64,
+        y_start: 0u64,
+        x_end: 1u64,
+        y_end: 0u64,
+        from_forward: true,
+    }
+}
+
+priv fn myers_middle_snake_rec(
+    ctx: CoreCtx,
+    a0: u64,
+    a1: u64,
+    b0: u64,
+    b1: u64,
+    mut vf: Vec<i64>,
+    mut vb: Vec<i64>,
+    mut out_ops: Vec<FastEditOp>,
+) {
+    let lo_a = a0
+    let hi_a = a1
+    let lo_b = b0
+    let hi_b = b1
+
+    while lo_a < hi_a && lo_b < hi_b && core_lines_eq(ctx, lo_a, lo_b) {
+        out_ops.push(FastEditOp {
+            kind: .Equal,
+            old_idx: ctx.prefix + lo_a,
+            new_idx: ctx.prefix + lo_b,
+        })
+        lo_a += 1u64
+        lo_b += 1u64
+    }
+
+    let tail_eq = 0u64
+    while lo_a < hi_a - tail_eq
+        && lo_b < hi_b - tail_eq
+        && core_lines_eq(ctx, hi_a - 1u64 - tail_eq, hi_b - 1u64 - tail_eq)
+    {
+        tail_eq += 1u64
+    }
+    let mid_a1 = hi_a - tail_eq
+    let mid_b1 = hi_b - tail_eq
+
+    if lo_a == mid_a1 {
+        for j in lo_b..mid_b1 {
+            out_ops.push(FastEditOp {
+                kind: .Insert,
+                old_idx: ctx.prefix + lo_a,
+                new_idx: ctx.prefix + j,
+            })
+        }
+    } else if lo_b == mid_b1 {
+        for i in lo_a..mid_a1 {
+            out_ops.push(FastEditOp {
+                kind: .Delete,
+                old_idx: ctx.prefix + i,
+                new_idx: ctx.prefix + lo_b,
+            })
+        }
+    } else {
+        let ms = find_middle_snake(ctx, lo_a, mid_a1, lo_b, mid_b1, mut vf, mut vb)
+        if ms.from_forward {
+            myers_middle_snake_rec(ctx, lo_a, lo_a + ms.px, lo_b, lo_b + ms.py, mut vf, mut vb, mut out_ops)
+            if ms.x_start > ms.px {
+                out_ops.push(FastEditOp {
+                    kind: .Delete,
+                    old_idx: ctx.prefix + lo_a + ms.px,
+                    new_idx: ctx.prefix + lo_b + ms.py,
+                })
+            } else if ms.y_start > ms.py {
+                out_ops.push(FastEditOp {
+                    kind: .Insert,
+                    old_idx: ctx.prefix + lo_a + ms.px,
+                    new_idx: ctx.prefix + lo_b + ms.py,
+                })
+            }
+            let eq_len = ms.x_end - ms.x_start
+            for s in 0u64..eq_len {
+                out_ops.push(FastEditOp {
+                    kind: .Equal,
+                    old_idx: ctx.prefix + lo_a + ms.x_start + s,
+                    new_idx: ctx.prefix + lo_b + ms.y_start + s,
+                })
+            }
+            myers_middle_snake_rec(ctx, lo_a + ms.x_end, mid_a1, lo_b + ms.y_end, mid_b1, mut vf, mut vb, mut out_ops)
+        } else {
+            myers_middle_snake_rec(ctx, lo_a, lo_a + ms.x_end, lo_b, lo_b + ms.y_end, mut vf, mut vb, mut out_ops)
+            let eq_len = ms.x_start - ms.x_end
+            for s in 0u64..eq_len {
+                out_ops.push(FastEditOp {
+                    kind: .Equal,
+                    old_idx: ctx.prefix + lo_a + ms.x_end + s,
+                    new_idx: ctx.prefix + lo_b + ms.y_end + s,
+                })
+            }
+            if ms.px > ms.x_start {
+                out_ops.push(FastEditOp {
+                    kind: .Delete,
+                    old_idx: ctx.prefix + lo_a + ms.x_start,
+                    new_idx: ctx.prefix + lo_b + ms.y_start,
+                })
+            } else if ms.py > ms.y_start {
+                out_ops.push(FastEditOp {
+                    kind: .Insert,
+                    old_idx: ctx.prefix + lo_a + ms.x_start,
+                    new_idx: ctx.prefix + lo_b + ms.y_start,
+                })
+            }
+            myers_middle_snake_rec(ctx, lo_a + ms.px, mid_a1, lo_b + ms.py, mid_b1, mut vf, mut vb, mut out_ops)
+        }
+    }
+
+    for t in 0u64..tail_eq {
+        out_ops.push(FastEditOp {
+            kind: .Equal,
+            old_idx: ctx.prefix + mid_a1 + t,
+            new_idx: ctx.prefix + mid_b1 + t,
+        })
+    }
+}
+
+// ============================================================================
+// Unified Diff Hunk Grouping & Emission
+// ============================================================================
+
+priv fn push_span_bytes(mut out: std.bytes.Bytes, src: str, sp: LineSpan) {
+    for i in sp.start..sp.end {
+        out.push_byte(src.byte(i))
+    }
+}
+
+priv fn push_u64_fast(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((48u64 + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn emit_unified_hunks(
+    inputs: DiffInputs,
+    old_spans: [LineSpan],
+    new_spans: [LineSpan],
+    ops: [FastEditOp],
+    context_lines: u64,
+) -> (str, u64) {
+    let n = ops.len()
+    let has_change = for i in 0u64..n {
+        if ops[i].kind != .Equal {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_change {
+        return ("", 0u64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + n * 32u64)
+    out.push_str("--- a/")
+    out.push_str(inputs.old_name)
+    out.push_byte(FD_LF)
+    out.push_str("+++ b/")
+    out.push_str(inputs.new_name)
+    out.push_byte(FD_LF)
+
+    let hunk_count = 0u64
+    let i = 0u64
+    while i < n {
+        while i < n && ops[i].kind == .Equal {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let h_start = if i > context_lines { i - context_lines } else { 0u64 }
+        let last_chg = i
+        let j = i + 1u64
+        while j < n {
+            if ops[j].kind != .Equal {
+                if j - last_chg <= 2u64 * context_lines + 1u64 {
+                    last_chg = j
+                    j += 1u64
+                } else {
+                    break
+                }
+            } else {
+                j += 1u64
+            }
+        }
+        let h_end = std.num.min(n, last_chg + context_lines + 1u64)
+
+        let old_count = 0u64
+        let new_count = 0u64
+        for k in h_start..h_end {
+            match ops[k].kind {
+                .Equal => {
+                    old_count += 1u64
+                    new_count += 1u64
+                }
+                .Delete => { old_count += 1u64 }
+                .Insert => { new_count += 1u64 }
+            }
+        }
+        let first_op = ops[h_start]
+        let old_start = if old_count == 0u64 { first_op.old_idx } else { first_op.old_idx + 1u64 }
+        let new_start = if new_count == 0u64 { first_op.new_idx } else { first_op.new_idx + 1u64 }
+
+        out.push_str("@@ -")
+        push_u64_fast(mut out, old_start)
+        out.push_str(",")
+        push_u64_fast(mut out, old_count)
+        out.push_str(" +")
+        push_u64_fast(mut out, new_start)
+        out.push_str(",")
+        push_u64_fast(mut out, new_count)
+        out.push_str(" @@\n")
+
+        for k in h_start..h_end {
+            let op = ops[k]
+            match op.kind {
+                .Equal => {
+                    out.push_byte(FD_SPACE)
+                    push_span_bytes(mut out, inputs.old_text, old_spans[op.old_idx])
+                    out.push_byte(FD_LF)
+                }
+                .Delete => {
+                    out.push_byte(FD_MINUS)
+                    push_span_bytes(mut out, inputs.old_text, old_spans[op.old_idx])
+                    out.push_byte(FD_LF)
+                }
+                .Insert => {
+                    out.push_byte(FD_PLUS)
+                    push_span_bytes(mut out, inputs.new_text, new_spans[op.new_idx])
+                    out.push_byte(FD_LF)
+                }
+            }
+        }
+        hunk_count += 1u64
+        i = h_end
+    }
+    (out.clone().into_str_lossy(), hunk_count)
+}
+
+/// Computes a unified diff with:
+/// 1. Zero-allocation 8-byte chunked identical-buffer fast-path (no line splitting).
+/// 2. O(N) common prefix & suffix line trimming over zero-copy byte spans.
+/// 3. 64-bit FNV-1a line-hash pre-pass with exact byte equality verification.
+/// 4. O(ND) Myers forward-SES with linear-space middle-snake fallback on the trimmed core only.
+pub fn fast_unified_diff(
+    inputs: DiffInputs,
+    context_lines: u64,
+) -> FastUnifiedResult {
+    if fast_str_eq(inputs.old_text, inputs.new_text) {
+        return FastUnifiedResult {
+            unified: "",
+            stats: FastDiffStats {
+                identical_fast_path: true,
+                old_lines: 0u64,
+                new_lines: 0u64,
+                prefix_lines: 0u64,
+                suffix_lines: 0u64,
+                core_old_lines: 0u64,
+                core_new_lines: 0u64,
+                insertions: 0u64,
+                deletions: 0u64,
+                hunks: 0u64,
+            },
+        }
+    }
+
+    let old_spans = split_line_spans(inputs.old_text)
+    let new_spans = split_line_spans(inputs.new_text)
+    let old_n = old_spans.len()
+    let new_n = new_spans.len()
+
+    let prefix = 0u64
+    let min_n = std.num.min(old_n, new_n)
+    while prefix < min_n && line_span_eq(inputs.old_text, old_spans[prefix], inputs.new_text, new_spans[prefix]) {
+        prefix += 1u64
+    }
+
+    let suffix = 0u64
+    let max_suf = std.num.min(old_n - prefix, new_n - prefix)
+    while suffix < max_suf
+        && line_span_eq(
+            inputs.old_text,
+            old_spans[old_n - 1u64 - suffix],
+            inputs.new_text,
+            new_spans[new_n - 1u64 - suffix],
+        )
+    {
+        suffix += 1u64
+    }
+
+    let core_n = old_n - prefix - suffix
+    let core_m = new_n - prefix - suffix
+    if core_n == 0u64 && core_m == 0u64 {
+        return FastUnifiedResult {
+            unified: "",
+            stats: FastDiffStats {
+                identical_fast_path: false,
+                old_lines: old_n,
+                new_lines: new_n,
+                prefix_lines: prefix,
+                suffix_lines: suffix,
+                core_old_lines: 0u64,
+                core_new_lines: 0u64,
+                insertions: 0u64,
+                deletions: 0u64,
+                hunks: 0u64,
+            },
+        }
+    }
+
+    let lead_ctx = std.num.min(prefix, context_lines)
+    let trail_ctx = std.num.min(suffix, context_lines)
+    let ops: Vec<FastEditOp> = Vec.with_capacity(lead_ctx + core_n + core_m + trail_ctx)
+    let lead_start = prefix - lead_ctx
+    for k in lead_start..prefix {
+        ops.push(FastEditOp { kind: .Equal, old_idx: k, new_idx: k })
+    }
+
+    let ctx = CoreCtx {
+        old_text: inputs.old_text.clone(),
+        new_text: inputs.new_text.clone(),
+        old_spans: old_spans,
+        new_spans: new_spans,
+        old_hashes: [],
+        new_hashes: [],
+        prefix: prefix,
+    }
+
+    if core_n == 0u64 {
+        for j in 0u64..core_m {
+            ops.push(FastEditOp {
+                kind: .Insert,
+                old_idx: prefix,
+                new_idx: prefix + j,
+            })
+        }
+    } else if core_m == 0u64 {
+        for i in 0u64..core_n {
+            ops.push(FastEditOp {
+                kind: .Delete,
+                old_idx: prefix + i,
+                new_idx: prefix,
+            })
+        }
+    } else {
+        let old_hashes: Vec<u64> = Vec.with_capacity(core_n)
+        for i in 0u64..core_n {
+            old_hashes.push(hash_line_span(ctx.old_text, ctx.old_spans[prefix + i]))
+        }
+        let new_hashes: Vec<u64> = Vec.with_capacity(core_m)
+        for j in 0u64..core_m {
+            new_hashes.push(hash_line_span(ctx.new_text, ctx.new_spans[prefix + j]))
+        }
+        ctx.old_hashes = old_hashes
+        ctx.new_hashes = new_hashes
+        let core_ops: Vec<FastEditOp> = Vec.with_capacity(core_n + core_m)
+        let ok_fwd = try_myers_forward_ses(ctx, core_n, core_m, FD_MAX_FWD_D, mut core_ops)
+        if !ok_fwd {
+            let max_d = (core_n + core_m + 1u64) / 2u64
+            let v_len = 2u64 * max_d + 4u64
+            let vf: Vec<i64> = Vec.with_capacity(v_len)
+            let vb: Vec<i64> = Vec.with_capacity(v_len)
+            for _z in 0u64..v_len {
+                vf.push(0i64)
+                vb.push(0i64)
+            }
+            myers_middle_snake_rec(ctx, 0u64, core_n, 0u64, core_m, mut vf, mut vb, mut core_ops)
+        }
+        for c_i in 0u64..core_ops.len() {
+            ops.push(core_ops[c_i])
+        }
+    }
+
+    let old_tail_base = old_n - suffix
+    let new_tail_base = new_n - suffix
+    for t in 0u64..trail_ctx {
+        ops.push(FastEditOp {
+            kind: .Equal,
+            old_idx: old_tail_base + t,
+            new_idx: new_tail_base + t,
+        })
+    }
+
+    let insertions = 0u64
+    let deletions = 0u64
+    for idx in 0u64..ops.len() {
+        match ops[idx].kind {
+            .Insert => { insertions += 1u64 }
+            .Delete => { deletions += 1u64 }
+            .Equal => {}
+        }
+    }
+
+    let (unified, hunks) = emit_unified_hunks(
+        inputs,
+        ctx.old_spans,
+        ctx.new_spans,
+        ops,
+        context_lines,
+    )
+
+    FastUnifiedResult {
+        unified: unified,
+        stats: FastDiffStats {
+            identical_fast_path: false,
+            old_lines: old_n,
+            new_lines: new_n,
+            prefix_lines: prefix,
+            suffix_lines: suffix,
+            core_old_lines: core_n,
+            core_new_lines: core_m,
+            insertions: insertions,
+            deletions: deletions,
+            hunks: hunks,
+        },
+    }
+}
+
+/// Generates a deterministic synthetic multi-line buffer of `line_count` lines for parity & latency benchmarks.
+pub fn make_synthetic_lines(line_count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(line_count * 44u64)
+    for i in 0u64..line_count {
+        out.push_str("line_")
+        push_u64_fast(mut out, i)
+        out.push_str(": fn compute_slot_")
+        push_u64_fast(mut out, i % 97u64)
+        out.push_str("(v: u64) -> u64 { v + ")
+        push_u64_fast(mut out, (i * 7u64 + 3u64) % 997u64)
+        out.push_str("u64 }\n")
+    }
+    out.clone().into_str_lossy()
+}
+
+/// Generates a modified copy of `make_synthetic_lines(line_count)` with edits at specified line indices.
+pub fn make_synthetic_lines_edited(line_count: u64, edit_lines: [u64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(line_count * 46u64)
+    for i in 0u64..line_count {
+        let is_edit = for e in 0u64..edit_lines.len() {
+            if edit_lines[e] == i {
+                break true
+            }
+        } else {
+            false
+        }
+        if is_edit {
+            out.push_str("line_")
+            push_u64_fast(mut out, i)
+            out.push_str(": fn compute_slot_MODIFIED(v: u64) -> u64 { v * 2u64 }\n")
+        } else {
+            out.push_str("line_")
+            push_u64_fast(mut out, i)
+            out.push_str(": fn compute_slot_")
+            push_u64_fast(mut out, i % 97u64)
+            out.push_str("(v: u64) -> u64 { v + ")
+            push_u64_fast(mut out, (i * 7u64 + 3u64) % 997u64)
+            out.push_str("u64 }\n")
+        }
+    }
+    out.clone().into_str_lossy()
+}

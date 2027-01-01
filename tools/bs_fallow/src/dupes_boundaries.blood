@@ -1,0 +1,1363 @@
+namespace bs_fallow
+
+/// Deterministic JSON schema identifier for duplicate-block reports.
+pub const DUPES_SCHEMA_VERSION: str = "bm.fallow.dupes.v1"
+/// Deterministic JSON schema identifier for workspace dependency-boundary reports.
+pub const BOUNDARIES_SCHEMA_VERSION: str = "bm.fallow.boundaries.v1"
+/// Default minimum token window length for duplicate-block detection.
+pub const DEFAULT_DUPE_MIN_TOKENS: u64 = 24u64
+
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x100000001b3u64
+priv const RK_BASE: u64 = 0x9e3779b185ebca87u64
+priv const HASH_EMPTY: u32 = 0xffffffffu32
+priv const MAX_BUCKET_CHAIN: u64 = 64u64
+
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOTE: u8 = 34u8
+priv const B_SQUOTE: u8 = 39u8
+priv const B_STAR: u8 = 42u8
+priv const B_COMMA: u8 = 44u8
+priv const B_DASH: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_SLASH: u8 = 47u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_COLON: u8 = 58u8
+priv const B_GT: u8 = 62u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_BACKSLASH: u8 = 92u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_UNDERSCORE: u8 = 95u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_LBRACE: u8 = 123u8
+priv const B_RBRACE: u8 = 125u8
+
+/// Normalized token category emitted by `tokenize_blood_normalized`.
+@derive(Copy, Eq)
+pub enum NormTokenKind {
+    Keyword,
+    Ident,
+    Number,
+    StringLit,
+    Punct,
+}
+
+/// Single normalized Blood token with 1-based line number and 64-bit FNV-1a hash.
+pub struct NormToken {
+    pub kind: NormTokenKind,
+    pub text: str,
+    pub line: u64,
+    pub hash: u64,
+}
+
+/// Input source file for duplicate-block scanning.
+pub struct DupeSource {
+    pub path: str,
+    pub content: str,
+}
+
+/// Detected duplicate or structurally cloned token block across two locations.
+pub struct DuplicateBlock {
+    pub file_a: str,
+    pub line_a: u64,
+    pub file_b: str,
+    pub line_b: u64,
+    pub token_count: u64,
+    pub structural: bool,
+    pub window_hash: u64,
+}
+
+/// Report returned by `find_duplicate_blocks`.
+pub struct DupeReport {
+    pub schema: str,
+    pub files_scanned: u64,
+    pub tokens_scanned: u64,
+    pub min_tokens: u64,
+    pub structural: bool,
+    pub duplicate_blocks: Vec<DuplicateBlock>,
+}
+
+/// Input package manifest for workspace dependency-boundary auditing.
+pub struct BoundaryManifest {
+    pub pkg_dir: str,
+    pub manifest_path: str,
+    pub manifest_content: str,
+}
+
+/// Parsed package name and declared dependency edges from `package.blood`.
+pub struct ParsedPkgDeps {
+    pub pkg_name: str,
+    pub pkg_dir: str,
+    pub manifest_path: str,
+    pub deps: Vec<str>,
+}
+
+/// Declarative workspace layer rule describing allowed and forbidden dependency targets.
+pub struct LayerRule {
+    pub layer: str,
+    pub path_prefixes: Vec<str>,
+    pub allowed_layers: Vec<str>,
+    pub forbidden_layers: Vec<str>,
+    pub forbidden_deps: Vec<str>,
+    pub allow_same_layer: bool,
+}
+
+/// Complete workspace boundary audit policy.
+pub struct BoundaryPolicy {
+    pub rules: Vec<LayerRule>,
+    pub fail_on_unknown_layer: bool,
+    pub fail_on_unknown_dep_layer: bool,
+    pub forbid_self_dep: bool,
+}
+
+/// Single fail-closed dependency-boundary violation finding.
+pub struct BoundaryViolation {
+    pub pkg: str,
+    pub pkg_layer: str,
+    pub dep: str,
+    pub dep_layer: str,
+    pub rule_violated: str,
+    pub manifest_path: str,
+}
+
+/// Report returned by `audit_layer_boundaries`.
+pub struct BoundaryReport {
+    pub schema: str,
+    pub packages_audited: u64,
+    pub edges_checked: u64,
+    pub violations: Vec<BoundaryViolation>,
+    pub passed: bool,
+}
+
+@derive(Copy)
+priv struct WindowEntry {
+    file_idx: u64,
+    tok_idx: u64,
+    hash: u64,
+}
+
+@derive(Copy)
+priv struct MatchedSpan {
+    file_a: u64,
+    start_a: u64,
+    end_a: u64,
+    file_b: u64,
+    start_b: u64,
+    end_b: u64,
+}
+
+// ============================================================================
+// Pure String / Hash / JSON Helpers
+// ============================================================================
+
+priv fn db_bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.clone().into_str_lossy()
+}
+
+priv fn db_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let hi = std.num.min(end, s.len())
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        out.push_byte(s.byte(i))
+    }
+    db_bytes_to_str(out)
+}
+
+priv fn db_trim(s: str) -> str {
+    let lo = 0u64
+    let hi = s.len()
+    while lo < hi && is_ws(s.byte(lo)) {
+        lo += 1u64
+    }
+    while hi > lo && is_ws(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    db_slice(s, lo, hi)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= B_ZERO && b <= B_NINE
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= B_LOWER_A && b <= B_LOWER_Z) || (b >= B_UPPER_A && b <= B_UPPER_Z) || b == B_UNDERSCORE
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn db_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn db_push_u64(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0u64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0u64 {
+        digits.push((B_ZERO.to_u64() + (v % 10u64)).to_u8())
+        v = v / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn db_push_u64_hex(mut out: std.bytes.Bytes, value: u64) {
+    out.push_str("0x")
+    let shift = 60u64
+    loop {
+        let nib = ((value >> shift) & 0x0fu64).to_u8()
+        out.push_byte(db_hex_nibble(nib))
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+}
+
+priv fn db_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOTE)
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == B_QUOTE {
+            out.push_str("\\\"")
+        } else if c == B_BACKSLASH {
+            out.push_str("\\\\")
+        } else if c == B_LF {
+            out.push_str("\\n")
+        } else if c == B_CR {
+            out.push_str("\\r")
+        } else if c == B_TAB {
+            out.push_str("\\t")
+        } else if c < B_SPACE {
+            out.push_str("\\u00")
+            out.push_byte(db_hex_nibble((c >> 4u8) & 0x0fu8))
+            out.push_byte(db_hex_nibble(c & 0x0fu8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(B_QUOTE)
+}
+
+priv fn db_push_json_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn fnv1a_token_hash(tag: u8, text: str) -> u64 {
+    let h = FNV_OFFSET_BASIS
+    h = (h ^ tag.to_u64()).wrapping_mul(FNV_PRIME)
+    for i in 0u64..text.len() {
+        h = (h ^ text.byte(i).to_u64()).wrapping_mul(FNV_PRIME)
+    }
+    h
+}
+
+priv fn rk_pow(base: u64, exp: u64) -> u64 {
+    let acc = 1u64
+    let b = base
+    let e = exp
+    while e > 0u64 {
+        if (e & 1u64) == 1u64 {
+            acc = acc.wrapping_mul(b)
+        }
+        b = b.wrapping_mul(b)
+        e = e >> 1u64
+    }
+    acc
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let cap = 64u64
+    while cap < n && cap < 0x40000000u64 {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+priv fn is_blood_keyword(lexeme: str) -> bool {
+    lexeme == "namespace" || lexeme == "pub" || lexeme == "priv" || lexeme == "fn"
+        || lexeme == "struct" || lexeme == "enum" || lexeme == "let" || lexeme == "mut"
+        || lexeme == "const" || lexeme == "if" || lexeme == "else" || lexeme == "while"
+        || lexeme == "for" || lexeme == "in" || lexeme == "loop" || lexeme == "match"
+        || lexeme == "return" || lexeme == "break" || lexeme == "continue" || lexeme == "try"
+        || lexeme == "catch" || lexeme == "needs" || lexeme == "fails" || lexeme == "true"
+        || lexeme == "false" || lexeme == "test" || lexeme == "import" || lexeme == "type"
+        || lexeme == "trait" || lexeme == "impl" || lexeme == "move" || lexeme == "as"
+        || lexeme == "assert" || lexeme == "where" || lexeme == "self" || lexeme == "Self"
+        || lexeme == "u8" || lexeme == "u16" || lexeme == "u32" || lexeme == "u64"
+        || lexeme == "i8" || lexeme == "i16" || lexeme == "i32" || lexeme == "i64"
+        || lexeme == "f32" || lexeme == "f64" || lexeme == "bool" || lexeme == "str"
+        || lexeme == "Vec" || lexeme == "Option" || lexeme == "Result"
+}
+
+priv fn is_two_char_op(a: u8, b: u8) -> bool {
+    // == != <= >= && || -> => += -= *= /= %= .. << >> ::
+    (a == 61u8 && (b == 61u8 || b == 62u8))
+        || (a == 33u8 && b == 61u8)
+        || (a == 60u8 && (b == 61u8 || b == 60u8))
+        || (a == 62u8 && (b == 61u8 || b == 62u8))
+        || (a == 38u8 && b == 38u8)
+        || (a == 124u8 && b == 124u8)
+        || (a == 45u8 && (b == 62u8 || b == 61u8))
+        || (a == 43u8 && b == 61u8)
+        || (a == 42u8 && b == 61u8)
+        || (a == 47u8 && b == 61u8)
+        || (a == 37u8 && b == 61u8)
+        || (a == 46u8 && b == 46u8)
+        || (a == 58u8 && b == 58u8)
+}
+
+// ============================================================================
+// Structural Duplicate-Block Detector
+// ============================================================================
+
+/// Tokenizes Blood source into normalized tokens, stripping comments and whitespace.
+/// When `structural` is true, non-keyword identifier hashes normalize to `$ID` while
+/// preserving raw lexemes for bijective alpha-equivalence verification.
+pub fn tokenize_blood_normalized(src: str, structural: bool) -> Vec<NormToken> {
+    let out: Vec<NormToken> = []
+    let n = src.len()
+    let i = 0u64
+    let line = 1u64
+    while i < n {
+        let c = src.byte(i)
+        if is_ws(c) {
+            if c == B_LF {
+                line += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if c == B_SLASH && i + 1u64 < n {
+            let nxt = src.byte(i + 1u64)
+            if nxt == B_SLASH {
+                i += 2u64
+                while i < n && src.byte(i) != B_LF {
+                    i += 1u64
+                }
+                continue
+            }
+            if nxt == B_STAR {
+                i += 2u64
+                let depth = 1u64
+                while i < n && depth > 0u64 {
+                    let cur = src.byte(i)
+                    if cur == B_LF {
+                        line += 1u64
+                        i += 1u64
+                    } else if cur == B_SLASH && i + 1u64 < n && src.byte(i + 1u64) == B_STAR {
+                        depth += 1u64
+                        i += 2u64
+                    } else if cur == B_STAR && i + 1u64 < n && src.byte(i + 1u64) == B_SLASH {
+                        depth -= 1u64
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                }
+                continue
+            }
+        }
+        if c == B_QUOTE {
+            let start = i
+            let tok_line = line
+            i += 1u64
+            while i < n {
+                let ch = src.byte(i)
+                if ch == B_BACKSLASH && i + 1u64 < n {
+                    if src.byte(i + 1u64) == B_LF {
+                        line += 1u64
+                    }
+                    i += 2u64
+                } else if ch == B_QUOTE {
+                    i += 1u64
+                    break
+                } else {
+                    if ch == B_LF {
+                        line += 1u64
+                    }
+                    i += 1u64
+                }
+            }
+            let text = db_slice(src, start, i)
+            out.push(NormToken {
+                kind: .StringLit,
+                hash: fnv1a_token_hash(4u8, text),
+                text: text,
+                line: tok_line,
+            })
+            continue
+        }
+        if c == B_SQUOTE && i + 2u64 < n {
+            let start = i
+            let tok_line = line
+            let end_char = if src.byte(i + 1u64) == B_BACKSLASH && i + 3u64 < n && src.byte(i + 3u64) == B_SQUOTE {
+                i + 4u64
+            } else if src.byte(i + 2u64) == B_SQUOTE {
+                i + 3u64
+            } else {
+                0u64
+            }
+            if end_char > 0u64 {
+                i = end_char
+                let text = db_slice(src, start, i)
+                out.push(NormToken {
+                    kind: .StringLit,
+                    hash: fnv1a_token_hash(4u8, text),
+                    text: text,
+                    line: tok_line,
+                })
+                continue
+            }
+        }
+        if is_digit(c) {
+            let start = i
+            let tok_line = line
+            i += 1u64
+            while i < n {
+                let ch = src.byte(i)
+                if is_ident_cont(ch) {
+                    i += 1u64
+                } else if ch == B_DOT && i + 1u64 < n && is_digit(src.byte(i + 1u64)) {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            let text = db_slice(src, start, i)
+            out.push(NormToken {
+                kind: .Number,
+                hash: fnv1a_token_hash(3u8, text),
+                text: text,
+                line: tok_line,
+            })
+            continue
+        }
+        if is_ident_start(c) {
+            let start = i
+            let tok_line = line
+            i += 1u64
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1u64
+            }
+            let text = db_slice(src, start, i)
+            if is_blood_keyword(text) {
+                out.push(NormToken {
+                    kind: .Keyword,
+                    hash: fnv1a_token_hash(1u8, text),
+                    text: text,
+                    line: tok_line,
+                })
+            } else {
+                let h = if structural {
+                    fnv1a_token_hash(2u8, "$$ID")
+                } else {
+                    fnv1a_token_hash(2u8, text)
+                }
+                out.push(NormToken {
+                    kind: .Ident,
+                    hash: h,
+                    text: text,
+                    line: tok_line,
+                })
+            }
+            continue
+        }
+        let start = i
+        let tok_line = line
+        if c == B_DOT && i + 2u64 < n && src.byte(i + 1u64) == B_DOT && src.byte(i + 2u64) == 61u8 {
+            i += 3u64
+        } else if i + 1u64 < n && is_two_char_op(c, src.byte(i + 1u64)) {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        let text = db_slice(src, start, i)
+        out.push(NormToken {
+            kind: .Punct,
+            hash: fnv1a_token_hash(5u8, text),
+            text: text,
+            line: tok_line,
+        })
+    }
+    out
+}
+
+priv fn span_already_covered(
+    spans: [MatchedSpan],
+    file_a: u64,
+    pos_a: u64,
+    file_b: u64,
+    pos_b: u64,
+) -> bool {
+    for i in 0u64..spans.len() {
+        let s = spans[i]
+        if s.file_a == file_a && s.file_b == file_b {
+            if pos_a >= s.start_a && pos_a < s.end_a && pos_b >= s.start_b && pos_b < s.end_b {
+                if (pos_a - s.start_a) == (pos_b - s.start_b) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn measure_match_len(
+    toks_a: [NormToken],
+    start_a: u64,
+    toks_b: [NormToken],
+    start_b: u64,
+    same_file: bool,
+    structural: bool,
+) -> u64 {
+    let max_a = if same_file { start_b - start_a } else { toks_a.len() - start_a }
+    let max_b = toks_b.len() - start_b
+    let limit = std.num.min(max_a, max_b)
+    if !structural {
+        let k = 0u64
+        while k < limit {
+            let ta = toks_a[start_a + k]
+            let tb = toks_b[start_b + k]
+            if ta.kind != tb.kind || ta.hash != tb.hash || ta.text != tb.text {
+                break
+            }
+            k += 1u64
+        }
+        return k
+    }
+    let map_a: Vec<str> = []
+    let map_b: Vec<str> = []
+    let k = 0u64
+    while k < limit {
+        let ta = toks_a[start_a + k]
+        let tb = toks_b[start_b + k]
+        if ta.kind != tb.kind {
+            break
+        }
+        if ta.kind == .Ident {
+            let found_a = false
+            let mismatch = false
+            for m in 0u64..map_a.len() {
+                if map_a[m] == ta.text {
+                    found_a = true
+                    if map_b[m] != tb.text {
+                        mismatch = true
+                    }
+                    break
+                }
+            }
+            if mismatch {
+                break
+            }
+            if !found_a {
+                let used_b = for m in 0u64..map_b.len() {
+                    if map_b[m] == tb.text {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if used_b {
+                    break
+                }
+                map_a.push(ta.text.clone())
+                map_b.push(tb.text.clone())
+            }
+        } else if ta.hash != tb.hash || ta.text != tb.text {
+            break
+        }
+        k += 1u64
+    }
+    k
+}
+
+/// Detects exact or structurally cloned (alpha-equivalent) code blocks across Blood sources
+/// using 64-bit FNV-1a token hashing and Rabin-Karp rolling windows.
+pub fn find_duplicate_blocks(
+    sources: [DupeSource],
+    min_tokens: u64,
+    structural: bool,
+) -> DupeReport {
+    let eff_min = if min_tokens == 0u64 { DEFAULT_DUPE_MIN_TOKENS } else { min_tokens }
+    let all_toks: Vec<Vec<NormToken>> = Vec.with_capacity(sources.len())
+    let total_tokens = 0u64
+    let total_windows = 0u64
+    for i in 0u64..sources.len() {
+        let toks = tokenize_blood_normalized(sources[i].content, structural)
+        total_tokens += toks.len()
+        if toks.len() >= eff_min {
+            total_windows += toks.len() - eff_min + 1u64
+        }
+        all_toks.push(toks)
+    }
+
+    let duplicates: Vec<DuplicateBlock> = []
+    if total_windows < 2u64 {
+        return DupeReport {
+            schema: DUPES_SCHEMA_VERSION,
+            files_scanned: sources.len(),
+            tokens_scanned: total_tokens,
+            min_tokens: eff_min,
+            structural: structural,
+            duplicate_blocks: duplicates,
+        }
+    }
+
+    let pow_hi = rk_pow(RK_BASE, eff_min - 1u64)
+    let entries: Vec<WindowEntry> = Vec.with_capacity(total_windows)
+    for fi in 0u64..all_toks.len() {
+        let toks = all_toks[fi]
+        if toks.len() < eff_min {
+            continue
+        }
+        let h = 0u64
+        for k in 0u64..eff_min {
+            h = h.wrapping_mul(RK_BASE).wrapping_add(toks[k].hash)
+        }
+        entries.push(WindowEntry { file_idx: fi, tok_idx: 0u64, hash: h })
+        let slide_count = toks.len() - eff_min
+        for pos in 0u64..slide_count {
+            let out_h = toks[pos].hash.wrapping_mul(pow_hi)
+            h = h.wrapping_sub(out_h).wrapping_mul(RK_BASE).wrapping_add(toks[pos + eff_min].hash)
+            entries.push(WindowEntry { file_idx: fi, tok_idx: pos + 1u64, hash: h })
+        }
+    }
+
+    let bucket_count = next_pow2(entries.len() * 2u64)
+    let bucket_mask = bucket_count - 1u64
+    let heads: Vec<u32> = Vec.with_capacity(bucket_count)
+    for _b in 0u64..bucket_count {
+        heads.push(HASH_EMPTY)
+    }
+    let next: Vec<u32> = Vec.with_capacity(entries.len())
+    for _e in 0u64..entries.len() {
+        next.push(HASH_EMPTY)
+    }
+    let matched_spans: Vec<MatchedSpan> = []
+
+    for cur_idx in 0u64..entries.len() {
+        let cur = entries[cur_idx]
+        let bucket = (cur.hash ^ (cur.hash >> 32u64)) & bucket_mask
+        let prev_u32 = heads[bucket]
+        let walked = 0u64
+        while prev_u32 != HASH_EMPTY && walked < MAX_BUCKET_CHAIN {
+            walked += 1u64
+            let prev_idx = prev_u32.to_u64()
+            let prev = entries[prev_idx]
+            if prev.hash == cur.hash {
+                let same_file = prev.file_idx == cur.file_idx
+                let non_overlap = !same_file || (prev.tok_idx + eff_min <= cur.tok_idx)
+                if non_overlap
+                    && !span_already_covered(matched_spans, prev.file_idx, prev.tok_idx, cur.file_idx, cur.tok_idx)
+                {
+                    let mlen = measure_match_len(
+                        all_toks[prev.file_idx],
+                        prev.tok_idx,
+                        all_toks[cur.file_idx],
+                        cur.tok_idx,
+                        same_file,
+                        structural,
+                    )
+                    if mlen >= eff_min {
+                        matched_spans.push(MatchedSpan {
+                            file_a: prev.file_idx,
+                            start_a: prev.tok_idx,
+                            end_a: prev.tok_idx + mlen,
+                            file_b: cur.file_idx,
+                            start_b: cur.tok_idx,
+                            end_b: cur.tok_idx + mlen,
+                        })
+                        duplicates.push(DuplicateBlock {
+                            file_a: sources[prev.file_idx].path.clone(),
+                            line_a: all_toks[prev.file_idx][prev.tok_idx].line,
+                            file_b: sources[cur.file_idx].path.clone(),
+                            line_b: all_toks[cur.file_idx][cur.tok_idx].line,
+                            token_count: mlen,
+                            structural: structural,
+                            window_hash: cur.hash,
+                        })
+                    }
+                }
+            }
+            prev_u32 = next[prev_idx]
+        }
+        next[cur_idx] = heads[bucket]
+        heads[bucket] = cur_idx.to_u32()
+    }
+
+    DupeReport {
+        schema: DUPES_SCHEMA_VERSION,
+        files_scanned: sources.len(),
+        tokens_scanned: total_tokens,
+        min_tokens: eff_min,
+        structural: structural,
+        duplicate_blocks: duplicates,
+    }
+}
+
+/// Formats deterministic compact JSON conforming to `bm.fallow.dupes.v1`.
+pub fn format_dupes_json(report: DupeReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + report.duplicate_blocks.len() * 140u64)
+    out.push_str("{\"schema\":")
+    db_push_json_str(mut out, report.schema)
+    out.push_str(",\"files_scanned\":")
+    db_push_u64(mut out, report.files_scanned)
+    out.push_str(",\"tokens_scanned\":")
+    db_push_u64(mut out, report.tokens_scanned)
+    out.push_str(",\"min_tokens\":")
+    db_push_u64(mut out, report.min_tokens)
+    out.push_str(",\"structural\":")
+    db_push_json_bool(mut out, report.structural)
+    out.push_str(",\"duplicate_count\":")
+    db_push_u64(mut out, report.duplicate_blocks.len())
+    out.push_str(",\"duplicates\":[")
+    for i in 0u64..report.duplicate_blocks.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let d = report.duplicate_blocks[i]
+        out.push_str("{\"file_a\":")
+        db_push_json_str(mut out, d.file_a)
+        out.push_str(",\"line_a\":")
+        db_push_u64(mut out, d.line_a)
+        out.push_str(",\"file_b\":")
+        db_push_json_str(mut out, d.file_b)
+        out.push_str(",\"line_b\":")
+        db_push_u64(mut out, d.line_b)
+        out.push_str(",\"token_count\":")
+        db_push_u64(mut out, d.token_count)
+        out.push_str(",\"structural\":")
+        db_push_json_bool(mut out, d.structural)
+        out.push_str(",\"window_hash\":")
+        let hbuf = std.bytes.Bytes.with_capacity(18u64)
+        db_push_u64_hex(mut hbuf, d.window_hash)
+        db_push_json_str(mut out, db_bytes_to_str(hbuf))
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    db_bytes_to_str(out)
+}
+
+/// Formats strict-ASCII industrial summary for duplicate-block findings.
+pub fn format_dupes_text(report: DupeReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + report.duplicate_blocks.len() * 120u64)
+    let mode = if report.structural { "STRUCTURAL" } else { "EXACT" }
+    out.push_str("BS_FALLOW // DUPLICATE BLOCK AUDIT [${mode}]\n")
+    out.push_str("FILES: ${report.files_scanned} | TOKENS: ${report.tokens_scanned} | MIN_TOKENS: ${report.min_tokens} | DUPLICATES: ${report.duplicate_blocks.len()}\n")
+    if report.duplicate_blocks.is_empty() {
+        out.push_str("[OK ] no duplicate blocks detected\n")
+        return db_bytes_to_str(out)
+    }
+    for i in 0u64..report.duplicate_blocks.len() {
+        let d = report.duplicate_blocks[i]
+        out.push_str("[DUPE] ${d.file_a}:${d.line_a} <-> ${d.file_b}:${d.line_b} (${d.token_count} tokens)\n")
+    }
+    db_bytes_to_str(out)
+}
+
+// ============================================================================
+// Workspace Dependency-Boundary Auditor
+// ============================================================================
+
+priv fn unquote_string_literal(raw: str) -> str {
+    if raw.len() < 2u64 || raw.byte(0u64) != B_QUOTE || raw.byte(raw.len() - 1u64) != B_QUOTE {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() - 2u64)
+    let i = 1u64
+    let end = raw.len() - 1u64
+    while i < end {
+        let c = raw.byte(i)
+        if c == B_BACKSLASH && i + 1u64 < end {
+            let nxt = raw.byte(i + 1u64)
+            if nxt == 110u8 {
+                out.push_byte(B_LF)
+            } else if nxt == 116u8 {
+                out.push_byte(B_TAB)
+            } else if nxt == 114u8 {
+                out.push_byte(B_CR)
+            } else {
+                out.push_byte(nxt)
+            }
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    db_bytes_to_str(out)
+}
+
+/// Parses `package.blood` content to extract package name and all declared dependency names.
+/// Fails closed on unbalanced delimiters or missing package name.
+pub fn parse_package_manifest_edges(
+    manifest_path: str,
+    pkg_dir: str,
+    content: str,
+) -> Result<ParsedPkgDeps, str> {
+    let toks = tokenize_blood_normalized(content, false)
+    let pkg_name = ""
+    let deps: Vec<str> = []
+    let brace_depth = 0u64
+    let bracket_depth = 0u64
+    let in_deps = false
+    let deps_bracket_depth = 0u64
+    let deps_brace_depth = 0u64
+    let i = 0u64
+    let n = toks.len()
+
+    while i < n {
+        let t = toks[i]
+        if t.kind == .Punct && t.text == "{" {
+            brace_depth += 1u64
+            i += 1u64
+            continue
+        }
+        if t.kind == .Punct && t.text == "}" {
+            if brace_depth == 0u64 {
+                return .Err("unmatched closing brace in package.blood")
+            }
+            brace_depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if t.kind == .Punct && t.text == "[" {
+            bracket_depth += 1u64
+            i += 1u64
+            continue
+        }
+        if t.kind == .Punct && t.text == "]" {
+            if bracket_depth == 0u64 {
+                return .Err("unmatched closing bracket in package.blood")
+            }
+            if in_deps && bracket_depth == deps_bracket_depth {
+                in_deps = false
+            }
+            bracket_depth -= 1u64
+            i += 1u64
+            continue
+        }
+        if brace_depth == 1u64 && bracket_depth == 0u64 && !in_deps {
+            if t.text == "name" && i + 2u64 < n && toks[i + 1u64].text == ":" && toks[i + 2u64].kind == .StringLit {
+                if pkg_name.is_empty() {
+                    pkg_name = unquote_string_literal(toks[i + 2u64].text)
+                }
+                i += 3u64
+                continue
+            }
+            if t.text == "deps" && i + 2u64 < n && toks[i + 1u64].text == ":" && toks[i + 2u64].text == "[" {
+                bracket_depth += 1u64
+                in_deps = true
+                deps_bracket_depth = bracket_depth
+                deps_brace_depth = brace_depth
+                i += 3u64
+                continue
+            }
+        }
+        if in_deps {
+            if brace_depth == deps_brace_depth + 1u64 && bracket_depth == deps_bracket_depth {
+                if t.text == "name" && i + 2u64 < n && toks[i + 1u64].text == ":" && toks[i + 2u64].kind == .StringLit {
+                    let dep_name = unquote_string_literal(toks[i + 2u64].text)
+                    if !dep_name.is_empty() {
+                        deps.push(dep_name)
+                    }
+                    i += 3u64
+                    continue
+                }
+            } else if brace_depth == deps_brace_depth && bracket_depth == deps_bracket_depth && t.kind == .StringLit {
+                let dep_name = unquote_string_literal(t.text)
+                if !dep_name.is_empty() {
+                    deps.push(dep_name)
+                }
+                i += 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+
+    if brace_depth != 0u64 || bracket_depth != 0u64 {
+        return .Err("unbalanced delimiters in package.blood")
+    }
+    if pkg_name.is_empty() {
+        return .Err("missing package name in package.blood")
+    }
+    .Ok(ParsedPkgDeps {
+        pkg_name: pkg_name,
+        pkg_dir: pkg_dir.clone(),
+        manifest_path: manifest_path.clone(),
+        deps: deps,
+    })
+}
+
+priv fn normalize_rel_dir(raw: str) -> str {
+    let s = db_trim(raw)
+    let start = 0u64
+    while start + 1u64 < s.len() && s.byte(start) == B_DOT && s.byte(start + 1u64) == B_SLASH {
+        start += 2u64
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() - start + 1u64)
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c == B_BACKSLASH {
+            out.push_byte(B_SLASH)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    db_bytes_to_str(out)
+}
+
+priv fn str_contains_byte(s: str, b: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == b {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_has_prefix(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_vec_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_csv_nonempty(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == B_COMMA {
+            let item = db_trim(db_slice(raw, start, i))
+            if !item.is_empty() {
+                out.push(item)
+            }
+            start = i + 1u64
+        }
+    }
+    let tail = db_trim(db_slice(raw, start, raw.len()))
+    if !tail.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn find_arrow(spec: str) -> Option<u64> {
+    if spec.len() < 2u64 {
+        return .None
+    }
+    for i in 0u64..(spec.len() - 1u64) {
+        if spec.byte(i) == B_DASH && spec.byte(i + 1u64) == B_GT {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parses a declarative layer rule string: `<layer>:<prefix1,prefix2>->[allowed1,allowed2]`.
+/// Example: `core:libs/core/->[]`, `libs:libs/->[core]`, `apps:apps/->[libs,core]`.
+pub fn parse_layer_rule_spec(spec: str) -> Result<LayerRule, str> {
+    let arrow_pos = match find_arrow(spec) {
+        .Some(p) => p,
+        .None => { return .Err("layer rule missing '->': ${spec}") }
+    }
+    let lhs = db_trim(db_slice(spec, 0u64, arrow_pos))
+    let rhs = db_trim(db_slice(spec, arrow_pos + 2u64, spec.len()))
+    let colon_opt: Option<u64> = for i in 0u64..lhs.len() {
+        if lhs.byte(i) == B_COLON {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let layer = match colon_opt {
+        .Some(colon_pos) => db_trim(db_slice(lhs, 0u64, colon_pos)),
+        .None => lhs.clone(),
+    }
+    if layer.is_empty() {
+        return .Err("layer rule missing layer name: ${spec}")
+    }
+    let prefixes: Vec<str> = []
+    match colon_opt {
+        .Some(colon_pos) => {
+            prefixes = split_csv_nonempty(db_slice(lhs, colon_pos + 1u64, lhs.len()))
+        }
+        .None => {
+            prefixes.push("${layer}/")
+        }
+    }
+    if prefixes.is_empty() {
+        return .Err("layer rule missing path prefixes: ${spec}")
+    }
+    let inner_rhs = if rhs.len() >= 2u64
+        && rhs.byte(0u64) == B_LBRACKET
+        && rhs.byte(rhs.len() - 1u64) == B_RBRACKET
+    {
+        db_slice(rhs, 1u64, rhs.len() - 1u64)
+    } else {
+        rhs
+    }
+    let allowed = split_csv_nonempty(inner_rhs)
+    let allow_same = str_vec_contains(allowed, layer)
+    .Ok(LayerRule {
+        layer: layer,
+        path_prefixes: prefixes,
+        allowed_layers: allowed,
+        forbidden_layers: [],
+        forbidden_deps: [],
+        allow_same_layer: allow_same,
+    })
+}
+
+/// Appends a forbidden cross-layer import (`<src_layer>-><dst_layer>`) to an existing policy.
+pub fn apply_forbidden_layer(mut policy: BoundaryPolicy, spec: str) -> Result<bool, str> {
+    let arrow_pos = match find_arrow(spec) {
+        .Some(p) => p,
+        .None => { return .Err("forbid-layer rule missing '->': ${spec}") }
+    }
+    let src = db_trim(db_slice(spec, 0u64, arrow_pos))
+    let dst = db_trim(db_slice(spec, arrow_pos + 2u64, spec.len()))
+    if src.is_empty() || dst.is_empty() {
+        return .Err("forbid-layer rule requires <src>-><dst>: ${spec}")
+    }
+    for i in 0u64..policy.rules.len() {
+        if policy.rules[i].layer == src {
+            policy.rules[i].forbidden_layers.push(dst.clone())
+            return .Ok(true)
+        }
+    }
+    .Err("unknown source layer in forbid-layer: ${src}")
+}
+
+/// Appends a forbidden dependency package rule (`<src_layer>-><dep_name>`) to an existing policy.
+pub fn apply_forbidden_dep(mut policy: BoundaryPolicy, spec: str) -> Result<bool, str> {
+    let arrow_pos = match find_arrow(spec) {
+        .Some(p) => p,
+        .None => { return .Err("forbid-dep rule missing '->': ${spec}") }
+    }
+    let src = db_trim(db_slice(spec, 0u64, arrow_pos))
+    let dep = db_trim(db_slice(spec, arrow_pos + 2u64, spec.len()))
+    if src.is_empty() || dep.is_empty() {
+        return .Err("forbid-dep rule requires <src_layer>-><dep>: ${spec}")
+    }
+    for i in 0u64..policy.rules.len() {
+        if policy.rules[i].layer == src {
+            policy.rules[i].forbidden_deps.push(dep.clone())
+            return .Ok(true)
+        }
+    }
+    .Err("unknown source layer in forbid-dep: ${src}")
+}
+
+/// Default layered workspace policy (`core -> [core]`, `libs -> [core, libs]`, `tools -> [core, libs]`, `apps -> [core, libs, tools]`).
+pub fn default_workspace_boundary_policy() -> BoundaryPolicy {
+    BoundaryPolicy {
+        rules: [
+            LayerRule {
+                layer: "core",
+                path_prefixes: ["libs/core/", "core/"],
+                allowed_layers: ["core"],
+                forbidden_layers: ["libs", "tools", "apps"],
+                forbidden_deps: [],
+                allow_same_layer: true,
+            },
+            LayerRule {
+                layer: "libs",
+                path_prefixes: ["libs/"],
+                allowed_layers: ["core", "libs"],
+                forbidden_layers: ["tools", "apps"],
+                forbidden_deps: [],
+                allow_same_layer: true,
+            },
+            LayerRule {
+                layer: "tools",
+                path_prefixes: ["tools/"],
+                allowed_layers: ["core", "libs"],
+                forbidden_layers: ["apps"],
+                forbidden_deps: [],
+                allow_same_layer: false,
+            },
+            LayerRule {
+                layer: "apps",
+                path_prefixes: ["apps/", "examples/"],
+                allowed_layers: ["core", "libs", "tools"],
+                forbidden_layers: [],
+                forbidden_deps: [],
+                allow_same_layer: false,
+            },
+        ],
+        fail_on_unknown_layer: true,
+        fail_on_unknown_dep_layer: false,
+        forbid_self_dep: true,
+    }
+}
+
+priv fn match_rule_index(rules: [LayerRule], pkg_dir: str, pkg_name: str) -> Option<u64> {
+    let norm_dir = normalize_rel_dir(pkg_dir)
+    let dir_slash = if norm_dir.len() > 0u64 && norm_dir.byte(norm_dir.len() - 1u64) == B_SLASH {
+        norm_dir.clone()
+    } else {
+        "${norm_dir}/"
+    }
+    let best_idx: Option<u64> = .None
+    let best_len = 0u64
+    for i in 0u64..rules.len() {
+        let r = rules[i]
+        for j in 0u64..r.path_prefixes.len() {
+            let pref = normalize_rel_dir(r.path_prefixes[j])
+            if pref.is_empty() {
+                continue
+            }
+            let matched = if str_contains_byte(pref, B_SLASH) {
+                str_has_prefix(dir_slash, pref) || str_has_prefix(norm_dir, pref)
+            } else {
+                pkg_name == pref || str_has_prefix(dir_slash, "${pref}/")
+            }
+            if matched && pref.len() >= best_len {
+                best_len = pref.len()
+                best_idx = .Some(i)
+            }
+        }
+    }
+    best_idx
+}
+
+/// Audits parsed `package.blood` dependency edges against declarative layer rules.
+/// Emits fail-closed violations for malformed manifests, unknown layers (when enabled),
+/// self-dependencies, forbidden imports, and disallowed cross-layer edges.
+pub fn audit_layer_boundaries(
+    manifests: [BoundaryManifest],
+    policy: BoundaryPolicy,
+) -> BoundaryReport {
+    let parsed: Vec<ParsedPkgDeps> = []
+    let pkg_rule_indices: Vec<Option<u64>> = []
+    let violations: Vec<BoundaryViolation> = []
+
+    for i in 0u64..manifests.len() {
+        let m = manifests[i]
+        match parse_package_manifest_edges(m.manifest_path, m.pkg_dir, m.manifest_content) {
+            .Ok(p) => {
+                let r_idx = match_rule_index(policy.rules, p.pkg_dir, p.pkg_name)
+                parsed.push(p)
+                pkg_rule_indices.push(r_idx)
+            }
+            .Err(err) => {
+                violations.push(BoundaryViolation {
+                    pkg: m.pkg_dir.clone(),
+                    pkg_layer: "unknown",
+                    dep: "",
+                    dep_layer: "",
+                    rule_violated: "manifest_parse_error:${err}",
+                    manifest_path: m.manifest_path.clone(),
+                })
+            }
+        }
+    }
+
+    let edges_checked = 0u64
+    for i in 0u64..parsed.len() {
+        let p = parsed[i]
+        let src_rule_opt = pkg_rule_indices[i]
+        let src_rule_idx = match src_rule_opt {
+            .Some(idx) => idx,
+            .None => {
+                if policy.fail_on_unknown_layer {
+                    violations.push(BoundaryViolation {
+                        pkg: p.pkg_name.clone(),
+                        pkg_layer: "unknown",
+                        dep: "",
+                        dep_layer: "",
+                        rule_violated: "unknown_source_layer",
+                        manifest_path: p.manifest_path.clone(),
+                    })
+                }
+                continue
+            }
+        }
+        let src_rule = policy.rules[src_rule_idx]
+
+        for j in 0u64..p.deps.len() {
+            let dep = p.deps[j]
+            edges_checked += 1u64
+            if policy.forbid_self_dep && dep == p.pkg_name {
+                violations.push(BoundaryViolation {
+                    pkg: p.pkg_name.clone(),
+                    pkg_layer: src_rule.layer.clone(),
+                    dep: dep.clone(),
+                    dep_layer: src_rule.layer.clone(),
+                    rule_violated: "self_dependency",
+                    manifest_path: p.manifest_path.clone(),
+                })
+                continue
+            }
+            if str_vec_contains(src_rule.forbidden_deps, dep) {
+                violations.push(BoundaryViolation {
+                    pkg: p.pkg_name.clone(),
+                    pkg_layer: src_rule.layer.clone(),
+                    dep: dep.clone(),
+                    dep_layer: "forbidden",
+                    rule_violated: "forbidden_dep:${src_rule.layer}->${dep}",
+                    manifest_path: p.manifest_path.clone(),
+                })
+                continue
+            }
+            let dep_layer = ""
+            for k in 0u64..parsed.len() {
+                if parsed[k].pkg_name == dep {
+                    match pkg_rule_indices[k] {
+                        .Some(r_k) => { dep_layer = policy.rules[r_k].layer.clone() }
+                        .None => {}
+                    }
+                    break
+                }
+            }
+            if dep_layer.is_empty() {
+                match match_rule_index(policy.rules, "", dep) {
+                    .Some(r_k) => { dep_layer = policy.rules[r_k].layer.clone() }
+                    .None => {}
+                }
+            }
+            if dep_layer.is_empty() {
+                if policy.fail_on_unknown_dep_layer {
+                    violations.push(BoundaryViolation {
+                        pkg: p.pkg_name.clone(),
+                        pkg_layer: src_rule.layer.clone(),
+                        dep: dep.clone(),
+                        dep_layer: "unknown",
+                        rule_violated: "unknown_dep_layer:${src_rule.layer}->${dep}",
+                        manifest_path: p.manifest_path.clone(),
+                    })
+                }
+                continue
+            }
+            if str_vec_contains(src_rule.forbidden_layers, dep_layer) {
+                violations.push(BoundaryViolation {
+                    pkg: p.pkg_name.clone(),
+                    pkg_layer: src_rule.layer.clone(),
+                    dep: dep.clone(),
+                    dep_layer: dep_layer.clone(),
+                    rule_violated: "forbidden_layer:${src_rule.layer}->${dep_layer}",
+                    manifest_path: p.manifest_path.clone(),
+                })
+                continue
+            }
+            let allowed = str_vec_contains(src_rule.allowed_layers, dep_layer)
+                || (src_rule.allow_same_layer && dep_layer == src_rule.layer)
+            if !allowed {
+                violations.push(BoundaryViolation {
+                    pkg: p.pkg_name.clone(),
+                    pkg_layer: src_rule.layer.clone(),
+                    dep: dep.clone(),
+                    dep_layer: dep_layer.clone(),
+                    rule_violated: "disallowed_layer_dep:${src_rule.layer}->${dep_layer}",
+                    manifest_path: p.manifest_path.clone(),
+                })
+            }
+        }
+    }
+
+    let ok = violations.is_empty()
+    BoundaryReport {
+        schema: BOUNDARIES_SCHEMA_VERSION,
+        packages_audited: manifests.len(),
+        edges_checked: edges_checked,
+        violations: violations,
+        passed: ok,
+    }
+}
+
+/// Formats deterministic compact JSON conforming to `bm.fallow.boundaries.v1`.
+pub fn format_boundaries_json(report: BoundaryReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + report.violations.len() * 160u64)
+    out.push_str("{\"schema\":")
+    db_push_json_str(mut out, report.schema)
+    out.push_str(",\"passed\":")
+    db_push_json_bool(mut out, report.passed)
+    out.push_str(",\"packages_audited\":")
+    db_push_u64(mut out, report.packages_audited)
+    out.push_str(",\"edges_checked\":")
+    db_push_u64(mut out, report.edges_checked)
+    out.push_str(",\"violation_count\":")
+    db_push_u64(mut out, report.violations.len())
+    out.push_str(",\"violations\":[")
+    for i in 0u64..report.violations.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let v = report.violations[i]
+        out.push_str("{\"pkg\":")
+        db_push_json_str(mut out, v.pkg)
+        out.push_str(",\"pkg_layer\":")
+        db_push_json_str(mut out, v.pkg_layer)
+        out.push_str(",\"dep\":")
+        db_push_json_str(mut out, v.dep)
+        out.push_str(",\"dep_layer\":")
+        db_push_json_str(mut out, v.dep_layer)
+        out.push_str(",\"rule_violated\":")
+        db_push_json_str(mut out, v.rule_violated)
+        out.push_str(",\"manifest_path\":")
+        db_push_json_str(mut out, v.manifest_path)
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    db_bytes_to_str(out)
+}
+
+/// Formats strict-ASCII industrial summary for dependency-boundary findings.
+pub fn format_boundaries_text(report: BoundaryReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + report.violations.len() * 140u64)
+    let status = if report.passed { "PASS" } else { "FAIL" }
+    out.push_str("BS_FALLOW // WORKSPACE BOUNDARY AUDIT [${status}]\n")
+    out.push_str("PACKAGES: ${report.packages_audited} | EDGES: ${report.edges_checked} | VIOLATIONS: ${report.violations.len()}\n")
+    if report.violations.is_empty() {
+        out.push_str("[OK ] all dependency edges conform to declared layer boundaries\n")
+        return db_bytes_to_str(out)
+    }
+    for i in 0u64..report.violations.len() {
+        let v = report.violations[i]
+        out.push_str("[VIOLATION] ${v.pkg} (${v.pkg_layer}) -> ${v.dep} (${v.dep_layer}) // ${v.rule_violated}\n")
+    }
+    db_bytes_to_str(out)
+}
