@@ -1,0 +1,362 @@
+namespace bs_abr_http_live
+
+pub const DEFAULT_TIMESHIFT_MAX_SEGMENTS: u64 = 32u64
+pub const DEFAULT_TIMESHIFT_MAX_BYTES: u64 = 1048576u64
+
+@derive(Copy, Eq)
+pub enum TimeshiftError {
+    InvalidConfig,
+    ZeroDuration,
+    SegmentTooLarge,
+    NonMonotonicSeq,
+    EmptyRing,
+    Paused,
+}
+
+pub fn TimeshiftError.label(err: TimeshiftError) -> str {
+    match err {
+        .InvalidConfig => "invalid_config",
+        .ZeroDuration => "zero_duration",
+        .SegmentTooLarge => "segment_too_large",
+        .NonMonotonicSeq => "non_monotonic_seq",
+        .EmptyRing => "empty_ring",
+        .Paused => "paused",
+    }
+}
+
+@derive(Copy)
+pub struct TimeshiftConfig {
+    pub max_segments: u64,
+    pub max_bytes: u64,
+}
+
+pub fn TimeshiftConfig.defaults() -> TimeshiftConfig {
+    TimeshiftConfig {
+        max_segments: DEFAULT_TIMESHIFT_MAX_SEGMENTS,
+        max_bytes: DEFAULT_TIMESHIFT_MAX_BYTES,
+    }
+}
+
+pub struct TimeshiftSegment {
+    pub seq: u64,
+    pub duration_ms: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub struct TimeshiftRing {
+    priv slots: Vec<TimeshiftSegment>,
+    priv head: u64,
+    priv count: u64,
+    pub max_segments: u64,
+    pub max_bytes: u64,
+    pub total_bytes: u64,
+    pub total_duration_ms: u64,
+    pub evicted_segments: u64,
+    pub evicted_bytes: u64,
+    pub segments_ingested: u64,
+    pub segments_played: u64,
+    pub cursor_clamped_count: u64,
+    priv has_ingested: bool,
+    priv last_seq: u64,
+    priv has_cursor: bool,
+    pub cursor_seq: u64,
+    pub is_paused: bool,
+    pub paused_at_ms: u64,
+    pub at_live_edge: bool,
+}
+
+priv fn ts_empty_segment() -> TimeshiftSegment {
+    TimeshiftSegment {
+        seq: 0u64,
+        duration_ms: 0u64,
+        bytes: [],
+    }
+}
+
+priv fn ts_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn ts_slot_index(ring: TimeshiftRing, offset: u64) -> u64 {
+    (ring.head + offset) % ring.max_segments
+}
+
+pub fn TimeshiftRing.with_config(cfg: TimeshiftConfig) -> Result<TimeshiftRing, TimeshiftError> {
+    if cfg.max_segments == 0u64 || cfg.max_bytes == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    let slots: Vec<TimeshiftSegment> = Vec.with_capacity(cfg.max_segments)
+    for _ in 0u64..cfg.max_segments {
+        slots.push(ts_empty_segment())
+    }
+    .Ok(TimeshiftRing {
+        slots: move slots,
+        head: 0u64,
+        count: 0u64,
+        max_segments: cfg.max_segments,
+        max_bytes: cfg.max_bytes,
+        total_bytes: 0u64,
+        total_duration_ms: 0u64,
+        evicted_segments: 0u64,
+        evicted_bytes: 0u64,
+        segments_ingested: 0u64,
+        segments_played: 0u64,
+        cursor_clamped_count: 0u64,
+        has_ingested: false,
+        last_seq: 0u64,
+        has_cursor: false,
+        cursor_seq: 0u64,
+        is_paused: false,
+        paused_at_ms: 0u64,
+        at_live_edge: true,
+    })
+}
+
+pub fn TimeshiftRing.new(
+    max_segments: u64,
+    max_bytes: u64,
+) -> Result<TimeshiftRing, TimeshiftError> {
+    TimeshiftRing.with_config(TimeshiftConfig {
+        max_segments: max_segments,
+        max_bytes: max_bytes,
+    })
+}
+
+priv fn ts_evict_oldest(mut ring: TimeshiftRing) {
+    if ring.count == 0u64 {
+        return
+    }
+    let old_idx = ring.head
+    let old_len = ring.slots[old_idx].bytes.len()
+    let old_dur = ring.slots[old_idx].duration_ms
+    ring.slots[old_idx] = ts_empty_segment()
+    ring.head = (ring.head + 1u64) % ring.max_segments
+    ring.count = ring.count - 1u64
+    ring.total_bytes = if ring.total_bytes >= old_len { ring.total_bytes - old_len } else { 0u64 }
+    ring.total_duration_ms = if ring.total_duration_ms >= old_dur {
+        ring.total_duration_ms - old_dur
+    } else {
+        0u64
+    }
+    ring.evicted_segments = ring.evicted_segments + 1u64
+    ring.evicted_bytes = ring.evicted_bytes + old_len
+}
+
+pub fn TimeshiftRing.push_segment(
+    mut ring: TimeshiftRing,
+    seq: u64,
+    duration_ms: u64,
+    move bytes: Vec<u8>,
+) -> Result<u64, TimeshiftError> {
+    if duration_ms == 0u64 {
+        return .Err(.ZeroDuration)
+    }
+    let seg_bytes = bytes.len()
+    if seg_bytes > ring.max_bytes {
+        return .Err(.SegmentTooLarge)
+    }
+    if ring.has_ingested && seq <= ring.last_seq {
+        return .Err(.NonMonotonicSeq)
+    }
+
+    let evicted_now = 0u64
+    while ring.count > 0u64
+        && (ring.count >= ring.max_segments || ring.total_bytes + seg_bytes > ring.max_bytes)
+    {
+        ts_evict_oldest(mut ring)
+        evicted_now = evicted_now + 1u64
+    }
+
+    let tail = (ring.head + ring.count) % ring.max_segments
+    ring.slots[tail] = TimeshiftSegment {
+        seq: seq,
+        duration_ms: duration_ms,
+        bytes: move bytes,
+    }
+    ring.count = ring.count + 1u64
+    ring.total_bytes = ring.total_bytes + seg_bytes
+    ring.total_duration_ms = ring.total_duration_ms + duration_ms
+    ring.segments_ingested = ring.segments_ingested + 1u64
+    ring.last_seq = seq
+    ring.has_ingested = true
+
+    let oldest = ring.slots[ring.head].seq
+    if !ring.has_cursor {
+        ring.cursor_seq = seq
+        ring.has_cursor = true
+    } else if ring.cursor_seq < oldest {
+        ring.cursor_seq = oldest
+        ring.cursor_clamped_count = ring.cursor_clamped_count + 1u64
+    }
+    if ring.is_paused {
+        ring.at_live_edge = false
+    }
+    .Ok(evicted_now)
+}
+
+pub fn TimeshiftRing.pause(mut ring: TimeshiftRing, now_ms: u64) -> bool {
+    if ring.is_paused {
+        return false
+    }
+    ring.is_paused = true
+    ring.paused_at_ms = now_ms
+    ring.at_live_edge = false
+    true
+}
+
+pub fn TimeshiftRing.resume(mut ring: TimeshiftRing) -> bool {
+    if !ring.is_paused {
+        return false
+    }
+    ring.is_paused = false
+    if ring.count > 0u64 {
+        let oldest = ring.slots[ring.head].seq
+        if !ring.has_cursor || ring.cursor_seq < oldest {
+            ring.cursor_seq = oldest
+            ring.has_cursor = true
+        }
+    }
+    true
+}
+
+pub fn TimeshiftRing.seek_offset_ms(
+    mut ring: TimeshiftRing,
+    behind_live_ms: u64,
+) -> Result<u64, TimeshiftError> {
+    if ring.count == 0u64 {
+        return .Err(.EmptyRing)
+    }
+    let acc = 0u64
+    let chosen_seq = ring.slots[ts_slot_index(ring, ring.count - 1u64)].seq
+    for step in 0u64..ring.count {
+        let off = ring.count - 1u64 - step
+        let slot = ts_slot_index(ring, off)
+        chosen_seq = ring.slots[slot].seq
+        acc = acc + ring.slots[slot].duration_ms
+        if acc >= behind_live_ms {
+            break
+        }
+    }
+    ring.cursor_seq = chosen_seq
+    ring.has_cursor = true
+    ring.at_live_edge = behind_live_ms == 0u64 && !ring.is_paused
+    .Ok(chosen_seq)
+}
+
+pub fn TimeshiftRing.seek_live(mut ring: TimeshiftRing) -> Result<u64, TimeshiftError> {
+    if ring.count == 0u64 {
+        return .Err(.EmptyRing)
+    }
+    let live_seq = ring.slots[ts_slot_index(ring, ring.count - 1u64)].seq
+    ring.cursor_seq = live_seq
+    ring.has_cursor = true
+    ring.is_paused = false
+    ring.at_live_edge = true
+    .Ok(live_seq)
+}
+
+pub fn TimeshiftRing.next_playback_segment(
+    mut ring: TimeshiftRing,
+) -> Result<Option<TimeshiftSegment>, TimeshiftError> {
+    if ring.is_paused {
+        return .Err(.Paused)
+    }
+    if ring.count == 0u64 {
+        return .Ok(.None)
+    }
+    for off in 0u64..ring.count {
+        let slot = ts_slot_index(ring, off)
+        let s_seq = ring.slots[slot].seq
+        if !ring.has_cursor || s_seq >= ring.cursor_seq {
+            let dur = ring.slots[slot].duration_ms
+            let copy = ts_clone_bytes(ring.slots[slot].bytes)
+            ring.cursor_seq = s_seq + 1u64
+            ring.has_cursor = true
+            ring.at_live_edge = s_seq == ring.last_seq
+            ring.segments_played = ring.segments_played + 1u64
+            return .Ok(.Some(TimeshiftSegment {
+                seq: s_seq,
+                duration_ms: dur,
+                bytes: move copy,
+            }))
+        }
+    }
+    ring.at_live_edge = true
+    .Ok(.None)
+}
+
+pub fn TimeshiftRing.buffered_segments(ring: TimeshiftRing) -> u64 {
+    ring.count
+}
+
+pub fn TimeshiftRing.buffered_bytes(ring: TimeshiftRing) -> u64 {
+    ring.total_bytes
+}
+
+pub fn TimeshiftRing.buffered_duration_ms(ring: TimeshiftRing) -> u64 {
+    ring.total_duration_ms
+}
+
+pub fn TimeshiftRing.oldest_seq(ring: TimeshiftRing) -> Option<u64> {
+    if ring.count == 0u64 {
+        .None
+    } else {
+        .Some(ring.slots[ring.head].seq)
+    }
+}
+
+pub fn TimeshiftRing.newest_seq(ring: TimeshiftRing) -> Option<u64> {
+    if ring.count == 0u64 {
+        .None
+    } else {
+        .Some(ring.slots[ts_slot_index(ring, ring.count - 1u64)].seq)
+    }
+}
+
+pub fn TimeshiftRing.behind_live_ms(ring: TimeshiftRing) -> u64 {
+    if ring.count == 0u64 || !ring.has_cursor {
+        return 0u64
+    }
+    let rem = 0u64
+    for off in 0u64..ring.count {
+        let slot = ts_slot_index(ring, off)
+        if ring.slots[slot].seq >= ring.cursor_seq {
+            rem = rem + ring.slots[slot].duration_ms
+        }
+    }
+    rem
+}
+
+pub fn timeshift_stats_json(ring: TimeshiftRing) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"buffered_segments\":")
+    out.push_u64(ring.count)
+    out.push_str(",\"max_segments\":")
+    out.push_u64(ring.max_segments)
+    out.push_str(",\"buffered_bytes\":")
+    out.push_u64(ring.total_bytes)
+    out.push_str(",\"max_bytes\":")
+    out.push_u64(ring.max_bytes)
+    out.push_str(",\"buffered_duration_ms\":")
+    out.push_u64(ring.total_duration_ms)
+    out.push_str(",\"behind_live_ms\":")
+    out.push_u64(TimeshiftRing.behind_live_ms(ring))
+    out.push_str(",\"evicted_segments\":")
+    out.push_u64(ring.evicted_segments)
+    out.push_str(",\"evicted_bytes\":")
+    out.push_u64(ring.evicted_bytes)
+    out.push_str(",\"segments_ingested\":")
+    out.push_u64(ring.segments_ingested)
+    out.push_str(",\"segments_played\":")
+    out.push_u64(ring.segments_played)
+    out.push_str(",\"is_paused\":")
+    out.push_str(if ring.is_paused { "true" } else { "false" })
+    out.push_str(",\"at_live_edge\":")
+    out.push_str(if ring.at_live_edge { "true" } else { "false" })
+    out.push_byte(B_RBRACE)
+    out.into_str_lossy()
+}

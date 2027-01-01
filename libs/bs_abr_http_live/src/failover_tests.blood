@@ -1,0 +1,451 @@
+namespace bs_abr_http_live
+
+priv fn ft_make_bytes(len: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(((fill.to_u64() + i) & 0xffu64).to_u8())
+    }
+    out
+}
+
+priv fn ft_loopback_url(port: u16, path: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("http://127.0.0.1:")
+    b.push_u64(port.to_u64())
+    b.push_str(path)
+    b.into_str_lossy()
+}
+
+priv fn ft_take_body(move outcome: FailoverHttpOutcome) -> Vec<u8> {
+    let FailoverHttpOutcome { origin_index: _, attempts: _, response: resp } = move outcome
+    let HttpResponse { status_code: _, reason: _, content_type: _, body_bytes } = move resp
+    body_bytes
+}
+
+test "circuit breaker transitions Closed -> Open -> HalfOpen -> Closed and reopens on probe failure" {
+    let cfg = CircuitConfig {
+        failure_threshold: 3u32,
+        slow_call_ms: 500u64,
+        cooldown_ms: 5000u64,
+        half_open_max_probes: 2u32,
+        prefer_primary_recovery: true,
+    }
+    let c = match OriginCircuit.from_url(0u64, "http://127.0.0.1:8080/master.m3u8", OriginPolicy.loopback_only()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert c.state == .Closed
+    assert OriginCircuit.can_attempt(mut c, cfg, 1000u64)
+
+    assert OriginCircuit.record_failure(mut c, cfg, 25u64, 503u16, 1010u64) == .Closed
+    assert OriginCircuit.record_failure(mut c, cfg, 25u64, 503u16, 1020u64) == .Closed
+    assert OriginCircuit.record_failure(mut c, cfg, 25u64, 503u16, 1030u64) == .Open
+    assert c.total_trips == 1u64
+    assert !OriginCircuit.can_attempt(mut c, cfg, 6029u64)
+
+    // Cooldown elapsed at 1030 + 5000 = 6030 -> HalfOpen
+    assert OriginCircuit.can_attempt(mut c, cfg, 6030u64)
+    assert c.state == .HalfOpen
+
+    // Probe failure immediately re-opens circuit
+    assert OriginCircuit.record_failure(mut c, cfg, 40u64, 503u16, 6040u64) == .Open
+    assert c.total_trips == 2u64
+    assert !OriginCircuit.can_attempt(mut c, cfg, 11039u64)
+
+    // Second cooldown elapsed at 11040 -> HalfOpen -> 2 fast successes close circuit
+    assert OriginCircuit.can_attempt(mut c, cfg, 11040u64)
+    assert c.state == .HalfOpen
+    assert OriginCircuit.record_success(mut c, cfg, 20u64, 200u16, 11050u64) == .HalfOpen
+    assert OriginCircuit.record_success(mut c, cfg, 18u64, 200u16, 11060u64) == .Closed
+    assert c.consecutive_failures == 0u32
+    assert c.total_successes == 2u64
+    assert c.total_failures == 4u64
+}
+
+test "slow-call latency threshold trips circuit in Closed and HalfOpen states" {
+    let cfg = CircuitConfig {
+        failure_threshold: 2u32,
+        slow_call_ms: 400u64,
+        cooldown_ms: 2000u64,
+        half_open_max_probes: 1u32,
+        prefer_primary_recovery: true,
+    }
+    let c = match OriginCircuit.from_url(0u64, "https://cdn1.example.com/live.m3u8", OriginPolicy.strict_public_https()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert OriginCircuit.record_success(mut c, cfg, 450u64, 200u16, 100u64) == .Closed
+    assert c.total_slow_calls == 1u64
+    assert OriginCircuit.record_success(mut c, cfg, 600u64, 200u16, 200u64) == .Open
+    assert c.total_slow_calls == 2u64
+    assert c.total_trips == 1u64
+
+    assert OriginCircuit.can_attempt(mut c, cfg, 2200u64)
+    assert c.state == .HalfOpen
+    // Single slow probe in HalfOpen re-trips immediately to Open
+    assert OriginCircuit.record_success(mut c, cfg, 900u64, 200u16, 2250u64) == .Open
+    assert c.total_trips == 2u64
+    assert c.total_slow_calls == 3u64
+}
+
+test "multi-origin pool rotates across backups, fails closed when all Open, and heals primary after cooldown" {
+    let cfg = CircuitConfig {
+        failure_threshold: 2u32,
+        slow_call_ms: 1000u64,
+        cooldown_ms: 3000u64,
+        half_open_max_probes: 1u32,
+        prefer_primary_recovery: true,
+    }
+    let urls: Vec<str> = [
+        "http://192.168.1.10:8080/cam1/master.m3u8",
+        "http://192.168.1.11:8080/cam1/master.m3u8",
+        "http://10.0.0.12:8080/cam1/master.m3u8",
+    ]
+    let pool = match OriginPool.new(urls, cfg, OriginPolicy.lan_camera()) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert OriginPool.active_origin(pool) == 0u64
+    assert OriginPool.healthy_count(pool, 100u64) == 3u64
+
+    // Trip origin 0 -> auto-failover to origin 1
+    assert OriginPool.record_failure(mut pool, 0u64, 15u64, 503u16, 100u64) is .Ok(.Closed)
+    assert OriginPool.record_failure(mut pool, 0u64, 15u64, 503u16, 110u64) is .Ok(.Open)
+    assert OriginPool.active_origin(pool) == 1u64
+    assert pool.failover_count == 1u64
+
+    // Trip origin 1 -> auto-failover to origin 2
+    assert OriginPool.record_failure(mut pool, 1u64, 15u64, 502u16, 200u64) is .Ok(.Closed)
+    assert OriginPool.record_failure(mut pool, 1u64, 15u64, 502u16, 210u64) is .Ok(.Open)
+    assert OriginPool.active_origin(pool) == 2u64
+    assert pool.failover_count == 2u64
+
+    // Trip origin 2 -> all origins Open -> fail-closed .AllOriginsOpen
+    assert OriginPool.record_failure(mut pool, 2u64, 15u64, 500u16, 300u64) is .Ok(.Closed)
+    assert OriginPool.record_failure(mut pool, 2u64, 15u64, 500u16, 310u64) is .Ok(.Open)
+    assert OriginPool.healthy_count(pool, 1000u64) == 0u64
+    let closed_err = OriginPool.select_origin(mut pool, 1000u64)
+    assert closed_err is .Err(.AllOriginsOpen)
+    assert pool.all_open_rejections == 1u64
+
+    // At 3110ms, origin 0 cooldown (110 + 3000) has elapsed -> HalfOpen probe selected
+    let probe_idx = match OriginPool.select_origin(mut pool, 3110u64) {
+        .Ok(i) => i,
+        .Err(_) => { assert false; return },
+    }
+    assert probe_idx == 0u64
+    assert pool.origins[0u64].state == .HalfOpen
+    assert OriginPool.record_success(mut pool, 0u64, 12u64, 200u16, 3120u64) is .Ok(.Closed)
+    assert OriginPool.active_origin(pool) == 0u64
+    assert pool.recovery_count == 1u64
+}
+
+test "SSRF, scheme, traversal, and allowlist validation enforce strict origin guards" {
+    let def = OriginPolicy.defaults()
+    assert validate_origin_url("file:///etc/passwd", def) is .Err(.UnsupportedScheme)
+    assert validate_origin_url("ftp://192.168.1.10/live.m3u8", def) is .Err(.UnsupportedScheme)
+    assert validate_origin_url("gopher://127.0.0.1:70/_", def) is .Err(.UnsupportedScheme)
+    assert validate_origin_url("http://169.254.169.254/latest/meta-data/", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://safe@169.254.169.254/latest/meta-data/", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://metadata.google.internal/computeMetadata/v1/", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://0.0.0.0:8080/master.m3u8", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://100.64.0.1/master.m3u8", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://224.0.0.1/master.m3u8", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://[::ffff:127.0.0.1]:8080/master.m3u8", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://0177.0.0.1/master.m3u8", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://0x7f000001/master.m3u8", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://2130706433/master.m3u8", def) is .Err(.SsrfBlocked)
+    assert validate_origin_url("http://127.0.0.1:8080/%2e%2e/secret.m3u8", def) is .Err(.PathTraversal)
+    assert validate_origin_url("http://127.0.0.1:0/master.m3u8", def) is .Err(.InvalidPort)
+
+    let pub_https = OriginPolicy.strict_public_https()
+    assert validate_origin_url("http://cdn.example.com/master.m3u8", pub_https) is .Err(.HttpsRequired)
+    assert validate_origin_url("https://127.0.0.1/master.m3u8", pub_https) is .Err(.SsrfBlocked)
+    assert validate_origin_url("https://192.168.1.50/master.m3u8", pub_https) is .Err(.SsrfBlocked)
+    assert validate_origin_url("https://10.0.0.5/master.m3u8", pub_https) is .Err(.SsrfBlocked)
+    assert validate_origin_url("https://cdn.example.com/master.m3u8", pub_https) is .Ok(_)
+
+    let allow: Vec<str> = ["stream-a.example.com", "stream-b.example.com"]
+    assert validate_origin_url_with_allowlist("https://stream-a.example.com/hls/live.m3u8", pub_https, allow) is .Ok(_)
+    assert validate_origin_url_with_allowlist("https://evil.example.com/hls/live.m3u8", pub_https, allow) is .Err(.HostNotAllowlisted)
+}
+
+test "credential redaction strips userinfo, query tokens, and raw hosts from telemetry" {
+    let secret_url = "https://cam_admin:TopSecretPass99!@192.168.42.17:8443/live/ch1.m3u8?token=tok_live_98765&key=abc"
+    let redacted = redact_origin_url(secret_url)
+    assert str_contains(redacted, "https://<redacted>/live/ch1.m3u8")
+    assert !str_contains(redacted, "cam_admin")
+    assert !str_contains(redacted, "TopSecretPass99")
+    assert !str_contains(redacted, "tok_live_98765")
+    assert !str_contains(redacted, "192.168.42.17")
+    assert !str_contains(redacted, "8443")
+
+    let urls: Vec<str> = [
+        secret_url,
+        "http://backup_user:BackupSecret77@127.0.0.1:9091/live/ch1.m3u8?auth=secret_jwt_xyz",
+    ]
+    let pool = match OriginPool.new(urls, CircuitConfig.defaults(), OriginPolicy.defaults()) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    let _ = OriginPool.record_success(mut pool, 0u64, 33u64, 200u16, 500u64)
+    let json = failover_stats_json(pool)
+    assert str_contains(json, "\"active_origin_index\":0")
+    assert str_contains(json, "\"has_credentials\":true")
+    assert str_contains(json, "\"last_latency_ms\":33")
+    assert !str_contains(json, "cam_admin")
+    assert !str_contains(json, "TopSecretPass99")
+    assert !str_contains(json, "backup_user")
+    assert !str_contains(json, "BackupSecret77")
+    assert !str_contains(json, "tok_live_98765")
+    assert !str_contains(json, "secret_jwt_xyz")
+    assert !str_contains(json, "192.168.42.17")
+    assert !str_contains(json, "127.0.0.1")
+    assert !str_contains(json, "8443")
+    assert !str_contains(json, "9091")
+}
+
+test "TimeshiftRing enforces max_segments and max_bytes hard caps with FIFO eviction" {
+    assert TimeshiftRing.new(0u64, 1024u64) is .Err(.InvalidConfig)
+    assert TimeshiftRing.new(4u64, 0u64) is .Err(.InvalidConfig)
+
+    // max_segments = 4, max_bytes = 2500 (each 1000-byte segment allows at most 2 in ring)
+    let ring = match TimeshiftRing.new(4u64, 2500u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    // Single oversized segment fails closed without evicting
+    assert TimeshiftRing.push_segment(mut ring, 1u64, 2000u64, ft_make_bytes(2501u64, 1u8)) is .Err(.SegmentTooLarge)
+    assert TimeshiftRing.buffered_segments(ring) == 0u64
+
+    assert TimeshiftRing.push_segment(mut ring, 1u64, 2000u64, ft_make_bytes(1000u64, 1u8)) is .Ok(0u64)
+    assert TimeshiftRing.push_segment(mut ring, 2u64, 2000u64, ft_make_bytes(1000u64, 2u8)) is .Ok(0u64)
+    assert TimeshiftRing.buffered_bytes(ring) == 2000u64
+    // Duplicate/non-monotonic sequence rejected
+    assert TimeshiftRing.push_segment(mut ring, 2u64, 2000u64, ft_make_bytes(100u64, 9u8)) is .Err(.NonMonotonicSeq)
+
+    // Pushing 1000 bytes would exceed 2500 -> evicts oldest (seq 1)
+    assert TimeshiftRing.push_segment(mut ring, 3u64, 2000u64, ft_make_bytes(1000u64, 3u8)) is .Ok(1u64)
+    assert TimeshiftRing.buffered_bytes(ring) <= 2500u64
+    assert TimeshiftRing.buffered_bytes(ring) == 2000u64
+    assert TimeshiftRing.oldest_seq(ring) is .Some(2u64)
+    assert TimeshiftRing.newest_seq(ring) is .Some(3u64)
+
+    // Pushing 2200 bytes evicts BOTH seq 2 and seq 3 to stay <= 2500
+    assert TimeshiftRing.push_segment(mut ring, 4u64, 2000u64, ft_make_bytes(2200u64, 4u8)) is .Ok(2u64)
+    assert TimeshiftRing.buffered_segments(ring) == 1u64
+    assert TimeshiftRing.buffered_bytes(ring) == 2200u64
+    assert TimeshiftRing.oldest_seq(ring) is .Some(4u64)
+    assert ring.evicted_segments == 3u64
+
+    // Segment count cap (max_segments = 3, large byte cap)
+    let cap_ring = match TimeshiftRing.new(3u64, 100000u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    for s in 10u64..16u64 {
+        let _ev = match TimeshiftRing.push_segment(mut cap_ring, s, 2000u64, ft_make_bytes(128u64, s.to_u8())) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert TimeshiftRing.buffered_segments(cap_ring) <= 3u64
+        assert TimeshiftRing.buffered_bytes(cap_ring) <= 100000u64
+    }
+    assert TimeshiftRing.oldest_seq(cap_ring) is .Some(13u64)
+    assert TimeshiftRing.newest_seq(cap_ring) is .Some(15u64)
+    assert cap_ring.evicted_segments == 3u64
+}
+
+test "TimeshiftRing supports live pause, resume, rewind seek_offset_ms, and seek_live invariants" {
+    let ring = match TimeshiftRing.new(8u64, 65536u64) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    for s in 1u64..4u64 {
+        assert TimeshiftRing.push_segment(mut ring, s, 2000u64, ft_make_bytes(256u64, s.to_u8())) is .Ok(_)
+    }
+    // Play seq 1
+    let first = match TimeshiftRing.next_playback_segment(mut ring) {
+        .Ok(.Some(seg)) => seg,
+        _ => { assert false; return },
+    }
+    assert first.seq == 1u64
+
+    // Pause while live ingestion continues with seq 4, 5, 6
+    assert TimeshiftRing.pause(mut ring, 5000u64)
+    assert !TimeshiftRing.pause(mut ring, 5050u64)
+    assert TimeshiftRing.next_playback_segment(mut ring) is .Err(.Paused)
+
+    for s in 4u64..7u64 {
+        assert TimeshiftRing.push_segment(mut ring, s, 2000u64, ft_make_bytes(256u64, s.to_u8())) is .Ok(_)
+    }
+    // Resume returns exact paused position (seq 2)
+    assert TimeshiftRing.resume(mut ring)
+    let resumed = match TimeshiftRing.next_playback_segment(mut ring) {
+        .Ok(.Some(seg)) => seg,
+        _ => { assert false; return },
+    }
+    assert resumed.seq == 2u64
+    assert TimeshiftRing.behind_live_ms(ring) == 8000u64
+
+    // Scrub 6000ms behind live -> seq 4 (4, 5, 6 = 6000ms)
+    assert TimeshiftRing.seek_offset_ms(mut ring, 6000u64) is .Ok(4u64)
+    let rewound = match TimeshiftRing.next_playback_segment(mut ring) {
+        .Ok(.Some(seg)) => seg,
+        _ => { assert false; return },
+    }
+    assert rewound.seq == 4u64
+
+    // Scrub beyond buffered window -> clamps cleanly to oldest (seq 1)
+    assert TimeshiftRing.seek_offset_ms(mut ring, 999999u64) is .Ok(1u64)
+
+    // Snap back to live edge -> seq 6
+    assert TimeshiftRing.seek_live(mut ring) is .Ok(6u64)
+    let live_seg = match TimeshiftRing.next_playback_segment(mut ring) {
+        .Ok(.Some(seg)) => seg,
+        _ => { assert false; return },
+    }
+    assert live_seg.seq == 6u64
+    assert ring.at_live_edge
+    assert TimeshiftRing.next_playback_segment(mut ring) is .Ok(.None)
+
+    let tj = timeshift_stats_json(ring)
+    assert str_contains(tj, "\"buffered_segments\":6")
+    assert str_contains(tj, "\"at_live_edge\":true")
+}
+
+test "live loopback TCP failover handles 503 and drop, buffers into TimeshiftRing, pauses/resumes, and heals primary" {
+    provide { std.sys.Host } {
+        let primary = match AbrOriginServer.bind_loopback(0u16, sample_origin_state()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer AbrOriginServer.close(move primary)
+
+        let secondary = match AbrOriginServer.bind_loopback(0u16, sample_origin_state()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        defer AbrOriginServer.close(move secondary)
+
+        let p_port = AbrOriginServer.local_port(primary)
+        let s_port = AbrOriginServer.local_port(secondary)
+        let urls: Vec<str> = [
+            ft_loopback_url(p_port, "/master.m3u8"),
+            ft_loopback_url(s_port, "/master.m3u8"),
+        ]
+        let cfg = CircuitConfig {
+            failure_threshold: 2u32,
+            slow_call_ms: 2000u64,
+            cooldown_ms: 4000u64,
+            half_open_max_probes: 1u32,
+            prefer_primary_recovery: true,
+        }
+        let pool = match OriginPool.new(urls, cfg, OriginPolicy.loopback_only()) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let ring = match TimeshiftRing.new(6u64, 32768u64) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+
+        // Primary returns HTTP 503 twice -> trips Open -> failover automatically fetches seg 0 from secondary
+        let o0 = match failover_http_get_pair(mut pool, mut primary, 503u16, mut secondary, "/seg/0/0.m4s", 1000u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert o0.origin_index == 1u64
+        assert o0.attempts == 3u64
+        assert o0.response.status_code == 200u16
+        assert o0.response.body_bytes.len() == DEFAULT_SEGMENT_BASE_BYTES
+        assert pool.origins[0u64].state == .Open
+        assert pool.failover_count == 1u64
+        assert TimeshiftRing.push_segment(mut ring, 0u64, 2000u64, ft_take_body(move o0)) is .Ok(0u64)
+
+        // Play seg 0, then pause viewer while failover continues fetching real segments 1 and 2 from secondary
+        let p0 = match TimeshiftRing.next_playback_segment(mut ring) {
+            .Ok(.Some(seg)) => seg,
+            _ => { assert false; return },
+        }
+        assert p0.seq == 0u64
+        assert p0.bytes.len() == DEFAULT_SEGMENT_BASE_BYTES
+        assert TimeshiftRing.pause(mut ring, 1500u64)
+
+        let o1 = match failover_http_get_pair(mut pool, mut primary, 503u16, mut secondary, "/seg/0/1.m4s", 2000u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert o1.origin_index == 1u64
+        assert o1.attempts == 1u64
+        assert TimeshiftRing.push_segment(mut ring, 1u64, 2000u64, ft_take_body(move o1)) is .Ok(0u64)
+
+        let o2 = match failover_http_get_pair(mut pool, mut primary, 1u16, mut secondary, "/seg/0/2.m4s", 3000u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert o2.origin_index == 1u64
+        assert o2.attempts == 1u64
+        assert TimeshiftRing.push_segment(mut ring, 2u64, 2000u64, ft_take_body(move o2)) is .Ok(0u64)
+
+        // Viewer resumes cleanly at seg 1 (where paused)
+        assert TimeshiftRing.resume(mut ring)
+        let p1 = match TimeshiftRing.next_playback_segment(mut ring) {
+            .Ok(.Some(seg)) => seg,
+            _ => { assert false; return },
+        }
+        assert p1.seq == 1u64
+        assert p1.bytes.len() == DEFAULT_SEGMENT_BASE_BYTES
+
+        // Cooldown (1000 + 4000 = 5000ms) elapses; primary still drops TCP once -> re-opens and serves via secondary
+        let o3 = match failover_http_get_pair(mut pool, mut primary, 1u16, mut secondary, "/seg/0/3.m4s", 5100u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert o3.origin_index == 1u64
+        assert o3.attempts == 2u64
+        assert pool.origins[0u64].state == .Open
+        assert pool.origins[0u64].total_trips == 2u64
+        assert TimeshiftRing.push_segment(mut ring, 3u64, 2000u64, ft_take_body(move o3)) is .Ok(0u64)
+
+        // Second cooldown (5100 + 4000 = 9100ms) elapses; primary is healthy again (fault=0) -> HalfOpen probe succeeds -> Closed!
+        let o4 = match failover_http_get_pair(mut pool, mut primary, 0u16, mut secondary, "/seg/1/0.m4s", 9200u64) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert o4.origin_index == 0u64
+        assert o4.attempts == 1u64
+        assert o4.response.status_code == 200u16
+        assert o4.response.body_bytes.len() == DEFAULT_SEGMENT_BASE_BYTES * 2u64
+        assert pool.origins[0u64].state == .Closed
+        assert OriginPool.active_origin(pool) == 0u64
+        assert pool.recovery_count == 1u64
+        assert TimeshiftRing.push_segment(mut ring, 4u64, 2000u64, ft_take_body(move o4)) is .Ok(0u64)
+
+        // Snap to live edge and verify real segment from recovered primary
+        assert TimeshiftRing.seek_live(mut ring) is .Ok(4u64)
+        let p4 = match TimeshiftRing.next_playback_segment(mut ring) {
+            .Ok(.Some(seg)) => seg,
+            _ => { assert false; return },
+        }
+        assert p4.seq == 4u64
+        assert p4.bytes.len() == DEFAULT_SEGMENT_BASE_BYTES * 2u64
+
+        // Telemetry leaks zero raw IPs or ephemeral ports
+        let stats = failover_stats_json(pool)
+        assert str_contains(stats, "\"active_origin_index\":0")
+        assert str_contains(stats, "\"failover_count\":1")
+        assert str_contains(stats, "\"recovery_count\":1")
+        assert !str_contains(stats, "127.0.0.1")
+        let p_str = u16_to_dec(p_port)
+        let s_str = u16_to_dec(s_port)
+        if p_str.len() >= 4u64 {
+            assert !str_contains(stats, p_str)
+        }
+        if s_str.len() >= 4u64 {
+            assert !str_contains(stats, s_str)
+        }
+        assert primary.state.stats.segment_hits == 1u64
+        assert secondary.state.stats.segment_hits == 4u64
+    }
+}

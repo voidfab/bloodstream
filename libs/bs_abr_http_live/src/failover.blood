@@ -1,0 +1,1158 @@
+namespace bs_abr_http_live
+
+pub const MAX_POOL_ORIGINS: u64 = 64u64
+pub const DEFAULT_MAX_ORIGIN_URL_LEN: u64 = 2048u64
+pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3u32
+pub const DEFAULT_SLOW_CALL_MS: u64 = 1500u64
+pub const DEFAULT_COOLDOWN_MS: u64 = 10000u64
+pub const DEFAULT_HALF_OPEN_PROBES: u32 = 1u32
+
+priv const FO_B_AT: u8 = 64u8
+priv const FO_B_LBRACK: u8 = 91u8
+priv const FO_B_RBRACK: u8 = 93u8
+priv const FO_B_LOWER_X: u8 = 120u8
+
+@derive(Copy, Eq)
+pub enum OriginCircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+pub fn OriginCircuitState.as_str(state: OriginCircuitState) -> str {
+    match state {
+        .Closed => "closed",
+        .Open => "open",
+        .HalfOpen => "half_open",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FailoverError {
+    EmptyPool,
+    PoolTooLarge,
+    InvalidConfig,
+    EmptyUrl,
+    UrlTooLong,
+    InvalidUrlByte,
+    UnsupportedScheme,
+    HttpsRequired,
+    InvalidAuthority,
+    InvalidPort,
+    SsrfBlocked,
+    HostNotAllowlisted,
+    PathTraversal,
+    InvalidOriginIndex,
+    AllOriginsOpen,
+    LiveFetchFailed { code: u16 },
+}
+
+pub fn FailoverError.label(err: FailoverError) -> str {
+    match err {
+        .EmptyPool => "empty_pool",
+        .PoolTooLarge => "pool_too_large",
+        .InvalidConfig => "invalid_config",
+        .EmptyUrl => "empty_url",
+        .UrlTooLong => "url_too_long",
+        .InvalidUrlByte => "invalid_url_byte",
+        .UnsupportedScheme => "unsupported_scheme",
+        .HttpsRequired => "https_required",
+        .InvalidAuthority => "invalid_authority",
+        .InvalidPort => "invalid_port",
+        .SsrfBlocked => "ssrf_blocked",
+        .HostNotAllowlisted => "host_not_allowlisted",
+        .PathTraversal => "path_traversal",
+        .InvalidOriginIndex => "invalid_origin_index",
+        .AllOriginsOpen => "all_origins_open",
+        .LiveFetchFailed { code: _ } => "live_fetch_failed",
+    }
+}
+
+@derive(Copy)
+pub struct OriginPolicy {
+    pub allow_loopback: bool,
+    pub allow_rfc1918: bool,
+    pub allow_public_hosts: bool,
+    pub allow_https_only: bool,
+    pub max_url_len: u64,
+}
+
+pub fn OriginPolicy.defaults() -> OriginPolicy {
+    OriginPolicy {
+        allow_loopback: true,
+        allow_rfc1918: true,
+        allow_public_hosts: true,
+        allow_https_only: false,
+        max_url_len: DEFAULT_MAX_ORIGIN_URL_LEN,
+    }
+}
+
+pub fn OriginPolicy.loopback_only() -> OriginPolicy {
+    OriginPolicy {
+        allow_loopback: true,
+        allow_rfc1918: false,
+        allow_public_hosts: false,
+        allow_https_only: false,
+        max_url_len: DEFAULT_MAX_ORIGIN_URL_LEN,
+    }
+}
+
+pub fn OriginPolicy.lan_camera() -> OriginPolicy {
+    OriginPolicy {
+        allow_loopback: true,
+        allow_rfc1918: true,
+        allow_public_hosts: false,
+        allow_https_only: false,
+        max_url_len: DEFAULT_MAX_ORIGIN_URL_LEN,
+    }
+}
+
+pub fn OriginPolicy.strict_public_https() -> OriginPolicy {
+    OriginPolicy {
+        allow_loopback: false,
+        allow_rfc1918: false,
+        allow_public_hosts: true,
+        allow_https_only: true,
+        max_url_len: DEFAULT_MAX_ORIGIN_URL_LEN,
+    }
+}
+
+@derive(Copy)
+pub struct CircuitConfig {
+    pub failure_threshold: u32,
+    pub slow_call_ms: u64,
+    pub cooldown_ms: u64,
+    pub half_open_max_probes: u32,
+    pub prefer_primary_recovery: bool,
+}
+
+pub fn CircuitConfig.defaults() -> CircuitConfig {
+    CircuitConfig {
+        failure_threshold: DEFAULT_FAILURE_THRESHOLD,
+        slow_call_ms: DEFAULT_SLOW_CALL_MS,
+        cooldown_ms: DEFAULT_COOLDOWN_MS,
+        half_open_max_probes: DEFAULT_HALF_OPEN_PROBES,
+        prefer_primary_recovery: true,
+    }
+}
+
+pub struct ParsedOriginUrl {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+    pub has_credentials: bool,
+}
+
+pub struct OriginCircuit {
+    pub origin_index: u64,
+    pub scheme: str,
+    priv host: str,
+    priv port: u16,
+    pub path: str,
+    pub has_credentials: bool,
+    pub state: OriginCircuitState,
+    pub consecutive_failures: u32,
+    pub consecutive_slow_calls: u32,
+    pub half_open_successes: u32,
+    pub half_open_probes_in_flight: u32,
+    pub total_requests: u64,
+    pub total_successes: u64,
+    pub total_failures: u64,
+    pub total_slow_calls: u64,
+    pub total_trips: u64,
+    pub opened_at_ms: u64,
+    pub last_latency_ms: u64,
+    pub last_status_code: u16,
+}
+
+pub struct OriginPool {
+    pub origins: Vec<OriginCircuit>,
+    pub config: CircuitConfig,
+    pub policy: OriginPolicy,
+    pub active_index: u64,
+    pub failover_count: u64,
+    pub recovery_count: u64,
+    pub all_open_rejections: u64,
+}
+
+pub struct FailoverHttpOutcome {
+    pub origin_index: u64,
+    pub attempts: u64,
+    pub response: HttpResponse,
+}
+
+@derive(Copy, Eq)
+priv enum HostClass {
+    Loopback,
+    Rfc1918,
+    Public,
+    Blocked,
+}
+
+priv fn fo_str_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+priv fn fo_is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b)
+        || (b >= B_LOWER_A && b <= B_LOWER_F)
+        || (b >= B_UPPER_A && b <= B_UPPER_F)
+}
+
+priv fn fo_is_all_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fo_is_hex_number_label(s: str) -> bool {
+    if s.len() < 3u64 {
+        return false
+    }
+    if s.byte(0u64) != B_ZERO || ascii_lower(s.byte(1u64)) != FO_B_LOWER_X {
+        return false
+    }
+    for i in 2u64..s.len() {
+        if !fo_is_hex_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fo_parse_ipv4_octets(host: str) -> Option<(u8, u8, u8, u8, bool)> {
+    let n = host.len()
+    if n < 7u64 || n > 15u64 {
+        return .None
+    }
+    let parts: Vec<u64> = []
+    let has_leading_zero = false
+    let start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let is_sep = if i == n { true } else { host.byte(i) == B_DOT }
+        if is_sep {
+            let seg_len = i - start
+            if seg_len == 0u64 || seg_len > 3u64 {
+                return .None
+            }
+            if seg_len > 1u64 && host.byte(start) == B_ZERO {
+                has_leading_zero = true
+            }
+            let seg = str_slice(host, start, i)
+            let v = match parse_u64_strict(seg) {
+                .Some(num) => num,
+                .None => return .None,
+            }
+            if v > 255u64 {
+                return .None
+            }
+            parts.push(v)
+            start = i + 1u64
+        }
+    }
+    if parts.len() != 4u64 {
+        return .None
+    }
+    .Some((
+        parts[0u64].to_u8(),
+        parts[1u64].to_u8(),
+        parts[2u64].to_u8(),
+        parts[3u64].to_u8(),
+        has_leading_zero,
+    ))
+}
+
+priv fn fo_classify_ipv4(a: u8, b: u8, c: u8, d: u8) -> HostClass {
+    let _ = c
+    let _ = d
+    if a == 0u8 {
+        return .Blocked
+    }
+    if a == 127u8 {
+        return .Loopback
+    }
+    if a == 169u8 && b == 254u8 {
+        return .Blocked
+    }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 {
+        return .Blocked
+    }
+    if a >= 224u8 {
+        return .Blocked
+    }
+    if a == 10u8 {
+        return .Rfc1918
+    }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 {
+        return .Rfc1918
+    }
+    if a == 192u8 && b == 168u8 {
+        return .Rfc1918
+    }
+    .Public
+}
+
+priv fn fo_classify_ipv6_literal(inner: str) -> Result<HostClass, FailoverError> {
+    let low = fo_str_lower(inner)
+    if low.len() == 0u64 {
+        return .Err(.InvalidAuthority)
+    }
+    for i in 0u64..low.len() {
+        let ch = low.byte(i)
+        if !fo_is_hex_digit(ch) && ch != B_COLON && ch != B_DOT {
+            return .Err(.InvalidAuthority)
+        }
+    }
+    // Reject IPv4-mapped / dotted IPv6 literals to block ::ffff:127.0.0.1 / ::ffff:169.254.169.254 SSRF bypasses.
+    if contains_ci(low, ".") || contains_ci(low, "ffff:") {
+        return .Ok(.Blocked)
+    }
+    if str_eq(low, "::1") || str_eq(low, "0:0:0:0:0:0:0:1") {
+        return .Ok(.Loopback)
+    }
+    if str_eq(low, "::") || str_eq(low, "0:0:0:0:0:0:0:0") {
+        return .Ok(.Blocked)
+    }
+    if starts_with(low, "fe8")
+        || starts_with(low, "fe9")
+        || starts_with(low, "fea")
+        || starts_with(low, "feb")
+        || starts_with(low, "ff")
+    {
+        return .Ok(.Blocked)
+    }
+    if starts_with(low, "fc") || starts_with(low, "fd") {
+        return .Ok(.Rfc1918)
+    }
+    .Ok(.Public)
+}
+
+priv fn fo_classify_host(host: str) -> Result<HostClass, FailoverError> {
+    let n = host.len()
+    if n == 0u64 || n > 253u64 {
+        return .Err(.InvalidAuthority)
+    }
+    if host.byte(0u64) == FO_B_LBRACK {
+        if host.byte(n - 1u64) != FO_B_RBRACK || n < 4u64 {
+            return .Err(.InvalidAuthority)
+        }
+        return fo_classify_ipv6_literal(str_slice(host, 1u64, n - 1u64))
+    }
+    if host.byte(0u64) == B_DOT || host.byte(n - 1u64) == B_DOT {
+        return .Err(.InvalidAuthority)
+    }
+    let low = fo_str_lower(host)
+    if str_eq(low, "localhost") || ends_with_ci(low, ".localhost") {
+        return .Ok(.Loopback)
+    }
+    if str_eq(low, "metadata.google.internal")
+        || str_eq(low, "metadata")
+        || str_eq(low, "instance-data")
+        || ends_with_ci(low, ".internal")
+        || ends_with_ci(low, ".local")
+    {
+        return .Ok(.Blocked)
+    }
+    match fo_parse_ipv4_octets(low) {
+        .Some((a, b, c, d, has_leading_zero)) => {
+            // Reject octal-like IPv4 notation (e.g. 0177.0.0.1) to prevent parser confusion.
+            if has_leading_zero {
+                return .Ok(.Blocked)
+            }
+            return .Ok(fo_classify_ipv4(a, b, c, d))
+        },
+        .None => {},
+    }
+    let label_start = 0u64
+    let label_count = 0u64
+    let all_numeric_or_hex = true
+    for i in 0u64..(n + 1u64) {
+        let is_dot = if i == n { true } else { low.byte(i) == B_DOT }
+        if is_dot {
+            let l_len = i - label_start
+            if l_len == 0u64 || l_len > 63u64 {
+                return .Err(.InvalidAuthority)
+            }
+            if low.byte(label_start) == B_MINUS || low.byte(i - 1u64) == B_MINUS {
+                return .Err(.InvalidAuthority)
+            }
+            let lbl = str_slice(low, label_start, i)
+            if !fo_is_all_digits(lbl) && !fo_is_hex_number_label(lbl) {
+                all_numeric_or_hex = false
+            }
+            label_count = label_count + 1u64
+            label_start = i + 1u64
+        } else {
+            let ch = low.byte(i)
+            if !is_ascii_alpha(ch) && !is_ascii_digit(ch) && ch != B_MINUS {
+                return .Err(.InvalidAuthority)
+            }
+        }
+    }
+    // Reject decimal/hex integer IP encodings such as 2130706433, 0x7f000001, or 127.1.
+    if all_numeric_or_hex {
+        return .Ok(.Blocked)
+    }
+    if label_count == 1u64 {
+        return .Ok(.Blocked)
+    }
+    .Ok(.Public)
+}
+
+priv fn fo_host_in_allowlist(host: str, allowed_hosts: [str]) -> bool {
+    if allowed_hosts.len() == 0u64 {
+        return true
+    }
+    for i in 0u64..allowed_hosts.len() {
+        if str_eq_icase(host, allowed_hosts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_origin_url_with_allowlist(
+    raw_url: str,
+    policy: OriginPolicy,
+    allowed_hosts: [str],
+) -> Result<ParsedOriginUrl, FailoverError> {
+    let n = raw_url.len()
+    if n == 0u64 {
+        return .Err(.EmptyUrl)
+    }
+    let max_len = if policy.max_url_len == 0u64 { DEFAULT_MAX_ORIGIN_URL_LEN } else { policy.max_url_len }
+    if n > max_len {
+        return .Err(.UrlTooLong)
+    }
+    for i in 0u64..n {
+        let b = raw_url.byte(i)
+        if b <= B_SPACE || b == B_DEL || b == B_BSLASH {
+            return .Err(.InvalidUrlByte)
+        }
+    }
+    let scheme = ""
+    let rest_start = 0u64
+    let default_port = 80u16
+    if starts_with_ci(raw_url, 0u64, "http://") {
+        if policy.allow_https_only {
+            return .Err(.HttpsRequired)
+        }
+        scheme = "http"
+        rest_start = 7u64
+        default_port = 80u16
+    } else if starts_with_ci(raw_url, 0u64, "https://") {
+        scheme = "https"
+        rest_start = 8u64
+        default_port = 443u16
+    } else {
+        return .Err(.UnsupportedScheme)
+    }
+    if rest_start >= n {
+        return .Err(.InvalidAuthority)
+    }
+    let auth_end = n
+    for i in rest_start..n {
+        let b = raw_url.byte(i)
+        if b == B_SLASH || b == B_QUEST || b == B_HASH {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= rest_start {
+        return .Err(.InvalidAuthority)
+    }
+    let authority = str_slice(raw_url, rest_start, auth_end)
+    let has_credentials = false
+    let hostport_start = 0u64
+    for i in 0u64..authority.len() {
+        if authority.byte(i) == FO_B_AT {
+            has_credentials = true
+            hostport_start = i + 1u64
+        }
+    }
+    if hostport_start >= authority.len() {
+        return .Err(.InvalidAuthority)
+    }
+    let hostport = str_slice(authority, hostport_start, authority.len())
+    let host = ""
+    let port = default_port
+    if hostport.byte(0u64) == FO_B_LBRACK {
+        let close_pos = hostport.len()
+        for i in 1u64..hostport.len() {
+            if hostport.byte(i) == FO_B_RBRACK {
+                close_pos = i
+                break
+            }
+        }
+        if close_pos >= hostport.len() {
+            return .Err(.InvalidAuthority)
+        }
+        host = str_slice(hostport, 0u64, close_pos + 1u64)
+        if close_pos + 1u64 < hostport.len() {
+            if hostport.byte(close_pos + 1u64) != B_COLON {
+                return .Err(.InvalidAuthority)
+            }
+            let port_s = str_slice(hostport, close_pos + 2u64, hostport.len())
+            let p_val = match parse_u64_strict(port_s) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidPort),
+            }
+            if p_val == 0u64 || p_val > 65535u64 {
+                return .Err(.InvalidPort)
+            }
+            port = p_val.to_u16()
+        }
+    } else {
+        let colon_pos = hostport.len()
+        let colon_count = 0u64
+        for i in 0u64..hostport.len() {
+            if hostport.byte(i) == B_COLON {
+                colon_pos = i
+                colon_count = colon_count + 1u64
+            }
+        }
+        if colon_count > 1u64 {
+            return .Err(.InvalidAuthority)
+        }
+        if colon_count == 1u64 {
+            host = str_slice(hostport, 0u64, colon_pos)
+            let port_s = str_slice(hostport, colon_pos + 1u64, hostport.len())
+            let p_val = match parse_u64_strict(port_s) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidPort),
+            }
+            if p_val == 0u64 || p_val > 65535u64 {
+                return .Err(.InvalidPort)
+            }
+            port = p_val.to_u16()
+        } else {
+            host = hostport.clone()
+        }
+    }
+
+    let cls = fo_classify_host(host)?
+    let allowed_by_policy = match cls {
+        .Loopback => policy.allow_loopback,
+        .Rfc1918 => policy.allow_rfc1918,
+        .Public => policy.allow_public_hosts,
+        .Blocked => false,
+    }
+    if !allowed_by_policy {
+        return .Err(.SsrfBlocked)
+    }
+    if !fo_host_in_allowlist(host, allowed_hosts) {
+        return .Err(.HostNotAllowlisted)
+    }
+
+    let clean_path = "/"
+    if auth_end < n && raw_url.byte(auth_end) == B_SLASH {
+        let raw_target = str_slice(raw_url, auth_end, n)
+        clean_path = match validate_http_target(raw_target) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(.PathTraversal),
+        }
+    }
+
+    .Ok(ParsedOriginUrl {
+        scheme: scheme,
+        host: fo_str_lower(host),
+        port: port,
+        path: clean_path,
+        has_credentials: has_credentials,
+    })
+}
+
+pub fn validate_origin_url(raw_url: str, policy: OriginPolicy) -> Result<ParsedOriginUrl, FailoverError> {
+    let empty: Vec<str> = []
+    validate_origin_url_with_allowlist(raw_url, policy, empty)
+}
+
+pub fn redact_origin_url(raw_url: str) -> str {
+    let n = raw_url.len()
+    let scheme_end = 0u64
+    let scheme = ""
+    if starts_with_ci(raw_url, 0u64, "https://") {
+        scheme = "https"
+        scheme_end = 8u64
+    } else if starts_with_ci(raw_url, 0u64, "http://") {
+        scheme = "http"
+        scheme_end = 7u64
+    } else {
+        return "<redacted-origin>"
+    }
+    let auth_end = n
+    for i in scheme_end..n {
+        let b = raw_url.byte(i)
+        if b == B_SLASH || b == B_QUEST || b == B_HASH {
+            auth_end = i
+            break
+        }
+    }
+    let path_end = n
+    for i in auth_end..n {
+        let b = raw_url.byte(i)
+        if b == B_QUEST || b == B_HASH {
+            path_end = i
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(scheme)
+    out.push_str("://<redacted>")
+    if auth_end < path_end && raw_url.byte(auth_end) == B_SLASH {
+        out.push_str(str_slice(raw_url, auth_end, path_end))
+    } else {
+        out.push_str("/")
+    }
+    out.into_str_lossy()
+}
+
+priv fn fo_validate_circuit_config(cfg: CircuitConfig) -> Result<(), FailoverError> {
+    if cfg.failure_threshold == 0u32 || cfg.cooldown_ms == 0u64 || cfg.half_open_max_probes == 0u32 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(())
+}
+
+pub fn OriginCircuit.from_parsed(index: u64, move parsed: ParsedOriginUrl) -> OriginCircuit {
+    let ParsedOriginUrl { scheme, host, port, path, has_credentials } = move parsed
+    OriginCircuit {
+        origin_index: index,
+        scheme: move scheme,
+        host: move host,
+        port: port,
+        path: move path,
+        has_credentials: has_credentials,
+        state: .Closed,
+        consecutive_failures: 0u32,
+        consecutive_slow_calls: 0u32,
+        half_open_successes: 0u32,
+        half_open_probes_in_flight: 0u32,
+        total_requests: 0u64,
+        total_successes: 0u64,
+        total_failures: 0u64,
+        total_slow_calls: 0u64,
+        total_trips: 0u64,
+        opened_at_ms: 0u64,
+        last_latency_ms: 0u64,
+        last_status_code: 0u16,
+    }
+}
+
+pub fn OriginCircuit.from_url(
+    index: u64,
+    raw_url: str,
+    policy: OriginPolicy,
+) -> Result<OriginCircuit, FailoverError> {
+    let parsed = validate_origin_url(raw_url, policy)?
+    .Ok(OriginCircuit.from_parsed(index, move parsed))
+}
+
+pub fn OriginCircuit.peek_state(
+    circuit: OriginCircuit,
+    cfg: CircuitConfig,
+    now_ms: u64,
+) -> OriginCircuitState {
+    match circuit.state {
+        .Closed => .Closed,
+        .HalfOpen => .HalfOpen,
+        .Open => {
+            if now_ms >= circuit.opened_at_ms && (now_ms - circuit.opened_at_ms) >= cfg.cooldown_ms {
+                .HalfOpen
+            } else {
+                .Open
+            }
+        },
+    }
+}
+
+pub fn OriginCircuit.can_attempt(
+    mut circuit: OriginCircuit,
+    cfg: CircuitConfig,
+    now_ms: u64,
+) -> bool {
+    match circuit.state {
+        .Closed => true,
+        .Open => {
+            if now_ms >= circuit.opened_at_ms && (now_ms - circuit.opened_at_ms) >= cfg.cooldown_ms {
+                circuit.state = .HalfOpen
+                circuit.half_open_successes = 0u32
+                circuit.half_open_probes_in_flight = 0u32
+                true
+            } else {
+                false
+            }
+        },
+        .HalfOpen => circuit.half_open_probes_in_flight < cfg.half_open_max_probes,
+    }
+}
+
+pub fn OriginCircuit.record_success(
+    mut circuit: OriginCircuit,
+    cfg: CircuitConfig,
+    latency_ms: u64,
+    status_code: u16,
+    now_ms: u64,
+) -> OriginCircuitState {
+    circuit.total_requests = circuit.total_requests + 1u64
+    circuit.last_latency_ms = latency_ms
+    circuit.last_status_code = status_code
+
+    let is_slow = cfg.slow_call_ms > 0u64 && latency_ms > cfg.slow_call_ms
+    if is_slow {
+        circuit.total_slow_calls = circuit.total_slow_calls + 1u64
+        circuit.consecutive_slow_calls = circuit.consecutive_slow_calls + 1u32
+        circuit.total_failures = circuit.total_failures + 1u64
+        circuit.consecutive_failures = circuit.consecutive_failures + 1u32
+        if circuit.state == .HalfOpen || circuit.consecutive_failures >= cfg.failure_threshold {
+            circuit.state = .Open
+            circuit.opened_at_ms = now_ms
+            circuit.half_open_successes = 0u32
+            circuit.half_open_probes_in_flight = 0u32
+            circuit.total_trips = circuit.total_trips + 1u64
+        }
+        return circuit.state
+    }
+
+    circuit.total_successes = circuit.total_successes + 1u64
+    circuit.consecutive_failures = 0u32
+    circuit.consecutive_slow_calls = 0u32
+    if circuit.state == .HalfOpen {
+        if circuit.half_open_probes_in_flight > 0u32 {
+            circuit.half_open_probes_in_flight = circuit.half_open_probes_in_flight - 1u32
+        }
+        circuit.half_open_successes = circuit.half_open_successes + 1u32
+        if circuit.half_open_successes >= cfg.half_open_max_probes {
+            circuit.state = .Closed
+            circuit.half_open_successes = 0u32
+            circuit.half_open_probes_in_flight = 0u32
+        }
+    }
+    circuit.state
+}
+
+pub fn OriginCircuit.record_failure(
+    mut circuit: OriginCircuit,
+    cfg: CircuitConfig,
+    latency_ms: u64,
+    status_code: u16,
+    now_ms: u64,
+) -> OriginCircuitState {
+    circuit.total_requests = circuit.total_requests + 1u64
+    circuit.total_failures = circuit.total_failures + 1u64
+    circuit.consecutive_failures = circuit.consecutive_failures + 1u32
+    circuit.last_latency_ms = latency_ms
+    circuit.last_status_code = status_code
+    if cfg.slow_call_ms > 0u64 && latency_ms > cfg.slow_call_ms {
+        circuit.total_slow_calls = circuit.total_slow_calls + 1u64
+        circuit.consecutive_slow_calls = circuit.consecutive_slow_calls + 1u32
+    }
+    if circuit.state == .HalfOpen {
+        circuit.state = .Open
+        circuit.opened_at_ms = now_ms
+        circuit.half_open_successes = 0u32
+        circuit.half_open_probes_in_flight = 0u32
+        circuit.total_trips = circuit.total_trips + 1u64
+    } else if circuit.state == .Closed && circuit.consecutive_failures >= cfg.failure_threshold {
+        circuit.state = .Open
+        circuit.opened_at_ms = now_ms
+        circuit.half_open_successes = 0u32
+        circuit.half_open_probes_in_flight = 0u32
+        circuit.total_trips = circuit.total_trips + 1u64
+    }
+    circuit.state
+}
+
+pub fn OriginPool.new_with_allowlist(
+    urls: [str],
+    cfg: CircuitConfig,
+    policy: OriginPolicy,
+    allowed_hosts: [str],
+) -> Result<OriginPool, FailoverError> {
+    fo_validate_circuit_config(cfg)?
+    if urls.len() == 0u64 {
+        return .Err(.EmptyPool)
+    }
+    if urls.len() > MAX_POOL_ORIGINS {
+        return .Err(.PoolTooLarge)
+    }
+    let origins: Vec<OriginCircuit> = Vec.with_capacity(urls.len())
+    for i in 0u64..urls.len() {
+        let parsed = validate_origin_url_with_allowlist(urls[i], policy, allowed_hosts)?
+        origins.push(OriginCircuit.from_parsed(i, move parsed))
+    }
+    .Ok(OriginPool {
+        origins: move origins,
+        config: cfg,
+        policy: policy,
+        active_index: 0u64,
+        failover_count: 0u64,
+        recovery_count: 0u64,
+        all_open_rejections: 0u64,
+    })
+}
+
+pub fn OriginPool.new(
+    urls: [str],
+    cfg: CircuitConfig,
+    policy: OriginPolicy,
+) -> Result<OriginPool, FailoverError> {
+    let empty: Vec<str> = []
+    OriginPool.new_with_allowlist(urls, cfg, policy, empty)
+}
+
+priv fn fo_pool_can_attempt_idx(mut pool: OriginPool, idx: u64, now_ms: u64) -> bool {
+    let st = pool.origins[idx].state
+    match st {
+        .Closed => true,
+        .Open => {
+            if now_ms >= pool.origins[idx].opened_at_ms
+                && (now_ms - pool.origins[idx].opened_at_ms) >= pool.config.cooldown_ms
+            {
+                pool.origins[idx].state = .HalfOpen
+                pool.origins[idx].half_open_successes = 0u32
+                pool.origins[idx].half_open_probes_in_flight = 0u32
+                true
+            } else {
+                false
+            }
+        },
+        .HalfOpen => pool.origins[idx].half_open_probes_in_flight < pool.config.half_open_max_probes,
+    }
+}
+
+priv fn fo_pool_rotate_after_trip(mut pool: OriginPool, tripped_idx: u64, now_ms: u64) {
+    let n = pool.origins.len()
+    for step in 1u64..n {
+        let cand = (tripped_idx + step) % n
+        if fo_pool_can_attempt_idx(mut pool, cand, now_ms) {
+            if cand != pool.active_index {
+                pool.active_index = cand
+                pool.failover_count = pool.failover_count + 1u64
+            }
+            return
+        }
+    }
+}
+
+pub fn OriginPool.select_origin(
+    mut pool: OriginPool,
+    now_ms: u64,
+) -> Result<u64, FailoverError> {
+    let n = pool.origins.len()
+    if n == 0u64 {
+        return .Err(.EmptyPool)
+    }
+    if pool.config.prefer_primary_recovery && pool.active_index > 0u64 {
+        for hi in 0u64..pool.active_index {
+            if fo_pool_can_attempt_idx(mut pool, hi, now_ms) {
+                if pool.origins[hi].state == .Closed {
+                    pool.active_index = hi
+                }
+                return .Ok(hi)
+            }
+        }
+    }
+    let cur = pool.active_index
+    if fo_pool_can_attempt_idx(mut pool, cur, now_ms) {
+        return .Ok(cur)
+    }
+    for step in 1u64..n {
+        let cand = (cur + step) % n
+        if fo_pool_can_attempt_idx(mut pool, cand, now_ms) {
+            pool.active_index = cand
+            pool.failover_count = pool.failover_count + 1u64
+            return .Ok(cand)
+        }
+    }
+    pool.all_open_rejections = pool.all_open_rejections + 1u64
+    .Err(.AllOriginsOpen)
+}
+
+pub fn OriginPool.record_success(
+    mut pool: OriginPool,
+    idx: u64,
+    latency_ms: u64,
+    status_code: u16,
+    now_ms: u64,
+) -> Result<OriginCircuitState, FailoverError> {
+    if idx >= pool.origins.len() {
+        return .Err(.InvalidOriginIndex)
+    }
+    let prev_state = pool.origins[idx].state
+    pool.origins[idx].total_requests = pool.origins[idx].total_requests + 1u64
+    pool.origins[idx].last_latency_ms = latency_ms
+    pool.origins[idx].last_status_code = status_code
+
+    let is_slow = pool.config.slow_call_ms > 0u64 && latency_ms > pool.config.slow_call_ms
+    if is_slow {
+        pool.origins[idx].total_slow_calls = pool.origins[idx].total_slow_calls + 1u64
+        pool.origins[idx].consecutive_slow_calls = pool.origins[idx].consecutive_slow_calls + 1u32
+        pool.origins[idx].total_failures = pool.origins[idx].total_failures + 1u64
+        pool.origins[idx].consecutive_failures = pool.origins[idx].consecutive_failures + 1u32
+        if prev_state == .HalfOpen || pool.origins[idx].consecutive_failures >= pool.config.failure_threshold {
+            pool.origins[idx].state = .Open
+            pool.origins[idx].opened_at_ms = now_ms
+            pool.origins[idx].half_open_successes = 0u32
+            pool.origins[idx].half_open_probes_in_flight = 0u32
+            pool.origins[idx].total_trips = pool.origins[idx].total_trips + 1u64
+            if idx == pool.active_index {
+                fo_pool_rotate_after_trip(mut pool, idx, now_ms)
+            }
+        }
+        return .Ok(pool.origins[idx].state)
+    }
+
+    pool.origins[idx].total_successes = pool.origins[idx].total_successes + 1u64
+    pool.origins[idx].consecutive_failures = 0u32
+    pool.origins[idx].consecutive_slow_calls = 0u32
+    if prev_state == .HalfOpen {
+        if pool.origins[idx].half_open_probes_in_flight > 0u32 {
+            pool.origins[idx].half_open_probes_in_flight = pool.origins[idx].half_open_probes_in_flight - 1u32
+        }
+        pool.origins[idx].half_open_successes = pool.origins[idx].half_open_successes + 1u32
+        if pool.origins[idx].half_open_successes >= pool.config.half_open_max_probes {
+            pool.origins[idx].state = .Closed
+            pool.origins[idx].half_open_successes = 0u32
+            pool.origins[idx].half_open_probes_in_flight = 0u32
+            pool.recovery_count = pool.recovery_count + 1u64
+            if pool.config.prefer_primary_recovery && idx < pool.active_index {
+                pool.active_index = idx
+            }
+        }
+    }
+    .Ok(pool.origins[idx].state)
+}
+
+pub fn OriginPool.record_failure(
+    mut pool: OriginPool,
+    idx: u64,
+    latency_ms: u64,
+    status_code: u16,
+    now_ms: u64,
+) -> Result<OriginCircuitState, FailoverError> {
+    if idx >= pool.origins.len() {
+        return .Err(.InvalidOriginIndex)
+    }
+    let prev_state = pool.origins[idx].state
+    pool.origins[idx].total_requests = pool.origins[idx].total_requests + 1u64
+    pool.origins[idx].total_failures = pool.origins[idx].total_failures + 1u64
+    pool.origins[idx].consecutive_failures = pool.origins[idx].consecutive_failures + 1u32
+    pool.origins[idx].last_latency_ms = latency_ms
+    pool.origins[idx].last_status_code = status_code
+    if pool.config.slow_call_ms > 0u64 && latency_ms > pool.config.slow_call_ms {
+        pool.origins[idx].total_slow_calls = pool.origins[idx].total_slow_calls + 1u64
+        pool.origins[idx].consecutive_slow_calls = pool.origins[idx].consecutive_slow_calls + 1u32
+    }
+    let tripped = false
+    if prev_state == .HalfOpen {
+        pool.origins[idx].state = .Open
+        pool.origins[idx].opened_at_ms = now_ms
+        pool.origins[idx].half_open_successes = 0u32
+        pool.origins[idx].half_open_probes_in_flight = 0u32
+        pool.origins[idx].total_trips = pool.origins[idx].total_trips + 1u64
+        tripped = true
+    } else if prev_state == .Closed && pool.origins[idx].consecutive_failures >= pool.config.failure_threshold {
+        pool.origins[idx].state = .Open
+        pool.origins[idx].opened_at_ms = now_ms
+        pool.origins[idx].half_open_successes = 0u32
+        pool.origins[idx].half_open_probes_in_flight = 0u32
+        pool.origins[idx].total_trips = pool.origins[idx].total_trips + 1u64
+        tripped = true
+    }
+    if tripped && idx == pool.active_index {
+        fo_pool_rotate_after_trip(mut pool, idx, now_ms)
+    }
+    .Ok(pool.origins[idx].state)
+}
+
+pub fn OriginPool.active_origin(pool: OriginPool) -> u64 {
+    pool.active_index
+}
+
+pub fn OriginPool.origin_state(
+    pool: OriginPool,
+    idx: u64,
+    now_ms: u64,
+) -> Result<OriginCircuitState, FailoverError> {
+    if idx >= pool.origins.len() {
+        return .Err(.InvalidOriginIndex)
+    }
+    .Ok(OriginCircuit.peek_state(pool.origins[idx], pool.config, now_ms))
+}
+
+pub fn OriginPool.healthy_count(pool: OriginPool, now_ms: u64) -> u64 {
+    let count = 0u64
+    for i in 0u64..pool.origins.len() {
+        if OriginCircuit.peek_state(pool.origins[i], pool.config, now_ms) != .Open {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn failover_stats_json(pool: OriginPool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"active_origin_index\":")
+    out.push_u64(pool.active_index)
+    out.push_str(",\"origin_count\":")
+    out.push_u64(pool.origins.len())
+    out.push_str(",\"failover_count\":")
+    out.push_u64(pool.failover_count)
+    out.push_str(",\"recovery_count\":")
+    out.push_u64(pool.recovery_count)
+    out.push_str(",\"all_open_rejections\":")
+    out.push_u64(pool.all_open_rejections)
+    out.push_str(",\"origins\":[")
+    for i in 0u64..pool.origins.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let o = pool.origins[i]
+        out.push_str("{\"index\":")
+        out.push_u64(o.origin_index)
+        out.push_str(",\"scheme\":")
+        push_json_str(mut out, o.scheme)
+        out.push_str(",\"state\":")
+        push_json_str(mut out, OriginCircuitState.as_str(o.state))
+        out.push_str(",\"has_credentials\":")
+        out.push_str(if o.has_credentials { "true" } else { "false" })
+        out.push_str(",\"consecutive_failures\":")
+        out.push_u64(o.consecutive_failures.to_u64())
+        out.push_str(",\"total_requests\":")
+        out.push_u64(o.total_requests)
+        out.push_str(",\"total_successes\":")
+        out.push_u64(o.total_successes)
+        out.push_str(",\"total_failures\":")
+        out.push_u64(o.total_failures)
+        out.push_str(",\"total_slow_calls\":")
+        out.push_u64(o.total_slow_calls)
+        out.push_str(",\"total_trips\":")
+        out.push_u64(o.total_trips)
+        out.push_str(",\"last_latency_ms\":")
+        out.push_u64(o.last_latency_ms)
+        out.push_str(",\"last_status_code\":")
+        out.push_u64(o.last_status_code.to_u64())
+        out.push_byte(B_RBRACE)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+pub fn AbrOriginServer.serve_status_once(
+    mut server: AbrOriginServer,
+    status_code: u16,
+    body_json: str,
+) -> Result<u16, AbrLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = accept_one_poll(server.listener_fd, server.state.limits.poll_timeout_ms)?
+    let _req = recv_http_request(conn, server.state.limits)
+    server.state.stats.total_requests = server.state.stats.total_requests + 1u64
+    let wire = build_http_response(status_code, "application/json", str_to_vec(body_json))
+    server.state.stats.bytes_sent = server.state.stats.bytes_sent + wire.len()
+    let write_res = tcp_write_all(conn, wire, server.state.limits)
+    TcpConn.close(move conn)
+    write_res?
+    .Ok(status_code)
+}
+
+pub fn AbrOriginServer.serve_drop_once(
+    mut server: AbrOriginServer,
+) -> Result<(), AbrLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = accept_one_poll(server.listener_fd, server.state.limits.poll_timeout_ms)?
+    server.state.stats.total_requests = server.state.stats.total_requests + 1u64
+    TcpConn.close(move conn)
+    .Ok(())
+}
+
+priv fn fo_http_get_with_fault(
+    mut server: AbrOriginServer,
+    fault_mode: u16,
+    path: str,
+) -> Result<HttpResponse, AbrLiveError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if fault_mode == 0u16 {
+        return http_get_loopback(mut server, path)
+    }
+    let port = server.port
+    let limits = server.state.limits
+    let client = tcp_connect_loopback(port, limits.poll_timeout_ms)?
+    let wrote = tcp_write_all(client, str_to_vec(build_http_get_request(path)), limits)
+    match wrote {
+        .Err(e) => {
+            TcpConn.close(move client)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    if fault_mode == 1u16 {
+        let _d = AbrOriginServer.serve_drop_once(mut server)
+    } else {
+        let _s = AbrOriginServer.serve_status_once(mut server, fault_mode, "{\"error\":\"origin_unavailable\"}")
+    }
+    let max_wire = limits.max_header_bytes + limits.max_body_bytes + 256u64
+    let raw_resp = tcp_read_until_eof(client, max_wire, limits.poll_timeout_ms)
+    TcpConn.close(move client)
+    let bytes = raw_resp?
+    if bytes.len() == 0u64 {
+        return .Err(.Eof)
+    }
+    parse_http_response(bytes, limits)
+}
+
+pub fn failover_http_get_pair(
+    mut pool: OriginPool,
+    mut primary: AbrOriginServer,
+    primary_fault_mode: u16,
+    mut secondary: AbrOriginServer,
+    path: str,
+    now_ms: u64,
+) -> Result<FailoverHttpOutcome, FailoverError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if pool.origins.len() < 2u64 {
+        return .Err(.InvalidConfig)
+    }
+    let max_attempts = pool.origins.len() * (pool.config.failure_threshold.to_u64() + 1u64)
+    let attempts = 0u64
+    let last_code = 0u16
+    while attempts < max_attempts {
+        let idx = OriginPool.select_origin(mut pool, now_ms)?
+        attempts = attempts + 1u64
+        let t0 = now_ns()
+        let resp_res = if idx == 0u64 {
+            fo_http_get_with_fault(mut primary, primary_fault_mode, path)
+        } else {
+            http_get_loopback(mut secondary, path)
+        }
+        let t1 = now_ns()
+        let elapsed_ms = if t1 > t0 { (t1 - t0) / NS_PER_MS } else { 1u64 }
+        let lat_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
+        match resp_res {
+            .Ok(resp) => {
+                if resp.status_code >= 200u16 && resp.status_code < 300u16 {
+                    let _st = OriginPool.record_success(mut pool, idx, lat_ms, resp.status_code, now_ms)?
+                    return .Ok(FailoverHttpOutcome {
+                        origin_index: idx,
+                        attempts: attempts,
+                        response: move resp,
+                    })
+                }
+                last_code = resp.status_code
+                let _st = OriginPool.record_failure(mut pool, idx, lat_ms, resp.status_code, now_ms)?
+            },
+            .Err(_) => {
+                last_code = 0u16
+                let _st = OriginPool.record_failure(mut pool, idx, lat_ms, 0u16, now_ms)?
+            },
+        }
+    }
+    .Err(.LiveFetchFailed { code: last_code })
+}
