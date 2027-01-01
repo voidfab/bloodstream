@@ -1,0 +1,896 @@
+// SPDX-License-Identifier: MIT
+namespace bs_acp_bridge
+
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 65_536u64
+pub const MAX_ALLOWED_LINE_BYTES: u64 = 4_194_304u64
+pub const MAX_ACTIVE_SESSIONS: u64 = 64u64
+pub const MAX_PENDING_PERMISSIONS: u64 = 64u64
+pub const BRIDGE_PROTOCOL_TAG: str = "bs.acp_bridge.v1"
+
+pub struct AcpBridgeConfig {
+    pub agent_name: str
+    pub agent_title: str
+    pub agent_version: str
+    pub max_message_bytes: u64
+    pub max_in_flight: u64
+    pub max_sessions: u64
+    pub session_id_prefix: str
+    pub handler: AcpPromptHandler
+}
+
+pub fn AcpBridgeConfig.default_config() -> AcpBridgeConfig {
+    AcpBridgeConfig {
+        agent_name: "bs_acp_bridge",
+        agent_title: "Bloodstream ACP UI Bridge",
+        agent_version: "0.1.0",
+        max_message_bytes: DEFAULT_MAX_LINE_BYTES,
+        max_in_flight: 16u64,
+        max_sessions: MAX_ACTIVE_SESSIONS,
+        session_id_prefix: "bs_sess_",
+        handler: AcpPromptHandler.default_handler(),
+    }
+}
+
+pub struct AcpStepResult {
+    pub frames_processed: u64
+    pub oversized_frames: u64
+    pub events_handled: u64
+    pub outbound_frames: Vec<str>
+    pub outbound_ndjson: std.bytes.Bytes
+    pub permission_requested: bool
+    pub turn_completed: bool
+    pub turn_cancelled: bool
+    pub protocol_errors: u64
+}
+
+priv fn empty_step_result() -> AcpStepResult {
+    AcpStepResult {
+        frames_processed: 0u64,
+        oversized_frames: 0u64,
+        events_handled: 0u64,
+        outbound_frames: [],
+        outbound_ndjson: std.bytes.Bytes.new(),
+        permission_requested: false,
+        turn_completed: false,
+        turn_cancelled: false,
+        protocol_errors: 0u64,
+    }
+}
+
+priv struct PendingPermission {
+    priv session_id: str
+    priv prompt_call: acp.CallId
+    priv permission_call: acp.CallId
+    priv tool_call_id: str
+    priv plan: AcpActionPlan
+}
+
+pub struct AcpUiBridge {
+    priv session: acp.AgentSession
+    priv framer: acp.LineFramer
+    priv line_buf: std.bytes.Bytes
+    priv config: AcpBridgeConfig
+    pub registry: bm_agent_control.ControlRegistry
+    priv pending_permissions: Vec<PendingPermission>
+    priv active_session_ids: Vec<str>
+    priv next_session_seq: u64
+    priv next_tool_seq: u64
+    priv negotiated_version: u16
+    priv frames_in_count: u64
+    priv frames_out_count: u64
+    priv frames_rejected_oversized_count: u64
+    priv immediate_errors_out: u64
+    priv protocol_errors_count: u64
+    priv sessions_created: u64
+    priv sessions_closed: u64
+    priv turns_completed: u64
+    priv turns_cancelled: u64
+    priv turns_refused: u64
+    priv permissions_requested: u64
+    priv permissions_approved: u64
+    priv permissions_rejected: u64
+    priv permissions_cancelled: u64
+    priv actions_executed: u64
+    priv actions_accepted: u64
+    priv actions_failed: u64
+}
+
+pub fn AcpUiBridge.new(
+    move config: AcpBridgeConfig,
+    move registry: bm_agent_control.ControlRegistry,
+) -> Result<AcpUiBridge, acp.Error> {
+    if config.max_message_bytes == 0u64 || config.max_message_bytes > MAX_ALLOWED_LINE_BYTES {
+        return .Err(acp.Error.new(.InvalidConfig, "max_message_bytes out of bounds"))
+    }
+    if config.max_in_flight == 0u64 {
+        return .Err(acp.Error.new(.InvalidConfig, "max_in_flight must be > 0"))
+    }
+    if config.max_sessions == 0u64 || config.max_sessions > MAX_ACTIVE_SESSIONS {
+        return .Err(acp.Error.new(.InvalidConfig, "max_sessions out of bounds"))
+    }
+    let agent_cfg = acp.AgentSession.Config {
+        agent_info: acp.Implementation {
+            name: config.agent_name.clone(),
+            title: .Some(config.agent_title.clone()),
+            version: config.agent_version.clone(),
+            meta: .None,
+        },
+        capabilities: acp.AgentCapabilities {
+            load_session: false,
+            prompt_capabilities: acp.PromptCapabilities {
+                image: false,
+                audio: false,
+                embedded_context: true,
+                meta: .None,
+            },
+            mcp_capabilities: acp.McpCapabilities {
+                http: false,
+                sse: false,
+                acp: .None,
+                meta: .None,
+            },
+            session_capabilities: acp.SessionCapabilities {
+                list: .Some(acp.CapabilityFlag {}),
+                resume: .None,
+                close: .Some(acp.CapabilityFlag {}),
+                delete: .None,
+                meta: .None,
+            },
+            auth: acp.AgentAuthCapabilities {
+                logout: .None,
+                status: .None,
+                meta: .None,
+            },
+            meta: .None,
+        },
+        auth_methods: [],
+        supported_versions: [acp.PROTOCOL_V1],
+        require_auth: false,
+        max_message_bytes: config.max_message_bytes,
+        max_in_flight: config.max_in_flight,
+    }
+    let session = match try acp.AgentSession.new(move agent_cfg) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let framer = match try acp.LineFramer.new(config.max_message_bytes) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(AcpUiBridge {
+        session,
+        framer,
+        line_buf: std.bytes.Bytes.new(),
+        config,
+        registry,
+        pending_permissions: [],
+        active_session_ids: [],
+        next_session_seq: 1u64,
+        next_tool_seq: 1u64,
+        negotiated_version: 0u16,
+        frames_in_count: 0u64,
+        frames_out_count: 0u64,
+        frames_rejected_oversized_count: 0u64,
+        immediate_errors_out: 0u64,
+        protocol_errors_count: 0u64,
+        sessions_created: 0u64,
+        sessions_closed: 0u64,
+        turns_completed: 0u64,
+        turns_cancelled: 0u64,
+        turns_refused: 0u64,
+        permissions_requested: 0u64,
+        permissions_approved: 0u64,
+        permissions_rejected: 0u64,
+        permissions_cancelled: 0u64,
+        actions_executed: 0u64,
+        actions_accepted: 0u64,
+        actions_failed: 0u64,
+    })
+}
+
+pub fn AcpUiBridge.is_ready(b: AcpUiBridge) -> bool {
+    b.session.is_ready()
+}
+
+pub fn AcpUiBridge.active_session_count(b: AcpUiBridge) -> u64 {
+    b.session.active_session_count()
+}
+
+pub fn AcpUiBridge.has_session(b: AcpUiBridge, session_id: str) -> bool {
+    b.session.has_session(session_id)
+}
+
+pub fn AcpUiBridge.pending_permission_count(b: AcpUiBridge) -> u64 {
+    b.pending_permissions.len()
+}
+
+pub fn AcpUiBridge.frames_in(b: AcpUiBridge) -> u64 {
+    b.frames_in_count
+}
+
+pub fn AcpUiBridge.frames_out(b: AcpUiBridge) -> u64 {
+    b.frames_out_count
+}
+
+pub fn AcpUiBridge.frames_rejected_oversized(b: AcpUiBridge) -> u64 {
+    b.frames_rejected_oversized_count
+}
+
+pub fn AcpUiBridge.encode_ndjson_frame(payload: [u8]) -> Result<std.bytes.Bytes, acp.Error> {
+    match try acp.encode_ndjson_line(payload) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn extract_prompt_blocks_text(blocks: Vec<acp.ContentBlock>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..blocks.len() {
+        match blocks[i] {
+            .Text(tc) => {
+                if !buf.is_empty() {
+                    buf.push_byte('\n')
+                }
+                buf.push_str(tc.text)
+            }
+            _ => {}
+        }
+    }
+    buf.into_str_lossy()
+}
+
+priv fn remove_session_id(mut ids: Vec<str>, target: str) {
+    let next = Vec.new<str>()
+    for i in 0u64..ids.len() {
+        if ids[i] != target {
+            next.push(ids[i].clone())
+        }
+    }
+    ids = next
+}
+
+priv fn take_pending_by_session(
+    mut list: Vec<PendingPermission>,
+    session_id: str,
+) -> Option<PendingPermission> {
+    let found: Option<PendingPermission> = .None
+    let next = Vec.new<PendingPermission>()
+    for item in move std.mem.take(mut list) {
+        if found is .None && item.session_id == session_id {
+            found = .Some(item)
+        } else {
+            next.push(item)
+        }
+    }
+    list = next
+    found
+}
+
+priv fn take_pending_by_perm_call(
+    mut list: Vec<PendingPermission>,
+    perm_call: acp.CallId,
+) -> Option<PendingPermission> {
+    let found: Option<PendingPermission> = .None
+    let next = Vec.new<PendingPermission>()
+    for item in move std.mem.take(mut list) {
+        if found is .None && item.permission_call == perm_call {
+            found = .Some(item)
+        } else {
+            next.push(item)
+        }
+    }
+    list = next
+    found
+}
+
+priv fn notify_update_or_count(
+    mut bridge: AcpUiBridge,
+    move note: acp.SessionNotification,
+    mut step: AcpStepResult,
+) {
+    match try bridge.session.notify_session_update(move note) {
+        .Ok(_) => {}
+        .Err(_) => {
+            bridge.protocol_errors_count += 1u64
+            step.protocol_errors += 1u64
+        }
+    }
+}
+
+priv fn emit_tool_outcome_and_reply(
+    mut bridge: AcpUiBridge,
+    session_id: str,
+    prompt_call: acp.CallId,
+    tool_call_id: str,
+    plan: AcpActionPlan,
+    emit_initial_tool_call: bool,
+    mut step: AcpStepResult,
+) {
+    let title = plan.tool_title.clone()
+    if emit_initial_tool_call {
+        let tc = acp.ToolCall {
+            tool_call_id: tool_call_id.clone(),
+            title: title.clone(),
+            name: .Some("bm_agent_control.dispatch"),
+            kind: if plan.read_only { .Read } else { .Execute },
+            status: .InProgress,
+            content: [],
+            locations: [],
+            raw_input: .None,
+            raw_output: .None,
+            meta: .None,
+        }
+        notify_update_or_count(
+            mut bridge,
+            acp.SessionNotification.new(session_id.clone(), .ToolCall(move tc)),
+            mut step,
+        )
+    }
+
+    let outcome = AcpUiDispatch.dispatch_plan(mut bridge.registry, plan)
+    bridge.actions_executed += outcome.actions_executed
+    bridge.actions_accepted += outcome.actions_accepted
+    bridge.actions_failed += outcome.actions_failed
+
+    let all_failed = !outcome.read_only && outcome.actions_executed > 0u64 && outcome.actions_accepted == 0u64
+    let status_val = if outcome.actions_failed == 0u64 {
+        acp.ToolCallStatus.Completed
+    } else {
+        acp.ToolCallStatus.Failed
+    }
+
+    let content_items = Vec.new<acp.ToolCallContent>()
+    content_items.push(acp.ToolCallContent.content(acp.ContentBlock.text(outcome.outcomes_json.clone())))
+    if bridge.config.handler.include_control_snapshot {
+        content_items.push(acp.ToolCallContent.content(acp.ContentBlock.embedded_text(
+            outcome.snapshot_json.clone(),
+            "${SNAPSHOT_URI_PREFIX}${tool_call_id}",
+        )))
+    }
+    let raw_out: Option<acp.RawJson> = match try acp.RawJson.parse(outcome.outcomes_json) {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+    notify_update_or_count(
+        mut bridge,
+        acp.SessionNotification.new(
+            session_id.clone(),
+            .ToolCallUpdate(acp.ToolCallUpdate.new(
+                tool_call_id.clone(),
+                acp.ToolCallUpdateFields {
+                    kind: .Some(if outcome.read_only { .Read } else { .Execute }),
+                    status: .Some(status_val),
+                    title: .Some(move title),
+                    name: .Some("bm_agent_control.dispatch"),
+                    content: .Some(move content_items),
+                    locations: .None,
+                    raw_input: .None,
+                    raw_output: raw_out,
+                },
+            )),
+        ),
+        mut step,
+    )
+    notify_update_or_count(
+        mut bridge,
+        acp.SessionNotification.new(
+            session_id.clone(),
+            .AgentMessageChunk(acp.ContentChunk.text(move outcome.summary_text)),
+        ),
+        mut step,
+    )
+
+    if all_failed {
+        let _ = bridge.session.reply_prompt(prompt_call, acp.PromptResponse.new(.Refusal))
+        bridge.turns_refused += 1u64
+    } else {
+        let _ = bridge.session.reply_prompt(prompt_call, acp.PromptResponse.new(.EndTurn))
+        bridge.turns_completed += 1u64
+    }
+    step.turn_completed = true
+}
+
+priv fn emit_refused_prompt(
+    mut bridge: AcpUiBridge,
+    session_id: str,
+    prompt_call: acp.CallId,
+    tool_call_id: str,
+    error_code: str,
+    mut step: AcpStepResult,
+) {
+    let tc = acp.ToolCall {
+        tool_call_id: tool_call_id.clone(),
+        title: "Validate UI control prompt",
+        name: .Some("bm_agent_control.dispatch"),
+        kind: .Execute,
+        status: .InProgress,
+        content: [],
+        locations: [],
+        raw_input: .None,
+        raw_output: .None,
+        meta: .None,
+    }
+    notify_update_or_count(
+        mut bridge,
+        acp.SessionNotification.new(session_id.clone(), .ToolCall(move tc)),
+        mut step,
+    )
+    let err_json = std.bytes.Bytes.with_capacity(96u64)
+    err_json.push_str("{\"accepted\":false,\"error_code\":")
+    std.json.push_str(mut err_json, error_code)
+    err_json.push_byte('}')
+    let err_str = err_json.into_str_lossy()
+    let raw_out: Option<acp.RawJson> = match try acp.RawJson.parse(err_str) {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+    let content_items = Vec.new<acp.ToolCallContent>()
+    content_items.push(acp.ToolCallContent.content(acp.ContentBlock.text(move err_str)))
+    if bridge.config.handler.include_control_snapshot {
+        let snap = bm_agent_control.snapshot_control_tree_json(bridge.registry)
+        content_items.push(acp.ToolCallContent.content(acp.ContentBlock.embedded_text(
+            move snap,
+            "${SNAPSHOT_URI_PREFIX}${tool_call_id}",
+        )))
+    }
+    notify_update_or_count(
+        mut bridge,
+        acp.SessionNotification.new(
+            session_id.clone(),
+            .ToolCallUpdate(acp.ToolCallUpdate.new(
+                tool_call_id.clone(),
+                acp.ToolCallUpdateFields {
+                    kind: .Some(.Execute),
+                    status: .Some(.Failed),
+                    title: .Some("Rejected invalid UI control prompt"),
+                    name: .Some("bm_agent_control.dispatch"),
+                    content: .Some(move content_items),
+                    locations: .None,
+                    raw_input: .None,
+                    raw_output: raw_out,
+                },
+            )),
+        ),
+        mut step,
+    )
+    notify_update_or_count(
+        mut bridge,
+        acp.SessionNotification.new(
+            session_id.clone(),
+            .AgentMessageChunk(acp.ContentChunk.text("Rejected prompt: error_code=${error_code}")),
+        ),
+        mut step,
+    )
+    let _ = bridge.session.reply_prompt(prompt_call, acp.PromptResponse.new(.Refusal))
+    bridge.turns_refused += 1u64
+    bridge.actions_failed += 1u64
+    step.turn_completed = true
+}
+
+priv fn emit_cancelled_pending(
+    mut bridge: AcpUiBridge,
+    move pending: PendingPermission,
+    reason_text: str,
+    mut step: AcpStepResult,
+) {
+    notify_update_or_count(
+        mut bridge,
+        acp.SessionNotification.new(
+            pending.session_id.clone(),
+            .ToolCallUpdate(acp.ToolCallUpdate.new(
+                move pending.tool_call_id,
+                acp.ToolCallUpdateFields {
+                    kind: .Some(.Execute),
+                    status: .Some(.Failed),
+                    title: .Some(move pending.plan.tool_title),
+                    name: .Some("bm_agent_control.dispatch"),
+                    content: .Some([acp.ToolCallContent.content(acp.ContentBlock.text(reason_text.clone()))]),
+                    locations: .None,
+                    raw_input: .None,
+                    raw_output: .None,
+                },
+            )),
+        ),
+        mut step,
+    )
+    notify_update_or_count(
+        mut bridge,
+        acp.SessionNotification.new(
+            move pending.session_id,
+            .AgentMessageChunk(acp.ContentChunk.text(reason_text.clone())),
+        ),
+        mut step,
+    )
+    let _ = bridge.session.reply_prompt(pending.prompt_call, acp.PromptResponse.new(.Cancelled))
+    bridge.turns_cancelled += 1u64
+    bridge.permissions_cancelled += 1u64
+    step.turn_cancelled = true
+}
+
+priv fn handle_agent_event(
+    mut bridge: AcpUiBridge,
+    move ev: acp.AgentEvent,
+    mut step: AcpStepResult,
+) {
+    step.events_handled += 1u64
+    match move ev {
+        .Initialize { call, negotiated_version, .. } => {
+            bridge.negotiated_version = negotiated_version.value
+            let _ = bridge.session.reply_initialize_default(call)
+        }
+        .NewSession { call, .. } => {
+            if bridge.session.active_session_count() >= bridge.config.max_sessions {
+                let _ = bridge.session.reply_error(call, acp.rpc_quota_exceeded())
+                return
+            }
+            let seq = bridge.next_session_seq
+            bridge.next_session_seq += 1u64
+            let sid = "${bridge.config.session_id_prefix}${seq}"
+            let resp = acp.NewSessionResponse {
+                session_id: sid.clone(),
+                modes: .Some(acp.SessionModeState {
+                    current_mode_id: "operator",
+                    available_modes: [
+                        acp.SessionMode.new("monitor", "Monitor (Read-Only)"),
+                        acp.SessionMode.new("operator", "UI Control Operator"),
+                    ],
+                    meta: .None,
+                }),
+                config_options: .None,
+                meta: .None,
+            }
+            let _ = bridge.session.reply_new_session(call, move resp)
+            bridge.active_session_ids.push(sid)
+            bridge.sessions_created += 1u64
+        }
+        .ListSessions { call, .. } => {
+            let infos = Vec.new<acp.SessionInfo>()
+            for i in 0u64..bridge.active_session_ids.len() {
+                infos.push(acp.SessionInfo {
+                    session_id: bridge.active_session_ids[i].clone(),
+                    cwd: "/",
+                    additional_directories: [],
+                    title: .Some("ACP UI Control Session"),
+                    updated_at: .None,
+                    meta: .None,
+                })
+            }
+            let _ = bridge.session.reply_list_sessions(call, acp.ListSessionsResponse {
+                sessions: infos,
+                next_cursor: .None,
+                meta: .None,
+            })
+        }
+        .SetSessionMode { call, .. } => {
+            let _ = bridge.session.reply_set_session_mode(call)
+        }
+        .SetSessionTitle { call, .. } => {
+            let _ = bridge.session.reply_set_session_title(call)
+        }
+        .CloseSession { call, request } => {
+            if take_pending_by_session(mut bridge.pending_permissions, request.session_id) is .Some(p) {
+                let _ = bridge.session.reply_prompt(p.prompt_call, acp.PromptResponse.new(.Cancelled))
+                bridge.turns_cancelled += 1u64
+                bridge.permissions_cancelled += 1u64
+                step.turn_cancelled = true
+            }
+            remove_session_id(mut bridge.active_session_ids, request.session_id)
+            let _ = bridge.session.reply_close_session(call)
+            bridge.sessions_closed += 1u64
+        }
+        .Prompt { call, request } => {
+            let sid = request.session_id.clone()
+            let prompt_text = extract_prompt_blocks_text(request.prompt)
+            let tool_seq = bridge.next_tool_seq
+            bridge.next_tool_seq += 1u64
+            let tool_id = "tc_${tool_seq}"
+
+            match AcpPromptHandler.plan_prompt(bridge.config.handler, bridge.registry, prompt_text) {
+                .Err(err) => {
+                    emit_refused_prompt(mut bridge, sid, call, tool_id, AcpDispatchError.code(err), mut step)
+                }
+                .Ok(plan) => {
+                    if plan.requires_permission {
+                        if bridge.pending_permissions.len() >= MAX_PENDING_PERMISSIONS {
+                            emit_refused_prompt(mut bridge, sid, call, tool_id, "permission_queue_full", mut step)
+                            return
+                        }
+                        let tc = acp.ToolCall {
+                            tool_call_id: tool_id.clone(),
+                            title: plan.tool_title.clone(),
+                            name: .Some("bm_agent_control.dispatch"),
+                            kind: .Execute,
+                            status: .Pending,
+                            content: [],
+                            locations: [],
+                            raw_input: .None,
+                            raw_output: .None,
+                            meta: .None,
+                        }
+                        notify_update_or_count(
+                            mut bridge,
+                            acp.SessionNotification.new(sid.clone(), .ToolCall(move tc)),
+                            mut step,
+                        )
+                        let perm_req = acp.RequestPermissionRequest.new(
+                            sid.clone(),
+                            acp.ToolCallUpdate.new(
+                                tool_id.clone(),
+                                acp.ToolCallUpdateFields {
+                                    kind: .Some(.Execute),
+                                    status: .Some(.Pending),
+                                    title: .Some(plan.tool_title.clone()),
+                                    name: .Some("bm_agent_control.dispatch"),
+                                    content: .None,
+                                    locations: .None,
+                                    raw_input: .None,
+                                    raw_output: .None,
+                                },
+                            ),
+                            [
+                                acp.PermissionOption.new("allow_once", "Allow UI action once", .AllowOnce),
+                                acp.PermissionOption.new("reject_once", "Reject UI action", .RejectOnce),
+                            ],
+                        )
+                        match try bridge.session.request_permission(move perm_req) {
+                            .Ok(perm_call) => {
+                                bridge.pending_permissions.push(PendingPermission {
+                                    session_id: sid,
+                                    prompt_call: call,
+                                    permission_call: perm_call,
+                                    tool_call_id: tool_id,
+                                    plan,
+                                })
+                                bridge.permissions_requested += 1u64
+                                step.permission_requested = true
+                            }
+                            .Err(_) => {
+                                emit_refused_prompt(mut bridge, sid, call, tool_id, "permission_request_failed", mut step)
+                            }
+                        }
+                    } else {
+                        emit_tool_outcome_and_reply(mut bridge, sid, call, tool_id, plan, true, mut step)
+                    }
+                }
+            }
+        }
+        .SessionCancelled { session_id, active_prompt, .. } => {
+            if take_pending_by_session(mut bridge.pending_permissions, session_id) is .Some(pending) {
+                emit_cancelled_pending(mut bridge, move pending, "Prompt cancelled by session/cancel", mut step)
+            } else if active_prompt is .Some(p_call) {
+                let _ = bridge.session.reply_prompt(p_call, acp.PromptResponse.new(.Cancelled))
+                bridge.turns_cancelled += 1u64
+                step.turn_cancelled = true
+            }
+        }
+        .ClientResponse { call, response } => {
+            match move response {
+                .RequestPermission(pr) => {
+                    let .Some(pending) = take_pending_by_perm_call(mut bridge.pending_permissions, call) else {
+                        return
+                    }
+                    match move pr.outcome {
+                        .Cancelled => {
+                            emit_cancelled_pending(mut bridge, move pending, "Permission cancelled by client", mut step)
+                        }
+                        .Selected(sel) => {
+                            if sel.option_id == "allow_once" || sel.option_id == "allow_always" {
+                                bridge.permissions_approved += 1u64
+                                emit_tool_outcome_and_reply(
+                                    mut bridge,
+                                    pending.session_id,
+                                    pending.prompt_call,
+                                    pending.tool_call_id,
+                                    pending.plan,
+                                    false,
+                                    mut step,
+                                )
+                            } else {
+                                bridge.permissions_rejected += 1u64
+                                notify_update_or_count(
+                                    mut bridge,
+                                    acp.SessionNotification.new(
+                                        pending.session_id.clone(),
+                                        .ToolCallUpdate(acp.ToolCallUpdate.new(
+                                            move pending.tool_call_id,
+                                            acp.ToolCallUpdateFields {
+                                                kind: .Some(.Execute),
+                                                status: .Some(.Failed),
+                                                title: .Some(move pending.plan.tool_title),
+                                                name: .Some("bm_agent_control.dispatch"),
+                                                content: .Some([acp.ToolCallContent.content(acp.ContentBlock.text("Permission rejected by client"))]),
+                                                locations: .None,
+                                                raw_input: .None,
+                                                raw_output: .None,
+                                            },
+                                        )),
+                                    ),
+                                    mut step,
+                                )
+                                notify_update_or_count(
+                                    mut bridge,
+                                    acp.SessionNotification.new(
+                                        move pending.session_id,
+                                        .AgentMessageChunk(acp.ContentChunk.text("Action rejected by client permission policy")),
+                                    ),
+                                    mut step,
+                                )
+                                let _ = bridge.session.reply_prompt(pending.prompt_call, acp.PromptResponse.new(.Refusal))
+                                bridge.turns_refused += 1u64
+                                step.turn_completed = true
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .ExtRequest { call, request } => {
+            let _ = bridge.session.reply_error(call, acp.rpc_method_not_found(.Some(request.method)))
+        }
+        .Authenticate { call, .. } => {
+            let _ = bridge.session.reply_authenticate(call)
+        }
+        .Logout { call, .. } => {
+            let _ = bridge.session.reply_logout(call)
+        }
+        .AuthStatus { call, .. } => {
+            let _ = bridge.session.reply_error(call, acp.rpc_method_not_found(.Some(acp.METHOD_AUTH_STATUS)))
+        }
+        .SetSessionConfigOption { call, .. } => {
+            let _ = bridge.session.reply_error(call, acp.rpc_method_not_found(.Some(acp.METHOD_SESSION_SET_CONFIG_OPTION)))
+        }
+        .ProtocolError { .. } => {
+            bridge.protocol_errors_count += 1u64
+            step.protocol_errors += 1u64
+        }
+        .RequestCancelled { .. }
+        | .ExtNotification { .. }
+        | .ResponseError { .. }
+        | .LoadSession { .. }
+        | .ResumeSession { .. }
+        | .DeleteSession { .. } => {}
+    }
+}
+
+priv fn drain_outbound_frames(mut bridge: AcpUiBridge, mut step: AcpStepResult) {
+    if !bridge.session.has_outbound() {
+        return
+    }
+    let frames = bridge.session.take_outbound()
+    for frame in move frames {
+        if frame.kind is .ImmediateError {
+            bridge.immediate_errors_out += 1u64
+        }
+        match try acp.encode_ndjson_line_into(frame.bytes.view_of(), mut step.outbound_ndjson) {
+            .Ok(_) => {
+                step.outbound_frames.push(frame.bytes.into_str_lossy())
+                bridge.frames_out_count += 1u64
+            }
+            .Err(_) => {
+                bridge.protocol_errors_count += 1u64
+                step.protocol_errors += 1u64
+            }
+        }
+    }
+}
+
+priv fn process_complete_line(mut bridge: AcpUiBridge, mut step: AcpStepResult) {
+    bridge.frames_in_count += 1u64
+    step.frames_processed += 1u64
+    let ev_opt = bridge.session.feed(bridge.line_buf.view_of())
+    if move ev_opt is .Some(ev) {
+        handle_agent_event(mut bridge, move ev, mut step)
+    }
+    drain_outbound_frames(mut bridge, mut step)
+}
+
+pub fn feed_ndjson_bytes(mut bridge: AcpUiBridge, chunk: [u8]) -> AcpStepResult {
+    let step = empty_step_result()
+    let pos = 0u64
+    while pos < chunk.len() {
+        let fstep = bridge.framer.feed(chunk[pos..chunk.len()], mut bridge.line_buf)
+        match fstep {
+            .NeedMore => {
+                break
+            }
+            .TooLong(consumed) => {
+                pos += consumed
+                bridge.frames_rejected_oversized_count += 1u64
+                step.oversized_frames += 1u64
+                bridge.session.reject_oversized()
+                drain_outbound_frames(mut bridge, mut step)
+            }
+            .Line(consumed) => {
+                pos += consumed
+                process_complete_line(mut bridge, mut step)
+            }
+        }
+    }
+    drain_outbound_frames(mut bridge, mut step)
+    step
+}
+
+pub fn flush_ndjson_eof(mut bridge: AcpUiBridge) -> AcpStepResult {
+    let step = empty_step_result()
+    match bridge.framer.finish_into(mut bridge.line_buf) {
+        .Empty => {}
+        .TooLong => {
+            bridge.frames_rejected_oversized_count += 1u64
+            step.oversized_frames += 1u64
+            bridge.session.reject_oversized()
+            drain_outbound_frames(mut bridge, mut step)
+        }
+        .Line => {
+            process_complete_line(mut bridge, mut step)
+        }
+    }
+    drain_outbound_frames(mut bridge, mut step)
+    step
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, val: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, val)
+}
+
+priv fn push_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, val: u64) {
+    if !first {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(val)
+}
+
+priv fn push_kv_bool(mut out: std.bytes.Bytes, first: bool, key: str, val: bool) {
+    if !first {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(if val { "true" } else { "false" })
+}
+
+pub fn bridge_telemetry_json(bridge: AcpUiBridge) -> str {
+    let phase_str = if bridge.session.is_ready() { "ready" } else { "uninitialized" }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "protocol", BRIDGE_PROTOCOL_TAG)
+    push_kv_bool(mut out, false, "redacted", true)
+    push_kv_str(mut out, false, "host_path", REDACTED_PATH)
+    push_kv_str(mut out, false, "agent_name", redact_sensitive_text(bridge.config.agent_name))
+    push_kv_str(mut out, false, "agent_version", redact_sensitive_text(bridge.config.agent_version))
+    push_kv_str(mut out, false, "phase", phase_str)
+    push_kv_u64(mut out, false, "protocol_version", bridge.negotiated_version.to_u64())
+    push_kv_u64(mut out, false, "max_message_bytes", bridge.config.max_message_bytes)
+    push_kv_u64(mut out, false, "frames_in", bridge.frames_in_count)
+    push_kv_u64(mut out, false, "frames_out", bridge.frames_out_count)
+    push_kv_u64(mut out, false, "frames_rejected_oversized", bridge.frames_rejected_oversized_count)
+    push_kv_u64(mut out, false, "immediate_errors_out", bridge.immediate_errors_out)
+    push_kv_u64(mut out, false, "protocol_errors", bridge.protocol_errors_count)
+    push_kv_u64(mut out, false, "active_sessions", bridge.session.active_session_count())
+    push_kv_u64(mut out, false, "sessions_created", bridge.sessions_created)
+    push_kv_u64(mut out, false, "sessions_closed", bridge.sessions_closed)
+    push_kv_u64(mut out, false, "pending_permissions", bridge.pending_permissions.len())
+    push_kv_u64(mut out, false, "turns_completed", bridge.turns_completed)
+    push_kv_u64(mut out, false, "turns_cancelled", bridge.turns_cancelled)
+    push_kv_u64(mut out, false, "turns_refused", bridge.turns_refused)
+    push_kv_u64(mut out, false, "permissions_requested", bridge.permissions_requested)
+    push_kv_u64(mut out, false, "permissions_approved", bridge.permissions_approved)
+    push_kv_u64(mut out, false, "permissions_rejected", bridge.permissions_rejected)
+    push_kv_u64(mut out, false, "permissions_cancelled", bridge.permissions_cancelled)
+    push_kv_u64(mut out, false, "actions_executed", bridge.actions_executed)
+    push_kv_u64(mut out, false, "actions_accepted", bridge.actions_accepted)
+    push_kv_u64(mut out, false, "actions_failed", bridge.actions_failed)
+    push_kv_u64(mut out, false, "controls_registered", bridge.registry.controls.len())
+    push_kv_u64(mut out, false, "audit_entries", bridge.registry.log.len())
+    push_kv_str(mut out, false, "active_page", redact_sensitive_text(bridge.registry.active_page))
+    push_kv_str(mut out, false, "focused_id", redact_sensitive_text(bridge.registry.focused_id))
+    out.push_byte('}')
+    out.into_str_lossy()
+}

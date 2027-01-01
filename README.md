@@ -231,6 +231,7 @@ Standalone command-line security, operations, and developer tools (`blood --froz
 
 | Package | Blood Capabilities | Purpose |
 | --- | --- | --- |
+| `libs/bs_acp_bridge` | `[]` | Sans-I/O ACP v1 (`Blood-Libs/acp`) NDJSON session bridge onto `bm_agent_control` (`ControlRegistry`, exact-id/label dispatch, permission/cancel, redacted telemetry) |
 | `libs/bs_bin_inspect` | `[]` | 19-format binary magic sniffer, Shannon entropy profiler & hexdump |
 | `libs/bs_ci_yaml_lint` | `[]` | YAML 1.2 subset parser & CI workflow SHA-pinning/injection linter |
 | `libs/bs_containerfile_lint` | `[]` | Containerfile/Dockerfile parser, stage DAG & CIS security linter |

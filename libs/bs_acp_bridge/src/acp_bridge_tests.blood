@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: MIT
+namespace bs_acp_bridge
+
+priv fn build_test_registry() -> bm_agent_control.ControlRegistry {
+    let reg = bm_agent_control.ControlRegistry.new("live_tv")
+    let pages: [str] = ["live_tv", "events", "settings"]
+    let _ = bm_agent_control.register_nav(
+        mut reg,
+        "nav_tv",
+        "TV Navigation",
+        "",
+        bm_agent_control.ControlRect.new(0.0f64, 0.0f64, 360.0f64, 40.0f64),
+        pages,
+        0u64,
+    )
+    let cameras: [str] = ["camera_1", "camera_2", "quad_grid"]
+    let _ = bm_agent_control.register_select(
+        mut reg,
+        "cam_source",
+        "Camera Source",
+        "live_tv",
+        bm_agent_control.ControlRect.new(20.0f64, 60.0f64, 240.0f64, 44.0f64),
+        cameras,
+        2u64,
+    )
+    let _ = bm_agent_control.register_toggle(
+        mut reg,
+        "tv_fullscreen",
+        "TV Fullscreen",
+        "live_tv",
+        bm_agent_control.ControlRect.new(280.0f64, 60.0f64, 160.0f64, 44.0f64),
+        false,
+    )
+    let _ = bm_agent_control.register_slider(
+        mut reg,
+        "audio_gain",
+        "Audio Gain",
+        "live_tv",
+        bm_agent_control.ControlRect.new(460.0f64, 60.0f64, 180.0f64, 44.0f64),
+        0.0f64,
+        1.0f64,
+        0.05f64,
+        0.5f64,
+    )
+    let _ = bm_agent_control.register_text(
+        mut reg,
+        "event_filter",
+        "Event Filter",
+        "events",
+        bm_agent_control.ControlRect.new(20.0f64, 60.0f64, 320.0f64, 44.0f64),
+        "",
+    )
+    let _ = bm_agent_control.register_button(
+        mut reg,
+        "btn_apply",
+        "Apply Filter",
+        "events",
+        bm_agent_control.ControlRect.new(360.0f64, 60.0f64, 120.0f64, 44.0f64),
+    )
+    let _ = bm_agent_control.register_button(
+        mut reg,
+        "btn_reset_cal",
+        "Reset Calibration",
+        "settings",
+        bm_agent_control.ControlRect.new(20.0f64, 60.0f64, 180.0f64, 44.0f64),
+    )
+    reg
+}
+
+priv fn make_test_client_config() -> acp.ClientSession.Config {
+    acp.ClientSession.Config {
+        client_info: acp.Implementation {
+            name: "test-acp-client",
+            title: .Some("Test ACP Client"),
+            version: "0.1.0",
+            meta: .None,
+        },
+        capabilities: acp.ClientCapabilities.new(),
+        protocol_version: acp.PROTOCOL_V1,
+        max_message_bytes: DEFAULT_MAX_LINE_BYTES,
+        max_in_flight: 16u64,
+    }
+}
+
+priv fn drain_client_to_bridge_chunked(
+    mut client: acp.ClientSession,
+    mut bridge: AcpUiBridge,
+    chunk_size: u64,
+) -> (AcpStepResult, Vec<acp.ClientEvent>) fails { acp.Error } {
+    let wire = std.bytes.Bytes.new()
+    let out_frames = client.take_outbound()
+    for frame in move out_frames {
+        acp.encode_ndjson_line_into(frame.bytes.view_of(), mut wire)?
+    }
+    let agg = AcpStepResult {
+        frames_processed: 0u64,
+        oversized_frames: 0u64,
+        events_handled: 0u64,
+        outbound_frames: [],
+        outbound_ndjson: std.bytes.Bytes.new(),
+        permission_requested: false,
+        turn_completed: false,
+        turn_cancelled: false,
+        protocol_errors: 0u64,
+    }
+    let raw = wire.view_of()
+    let step_n = if chunk_size == 0u64 { raw.len() } else { chunk_size }
+    let pos = 0u64
+    while pos < raw.len() {
+        let end = if pos + step_n > raw.len() { raw.len() } else { pos + step_n }
+        let s = feed_ndjson_bytes(mut bridge, raw[pos..end])
+        agg.frames_processed += s.frames_processed
+        agg.oversized_frames += s.oversized_frames
+        agg.events_handled += s.events_handled
+        agg.protocol_errors += s.protocol_errors
+        if s.permission_requested { agg.permission_requested = true }
+        if s.turn_completed { agg.turn_completed = true }
+        if s.turn_cancelled { agg.turn_cancelled = true }
+        for f in move s.outbound_frames {
+            agg.outbound_frames.push(f)
+        }
+        agg.outbound_ndjson.push_bytes(s.outbound_ndjson.view_of())
+        pos = end
+    }
+    let client_events = Vec.new<acp.ClientEvent>()
+    let cframer = acp.LineFramer.new(DEFAULT_MAX_LINE_BYTES)?
+    let cline = std.bytes.Bytes.new()
+    let b_raw = agg.outbound_ndjson.view_of()
+    let bpos = 0u64
+    while bpos < b_raw.len() {
+        match cframer.feed(b_raw[bpos..b_raw.len()], mut cline) {
+            .Line(c) => {
+                bpos += c
+                if client.feed(cline.view_of()) is .Some(ev) {
+                    client_events.push(ev)
+                }
+            }
+            .TooLong(c) => { bpos += c }
+            .NeedMore => { break }
+        }
+    }
+    (agg, client_events)
+}
+
+test "full acp v1 lifecycle: init -> new -> multi-turn prompt -> permission/cancel -> close" {
+    let cfg = AcpBridgeConfig.default_config()
+    let bridge = match AcpUiBridge.new(move cfg, build_test_registry()) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let client = acp.ClientSession.new(make_test_client_config())?
+
+    // 1. initialize
+    let init_call = client.initialize()?
+    let (_, init_evs) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert bridge.is_ready()
+    assert init_evs.len() == 1u64
+    assert init_evs[0u64] is .Initialized { call, .. } && call == init_call
+
+    // 2. session/new
+    let new_call = client.new_session(acp.NewSessionRequest.new("/workspace"))?
+    let (_, new_evs) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert bridge.active_session_count() == 1u64
+    let sid = ""
+    for ev in move new_evs {
+        if move ev is .AgentResponse { call, response: .NewSession(nr) } && call == new_call {
+            sid = nr.session_id
+        }
+    }
+    assert sid == "bs_sess_1"
+    assert bridge.has_session(sid)
+
+    // 3. Turn 1: JSON action batch by exact ID and exact label
+    let json_prompt = "{\"actions\":[{\"action\":\"select\",\"label\":\"Camera Source\",\"option\":\"camera_1\"},{\"action\":\"toggle\",\"id\":\"tv_fullscreen\",\"on\":true},{\"action\":\"slider\",\"label\":\"Audio Gain\",\"value\":0.75}]}"
+    let p1_call = client.prompt(acp.PromptRequest.text(sid.clone(), json_prompt))?
+    let (s1, evs1) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert s1.turn_completed
+    let saw_tool_call = false
+    let saw_snapshot_resource = false
+    let saw_msg = false
+    let saw_end_turn = false
+    for ev in move evs1 {
+        match move ev {
+            .SessionUpdate { notification } => match move notification.update {
+                .ToolCall(_) => { saw_tool_call = true }
+                .ToolCallUpdate(upd) => {
+                    if move upd.fields.content is .Some(items) {
+                        for item in move items {
+                            if move item is .Content(blk) {
+                                if move blk.content is .Resource(res) {
+                                    if move res.resource is .Text(tr) {
+                                        if tr.uri.starts_with(SNAPSHOT_URI_PREFIX) && tr.text.contains("cam_source") {
+                                            saw_snapshot_resource = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .AgentMessageChunk(_) => { saw_msg = true }
+                _ => {}
+            }
+            .AgentResponse { call, response: .Prompt(pr) } => {
+                if call == p1_call && pr.stop_reason == .EndTurn {
+                    saw_end_turn = true
+                }
+            }
+            _ => {}
+        }
+    }
+    assert saw_tool_call
+    assert saw_snapshot_resource
+    assert saw_msg
+    assert saw_end_turn
+    assert bm_agent_control.ControlRegistry.get_value(bridge.registry, "tv_fullscreen") is .Some(.Bool(true))
+    assert bm_agent_control.ControlRegistry.get_value(bridge.registry, "cam_source") is .Some(.Choice(0u64))
+
+    // 4. Turn 2: Natural-language multi-clause prompt onto bm_agent_control
+    let p2_call = client.prompt(acp.PromptRequest.text(
+        sid.clone(),
+        "navigate to events; set \"Event Filter\" to motion; click \"Apply Filter\"",
+    ))?
+    let (s2, evs2) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert s2.turn_completed
+    assert bridge.registry.active_page == "events"
+    assert bm_agent_control.ControlRegistry.get_value(bridge.registry, "event_filter") is .Some(.Text("motion"))
+    assert bm_agent_control.ControlRegistry.get_click_count(bridge.registry, "btn_apply") == .Some(1u64)
+    let p2_ok = false
+    for ev in move evs2 {
+        if move ev is .AgentResponse { call, response: .Prompt(pr) } && call == p2_call && pr.stop_reason == .EndTurn {
+            p2_ok = true
+        }
+    }
+    assert p2_ok
+
+    // 5. Turn 3: Permission-gated action + session/cancel recovery
+    let p3_call = client.prompt(acp.PromptRequest.text(sid.clone(), "click \"Reset Calibration\""))?
+    let (s3, evs3) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert s3.permission_requested
+    assert bridge.pending_permission_count() == 1u64
+    let saw_perm = false
+    for ev in move evs3 {
+        if move ev is .RequestPermission { .. } {
+            saw_perm = true
+        }
+    }
+    assert saw_perm
+    assert bm_agent_control.ControlRegistry.get_click_count(bridge.registry, "btn_reset_cal") == .Some(0u64)
+
+    let auto_cancelled = client.cancel_session(sid.clone())?
+    assert auto_cancelled == 1u64
+    let (s3c, evs3c) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert s3c.turn_cancelled
+    assert bridge.pending_permission_count() == 0u64
+    let saw_cancelled_resp = false
+    for ev in move evs3c {
+        if move ev is .AgentResponse { call, response: .Prompt(pr) } && call == p3_call && pr.stop_reason == .Cancelled {
+            saw_cancelled_resp = true
+        }
+    }
+    assert saw_cancelled_resp
+    assert bm_agent_control.ControlRegistry.get_click_count(bridge.registry, "btn_reset_cal") == .Some(0u64)
+
+    // 6. Turn 4: Permission-gated action rejected -> Refusal without mutating registry, then approved -> EndTurn
+    let p4_rej_call = client.prompt(acp.PromptRequest.text(sid.clone(), "nav settings; click btn_reset_cal"))?
+    let (_, evs4_rej) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    let rej_perm_opt: Option<acp.CallId> = .None
+    for ev in move evs4_rej {
+        if move ev is .RequestPermission { call, .. } {
+            rej_perm_opt = .Some(call)
+        }
+    }
+    let .Some(rej_perm_call) = rej_perm_opt else {
+        assert false
+        return
+    }
+    let _ = client.reply_permission(rej_perm_call, acp.RequestPermissionResponse.selected("reject_once"))
+    let (s4_rej, evs4_rej_done) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert s4_rej.turn_completed
+    assert bm_agent_control.ControlRegistry.get_click_count(bridge.registry, "btn_reset_cal") == .Some(0u64)
+    let p4_refused = false
+    for ev in move evs4_rej_done {
+        if move ev is .AgentResponse { call, response: .Prompt(pr) } && call == p4_rej_call && pr.stop_reason == .Refusal {
+            p4_refused = true
+        }
+    }
+    assert p4_refused
+
+    let p4_call = client.prompt(acp.PromptRequest.text(sid.clone(), "nav settings; click btn_reset_cal"))?
+    let (_, evs4) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    let perm_call_opt: Option<acp.CallId> = .None
+    for ev in move evs4 {
+        if move ev is .RequestPermission { call, .. } {
+            perm_call_opt = .Some(call)
+        }
+    }
+    let .Some(perm_call) = perm_call_opt else {
+        assert false
+        return
+    }
+    let _ = client.reply_permission(perm_call, acp.RequestPermissionResponse.selected("allow_once"))
+    let (s4b, evs4b) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    assert s4b.turn_completed
+    assert bridge.pending_permission_count() == 0u64
+    assert bm_agent_control.ControlRegistry.get_click_count(bridge.registry, "btn_reset_cal") == .Some(1u64)
+    let p4_ok = false
+    for ev in move evs4b {
+        if move ev is .AgentResponse { call, response: .Prompt(pr) } && call == p4_call && pr.stop_reason == .EndTurn {
+            p4_ok = true
+        }
+    }
+    assert p4_ok
+
+    // 7. session/close
+    let close_call = client.close_session(acp.CloseSessionRequest { session_id: sid.clone(), meta: .None })?
+    let (_, close_evs) = drain_client_to_bridge_chunked(mut client, mut bridge, 0u64)?
+    let closed_ok = false
+    for ev in move close_evs {
+        if move ev is .AgentResponse { call, response: .CloseSession(_) } && call == close_call {
+            closed_ok = true
+        }
+    }
+    assert closed_ok
+    assert bridge.active_session_count() == 0u64
+    assert !bridge.has_session(sid)
+}
+
+test "chunk fragmentation invariance: 1-byte, mid-UTF8, coalesced multi-frame, and EOF flush" (_seed: u64, mut t: std.Tape) {
+    let chunk_limit = t.uint_span(1u64, 29u64)
+
+    // Build two identical bridges: reference (whole frames) vs fragmented (chunk_limit bytes)
+    let b_ref = match AcpUiBridge.new(AcpBridgeConfig.default_config(), build_test_registry()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return }
+    }
+    let b_frag = match AcpUiBridge.new(AcpBridgeConfig.default_config(), build_test_registry()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return }
+    }
+    let c_ref = acp.ClientSession.new(make_test_client_config())?
+    let c_frag = acp.ClientSession.new(make_test_client_config())?
+
+    let _ = c_ref.initialize()?
+    let _ = c_frag.initialize()?
+    let (r_init, _) = drain_client_to_bridge_chunked(mut c_ref, mut b_ref, 0u64)?
+    let (f_init, _) = drain_client_to_bridge_chunked(mut c_frag, mut b_frag, 1u64)?
+    assert r_init.outbound_frames == f_init.outbound_frames
+
+    let _ = c_ref.new_session(acp.NewSessionRequest.new("/app"))?
+    let _ = c_frag.new_session(acp.NewSessionRequest.new("/app"))?
+    let (r_new, _) = drain_client_to_bridge_chunked(mut c_ref, mut b_ref, 0u64)?
+    let (f_new, _) = drain_client_to_bridge_chunked(mut c_frag, mut b_frag, chunk_limit)?
+    assert r_new.outbound_frames == f_new.outbound_frames
+
+    // Mid-UTF8 2-byte and 3-byte sequences inside a text action (bytes split across 1-byte chunks)
+    let utf8_buf = std.bytes.Bytes.new()
+    utf8_buf.push_str("nav events; text event_filter caf")
+    utf8_buf.push_byte(0xc3u8)
+    utf8_buf.push_byte(0xa9u8)
+    utf8_buf.push_str("_")
+    utf8_buf.push_byte(0xe2u8)
+    utf8_buf.push_byte(0x80u8)
+    utf8_buf.push_byte(0x94u8)
+    utf8_buf.push_str("ok")
+    let utf8_prompt = utf8_buf.into_str_lossy()
+
+    let _ = c_ref.prompt(acp.PromptRequest.text("bs_sess_1", utf8_prompt.clone()))?
+    let _ = c_frag.prompt(acp.PromptRequest.text("bs_sess_1", utf8_prompt))?
+    let (r_p, _) = drain_client_to_bridge_chunked(mut c_ref, mut b_ref, 0u64)?
+    let (f_p, _) = drain_client_to_bridge_chunked(mut c_frag, mut b_frag, 1u64)?
+    assert r_p.outbound_frames == f_p.outbound_frames
+    assert bm_agent_control.snapshot_control_tree_json(b_frag.registry) == bm_agent_control.snapshot_control_tree_json(b_ref.registry)
+
+    // Coalesced multi-frame chunk (CRLF + blank lines + 2 frames + trailing line without newline)
+    let b_coal = match AcpUiBridge.new(AcpBridgeConfig.default_config(), build_test_registry()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return }
+    }
+    let coal = "\r\n   \t\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/app\"}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":{}}"
+    let s_coal = feed_ndjson_bytes(mut b_coal, coal)
+    assert s_coal.frames_processed == 2u64
+    assert b_coal.active_session_count() == 1u64
+    let s_eof = flush_ndjson_eof(mut b_coal)
+    assert s_eof.frames_processed == 1u64
+    assert s_eof.outbound_frames.len() == 1u64
+    assert s_eof.outbound_frames[0u64].contains("bs_sess_1")
+}
+
+test "fail-closed guards: malformed json (-32700), oversized (-32600), unknown method (-32601), invalid action, zero leaks" {
+    let cfg = AcpBridgeConfig.default_config()
+    cfg.max_message_bytes = 256u64
+    let reg = build_test_registry()
+    // Add duplicate-label controls to test fail-closed ambiguous label detection
+    let _ = bm_agent_control.register_button(
+        mut reg,
+        "dup_a",
+        "Duplicate Button",
+        "live_tv",
+        bm_agent_control.ControlRect.new(10.0f64, 10.0f64, 40.0f64, 20.0f64),
+    )
+    let _ = bm_agent_control.register_button(
+        mut reg,
+        "dup_b",
+        "Duplicate Button",
+        "live_tv",
+        bm_agent_control.ControlRect.new(60.0f64, 10.0f64, 40.0f64, 20.0f64),
+    )
+    let bridge = match AcpUiBridge.new(move cfg, move reg) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return }
+    }
+
+    // 1. Embedded newline rejected on outbound frame encoder
+    let emb = AcpUiBridge.encode_ndjson_frame("{\"a\":1}\n{\"b\":2}")
+    assert emb is .Err(_)
+
+    // 2. Malformed JSON -> -32700 Parse error
+    let s_bad = feed_ndjson_bytes(mut bridge, "{not_valid_json\n")
+    assert s_bad.frames_processed == 1u64
+    assert s_bad.outbound_frames.len() == 1u64
+    assert s_bad.outbound_frames[0u64].contains("-32700")
+
+    // 3. Oversized frame -> -32600 + O(1) discard + immediate resync on valid initialize
+    let over = std.bytes.Bytes.with_capacity(340u64)
+    over.push_str("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"pad\":\"")
+    for _i in 0u64..260u64 {
+        over.push_byte('x')
+    }
+    over.push_str("\"}\n{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+    let s_over = feed_ndjson_bytes(mut bridge, over.view_of())
+    assert s_over.oversized_frames == 1u64
+    assert s_over.frames_processed == 1u64
+    assert bridge.frames_rejected_oversized() == 1u64
+    assert bridge.is_ready()
+    assert s_over.outbound_frames.len() == 2u64
+    assert s_over.outbound_frames[0u64].contains("-32600")
+    assert s_over.outbound_frames[1u64].contains("\"protocolVersion\":1")
+
+    // 4. Unknown method (-32601) and unknown _ext method (-32601)
+    let s_unk = feed_ndjson_bytes(
+        mut bridge,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"bogus/op\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"_vendor/nope\",\"params\":{}}\n",
+    )
+    assert s_unk.outbound_frames.len() == 2u64
+    assert s_unk.outbound_frames[0u64].contains("-32601")
+    assert s_unk.outbound_frames[1u64].contains("-32601")
+
+    // 5. Open session with synthetic host path + secret in cwd; verify zero leakage
+    let synth_secret = "sk-live-secret99887766"
+    let path_buf = std.bytes.Bytes.new()
+    path_buf.push_byte('/')
+    path_buf.push_str("Users")
+    path_buf.push_byte('/')
+    path_buf.push_str("alice_host/private_vault")
+    let synth_path = path_buf.into_str_lossy()
+    let s_new = feed_ndjson_bytes(
+        mut bridge,
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/new\",\"params\":{\"cwd\":\"${synth_path}\"}}\n",
+    )
+    assert s_new.outbound_frames.len() == 1u64
+    assert !s_new.outbound_frames[0u64].contains("alice_host")
+
+    // 6. Invalid control actions fail closed without corrupting registry
+    let s_inv1 = feed_ndjson_bytes(
+        mut bridge,
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"bs_sess_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"click no_such_control\"}]}}\n",
+    )
+    assert s_inv1.turn_completed
+    let saw_refusal1 = false
+    for f in move s_inv1.outbound_frames {
+        if f.contains("\"stopReason\":\"refusal\"") { saw_refusal1 = true }
+    }
+    assert saw_refusal1
+
+    let s_inv2 = feed_ndjson_bytes(
+        mut bridge,
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"bs_sess_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"click \\\"Duplicate Button\\\"\"}]}}\n",
+    )
+    let saw_ambig = false
+    for f in move s_inv2.outbound_frames {
+        if f.contains("ambiguous_control_label") { saw_ambig = true }
+    }
+    assert saw_ambig
+
+    // 7. Secret + host-path redaction in redact_sensitive_text and bridge_telemetry_json
+    let redacted = redact_sensitive_text("open ${synth_path} with Bearer ${synth_secret} token=abc12345")
+    assert !redacted.contains("alice_host")
+    assert !redacted.contains(synth_secret)
+    assert !redacted.contains("abc12345")
+    assert redacted.contains(REDACTED_PATH)
+    assert redacted.contains(REDACTED_TOKEN)
+
+    let s_secret_prompt = feed_ndjson_bytes(
+        mut bridge,
+        "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"bs_sess_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"unknown intent ${synth_path} Bearer ${synth_secret}\"}]}}\n",
+    )
+    for f in move s_secret_prompt.outbound_frames {
+        assert !f.contains("alice_host")
+        assert !f.contains(synth_secret)
+    }
+
+    let tele = bridge_telemetry_json(bridge)
+    assert tele.contains("\"protocol\":\"bs.acp_bridge.v1\"")
+    assert tele.contains("\"redacted\":true")
+    assert tele.contains("\"active_sessions\":1")
+    assert tele.contains("\"frames_rejected_oversized\":1")
+    assert !tele.contains("alice_host")
+    assert !tele.contains(synth_secret)
+}
