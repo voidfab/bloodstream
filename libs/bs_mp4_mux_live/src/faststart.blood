@@ -1,0 +1,756 @@
+// SPDX-License-Identifier: MIT
+namespace bs_mp4_mux_live
+
+priv const FS_U32_MAX: u64 = 0xffffffffu64
+priv const FS_U64_MAX: u64 = 0xffffffffffffffffu64
+priv const FS_IO_CHUNK: u64 = 65536u64
+priv const FS_MAX_TOP_BOXES: u64 = 4096u64
+priv const FS_MAX_CHILD_BOXES: u64 = 4096u64
+priv const FS_MAX_MOOV_BYTES: u64 = 67108864u64
+priv const FS_FILE_MODE_0600: u32 = 0x180u32
+priv const FS_ELOOP_DARWIN: i32 = 62i32
+priv const FS_ELOOP_LINUX: i32 = 40i32
+
+priv const FS_FOURCC_FTYP: u32 = 0x66747970u32
+priv const FS_FOURCC_MOOV: u32 = 0x6d6f6f76u32
+priv const FS_FOURCC_MDAT: u32 = 0x6d646174u32
+priv const FS_FOURCC_TRAK: u32 = 0x7472616bu32
+priv const FS_FOURCC_MDIA: u32 = 0x6d646961u32
+priv const FS_FOURCC_MINF: u32 = 0x6d696e66u32
+priv const FS_FOURCC_STBL: u32 = 0x7374626cu32
+priv const FS_FOURCC_STCO: u32 = 0x7374636fu32
+priv const FS_FOURCC_CO64: u32 = 0x636f3634u32
+
+@derive(Copy, Eq, Show)
+pub enum FaststartError {
+    EmptyPath,
+    PathTooLong,
+    InvalidPathByte,
+    PathTraversal,
+    SymlinkRejected,
+    NotRegularFile,
+    NotFound,
+    Denied,
+    NotDir,
+    IsDir,
+    IoFailed { code: i32 },
+    EmptyFile,
+    TruncatedBox,
+    MalformedMp4,
+    MissingMoov,
+    DuplicateMoov,
+    BoxLimitExceeded,
+    MoovTooLarge,
+    StcoOverflow,
+    IntegerOverflow,
+    ChunkOffsetOutOfBounds,
+    VerificationFailed,
+}
+
+pub fn FaststartError.label(err: FaststartError) -> str {
+    match err {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .InvalidPathByte => "invalid_path_byte",
+        .PathTraversal => "path_traversal",
+        .SymlinkRejected => "symlink_rejected",
+        .NotRegularFile => "not_regular_file",
+        .NotFound => "not_found",
+        .Denied => "denied",
+        .NotDir => "not_dir",
+        .IsDir => "is_dir",
+        .IoFailed { code: _ } => "io_failed",
+        .EmptyFile => "empty_file",
+        .TruncatedBox => "truncated_box",
+        .MalformedMp4 => "malformed_mp4",
+        .MissingMoov => "missing_moov",
+        .DuplicateMoov => "duplicate_moov",
+        .BoxLimitExceeded => "box_limit_exceeded",
+        .MoovTooLarge => "moov_too_large",
+        .StcoOverflow => "stco_overflow",
+        .IntegerOverflow => "integer_overflow",
+        .ChunkOffsetOutOfBounds => "chunk_offset_out_of_bounds",
+        .VerificationFailed => "verification_failed",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FaststartReceipt {
+    pub already_faststart: bool,
+    pub moov_before_mdat: bool,
+    pub file_bytes: u64,
+    pub moov_bytes: u64,
+    pub stco_entries_patched: u64,
+    pub co64_entries_patched: u64,
+}
+
+@derive(Copy, Eq)
+priv struct TopBoxSpan {
+    pub box_type: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub hdr_size: u64,
+}
+
+priv fn fs_map_path_err(err: Mp4MuxError) -> FaststartError {
+    match err {
+        .EmptyPath => .EmptyPath,
+        .PathTooLong => .PathTooLong,
+        .InvalidPathByte => .InvalidPathByte,
+        .PathTraversal => .PathTraversal,
+        .SymlinkRejected => .SymlinkRejected,
+        .NotRegularFile => .NotRegularFile,
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .IoFailed { code } => .IoFailed { code: code },
+        _ => .InvalidPathByte,
+    }
+}
+
+priv fn fs_map_io_err(err: std.sys.IoError) -> FaststartError {
+    match err.kind {
+        .NotFound => .NotFound,
+        .Denied => .Denied,
+        .NotDir => .NotDir,
+        .IsDir => .IsDir,
+        .Other { code } => {
+            if code == FS_ELOOP_DARWIN || code == FS_ELOOP_LINUX {
+                .SymlinkRejected
+            } else {
+                .IoFailed { code: code }
+            }
+        }
+        _ => .IoFailed { code: -1i32 },
+    }
+}
+
+priv fn fs_checked_add(a: u64, b: u64) -> Result<u64, FaststartError> {
+    if b > FS_U64_MAX - a {
+        .Err(.IntegerOverflow)
+    } else {
+        .Ok(a + b)
+    }
+}
+
+priv fn fs_be_u32(buf: Vec<u8>, off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+priv fn fs_be_u64(buf: Vec<u8>, off: u64) -> u64 {
+    (fs_be_u32(buf, off).to_u64() << 32u64) | fs_be_u32(buf, off + 4u64).to_u64()
+}
+
+priv fn fs_put_be_u32(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = ((v >> 24u32) & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = (v & 0xffu32).to_u8()
+}
+
+priv fn fs_put_be_u64(mut buf: Vec<u8>, off: u64, v: u64) {
+    fs_put_be_u32(mut buf, off, (v >> 32u64).to_u32())
+    fs_put_be_u32(mut buf, off + 4u64, (v & 0xffffffffu64).to_u32())
+}
+
+priv fn fs_check_dst_not_symlink(valid_dst: str) -> Result<(), FaststartError> needs { std.sys.Fs } {
+    let status = try {
+        let st = std.sys.Fs.lstat(valid_dst)?
+        match st.kind {
+            .File => 1i32,
+            .Symlink => 2i32,
+            .Dir => 3i32,
+            _ => 4i32,
+        }
+    } catch {
+        e => match e.kind {
+            .NotFound => 0i32,
+            _ => return .Err(fs_map_io_err(e)),
+        },
+    }
+    if status == 2i32 {
+        return .Err(.SymlinkRejected)
+    }
+    if status == 3i32 {
+        return .Err(.IsDir)
+    }
+    if status == 4i32 {
+        return .Err(.NotRegularFile)
+    }
+    .Ok(())
+}
+
+priv fn fs_read_exact(
+    fd: std.os.Fd,
+    file_size: u64,
+    offset: u64,
+    want: u64,
+    max_cap: u64,
+) -> Result<Vec<u8>, FaststartError> needs { std.sys.Fs } {
+    if want > max_cap {
+        return .Err(.MoovTooLarge)
+    }
+    let end_off = fs_checked_add(offset, want)?
+    if end_off > file_size {
+        return .Err(.TruncatedBox)
+    }
+    let out: Vec<u8> = Vec.with_capacity(want)
+    if want == 0u64 {
+        return .Ok(out)
+    }
+    let scratch_cap = if want < FS_IO_CHUNK { want } else { FS_IO_CHUNK }
+    let scratch = std.bytes.Bytes.with_capacity(scratch_cap)
+    let pos = offset
+    let rem = want
+    while rem > 0u64 {
+        let chunk = if rem > FS_IO_CHUNK { FS_IO_CHUNK } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(fs_map_io_err(e)),
+        }
+        if got == 0u64 {
+            return .Err(.TruncatedBox)
+        }
+        for i in 0u64..got {
+            out.push(scratch.byte(i))
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(out)
+}
+
+priv fn fs_stream_copy_range(
+    src_fd: std.os.Fd,
+    af: std.sys.AtomicFile,
+    offset: u64,
+    len: u64,
+    mut scratch: std.bytes.Bytes,
+) -> Result<(), FaststartError> needs { std.sys.Fs } {
+    let pos = offset
+    let rem = len
+    while rem > 0u64 {
+        let chunk = if rem > FS_IO_CHUNK { FS_IO_CHUNK } else { rem }
+        scratch.clear()
+        let got = try {
+            std.sys.Fs.read_at(src_fd, pos, chunk, mut scratch)?
+        } catch {
+            e => return .Err(fs_map_io_err(e)),
+        }
+        if got == 0u64 {
+            return .Err(.TruncatedBox)
+        }
+        try {
+            std.sys.AtomicFile.write_all(af, scratch.view_range(0u64, got))?
+        } catch {
+            e => return .Err(fs_map_io_err(e)),
+        }
+        pos += got
+        rem -= got
+    }
+    .Ok(())
+}
+
+priv fn fs_parse_child_header(
+    buf: Vec<u8>,
+    pos: u64,
+    end: u64,
+) -> Result<(u32, u64, u64), FaststartError> {
+    if end < pos || end - pos < 8u64 {
+        return .Err(.TruncatedBox)
+    }
+    let size32 = fs_be_u32(buf, pos)
+    let box_type = fs_be_u32(buf, pos + 4u64)
+    let hdr_size = 8u64
+    let box_size = if size32 == 1u32 {
+        if end - pos < 16u64 {
+            return .Err(.TruncatedBox)
+        }
+        hdr_size = 16u64
+        fs_be_u64(buf, pos + 8u64)
+    } else if size32 == 0u32 {
+        end - pos
+    } else {
+        size32.to_u64()
+    }
+    if box_size < hdr_size || box_size > end - pos {
+        return .Err(.MalformedMp4)
+    }
+    .Ok((box_type, hdr_size, box_size))
+}
+
+priv fn fs_patch_stbl(
+    mut moov: Vec<u8>,
+    start: u64,
+    end: u64,
+    shift_min: u64,
+    shift_max: u64,
+    delta: u64,
+    file_size: u64,
+    mut counts: Vec<u64>,
+) -> Result<(), FaststartError> {
+    let pos = start
+    let boxes = 0u64
+    while pos < end {
+        if boxes >= FS_MAX_CHILD_BOXES {
+            return .Err(.BoxLimitExceeded)
+        }
+        boxes += 1u64
+        let (box_type, hdr_size, box_size) = fs_parse_child_header(moov, pos, end)?
+        let p_off = pos + hdr_size
+        let p_len = box_size - hdr_size
+        if box_type == FS_FOURCC_STCO {
+            if p_len < 8u64 {
+                return .Err(.TruncatedBox)
+            }
+            let entry_count = fs_be_u32(moov, p_off + 4u64).to_u64()
+            if entry_count > (p_len - 8u64) / 4u64 {
+                return .Err(.TruncatedBox)
+            }
+            let base = p_off + 8u64
+            for i in 0u64..entry_count {
+                let e_off = base + (i * 4u64)
+                let old_off = fs_be_u32(moov, e_off).to_u64()
+                if old_off < shift_min || old_off >= file_size {
+                    return .Err(.ChunkOffsetOutOfBounds)
+                }
+                if old_off < shift_max {
+                    if delta > FS_U32_MAX || old_off > FS_U32_MAX - delta {
+                        return .Err(.StcoOverflow)
+                    }
+                    let new_off = (old_off + delta).to_u32()
+                    fs_put_be_u32(mut moov, e_off, new_off)
+                    counts[0u64] = counts[0u64] + 1u64
+                }
+            }
+        } else if box_type == FS_FOURCC_CO64 {
+            if p_len < 8u64 {
+                return .Err(.TruncatedBox)
+            }
+            let entry_count = fs_be_u32(moov, p_off + 4u64).to_u64()
+            if entry_count > (p_len - 8u64) / 8u64 {
+                return .Err(.TruncatedBox)
+            }
+            let base = p_off + 8u64
+            for i in 0u64..entry_count {
+                let e_off = base + (i * 8u64)
+                let old_off = fs_be_u64(moov, e_off)
+                if old_off < shift_min || old_off >= file_size {
+                    return .Err(.ChunkOffsetOutOfBounds)
+                }
+                if old_off < shift_max {
+                    let new_off = fs_checked_add(old_off, delta)?
+                    fs_put_be_u64(mut moov, e_off, new_off)
+                    counts[1u64] = counts[1u64] + 1u64
+                }
+            }
+        }
+        pos += box_size
+    }
+    .Ok(())
+}
+
+priv fn fs_patch_minf(
+    mut moov: Vec<u8>,
+    start: u64,
+    end: u64,
+    shift_min: u64,
+    shift_max: u64,
+    delta: u64,
+    file_size: u64,
+    mut counts: Vec<u64>,
+) -> Result<(), FaststartError> {
+    let pos = start
+    let boxes = 0u64
+    while pos < end {
+        if boxes >= FS_MAX_CHILD_BOXES {
+            return .Err(.BoxLimitExceeded)
+        }
+        boxes += 1u64
+        let (box_type, hdr_size, box_size) = fs_parse_child_header(moov, pos, end)?
+        if box_type == FS_FOURCC_STBL {
+            fs_patch_stbl(
+                mut moov,
+                pos + hdr_size,
+                pos + box_size,
+                shift_min,
+                shift_max,
+                delta,
+                file_size,
+                mut counts,
+            )?
+        }
+        pos += box_size
+    }
+    .Ok(())
+}
+
+priv fn fs_patch_mdia(
+    mut moov: Vec<u8>,
+    start: u64,
+    end: u64,
+    shift_min: u64,
+    shift_max: u64,
+    delta: u64,
+    file_size: u64,
+    mut counts: Vec<u64>,
+) -> Result<(), FaststartError> {
+    let pos = start
+    let boxes = 0u64
+    while pos < end {
+        if boxes >= FS_MAX_CHILD_BOXES {
+            return .Err(.BoxLimitExceeded)
+        }
+        boxes += 1u64
+        let (box_type, hdr_size, box_size) = fs_parse_child_header(moov, pos, end)?
+        if box_type == FS_FOURCC_MINF {
+            fs_patch_minf(
+                mut moov,
+                pos + hdr_size,
+                pos + box_size,
+                shift_min,
+                shift_max,
+                delta,
+                file_size,
+                mut counts,
+            )?
+        }
+        pos += box_size
+    }
+    .Ok(())
+}
+
+priv fn fs_patch_trak(
+    mut moov: Vec<u8>,
+    start: u64,
+    end: u64,
+    shift_min: u64,
+    shift_max: u64,
+    delta: u64,
+    file_size: u64,
+    mut counts: Vec<u64>,
+) -> Result<(), FaststartError> {
+    let pos = start
+    let boxes = 0u64
+    while pos < end {
+        if boxes >= FS_MAX_CHILD_BOXES {
+            return .Err(.BoxLimitExceeded)
+        }
+        boxes += 1u64
+        let (box_type, hdr_size, box_size) = fs_parse_child_header(moov, pos, end)?
+        if box_type == FS_FOURCC_MDIA {
+            fs_patch_mdia(
+                mut moov,
+                pos + hdr_size,
+                pos + box_size,
+                shift_min,
+                shift_max,
+                delta,
+                file_size,
+                mut counts,
+            )?
+        }
+        pos += box_size
+    }
+    .Ok(())
+}
+
+priv fn fs_patch_moov_offsets(
+    mut moov: Vec<u8>,
+    moov_hdr_size: u64,
+    shift_min: u64,
+    shift_max: u64,
+    delta: u64,
+    file_size: u64,
+) -> Result<(u64, u64), FaststartError> {
+    let counts: Vec<u64> = [0u64, 0u64]
+    let pos = moov_hdr_size
+    let end = moov.len()
+    let boxes = 0u64
+    while pos < end {
+        if boxes >= FS_MAX_CHILD_BOXES {
+            return .Err(.BoxLimitExceeded)
+        }
+        boxes += 1u64
+        let (box_type, hdr_size, box_size) = fs_parse_child_header(moov, pos, end)?
+        if box_type == FS_FOURCC_TRAK {
+            fs_patch_trak(
+                mut moov,
+                pos + hdr_size,
+                pos + box_size,
+                shift_min,
+                shift_max,
+                delta,
+                file_size,
+                mut counts,
+            )?
+        }
+        pos += box_size
+    }
+    .Ok((counts[0u64], counts[1u64]))
+}
+
+/// Relocates an MP4 `moov` atom directly after `ftyp` (before `mdat`) in pure Blood without
+/// spawning `ffmpeg`, patching every `stco` (32-bit, overflow-checked) and `co64` (64-bit)
+/// chunk offset, writing atomically with `0600` temp + `commit_durable`, and verifying
+/// `moov_before_mdat == true`.
+pub fn relocate_mp4_faststart(
+    src_path: str,
+    dst_path: str,
+) -> Result<FaststartReceipt, FaststartError> needs { std.sys.Fs } {
+    let valid_src = match validate_safe_path(src_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(fs_map_path_err(e)),
+    }
+    let valid_dst = match validate_safe_path(dst_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(fs_map_path_err(e)),
+    }
+    let lst = try {
+        std.sys.Fs.lstat(valid_src)?
+    } catch {
+        e => return .Err(fs_map_io_err(e)),
+    }
+    match lst.kind {
+        .File => {},
+        .Symlink => return .Err(.SymlinkRejected),
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    fs_check_dst_not_symlink(valid_dst)?
+
+    let src_fd = try {
+        std.sys.Fs.open(valid_src, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => return .Err(fs_map_io_err(e)),
+    }
+    defer std.sys.Fs.close_quiet(move src_fd)
+
+    let st = try {
+        std.sys.Fs.stat_fd(src_fd)?
+    } catch {
+        e => return .Err(fs_map_io_err(e)),
+    }
+    match st.kind {
+        .File => {},
+        .Dir => return .Err(.IsDir),
+        _ => return .Err(.NotRegularFile),
+    }
+    let file_size = st.len
+    if file_size == 0u64 {
+        return .Err(.EmptyFile)
+    }
+
+    let boxes: Vec<TopBoxSpan> = Vec.new()
+    let seen_moov = false
+    let moov_idx = 0u64
+    let seen_mdat = false
+    let first_mdat_offset = 0u64
+    let offset = 0u64
+    while offset < file_size {
+        if boxes.len() >= FS_MAX_TOP_BOXES {
+            return .Err(.BoxLimitExceeded)
+        }
+        let rem = file_size - offset
+        if rem < 8u64 {
+            return .Err(.TruncatedBox)
+        }
+        let want_hdr = if rem >= 16u64 { 16u64 } else { 8u64 }
+        let hdr = fs_read_exact(src_fd, file_size, offset, want_hdr, 16u64)?
+        let size32 = fs_be_u32(hdr, 0u64)
+        let box_type = fs_be_u32(hdr, 4u64)
+        let hdr_size = 8u64
+        let box_size = if size32 == 1u32 {
+            if rem < 16u64 {
+                return .Err(.TruncatedBox)
+            }
+            hdr_size = 16u64
+            fs_be_u64(hdr, 8u64)
+        } else if size32 == 0u32 {
+            rem
+        } else {
+            size32.to_u64()
+        }
+        if box_size < hdr_size || box_size > rem {
+            return .Err(.MalformedMp4)
+        }
+        if box_type == FS_FOURCC_MOOV {
+            if seen_moov {
+                return .Err(.DuplicateMoov)
+            }
+            seen_moov = true
+            moov_idx = boxes.len()
+        } else if box_type == FS_FOURCC_MDAT {
+            if !seen_mdat {
+                seen_mdat = true
+                first_mdat_offset = offset
+            }
+        }
+        boxes.push(TopBoxSpan {
+            box_type: box_type,
+            offset: offset,
+            size: box_size,
+            hdr_size: hdr_size,
+        })
+        offset = fs_checked_add(offset, box_size)?
+    }
+
+    if !seen_moov {
+        return .Err(.MissingMoov)
+    }
+    let moov_span = boxes[moov_idx]
+    let already_faststart = !seen_mdat || moov_span.offset < first_mdat_offset
+
+    if already_faststart {
+        if valid_src != valid_dst {
+            let af = try {
+                std.sys.AtomicFile.create(valid_dst, FS_FILE_MODE_0600)?
+            } catch {
+                e => return .Err(fs_map_io_err(e)),
+            }
+            let scratch = std.bytes.Bytes.with_capacity(FS_IO_CHUNK)
+            let copy_res = fs_stream_copy_range(src_fd, af, 0u64, file_size, mut scratch)
+            match copy_res {
+                .Err(e) => {
+                    std.sys.AtomicFile.abort(move af)
+                    return .Err(e)
+                }
+                .Ok(()) => {}
+            }
+            match fs_check_dst_not_symlink(valid_dst) {
+                .Err(e) => {
+                    std.sys.AtomicFile.abort(move af)
+                    return .Err(e)
+                }
+                .Ok(()) => {}
+            }
+            try {
+                std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+            } catch {
+                e => return .Err(fs_map_io_err(e)),
+            }
+        }
+        let verified = match probe_media_fast(valid_dst) {
+            .Ok(p) => p.moov_before_mdat,
+            .Err(_) => false,
+        }
+        if !verified {
+            return .Err(.VerificationFailed)
+        }
+        return .Ok(FaststartReceipt {
+            already_faststart: true,
+            moov_before_mdat: true,
+            file_bytes: file_size,
+            moov_bytes: moov_span.size,
+            stco_entries_patched: 0u64,
+            co64_entries_patched: 0u64,
+        })
+    }
+
+    let moov_buf = fs_read_exact(
+        src_fd,
+        file_size,
+        moov_span.offset,
+        moov_span.size,
+        FS_MAX_MOOV_BYTES,
+    )?
+    // If trailing moov used size32 == 0 (to-EOF), materialize its explicit size before moving it ahead of mdat.
+    if moov_buf.len() >= 8u64 && fs_be_u32(moov_buf, 0u64) == 0u32 {
+        fs_put_be_u32(mut moov_buf, 0u64, moov_span.size.to_u32())
+    }
+    let has_leading_ftyp = boxes.len() > 0u64 && boxes[0u64].box_type == FS_FOURCC_FTYP
+    let insert_pos = if has_leading_ftyp { boxes[0u64].size } else { 0u64 }
+    let (stco_patched, co64_patched) = fs_patch_moov_offsets(
+        mut moov_buf,
+        moov_span.hdr_size,
+        insert_pos,
+        moov_span.offset,
+        moov_span.size,
+        file_size,
+    )?
+
+    let af = try {
+        std.sys.AtomicFile.create(valid_dst, FS_FILE_MODE_0600)?
+    } catch {
+        e => return .Err(fs_map_io_err(e)),
+    }
+    let scratch = std.bytes.Bytes.with_capacity(FS_IO_CHUNK)
+
+    let write_ok: Result<(), FaststartError> = if has_leading_ftyp {
+        fs_stream_copy_range(src_fd, af, boxes[0u64].offset, boxes[0u64].size, mut scratch)
+    } else {
+        .Ok(())
+    }
+    match write_ok {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+
+    let moov_write_res: Result<(), FaststartError> = try {
+        std.sys.AtomicFile.write_all(af, moov_buf[0u64..moov_buf.len()])?
+        .Ok(())
+    } catch {
+        e => .Err(fs_map_io_err(e)),
+    }
+    match moov_write_res {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+
+    let start_i = if has_leading_ftyp { 1u64 } else { 0u64 }
+    for i in start_i..boxes.len() {
+        if i == moov_idx {
+            continue
+        }
+        let b = boxes[i]
+        match fs_stream_copy_range(src_fd, af, b.offset, b.size, mut scratch) {
+            .Err(e) => {
+                std.sys.AtomicFile.abort(move af)
+                return .Err(e)
+            }
+            .Ok(()) => {}
+        }
+    }
+
+    match fs_check_dst_not_symlink(valid_dst) {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move af)
+            return .Err(e)
+        }
+        .Ok(()) => {}
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    } catch {
+        e => return .Err(fs_map_io_err(e)),
+    }
+
+    let verified = match probe_media_fast(valid_dst) {
+        .Ok(p) => p.moov_before_mdat && p.file_bytes == file_size,
+        .Err(_) => false,
+    }
+    if !verified {
+        return .Err(.VerificationFailed)
+    }
+
+    .Ok(FaststartReceipt {
+        already_faststart: false,
+        moov_before_mdat: true,
+        file_bytes: file_size,
+        moov_bytes: moov_span.size,
+        stco_entries_patched: stco_patched,
+        co64_entries_patched: co64_patched,
+    })
+}
