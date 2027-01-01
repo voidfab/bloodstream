@@ -1,0 +1,889 @@
+// SPDX-License-Identifier: MIT
+namespace bs_link_orch
+
+priv const T_NS_PER_MS: u64 = 1000000u64
+priv const T_POLL_TOKEN: u64 = 1u64
+priv const T_BACKLOG: i32 = 16i32
+
+@derive(Copy)
+priv struct FdTracker {
+    pub opened: u64,
+    pub closed: u64,
+}
+
+priv fn FdTracker.new() -> FdTracker {
+    FdTracker { opened: 0u64, closed: 0u64 }
+}
+
+priv fn FdTracker.open_count(tr: FdTracker) -> u64 {
+    if tr.opened >= tr.closed { tr.opened - tr.closed } else { 0u64 }
+}
+
+priv fn t_is_retryable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn t_is_peer_reset(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .BrokenPipe => true,
+        .UnexpectedEof => true,
+        .Other(code) => code == 54i32 || code == 104i32 || code == 32i32,
+        _ => false,
+    }
+}
+
+priv fn t_close_fd(mut tr: FdTracker, raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+        tr.closed = tr.closed + 1u64
+    }
+}
+
+priv fn t_listen_loopback(mut tr: FdTracker) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: T_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err("listen_failed"),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err("nb_failed")
+    }
+    let port_res: Result<u16, str> = try {
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .Err("port_failed"),
+    }
+    match port_res {
+        .Ok(port) => {
+            tr.opened = tr.opened + 1u64
+            .Ok((std.os.into_raw(move listener), port))
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            .Err(e.clone())
+        },
+    }
+}
+
+priv fn t_poll_ready(raw: i32, want_write: bool, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + (timeout_ms * T_NS_PER_MS)
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let token = std.sys.Token { raw: T_POLL_TOKEN }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out = loop {
+        events.clear()
+        let now = std.sys.Clock.now()
+        let rem = if now >= deadline { 0u64 } else { deadline - now }
+        let ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem))?
+            true
+        } catch {
+            err => t_is_retryable(err),
+        }
+        if !ok {
+            break false
+        }
+        let matched = for i in 0u64..events.len() {
+            if events[i].token.raw == T_POLL_TOKEN {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            break true
+        }
+        if std.sys.Clock.now() >= deadline {
+            break false
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    out
+}
+
+priv fn t_connect_loopback(mut tr: FdTracker, port: u16, timeout_ms: u64) -> Result<i32, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err("connect_start_failed"),
+    }
+    match started {
+        .Connected { fd } => {
+            let ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("nb_failed")
+            }
+            tr.opened = tr.opened + 1u64
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            tr.opened = tr.opened + 1u64
+            if !t_poll_ready(raw, true, timeout_ms) {
+                t_close_fd(mut tr, raw)
+                return .Err("connect_timeout")
+            }
+            let f = std.os.from_raw(raw)
+            let fin_ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let raw2 = std.os.into_raw(move f)
+            if !fin_ok {
+                t_close_fd(mut tr, raw2)
+                return .Err("connect_finish_failed")
+            }
+            .Ok(raw2)
+        },
+    }
+}
+
+priv fn t_accept_wait(mut tr: FdTracker, listener_fd: i32, timeout_ms: u64) -> Result<i32, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + (timeout_ms * T_NS_PER_MS)
+    loop {
+        let l = std.os.from_raw(listener_fd)
+        let accepted: Result<Option<i32>, str> = try {
+            let client = std.sys.Net.accept_nonblocking(l)?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move client)
+                .Err("accept_nb_failed")
+            } else {
+                tr.opened = tr.opened + 1u64
+                .Ok(.Some(std.os.into_raw(move client)))
+            }
+        } catch {
+            err => if t_is_retryable(err) { .Ok(.None) } else { .Err("accept_failed") },
+        }
+        let _ = std.os.into_raw(move l)
+        match accepted {
+            .Ok(.Some(cfd)) => return .Ok(cfd),
+            .Ok(.None) => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    return .Err("accept_timeout")
+                }
+                let rem_ms = ((deadline - now) + T_NS_PER_MS - 1u64) / T_NS_PER_MS
+                if !t_poll_ready(listener_fd, false, rem_ms) {
+                    return .Err("accept_timeout")
+                }
+            },
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+}
+
+priv fn t_send_all(fd: i32, tx: std.bytes.Bytes, timeout_ms: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = tx.len()
+    let sent = 0u64
+    let deadline = std.sys.Clock.now() + (timeout_ms * T_NS_PER_MS)
+    while sent < total {
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, tx, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err("peer_closed")
+                }
+                sent = sent + n
+            },
+            .Err(err) => {
+                if !t_is_retryable(err) {
+                    return .Err("send_failed")
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    return .Err("send_timeout")
+                }
+                let rem_ms = ((deadline - now) + T_NS_PER_MS - 1u64) / T_NS_PER_MS
+                if !t_poll_ready(fd, true, rem_ms) {
+                    return .Err("send_timeout")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+priv enum RecvStatus {
+    Frame,
+    WouldBlock,
+    PeerClosed,
+    Error,
+}
+
+priv fn t_recv_exact_nonblock(fd: i32, exact_len: u64, timeout_ms: u64) -> (RecvStatus, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<u8> = Vec.with_capacity(exact_len)
+    let deadline = std.sys.Clock.now() + (timeout_ms * T_NS_PER_MS)
+    while out.len() < exact_len {
+        let need = exact_len - out.len()
+        let chunk = std.bytes.Bytes.with_capacity(need)
+        let f = std.os.from_raw(fd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, need)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return (.PeerClosed, out)
+                }
+                for i in 0u64..chunk.len() {
+                    out.push(chunk.byte(i))
+                }
+            },
+            .Err(err) => {
+                if t_is_retryable(err) {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        return (.WouldBlock, out)
+                    }
+                    let rem_ms = ((deadline - now) + T_NS_PER_MS - 1u64) / T_NS_PER_MS
+                    if !t_poll_ready(fd, false, rem_ms) {
+                        return (.WouldBlock, out)
+                    }
+                } else if t_is_peer_reset(err) {
+                    return (.PeerClosed, out)
+                } else {
+                    return (.Error, out)
+                }
+            },
+        }
+    }
+    (.Frame, out)
+}
+
+priv fn t_make_frame_bytes(seq: u64, payload_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload_len)
+    for i in 0u64..payload_len {
+        let b = ((seq.wrapping_mul(31u64) + i.wrapping_mul(17u64) + 7u64) & 0xffu64).to_u8()
+        out.push_byte(b)
+    }
+    move out
+}
+
+priv fn t_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let target = ms * T_NS_PER_MS
+    while std.sys.Clock.now() - start < target {}
+}
+
+priv fn t_unwrap_u64(r: Result<u64, OrchError>) -> u64 {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+}
+
+priv fn t_unwrap_bool(r: Result<bool, OrchError>) -> bool {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            false
+        },
+    }
+}
+
+priv fn t_unwrap_pair(r: Result<(i32, u16), str>) -> (i32, u16) {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            (-1i32, 0u16)
+        },
+    }
+}
+
+priv fn t_unwrap_fd(r: Result<i32, str>) -> i32 {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            -1i32
+        },
+    }
+}
+
+test "unit: EWMA RTT, RFC 3550 jitter, sliding-window loss, and NaN/negative guards" {
+    let m = LinkMetrics.with_window(30.0f64, 0.25f64, 10u64)
+    assert classify_grade(.Lan, m) == .Offline
+
+    LinkMetrics.record_probe(mut m, 10.0f64, false, 4000.0f64, 30.0f64)
+    assert m.sample_count == 1u64
+    assert m.rtt_ms == 10.0f64
+    assert m.jitter_ms == 0.0f64
+    assert m.loss_pct == 0.0f64
+
+    // Second sample at 26ms -> EWMA RTT = 0.25*26 + 0.75*10 = 14.0; RFC 3550 J = 0 + (16 - 0)/16 = 1.0
+    LinkMetrics.record_probe(mut m, 26.0f64, false, 4000.0f64, 30.0f64)
+    assert m.rtt_ms > 13.99f64 && m.rtt_ms < 14.01f64
+    assert m.jitter_ms > 0.99f64 && m.jitter_ms < 1.01f64
+
+    // Two drops out of 10-slot window -> 20% after filling
+    LinkMetrics.record_probe(mut m, 0.0f64, true, 0.0f64, 0.0f64)
+    LinkMetrics.record_probe(mut m, 0.0f64, true, 0.0f64, 0.0f64)
+    assert m.loss_pct > 49.9f64 && m.loss_pct < 50.1f64
+
+    for _ in 0u64..6u64 {
+        LinkMetrics.record_probe(mut m, 12.0f64, false, 4200.0f64, 30.0f64)
+    }
+    assert m.loss_pct > 19.9f64 && m.loss_pct < 20.1f64
+
+    // Negative inputs clamp to 0 without corrupting state
+    LinkMetrics.record_probe(mut m, -50.0f64, false, -100.0f64, -5.0f64)
+    assert m.rtt_ms >= 0.0f64
+    assert m.throughput_kbps >= 0.0f64
+    assert m.fps_actual >= 0.0f64
+}
+
+test "unit: hysteresis anti-flap prevents oscillation on borderline links" {
+    // Borderline oscillation between Excellent and Good does not flap tier
+    assert recommend_tier(.HdWs, .Good, 1u32, 3u32, 5u32) == .HdWs
+    assert recommend_tier(.HdWs, .Good, 2u32, 3u32, 5u32) == .HdWs
+    assert recommend_tier(.HdWs, .Good, 3u32, 3u32, 5u32) == .SdMse
+
+    // Upgrade requires up_hysteresis and steps up one tier at a time
+    assert recommend_tier(.SnapPoll, .Excellent, 4u32, 3u32, 5u32) == .SnapPoll
+    assert recommend_tier(.SnapPoll, .Excellent, 5u32, 3u32, 5u32) == .LowMjpeg
+    assert recommend_tier(.LowMjpeg, .Excellent, 5u32, 3u32, 5u32) == .SdMse
+    assert recommend_tier(.SdMse, .Excellent, 5u32, 3u32, 5u32) == .HdWs
+
+    // Orchestrator-level oscillation check: alternating 14ms / 22ms / 8ms around the 15ms LAN threshold never flaps
+    let orch = LinkOrchestrator.defaults()
+    let idx = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "cam-flap", .Lan, 30.0f64))
+    assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "cam-flap", 1000u64, 15000u64, 111u64, true))
+    assert orch.cameras[idx].tier == .HdWs
+    let _ = LinkOrchestrator.on_probe_sample(mut orch, "cam-flap", 1050u64, 14.0f64, false, 3500.0f64, 29.0f64)
+    for i in 0u64..8u64 {
+        let rtt = if (i % 2u64) == 0u64 { 22.0f64 } else { 8.0f64 }
+        let _ = LinkOrchestrator.on_probe_sample(mut orch, "cam-flap", 1100u64 + (i * 100u64), rtt, false, 3500.0f64, 29.0f64)
+    }
+    assert orch.cameras[idx].tier == .HdWs
+    assert orch.cameras[idx].tier_transitions == 0u64
+}
+
+test "unit: LKG never overwrites valid frame with corrupt, empty, or zero-hash frames" {
+    let lkg = LkgState.new()
+    assert !lkg.has_lkg
+    assert LkgState.stale_age_ms(lkg, 5000u64) == 0u64
+
+    let good_data: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    assert is_valid_frame_payload(good_data)
+    let blank_data: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert !is_valid_frame_payload(blank_data)
+
+    let good_hash = fnv1a_64_bytes(good_data)
+    assert LkgState.record_frame(mut lkg, 2000u64, 48000u64, good_hash, true)
+    assert lkg.has_lkg
+    assert lkg.lkg_seq == 1u64
+    assert lkg.lkg_timestamp_ms == 2000u64
+    assert lkg.lkg_bytes == 48000u64
+    assert lkg.lkg_hash == good_hash
+
+    // Empty, invalid, and zero-hash frames must be rejected without touching LKG
+    assert !LkgState.record_frame(mut lkg, 2500u64, 0u64, good_hash, true)
+    assert !LkgState.record_frame(mut lkg, 2600u64, 12000u64, 9999u64, false)
+    assert !LkgState.record_frame(mut lkg, 2700u64, 12000u64, 0u64, true)
+    assert lkg.corrupt_rejected == 3u64
+    assert lkg.lkg_seq == 1u64
+    assert lkg.lkg_timestamp_ms == 2000u64
+    assert lkg.lkg_bytes == 48000u64
+    assert lkg.lkg_hash == good_hash
+    assert LkgState.stale_age_ms(lkg, 20000u64) == 18000u64
+}
+
+test "unit: decorrelated jitter spreads 8 simultaneous camera drops deterministically" {
+    let orch = LinkOrchestrator.defaults()
+    let retries: Vec<u64> = []
+    let base = 1000u64
+    let max_d = 30000u64
+    for i in 0u64..8u64 {
+        let id_b = std.bytes.Bytes.new()
+        id_b.push_str("wan-cam-")
+        id_b.push_u64(i)
+        let id = id_b.into_str_lossy()
+        let _ = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, id, .Wan, 20.0f64))
+        let retry_at = t_unwrap_u64(LinkOrchestrator.on_disconnect(mut orch, id, 10000u64, "tcp reset"))
+        let delay = retry_at - 10000u64
+        assert delay >= base && delay <= max_d
+        retries.push(retry_at)
+    }
+    // Determinism check: identical inputs produce identical delay
+    let seed0 = fnv1a_64_str("wan-cam-0")
+    let d_a = decorrelated_jitter_ms(seed0, 1u32, 0u64, base, max_d)
+    let d_b = decorrelated_jitter_ms(seed0, 1u32, 0u64, base, max_d)
+    assert d_a == d_b
+    assert (10000u64 + d_a) == retries[0u64]
+
+    // Count unique timestamps across the 8 dropped cameras (anti-thundering-herd spread)
+    let unique = 0u64
+    for i in 0u64..retries.len() {
+        let seen_before = false
+        for j in 0u64..i {
+            if retries[j] == retries[i] {
+                seen_before = true
+                break
+            }
+        }
+        if !seen_before {
+            unique = unique + 1u64
+        }
+    }
+    assert unique >= 6u64
+}
+
+test "unit: LAN priority under max_concurrent_reconnects = 2 and circuit breaker + force_reconnect" {
+    let cfg = OrchestratorConfig.defaults()
+    cfg.max_concurrent_reconnects = 2u64
+    cfg.circuit_failure_threshold = 3u32
+    cfg.circuit_cooldown_ms = 15000u64
+    let orch = match LinkOrchestrator.new(cfg) {
+        .Ok(o) => o,
+        .Err(_) => { assert false; return },
+    }
+    let _ = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "cell-1", .Cellular, 15.0f64))
+    let _ = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "wan-1", .Wan, 20.0f64))
+    let _ = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "lan-1", .Lan, 30.0f64))
+    let _ = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "lan-2", .Lan, 30.0f64))
+
+    // Drop WAN/Cellular earlier than LAN so they are even more overdue
+    let _ = t_unwrap_u64(LinkOrchestrator.on_disconnect(mut orch, "cell-1", 1000u64, "timeout"))
+    let _ = t_unwrap_u64(LinkOrchestrator.on_disconnect(mut orch, "wan-1", 1000u64, "timeout"))
+    let _ = t_unwrap_u64(LinkOrchestrator.on_disconnect(mut orch, "lan-1", 5000u64, "reset"))
+    let _ = t_unwrap_u64(LinkOrchestrator.on_disconnect(mut orch, "lan-2", 5000u64, "reset"))
+
+    // At t = 60000ms, all 4 are past their retry_at; LAN must get both slots!
+    let grants = LinkOrchestrator.tick(mut orch, 60000u64)
+    assert grants.len() == 2u64
+    assert grants[0u64].link_class == .Lan
+    assert grants[1u64].link_class == .Lan
+    assert grants[0u64].camera_id == "lan-1"
+    assert grants[1u64].camera_id == "lan-2"
+
+    // While 2 LAN reconnects are in flight, tick issues 0 more grants
+    let grants_busy = LinkOrchestrator.tick(mut orch, 60100u64)
+    assert grants_busy.len() == 0u64
+
+    // Trip circuit on wan-1 with 3 consecutive failures -> Offline
+    let _ = t_unwrap_u64(LinkOrchestrator.on_error(mut orch, "wan-1", 61000u64, "dial fail 2"))
+    let _ = t_unwrap_u64(LinkOrchestrator.on_error(mut orch, "wan-1", 62000u64, "dial fail 3"))
+    assert orch.cameras[1u64].state == .Offline
+    assert orch.cameras[1u64].circuit_open_until_ms == 77000u64
+
+    // Manual force_reconnect immediately overrides circuit & backoff
+    assert LinkOrchestrator.force_reconnect(mut orch, "wan-1", 63000u64) is .Ok(())
+    assert orch.cameras[1u64].state == .Reconnecting
+    assert orch.cameras[1u64].circuit_open_until_ms == 0u64
+    assert orch.cameras[1u64].next_retry_at_ms == 63000u64
+}
+
+test "unit: status banners and JSON serializer redact credentials, tokens, and host paths" {
+    let orch = LinkOrchestrator.defaults()
+    let i_lan = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "front-door", .Lan, 30.0f64))
+    let i_wan = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "barn-wan", .Wan, 20.0f64))
+
+    let _ = t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "front-door", 1000u64, 17500u64, 777u64, true))
+    let _ = LinkOrchestrator.on_probe_sample(mut orch, "front-door", 1033u64, 4.0f64, false, 4200.0f64, 30.0f64)
+    let lan_banner = camera_status_banner(orch.cameras[i_lan], 1033u64)
+    assert lan_banner == "LIVE · LAN · 4ms · 4200kbps"
+
+    let _ = t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "barn-wan", 1000u64, 4000u64, 888u64, true))
+    for k in 0u64..4u64 {
+        let _ = LinkOrchestrator.on_probe_sample(mut orch, "barn-wan", 1100u64 + (k * 100u64), 285.0f64, false, 80.0f64, 4.0f64)
+    }
+    let wan_banner = camera_status_banner(orch.cameras[i_wan], 1500u64)
+    assert wan_banner == "DEGRADED · WAN · 285ms · STEPPED DOWN TO SNAP"
+
+    // Inject error containing credentials, bearer token, and host paths
+    let dirty_err = "rtsp://admin:SuperSecret42@10.0.0.5/live failed token=tok_live_999 Bearer jwt_abc /home/operator/certs/key.pem /etc/passwd\r\n"
+    let _ = t_unwrap_u64(LinkOrchestrator.on_error(mut orch, "barn-wan", 15000u64, dirty_err))
+    let _ = t_unwrap_u64(LinkOrchestrator.on_error(mut orch, "barn-wan", 16000u64, dirty_err))
+    let _ = t_unwrap_u64(LinkOrchestrator.on_error(mut orch, "barn-wan", 17000u64, dirty_err))
+    orch.cameras[i_wan].next_retry_at_ms = 23000u64
+    let rec_banner = camera_status_banner(orch.cameras[i_wan], 19000u64)
+    assert rec_banner == "RECONNECTING #3 IN 4s · LAST SEEN 18s AGO"
+
+    let cam_j = camera_link_json(orch.cameras[i_wan], 19000u64)
+    assert !cam_j.contains("SuperSecret42")
+    assert !cam_j.contains("tok_live_999")
+    assert !cam_j.contains("jwt_abc")
+    assert !cam_j.contains("/home/operator")
+    assert !cam_j.contains("/etc/passwd")
+    assert cam_j.contains("[REDACTED]")
+    assert cam_j.contains("[REDACTED_PATH]")
+    assert cam_j.contains("\"lkg_valid\":true")
+    assert cam_j.contains("\"stale_age_ms\":18000")
+    assert cam_j.contains("\"retry_attempt\":3")
+    assert cam_j.contains("\"retry_in_ms\":4000")
+    assert cam_j.contains("\"signal_bars\":0")
+
+    let sum_j = summary_json(orch, 19000u64)
+    assert sum_j.contains("\"schema_version\":\"bs.link_orch.v1\"")
+    assert sum_j.contains("\"total\":2")
+    assert sum_j.contains("\"live\":1")
+    assert sum_j.contains("\"reconnecting\":1")
+    assert !sum_j.contains("SuperSecret42")
+}
+
+test "loopback profile 1: LAN Gigabit stays Live + Excellent + HdWs with fresh LKG" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = FdTracker.new()
+        let (lfd, port) = t_unwrap_pair(t_listen_loopback(mut tr))
+        let cfd = t_unwrap_fd(t_connect_loopback(mut tr, port, 1000u64))
+        let sfd = t_unwrap_fd(t_accept_wait(mut tr, lfd, 1000u64))
+
+        let orch = LinkOrchestrator.defaults()
+        let idx = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "lan-gigabit", .Lan, 30.0f64))
+
+        let t_ms = 10000u64
+        for seq in 1u64..9u64 {
+            let tx = t_make_frame_bytes(seq, 17500u64)
+            let t0 = std.sys.Clock.now()
+            assert t_send_all(sfd, tx, 1000u64) is .Ok(())
+            let (st, rx) = t_recv_exact_nonblock(cfd, 17500u64, 1000u64)
+            let t1 = std.sys.Clock.now()
+            assert st == .Frame
+            assert rx.len() == 17500u64
+            let rtt_ms = if t1 > t0 { ((t1 - t0).to_f64()) / 1000000.0f64 } else { 0.5f64 }
+            let h = fnv1a_64_bytes(rx)
+            assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "lan-gigabit", t_ms, rx.len(), h, is_valid_frame_payload(rx)))
+            let _ = LinkOrchestrator.on_probe_sample(mut orch, "lan-gigabit", t_ms, rtt_ms, false, 4200.0f64, 30.0f64)
+            t_ms = t_ms + 33u64
+        }
+
+        assert orch.cameras[idx].state == .Live
+        assert orch.cameras[idx].grade == .Excellent
+        assert LinkGrade.signal_bars(orch.cameras[idx].grade) == 4u8
+        assert orch.cameras[idx].tier == .HdWs
+        assert orch.cameras[idx].lkg.has_lkg
+        assert orch.cameras[idx].lkg.lkg_seq == 8u64
+        assert orch.cameras[idx].lkg.corrupt_rejected == 0u64
+        let banner = camera_status_banner(orch.cameras[idx], t_ms)
+        assert banner.starts_with("LIVE · LAN · ")
+
+        t_close_fd(mut tr, cfd)
+        t_close_fd(mut tr, sfd)
+        t_close_fd(mut tr, lfd)
+        assert FdTracker.open_count(tr) == 0u64
+    }
+}
+
+test "loopback profile 2: Weak Wi-Fi transitions smoothly to Good/Fair without disconnecting" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = FdTracker.new()
+        let (lfd, port) = t_unwrap_pair(t_listen_loopback(mut tr))
+        let cfd = t_unwrap_fd(t_connect_loopback(mut tr, port, 1000u64))
+        let sfd = t_unwrap_fd(t_accept_wait(mut tr, lfd, 1000u64))
+
+        let orch = LinkOrchestrator.defaults()
+        let idx = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "wifi-porch", .Wifi, 25.0f64))
+
+        let t_ms = 20000u64
+        for seq in 1u64..13u64 {
+            let tx = t_make_frame_bytes(seq, 6000u64)
+            t_sleep_ms(if (seq % 3u64) == 0u64 { 6u64 } else { 2u64 })
+            assert t_send_all(sfd, tx, 1000u64) is .Ok(())
+            let (st, rx) = t_recv_exact_nonblock(cfd, 6000u64, 1000u64)
+            assert st == .Frame
+            let h = fnv1a_64_bytes(rx)
+            // Simulate light Wi-Fi packet drop on 1 out of 12 probes (~8% or ~1/12) + moderate 95..130ms RTT
+            if seq == 6u64 {
+                let _ = LinkOrchestrator.on_probe_sample(mut orch, "wifi-porch", t_ms, 125.0f64, true, 0.0f64, 0.0f64)
+            } else {
+                assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "wifi-porch", t_ms, rx.len(), h, true))
+                let sim_rtt = if (seq % 2u64) == 0u64 { 95.0f64 } else { 125.0f64 }
+                let _ = LinkOrchestrator.on_probe_sample(mut orch, "wifi-porch", t_ms, sim_rtt, false, 1100.0f64, 20.0f64)
+            }
+            t_ms = t_ms + 50u64
+        }
+
+        assert orch.cameras[idx].state == .Live
+        assert orch.cameras[idx].grade == .Good || orch.cameras[idx].grade == .Fair
+        assert LinkGrade.signal_bars(orch.cameras[idx].grade) >= 2u8
+        assert orch.cameras[idx].lkg.has_lkg
+        assert orch.cameras[idx].lkg.lkg_seq == 11u64
+        assert orch.cameras[idx].attempt_count == 0u32
+
+        t_close_fd(mut tr, cfd)
+        t_close_fd(mut tr, sfd)
+        t_close_fd(mut tr, lfd)
+        assert FdTracker.open_count(tr) == 0u64
+    }
+}
+
+test "loopback profile 3: Slow Remote WAN/Cellular downgrades with hysteresis to LowMjpeg/SnapPoll" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = FdTracker.new()
+        let (lfd, port) = t_unwrap_pair(t_listen_loopback(mut tr))
+        let cfd = t_unwrap_fd(t_connect_loopback(mut tr, port, 1000u64))
+        let sfd = t_unwrap_fd(t_accept_wait(mut tr, lfd, 1000u64))
+
+        let orch = LinkOrchestrator.defaults()
+        let idx = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "remote-wan", .Wan, 20.0f64))
+
+        let t_ms = 30000u64
+        for seq in 1u64..11u64 {
+            let tx = t_make_frame_bytes(seq, 1200u64)
+            assert t_send_all(sfd, tx, 1000u64) is .Ok(())
+            let (st, rx) = t_recv_exact_nonblock(cfd, 1200u64, 1000u64)
+            assert st == .Frame
+            let h = fnv1a_64_bytes(rx)
+            assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "remote-wan", t_ms, rx.len(), h, true))
+            let drop_probe = (seq % 4u64) == 0u64
+            let _ = LinkOrchestrator.on_probe_sample(mut orch, "remote-wan", t_ms, 340.0f64, drop_probe, 95.0f64, 5.0f64)
+            t_ms = t_ms + 200u64
+        }
+
+        assert orch.cameras[idx].state == .Degraded
+        assert orch.cameras[idx].grade == .Degraded
+        assert orch.cameras[idx].tier == .SnapPoll || orch.cameras[idx].tier == .LowMjpeg
+        assert orch.cameras[idx].tier_transitions <= 2u64
+        let banner = camera_status_banner(orch.cameras[idx], t_ms)
+        assert banner.starts_with("DEGRADED · WAN · ")
+        assert banner.contains("STEPPED DOWN TO ")
+
+        t_close_fd(mut tr, cfd)
+        t_close_fd(mut tr, sfd)
+        t_close_fd(mut tr, lfd)
+        assert FdTracker.open_count(tr) == 0u64
+    }
+}
+
+test "loopback profile 4: Silent TCP Blackhole Stall triggers tick stall detection and preserves LKG" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = FdTracker.new()
+        let (lfd, port) = t_unwrap_pair(t_listen_loopback(mut tr))
+        let cfd = t_unwrap_fd(t_connect_loopback(mut tr, port, 1000u64))
+        let sfd = t_unwrap_fd(t_accept_wait(mut tr, lfd, 1000u64))
+
+        let orch = LinkOrchestrator.defaults()
+        let idx = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "lan-blackhole", .Lan, 30.0f64))
+
+        // Deliver 3 healthy frames over real loopback TCP to populate LKG
+        let last_hash = 0u64
+        for seq in 1u64..4u64 {
+            let tx = t_make_frame_bytes(seq, 4096u64)
+            assert t_send_all(sfd, tx, 1000u64) is .Ok(())
+            let (st, rx) = t_recv_exact_nonblock(cfd, 4096u64, 1000u64)
+            assert st == .Frame
+            last_hash = fnv1a_64_bytes(rx)
+            assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "lan-blackhole", 40000u64 + (seq * 33u64), rx.len(), last_hash, true))
+        }
+        assert orch.cameras[idx].state == .Live
+        assert orch.cameras[idx].lkg.has_lkg
+        assert orch.cameras[idx].lkg.lkg_hash == last_hash
+
+        // Silent blackhole: server holds sfd open without sending any bytes
+        let (bh_st, bh_rx) = t_recv_exact_nonblock(cfd, 4096u64, 20u64)
+        assert bh_st == .WouldBlock
+        assert bh_rx.len() == 0u64
+
+        // Before stall_timeout_ms (3000ms), camera stays Live
+        let g_early = LinkOrchestrator.tick(mut orch, 42500u64)
+        assert g_early.len() == 0u64
+        assert orch.cameras[idx].state == .Live
+
+        // Past stall_timeout_ms (40099 + 3000 = 43099), tick detects stall and preserves LKG
+        let _ = LinkOrchestrator.tick(mut orch, 43500u64)
+        assert orch.cameras[idx].state == .Reconnecting
+        assert orch.cameras[idx].stall_count == 1u64
+        assert orch.total_stalls_detected == 1u64
+        assert orch.cameras[idx].lkg.has_lkg
+        assert orch.cameras[idx].lkg.lkg_hash == last_hash
+        assert LkgState.stale_age_ms(orch.cameras[idx].lkg, 43500u64) > 3000u64
+
+        t_close_fd(mut tr, cfd)
+        t_close_fd(mut tr, sfd)
+        t_close_fd(mut tr, lfd)
+        assert FdTracker.open_count(tr) == 0u64
+    }
+}
+
+test "loopback profile 5: Hard Drop + 4-Camera Outage Storm prioritizes LAN over WAN with spread retries" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = FdTracker.new()
+        let (lfd, port) = t_unwrap_pair(t_listen_loopback(mut tr))
+
+        let cfg = OrchestratorConfig.defaults()
+        cfg.max_concurrent_reconnects = 2u64
+        let orch = match LinkOrchestrator.new(cfg) {
+            .Ok(o) => o,
+            .Err(_) => { assert false; return },
+        }
+        let ids: Vec<str> = ["wan-north", "wan-south", "lan-east", "lan-west"]
+        let classes: Vec<LinkClass> = [.Wan, .Wan, .Lan, .Lan]
+        let cfds: Vec<i32> = []
+        let sfds: Vec<i32> = []
+
+        for i in 0u64..4u64 {
+            let _ = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, ids[i], classes[i], 25.0f64))
+            let c = t_unwrap_fd(t_connect_loopback(mut tr, port, 1000u64))
+            let s = t_unwrap_fd(t_accept_wait(mut tr, lfd, 1000u64))
+            let tx = t_make_frame_bytes(i + 10u64, 2048u64)
+            assert t_send_all(s, tx, 1000u64) is .Ok(())
+            let (st, rx) = t_recv_exact_nonblock(c, 2048u64, 1000u64)
+            assert st == .Frame
+            let h = fnv1a_64_bytes(rx)
+            assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, ids[i], 50000u64, rx.len(), h, true))
+            cfds.push(c)
+            sfds.push(s)
+        }
+
+        // Simultaneous hard drop: server closes all 4 peer sockets
+        for i in 0u64..4u64 {
+            t_close_fd(mut tr, sfds[i])
+        }
+
+        let retry_times: Vec<u64> = []
+        for i in 0u64..4u64 {
+            let (st, _) = t_recv_exact_nonblock(cfds[i], 2048u64, 500u64)
+            assert st == .PeerClosed
+            let r_at = t_unwrap_u64(LinkOrchestrator.on_disconnect(mut orch, ids[i], 51000u64, "tcp peer closed"))
+            retry_times.push(r_at)
+            assert orch.cameras[i].lkg.has_lkg
+            assert orch.cameras[i].state == .Reconnecting
+            t_close_fd(mut tr, cfds[i])
+        }
+
+        // Retry times are spread out (not all identical)
+        assert !(retry_times[0u64] == retry_times[1u64] && retry_times[2u64] == retry_times[3u64])
+
+        // Once all 4 are due, max_concurrent_reconnects = 2 grants LAN cameras FIRST
+        let grants = LinkOrchestrator.tick(mut orch, 90000u64)
+        assert grants.len() == 2u64
+        assert grants[0u64].link_class == .Lan
+        assert grants[1u64].link_class == .Lan
+
+        t_close_fd(mut tr, lfd)
+        assert FdTracker.open_count(tr) == 0u64
+    }
+}
+
+test "loopback profile 6: Full Recovery reconnects cleanly, updates LKG, resets failures, leaks 0 sockets" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = FdTracker.new()
+        let (lfd, port) = t_unwrap_pair(t_listen_loopback(mut tr))
+        let cfd1 = t_unwrap_fd(t_connect_loopback(mut tr, port, 1000u64))
+        let sfd1 = t_unwrap_fd(t_accept_wait(mut tr, lfd, 1000u64))
+
+        let orch = LinkOrchestrator.defaults()
+        let idx = t_unwrap_u64(LinkOrchestrator.add_camera(mut orch, "lan-recover", .Lan, 30.0f64))
+
+        // Initial live frame over connection 1
+        let tx1 = t_make_frame_bytes(1u64, 4096u64)
+        assert t_send_all(sfd1, tx1, 1000u64) is .Ok(())
+        let (st1, rx1) = t_recv_exact_nonblock(cfd1, 4096u64, 1000u64)
+        assert st1 == .Frame
+        let h1 = fnv1a_64_bytes(rx1)
+        assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "lan-recover", 60000u64, rx1.len(), h1, true))
+        assert orch.cameras[idx].lkg.lkg_seq == 1u64
+
+        // Drop connection 1
+        t_close_fd(mut tr, sfd1)
+        let (st_drop, _) = t_recv_exact_nonblock(cfd1, 4096u64, 500u64)
+        assert st_drop == .PeerClosed
+        t_close_fd(mut tr, cfd1)
+        let retry_at = t_unwrap_u64(LinkOrchestrator.on_disconnect(mut orch, "lan-recover", 61000u64, "rst"))
+        assert orch.cameras[idx].state == .Reconnecting
+        assert orch.cameras[idx].consecutive_failures == 1u32
+        assert orch.cameras[idx].attempt_count == 1u32
+
+        // Wait until retry_at, tick issues grant, reconnect over fresh TCP socket
+        let grants = LinkOrchestrator.tick(mut orch, retry_at)
+        assert grants.len() == 1u64
+        assert grants[0u64].camera_id == "lan-recover"
+
+        let cfd2 = t_unwrap_fd(t_connect_loopback(mut tr, port, 1000u64))
+        let sfd2 = t_unwrap_fd(t_accept_wait(mut tr, lfd, 1000u64))
+
+        // Deliver fresh frames over recovered connection 2
+        let tx2 = t_make_frame_bytes(2u64, 8192u64)
+        assert t_send_all(sfd2, tx2, 1000u64) is .Ok(())
+        let (st2, rx2) = t_recv_exact_nonblock(cfd2, 8192u64, 1000u64)
+        assert st2 == .Frame
+        let h2 = fnv1a_64_bytes(rx2)
+        assert h2 != h1
+        assert t_unwrap_bool(LinkOrchestrator.on_frame(mut orch, "lan-recover", retry_at + 20u64, rx2.len(), h2, true))
+        let _ = LinkOrchestrator.on_probe_sample(mut orch, "lan-recover", retry_at + 20u64, 2.0f64, false, 4500.0f64, 30.0f64)
+
+        assert orch.cameras[idx].state == .Live
+        assert orch.cameras[idx].consecutive_failures == 0u32
+        assert orch.cameras[idx].attempt_count == 0u32
+        assert !orch.cameras[idx].reconnect_in_flight
+        assert orch.cameras[idx].lkg.has_lkg
+        assert orch.cameras[idx].lkg.lkg_seq == 2u64
+        assert orch.cameras[idx].lkg.lkg_hash == h2
+        assert LkgState.stale_age_ms(orch.cameras[idx].lkg, retry_at + 20u64) == 0u64
+        assert orch.total_recoveries == 1u64
+
+        t_close_fd(mut tr, cfd2)
+        t_close_fd(mut tr, sfd2)
+        t_close_fd(mut tr, lfd)
+        assert FdTracker.open_count(tr) == 0u64
+    }
+}

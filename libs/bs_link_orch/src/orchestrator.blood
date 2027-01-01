@@ -1,0 +1,999 @@
+// SPDX-License-Identifier: MIT
+namespace bs_link_orch
+
+pub const DEFAULT_MAX_CONCURRENT_RECONNECTS: u64 = 2u64
+pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 5u32
+pub const DEFAULT_CIRCUIT_COOLDOWN_MS: u64 = 30000u64
+pub const DEFAULT_DOWN_HYSTERESIS: u32 = 3u32
+pub const DEFAULT_UP_HYSTERESIS: u32 = 5u32
+pub const DEFAULT_MAX_CAMERAS: u64 = 256u64
+pub const MAX_CAMERA_ID_LEN: u64 = 128u64
+pub const MAX_ERROR_LEN: u64 = 160u64
+
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const MAX_U64_VAL: u64 = 18446744073709551615u64
+
+@derive(Copy, Eq)
+pub enum ConnState {
+    Connecting,
+    Live,
+    Degraded,
+    Reconnecting,
+    Offline,
+}
+
+@derive(Copy, Eq)
+pub enum OrchError {
+    EmptyId,
+    IdTooLong,
+    InvalidIdByte,
+    DuplicateCamera,
+    CameraNotFound,
+    MaxCamerasReached,
+    InvalidConfig,
+}
+
+@derive(Copy)
+pub struct LkgState {
+    pub has_lkg: bool,
+    pub lkg_seq: u64,
+    pub lkg_timestamp_ms: u64,
+    pub lkg_bytes: u64,
+    pub lkg_hash: u64,
+    pub corrupt_rejected: u64,
+}
+
+@derive(Copy)
+pub struct OrchestratorConfig {
+    pub max_concurrent_reconnects: u64,
+    pub circuit_failure_threshold: u32,
+    pub circuit_cooldown_ms: u64,
+    pub down_hysteresis: u32,
+    pub up_hysteresis: u32,
+    pub max_cameras: u64,
+}
+
+pub struct CameraLink {
+    pub id: str,
+    pub link_class: LinkClass,
+    pub state: ConnState,
+    pub tier: TransportTier,
+    pub grade: LinkGrade,
+    pub metrics: LinkMetrics,
+    pub lkg: LkgState,
+    pub attempt_count: u32,
+    pub consecutive_failures: u32,
+    pub next_retry_at_ms: u64,
+    pub last_backoff_ms: u64,
+    pub last_error: str,
+    pub stall_timeout_ms: u64,
+    pub circuit_open_until_ms: u64,
+    pub last_seen_ms: u64,
+    pub has_seen: bool,
+    pub backoff_base_ms: u64,
+    pub backoff_max_ms: u64,
+    pub down_hysteresis: u32,
+    pub up_hysteresis: u32,
+    pub stable_grade_samples: u32,
+    pub pending_grade: LinkGrade,
+    pub tier_transitions: u64,
+    pub stall_count: u64,
+    pub reconnect_in_flight: bool,
+    priv prng_seed: u64,
+}
+
+pub struct RetryGrant {
+    pub camera_index: u64,
+    pub camera_id: str,
+    pub link_class: LinkClass,
+    pub attempt: u32,
+    pub target_tier: TransportTier,
+}
+
+pub struct LinkOrchestrator {
+    pub cameras: Vec<CameraLink>,
+    pub config: OrchestratorConfig,
+    pub total_grants_issued: u64,
+    pub total_stalls_detected: u64,
+    pub total_recoveries: u64,
+}
+
+pub fn ConnState.as_str(state: ConnState) -> str {
+    match state {
+        .Connecting => "connecting",
+        .Live => "live",
+        .Degraded => "degraded",
+        .Reconnecting => "reconnecting",
+        .Offline => "offline",
+    }
+}
+
+pub fn ConnState.banner_label(state: ConnState) -> str {
+    match state {
+        .Connecting => "CONNECTING",
+        .Live => "LIVE",
+        .Degraded => "DEGRADED",
+        .Reconnecting => "RECONNECTING",
+        .Offline => "OFFLINE",
+    }
+}
+
+pub fn fnv1a_64_bytes(data: [u8]) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    h
+}
+
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    h
+}
+
+pub fn is_valid_frame_payload(data: [u8]) -> bool {
+    if data.len() == 0u64 {
+        return false
+    }
+    if data.len() < 4u64 {
+        return true
+    }
+    let first = data[0u64]
+    let all_same = for i in 1u64..data.len() {
+        if data[i] != first {
+            break false
+        }
+    } else {
+        true
+    }
+    !all_same
+}
+
+pub fn LkgState.new() -> LkgState {
+    LkgState {
+        has_lkg: false,
+        lkg_seq: 0u64,
+        lkg_timestamp_ms: 0u64,
+        lkg_bytes: 0u64,
+        lkg_hash: 0u64,
+        corrupt_rejected: 0u64,
+    }
+}
+
+pub fn LkgState.record_frame(
+    mut lkg: LkgState,
+    now_ms: u64,
+    payload_len: u64,
+    hash: u64,
+    valid: bool,
+) -> bool {
+    if !valid || payload_len == 0u64 || hash == 0u64 {
+        lkg.corrupt_rejected = lkg.corrupt_rejected + 1u64
+        return false
+    }
+    lkg.has_lkg = true
+    lkg.lkg_seq = lkg.lkg_seq + 1u64
+    lkg.lkg_timestamp_ms = now_ms
+    lkg.lkg_bytes = payload_len
+    lkg.lkg_hash = hash
+    true
+}
+
+pub fn LkgState.stale_age_ms(lkg: LkgState, now_ms: u64) -> u64 {
+    if !lkg.has_lkg || now_ms <= lkg.lkg_timestamp_ms {
+        0u64
+    } else {
+        now_ms - lkg.lkg_timestamp_ms
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64_VAL - b { MAX_U64_VAL } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > MAX_U64_VAL / b { MAX_U64_VAL } else { a * b }
+}
+
+priv fn splitmix64(seed: u64) -> u64 {
+    let z = seed.wrapping_add(0x9e3779b97f4a7c15u64)
+    let x = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let y = (x ^ (x >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    y ^ (y >> 31u64)
+}
+
+pub fn decorrelated_jitter_ms(
+    stream_seed: u64,
+    attempt: u32,
+    prev_delay_ms: u64,
+    base_ms: u64,
+    max_ms: u64,
+) -> u64 {
+    let base = if base_ms == 0u64 { 1u64 } else { base_ms }
+    let cap = if max_ms < base { base } else { max_ms }
+    if cap == base {
+        return base
+    }
+    let prev = if prev_delay_ms < base { base } else { prev_delay_ms }
+    let tripled = sat_mul_u64(prev, 3u64)
+    let hi = if tripled > cap { cap } else { tripled }
+    let span = (hi - base) + 1u64
+    let mixed = stream_seed
+        ^ (attempt.to_u64().wrapping_mul(0x9e3779b97f4a7c15u64))
+        ^ (prev.wrapping_mul(0x517cc1b727220a95u64))
+    let rnd = splitmix64(mixed)
+    base + (rnd % span)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn matches_ci_at(s: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > s.len() {
+        return false
+    }
+    for i in 0u64..needle.len() {
+        if ascii_lower_byte(s.byte(pos + i)) != ascii_lower_byte(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_token_delim(b: u8) -> bool {
+    b <= 32u8 || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8 || b == 38u8 || b == 41u8 || b == 93u8 || b == 125u8
+}
+
+priv fn is_path_prefix_at(s: str, pos: u64) -> bool {
+    matches_ci_at(s, pos, "/users/")
+        || matches_ci_at(s, pos, "/home/")
+        || matches_ci_at(s, pos, "/var/")
+        || matches_ci_at(s, pos, "/tmp/")
+        || matches_ci_at(s, pos, "/etc/")
+        || matches_ci_at(s, pos, "/private/")
+        || matches_ci_at(s, pos, "/root/")
+        || matches_ci_at(s, pos, "/opt/")
+        || matches_ci_at(s, pos, "c:\\")
+        || matches_ci_at(s, pos, "d:\\")
+}
+
+priv fn secret_key_len_at(s: str, pos: u64) -> u64 {
+    if matches_ci_at(s, pos, "authorization:") { return 14u64 }
+    if matches_ci_at(s, pos, "password=") { return 9u64 }
+    if matches_ci_at(s, pos, "password:") { return 9u64 }
+    if matches_ci_at(s, pos, "passwd=") { return 7u64 }
+    if matches_ci_at(s, pos, "secret=") { return 7u64 }
+    if matches_ci_at(s, pos, "secret:") { return 7u64 }
+    if matches_ci_at(s, pos, "api_key=") { return 8u64 }
+    if matches_ci_at(s, pos, "apikey=") { return 7u64 }
+    if matches_ci_at(s, pos, "token=") { return 6u64 }
+    if matches_ci_at(s, pos, "token:") { return 6u64 }
+    if matches_ci_at(s, pos, "bearer ") { return 7u64 }
+    if matches_ci_at(s, pos, "basic ") { return 6u64 }
+    0u64
+}
+
+pub fn sanitize_error(raw: str) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(if n > MAX_ERROR_LEN { MAX_ERROR_LEN } else { n })
+    let i = 0u64
+    while i < n && out.len() < MAX_ERROR_LEN {
+        if matches_ci_at(raw, i, "://") {
+            out.push_str("://")
+            i = i + 3u64
+            let auth_end = i
+            let at_pos = n
+            while auth_end < n {
+                let b = raw.byte(auth_end)
+                if b == 64u8 {
+                    at_pos = auth_end
+                }
+                if b == 47u8 || b == 63u8 || b == 35u8 || b <= 32u8 {
+                    break
+                }
+                auth_end = auth_end + 1u64
+            }
+            if at_pos < auth_end {
+                out.push_str("[REDACTED]@")
+                i = at_pos + 1u64
+            }
+            continue
+        }
+        let sk_len = secret_key_len_at(raw, i)
+        if sk_len > 0u64 {
+            for k in 0u64..sk_len {
+                if out.len() < MAX_ERROR_LEN {
+                    out.push_byte(raw.byte(i + k))
+                }
+            }
+            i = i + sk_len
+            while i < n && raw.byte(i) == 32u8 {
+                if out.len() < MAX_ERROR_LEN {
+                    out.push_byte(32u8)
+                }
+                i = i + 1u64
+            }
+            if out.len() + 10u64 <= MAX_ERROR_LEN {
+                out.push_str("[REDACTED]")
+            }
+            while i < n && !is_token_delim(raw.byte(i)) {
+                i = i + 1u64
+            }
+            continue
+        }
+        if is_path_prefix_at(raw, i) {
+            if out.len() + 15u64 <= MAX_ERROR_LEN {
+                out.push_str("[REDACTED_PATH]")
+            }
+            while i < n && !is_token_delim(raw.byte(i)) {
+                i = i + 1u64
+            }
+            continue
+        }
+        let b = raw.byte(i)
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn OrchestratorConfig.defaults() -> OrchestratorConfig {
+    OrchestratorConfig {
+        max_concurrent_reconnects: DEFAULT_MAX_CONCURRENT_RECONNECTS,
+        circuit_failure_threshold: DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+        circuit_cooldown_ms: DEFAULT_CIRCUIT_COOLDOWN_MS,
+        down_hysteresis: DEFAULT_DOWN_HYSTERESIS,
+        up_hysteresis: DEFAULT_UP_HYSTERESIS,
+        max_cameras: DEFAULT_MAX_CAMERAS,
+    }
+}
+
+pub fn CameraLink.new(id: str, link_class: LinkClass, fps_target: f64) -> CameraLink {
+    let thr = LinkClass.thresholds(link_class)
+    CameraLink {
+        id: id.clone(),
+        link_class: link_class,
+        state: .Connecting,
+        tier: .HdWs,
+        grade: .Offline,
+        metrics: LinkMetrics.new(fps_target),
+        lkg: LkgState.new(),
+        attempt_count: 0u32,
+        consecutive_failures: 0u32,
+        next_retry_at_ms: 0u64,
+        last_backoff_ms: 0u64,
+        last_error: "",
+        stall_timeout_ms: thr.default_stall_timeout_ms,
+        circuit_open_until_ms: 0u64,
+        last_seen_ms: 0u64,
+        has_seen: false,
+        backoff_base_ms: thr.default_backoff_base_ms,
+        backoff_max_ms: thr.default_backoff_max_ms,
+        down_hysteresis: DEFAULT_DOWN_HYSTERESIS,
+        up_hysteresis: DEFAULT_UP_HYSTERESIS,
+        stable_grade_samples: 0u32,
+        pending_grade: .Excellent,
+        tier_transitions: 0u64,
+        stall_count: 0u64,
+        reconnect_in_flight: false,
+        prng_seed: fnv1a_64_str(id),
+    }
+}
+
+priv fn validate_camera_id(id: str) -> Result<(), OrchError> {
+    if id.len() == 0u64 {
+        return .Err(.EmptyId)
+    }
+    if id.len() > MAX_CAMERA_ID_LEN {
+        return .Err(.IdTooLong)
+    }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return .Err(.InvalidIdByte)
+        }
+    }
+    .Ok(())
+}
+
+priv fn apply_grade_hysteresis(mut cam: CameraLink, grade: LinkGrade) {
+    cam.grade = grade
+    let target = TransportTier.from_grade(grade)
+    if target == cam.tier {
+        cam.stable_grade_samples = 0u32
+        cam.pending_grade = grade
+        return
+    }
+    let cur_rank = TransportTier.rank(cam.tier)
+    let tgt_rank = TransportTier.rank(target)
+    let prev_rank = TransportTier.rank(TransportTier.from_grade(cam.pending_grade))
+    let same_dir = (tgt_rank < cur_rank && prev_rank < cur_rank)
+        || (tgt_rank > cur_rank && prev_rank > cur_rank)
+    if same_dir {
+        cam.stable_grade_samples = cam.stable_grade_samples + 1u32
+    } else {
+        cam.stable_grade_samples = 1u32
+    }
+    cam.pending_grade = grade
+    let next_tier = recommend_tier(
+        cam.tier,
+        grade,
+        cam.stable_grade_samples,
+        cam.down_hysteresis,
+        cam.up_hysteresis,
+    )
+    if next_tier != cam.tier {
+        cam.tier = next_tier
+        cam.tier_transitions = cam.tier_transitions + 1u64
+        cam.stable_grade_samples = 0u32
+    }
+}
+
+priv fn schedule_failure(
+    mut cam: CameraLink,
+    cfg: OrchestratorConfig,
+    now_ms: u64,
+    reason: str,
+) -> u64 {
+    cam.tier = .OfflineLkg
+    cam.grade = .Offline
+    cam.reconnect_in_flight = false
+    cam.stable_grade_samples = 0u32
+    LinkMetrics.reset_frame_clock(mut cam.metrics)
+    cam.last_error = sanitize_error(reason)
+    cam.attempt_count = cam.attempt_count + 1u32
+    cam.consecutive_failures = cam.consecutive_failures + 1u32
+    let delay = decorrelated_jitter_ms(
+        cam.prng_seed,
+        cam.attempt_count,
+        cam.last_backoff_ms,
+        cam.backoff_base_ms,
+        cam.backoff_max_ms,
+    )
+    cam.last_backoff_ms = delay
+    let retry_at = sat_add_u64(now_ms, delay)
+    if cfg.circuit_failure_threshold > 0u32 && cam.consecutive_failures >= cfg.circuit_failure_threshold {
+        cam.state = .Offline
+        let open_until = sat_add_u64(now_ms, cfg.circuit_cooldown_ms)
+        cam.circuit_open_until_ms = open_until
+        cam.next_retry_at_ms = if open_until > retry_at { open_until } else { retry_at }
+    } else {
+        cam.state = .Reconnecting
+        cam.next_retry_at_ms = retry_at
+    }
+    cam.next_retry_at_ms
+}
+
+pub fn LinkOrchestrator.new(config: OrchestratorConfig) -> Result<LinkOrchestrator, OrchError> {
+    if config.max_concurrent_reconnects == 0u64 || config.max_cameras == 0u64 {
+        return .Err(.InvalidConfig)
+    }
+    .Ok(LinkOrchestrator {
+        cameras: [],
+        config: config,
+        total_grants_issued: 0u64,
+        total_stalls_detected: 0u64,
+        total_recoveries: 0u64,
+    })
+}
+
+pub fn LinkOrchestrator.defaults() -> LinkOrchestrator {
+    LinkOrchestrator {
+        cameras: [],
+        config: OrchestratorConfig.defaults(),
+        total_grants_issued: 0u64,
+        total_stalls_detected: 0u64,
+        total_recoveries: 0u64,
+    }
+}
+
+pub fn LinkOrchestrator.find_index(orch: LinkOrchestrator, id: str) -> Option<u64> {
+    for i in 0u64..orch.cameras.len() {
+        if orch.cameras[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn LinkOrchestrator.add_camera(
+    mut orch: LinkOrchestrator,
+    id: str,
+    link_class: LinkClass,
+    fps_target: f64,
+) -> Result<u64, OrchError> {
+    validate_camera_id(id)?
+    if orch.cameras.len() >= orch.config.max_cameras {
+        return .Err(.MaxCamerasReached)
+    }
+    match LinkOrchestrator.find_index(orch, id) {
+        .Some(_) => return .Err(.DuplicateCamera),
+        .None => {},
+    }
+    let cam = CameraLink.new(id, link_class, fps_target)
+    cam.down_hysteresis = orch.config.down_hysteresis
+    cam.up_hysteresis = orch.config.up_hysteresis
+    let idx = orch.cameras.len()
+    orch.cameras.push(move cam)
+    .Ok(idx)
+}
+
+pub fn LinkOrchestrator.on_frame(
+    mut orch: LinkOrchestrator,
+    id: str,
+    now_ms: u64,
+    payload_len: u64,
+    hash: u64,
+    valid: bool,
+) -> Result<bool, OrchError> {
+    let idx = match LinkOrchestrator.find_index(orch, id) {
+        .Some(i) => i,
+        .None => return .Err(.CameraNotFound),
+    }
+    let accepted = LkgState.record_frame(mut orch.cameras[idx].lkg, now_ms, payload_len, hash, valid)
+    if !accepted {
+        LinkMetrics.record_drop(mut orch.cameras[idx].metrics)
+        return .Ok(false)
+    }
+    let was_down = orch.cameras[idx].state == .Reconnecting || orch.cameras[idx].state == .Offline
+    if was_down {
+        LinkMetrics.reset_frame_clock(mut orch.cameras[idx].metrics)
+    }
+    LinkMetrics.record_frame_arrival(mut orch.cameras[idx].metrics, now_ms, payload_len)
+    orch.cameras[idx].last_seen_ms = now_ms
+    orch.cameras[idx].has_seen = true
+    if was_down || orch.cameras[idx].state == .Connecting {
+        if was_down {
+            orch.total_recoveries = orch.total_recoveries + 1u64
+        }
+        orch.cameras[idx].consecutive_failures = 0u32
+        orch.cameras[idx].attempt_count = 0u32
+        orch.cameras[idx].last_backoff_ms = 0u64
+        orch.cameras[idx].next_retry_at_ms = 0u64
+        orch.cameras[idx].circuit_open_until_ms = 0u64
+        orch.cameras[idx].reconnect_in_flight = false
+        orch.cameras[idx].last_error = ""
+        if orch.cameras[idx].tier == .OfflineLkg {
+            let g0 = classify_grade(orch.cameras[idx].link_class, orch.cameras[idx].metrics)
+            orch.cameras[idx].tier = if g0 == .Offline { .HdWs } else { TransportTier.from_grade(g0) }
+        }
+    }
+    let grade = classify_grade(orch.cameras[idx].link_class, orch.cameras[idx].metrics)
+    apply_grade_hysteresis(mut orch.cameras[idx], grade)
+    orch.cameras[idx].state = if grade == .Degraded || orch.cameras[idx].tier == .SnapPoll {
+        .Degraded
+    } else {
+        .Live
+    }
+    .Ok(true)
+}
+
+pub fn LinkOrchestrator.on_probe_sample(
+    mut orch: LinkOrchestrator,
+    id: str,
+    now_ms: u64,
+    rtt_ms: f64,
+    dropped: bool,
+    throughput_kbps: f64,
+    fps_actual: f64,
+) -> Result<LinkGrade, OrchError> {
+    let _ = now_ms
+    let idx = match LinkOrchestrator.find_index(orch, id) {
+        .Some(i) => i,
+        .None => return .Err(.CameraNotFound),
+    }
+    LinkMetrics.record_probe(mut orch.cameras[idx].metrics, rtt_ms, dropped, throughput_kbps, fps_actual)
+    let st = orch.cameras[idx].state
+    if st != .Reconnecting && st != .Offline {
+        let grade = classify_grade(orch.cameras[idx].link_class, orch.cameras[idx].metrics)
+        apply_grade_hysteresis(mut orch.cameras[idx], grade)
+        if st == .Live || st == .Degraded {
+            orch.cameras[idx].state = if grade == .Degraded || orch.cameras[idx].tier == .SnapPoll {
+                .Degraded
+            } else {
+                .Live
+            }
+        }
+    }
+    .Ok(orch.cameras[idx].grade)
+}
+
+pub fn LinkOrchestrator.on_disconnect(
+    mut orch: LinkOrchestrator,
+    id: str,
+    now_ms: u64,
+    reason: str,
+) -> Result<u64, OrchError> {
+    let idx = match LinkOrchestrator.find_index(orch, id) {
+        .Some(i) => i,
+        .None => return .Err(.CameraNotFound),
+    }
+    let next_at = schedule_failure(mut orch.cameras[idx], orch.config, now_ms, reason)
+    .Ok(next_at)
+}
+
+pub fn LinkOrchestrator.on_error(
+    mut orch: LinkOrchestrator,
+    id: str,
+    now_ms: u64,
+    err_msg: str,
+) -> Result<u64, OrchError> {
+    LinkOrchestrator.on_disconnect(mut orch, id, now_ms, err_msg)
+}
+
+pub fn LinkOrchestrator.force_reconnect(
+    mut orch: LinkOrchestrator,
+    id: str,
+    now_ms: u64,
+) -> Result<(), OrchError> {
+    let idx = match LinkOrchestrator.find_index(orch, id) {
+        .Some(i) => i,
+        .None => return .Err(.CameraNotFound),
+    }
+    orch.cameras[idx].state = .Reconnecting
+    orch.cameras[idx].tier = .OfflineLkg
+    orch.cameras[idx].grade = .Offline
+    orch.cameras[idx].circuit_open_until_ms = 0u64
+    orch.cameras[idx].last_backoff_ms = 0u64
+    orch.cameras[idx].next_retry_at_ms = now_ms
+    orch.cameras[idx].reconnect_in_flight = false
+    .Ok(())
+}
+
+priv fn is_higher_priority_candidate(
+    orch: LinkOrchestrator,
+    a_idx: u64,
+    b_idx: u64,
+) -> bool {
+    let pa = LinkClass.priority(orch.cameras[a_idx].link_class)
+    let pb = LinkClass.priority(orch.cameras[b_idx].link_class)
+    if pa != pb {
+        return pa < pb
+    }
+    let ta = orch.cameras[a_idx].next_retry_at_ms
+    let tb = orch.cameras[b_idx].next_retry_at_ms
+    if ta != tb {
+        return ta < tb
+    }
+    a_idx < b_idx
+}
+
+pub fn LinkOrchestrator.tick(mut orch: LinkOrchestrator, now_ms: u64) -> Vec<RetryGrant> {
+    for i in 0u64..orch.cameras.len() {
+        let st = orch.cameras[i].state
+        if (st == .Live || st == .Degraded)
+            && orch.cameras[i].has_seen
+            && now_ms > orch.cameras[i].last_seen_ms
+            && (now_ms - orch.cameras[i].last_seen_ms) >= orch.cameras[i].stall_timeout_ms
+        {
+            orch.cameras[i].stall_count = orch.cameras[i].stall_count + 1u64
+            orch.total_stalls_detected = orch.total_stalls_detected + 1u64
+            let _ = schedule_failure(mut orch.cameras[i], orch.config, now_ms, "stream stalled")
+        } else if st == .Offline
+            && orch.cameras[i].circuit_open_until_ms > 0u64
+            && now_ms >= orch.cameras[i].circuit_open_until_ms
+        {
+            orch.cameras[i].state = .Reconnecting
+            orch.cameras[i].circuit_open_until_ms = 0u64
+        }
+    }
+
+    let in_flight = 0u64
+    for i in 0u64..orch.cameras.len() {
+        if orch.cameras[i].reconnect_in_flight {
+            in_flight = in_flight + 1u64
+        }
+    }
+    let budget = if orch.config.max_concurrent_reconnects > in_flight {
+        orch.config.max_concurrent_reconnects - in_flight
+    } else {
+        0u64
+    }
+    if budget == 0u64 {
+        return []
+    }
+
+    let eligible: Vec<u64> = []
+    for i in 0u64..orch.cameras.len() {
+        if orch.cameras[i].state == .Reconnecting
+            && !orch.cameras[i].reconnect_in_flight
+            && now_ms >= orch.cameras[i].next_retry_at_ms
+        {
+            eligible.push(i)
+        }
+    }
+
+    let grants: Vec<RetryGrant> = Vec.with_capacity(budget)
+    let used: Vec<bool> = Vec.with_capacity(eligible.len())
+    for _ in 0u64..eligible.len() {
+        used.push(false)
+    }
+
+    while grants.len() < budget {
+        let best_pos = eligible.len()
+        for j in 0u64..eligible.len() {
+            if used[j] {
+                continue
+            }
+            if best_pos == eligible.len()
+                || is_higher_priority_candidate(orch, eligible[j], eligible[best_pos])
+            {
+                best_pos = j
+            }
+        }
+        if best_pos == eligible.len() {
+            break
+        }
+        used[best_pos] = true
+        let ci = eligible[best_pos]
+        orch.cameras[ci].reconnect_in_flight = true
+        orch.total_grants_issued = orch.total_grants_issued + 1u64
+        let target_tier: TransportTier = if orch.cameras[ci].link_class == .Lan { .HdWs } else { .SdMse }
+        grants.push(RetryGrant {
+            camera_index: ci,
+            camera_id: orch.cameras[ci].id.clone(),
+            link_class: orch.cameras[ci].link_class,
+            attempt: orch.cameras[ci].attempt_count,
+            target_tier: target_tier,
+        })
+    }
+    grants
+}
+
+priv fn round_nonneg_u64(v: f64) -> u64 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        0u64
+    } else if v > 1000000000.0f64 {
+        1000000000u64
+    } else {
+        (v + 0.5f64).to_u64()
+    }
+}
+
+priv fn retry_in_ms_of(cam: CameraLink, now_ms: u64) -> u64 {
+    if (cam.state == .Reconnecting || cam.state == .Offline) && cam.next_retry_at_ms > now_ms {
+        cam.next_retry_at_ms - now_ms
+    } else {
+        0u64
+    }
+}
+
+pub fn camera_status_banner(cam: CameraLink, now_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    let cls = LinkClass.banner_tag(cam.link_class)
+    match cam.state {
+        .Live => {
+            out.push_str("LIVE · ")
+            out.push_str(cls)
+            out.push_str(" · ")
+            out.push_u64(round_nonneg_u64(cam.metrics.rtt_ms))
+            out.push_str("ms · ")
+            out.push_u64(round_nonneg_u64(cam.metrics.throughput_kbps))
+            out.push_str("kbps")
+        },
+        .Degraded => {
+            out.push_str("DEGRADED · ")
+            out.push_str(cls)
+            out.push_str(" · ")
+            out.push_u64(round_nonneg_u64(cam.metrics.rtt_ms))
+            out.push_str("ms · STEPPED DOWN TO ")
+            out.push_str(TransportTier.banner_label(cam.tier))
+        },
+        .Reconnecting => {
+            let rem_ms = retry_in_ms_of(cam, now_ms)
+            let rem_s = (rem_ms + 999u64) / 1000u64
+            out.push_str("RECONNECTING #")
+            out.push_u64(cam.attempt_count.to_u64())
+            out.push_str(" IN ")
+            out.push_u64(rem_s)
+            out.push_str("s · ")
+            if cam.lkg.has_lkg {
+                let stale_s = LkgState.stale_age_ms(cam.lkg, now_ms) / 1000u64
+                out.push_str("LAST SEEN ")
+                out.push_u64(stale_s)
+                out.push_str("s AGO")
+            } else {
+                out.push_str("NO LKG")
+            }
+        },
+        .Offline => {
+            out.push_str("OFFLINE · ")
+            out.push_str(cls)
+            out.push_str(" · ")
+            if cam.lkg.has_lkg {
+                let stale_s = LkgState.stale_age_ms(cam.lkg, now_ms) / 1000u64
+                out.push_str("LAST SEEN ")
+                out.push_u64(stale_s)
+                out.push_str("s AGO")
+            } else {
+                out.push_str("NO SIGNAL")
+            }
+        },
+        .Connecting => {
+            out.push_str("CONNECTING · ")
+            out.push_str(cls)
+        },
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_lower_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 || b == 127u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower_nibble(b >> 4u8))
+            out.push_byte(hex_lower_nibble(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        out.push_byte(48u8)
+        return
+    }
+    let clamped = if v > 100000000.0f64 { 100000000.0f64 } else { v }
+    let scaled = ((clamped * 100.0f64) + 0.5f64).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    out.push_u64(whole)
+    if frac == 0u64 {
+        return
+    }
+    out.push_byte(46u8)
+    let d1 = (frac / 10u64) % 10u64
+    let d2 = frac % 10u64
+    out.push_byte(48u8 + d1.to_u8())
+    if d2 != 0u64 {
+        out.push_byte(48u8 + d2.to_u8())
+    }
+}
+
+priv fn push_camera_link_json(mut out: std.bytes.Bytes, cam: CameraLink, now_ms: u64) {
+    let stale_ms = LkgState.stale_age_ms(cam.lkg, now_ms)
+    let retry_in = retry_in_ms_of(cam, now_ms)
+    let banner = camera_status_banner(cam, now_ms)
+    let clean_err = sanitize_error(cam.last_error)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, cam.id)
+    out.push_str(",\"link_class\":")
+    push_json_str(mut out, LinkClass.as_str(cam.link_class))
+    out.push_str(",\"state\":")
+    push_json_str(mut out, ConnState.as_str(cam.state))
+    out.push_str(",\"grade\":")
+    push_json_str(mut out, LinkGrade.as_str(cam.grade))
+    out.push_str(",\"signal_bars\":")
+    out.push_u64(LinkGrade.signal_bars(cam.grade).to_u64())
+    out.push_str(",\"tier\":")
+    push_json_str(mut out, TransportTier.as_str(cam.tier))
+    out.push_str(",\"rtt_ms\":")
+    push_json_f64(mut out, cam.metrics.rtt_ms)
+    out.push_str(",\"jitter_ms\":")
+    push_json_f64(mut out, cam.metrics.jitter_ms)
+    out.push_str(",\"loss_pct\":")
+    push_json_f64(mut out, cam.metrics.loss_pct)
+    out.push_str(",\"throughput_kbps\":")
+    push_json_f64(mut out, cam.metrics.throughput_kbps)
+    out.push_str(",\"fps_actual\":")
+    push_json_f64(mut out, cam.metrics.fps_actual)
+    out.push_str(",\"fps_target\":")
+    push_json_f64(mut out, cam.metrics.fps_target)
+    out.push_str(",\"lkg_valid\":")
+    push_json_bool(mut out, cam.lkg.has_lkg)
+    out.push_str(",\"lkg_seq\":")
+    out.push_u64(cam.lkg.lkg_seq)
+    out.push_str(",\"lkg_bytes\":")
+    out.push_u64(cam.lkg.lkg_bytes)
+    out.push_str(",\"corrupt_rejected\":")
+    out.push_u64(cam.lkg.corrupt_rejected)
+    out.push_str(",\"last_seen_ms\":")
+    out.push_u64(cam.last_seen_ms)
+    out.push_str(",\"stale_age_ms\":")
+    out.push_u64(stale_ms)
+    out.push_str(",\"retry_attempt\":")
+    out.push_u64(cam.attempt_count.to_u64())
+    out.push_str(",\"retry_in_ms\":")
+    out.push_u64(retry_in)
+    out.push_str(",\"consecutive_failures\":")
+    out.push_u64(cam.consecutive_failures.to_u64())
+    out.push_str(",\"last_error\":")
+    push_json_str(mut out, clean_err)
+    out.push_str(",\"status_banner\":")
+    push_json_str(mut out, banner)
+    out.push_byte(125u8)
+}
+
+pub fn camera_link_json(cam: CameraLink, now_ms: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    push_camera_link_json(mut out, cam, now_ms)
+    out.into_str_lossy()
+}
+
+pub fn summary_json(orch: LinkOrchestrator, now_ms: u64) -> str {
+    let live = 0u64
+    let degraded = 0u64
+    let reconnecting = 0u64
+    let offline = 0u64
+    let connecting = 0u64
+    for i in 0u64..orch.cameras.len() {
+        match orch.cameras[i].state {
+            .Live => { live = live + 1u64 },
+            .Degraded => { degraded = degraded + 1u64 },
+            .Reconnecting => { reconnecting = reconnecting + 1u64 },
+            .Offline => { offline = offline + 1u64 },
+            .Connecting => { connecting = connecting + 1u64 },
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64 + (orch.cameras.len() * 512u64))
+    out.push_str("{\"schema_version\":\"bs.link_orch.v1\",\"total\":")
+    out.push_u64(orch.cameras.len())
+    out.push_str(",\"live\":")
+    out.push_u64(live)
+    out.push_str(",\"degraded\":")
+    out.push_u64(degraded)
+    out.push_str(",\"reconnecting\":")
+    out.push_u64(reconnecting)
+    out.push_str(",\"offline\":")
+    out.push_u64(offline)
+    out.push_str(",\"connecting\":")
+    out.push_u64(connecting)
+    out.push_str(",\"max_concurrent_reconnects\":")
+    out.push_u64(orch.config.max_concurrent_reconnects)
+    out.push_str(",\"total_grants_issued\":")
+    out.push_u64(orch.total_grants_issued)
+    out.push_str(",\"total_stalls_detected\":")
+    out.push_u64(orch.total_stalls_detected)
+    out.push_str(",\"total_recoveries\":")
+    out.push_u64(orch.total_recoveries)
+    out.push_str(",\"cameras\":[")
+    for i in 0u64..orch.cameras.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_camera_link_json(mut out, orch.cameras[i], now_ms)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
