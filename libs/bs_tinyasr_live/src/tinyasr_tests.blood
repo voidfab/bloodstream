@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: MIT
+namespace bs_tinyasr_live
+
+priv const T_BACKLOG: i32 = 8i32
+
+@derive(Copy)
+priv struct FdTracker {
+    pub opened: u64,
+    pub closed: u64,
+}
+
+priv fn FdTracker.new() -> FdTracker {
+    FdTracker { opened: 0u64, closed: 0u64 }
+}
+
+priv fn FdTracker.open_count(tr: FdTracker) -> u64 {
+    if tr.opened >= tr.closed { tr.opened - tr.closed } else { 0u64 }
+}
+
+priv fn t_close_fd(mut tr: FdTracker, raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+        tr.closed += 1u64
+    }
+}
+
+priv fn t_listen_loopback(mut tr: FdTracker) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: T_BACKLOG },
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err("listen_failed"),
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return .Err("nb_failed")
+    }
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("port_failed")
+        },
+    }
+    tr.opened += 1u64
+    .Ok((std.os.into_raw(move listener), port))
+}
+
+priv fn t_accept_nb(mut tr: FdTracker, lfd: i32, deadline_ns: u64) -> Option<i32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let l = std.os.from_raw(lfd)
+        let res: Result<Option<i32>, str> = try {
+            let cli = std.sys.Net.accept_nonblocking(l)?
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(cli, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move cli)
+                .Err("accept_nb_failed")
+            } else {
+                tr.opened += 1u64
+                .Ok(.Some(std.os.into_raw(move cli)))
+            }
+        } catch {
+            err => if is_retryable_io(err) { .Ok(.None) } else { .Err("accept_failed") },
+        }
+        let _ = std.os.into_raw(move l)
+        match res {
+            .Ok(.Some(cfd)) => return .Some(cfd),
+            .Ok(.None) => {
+                if !poll_fd_until(lfd, false, deadline_ns) {
+                    return .None
+                }
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn t_read_http_req(cfd: i32, deadline_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let hdr_end = 0u64
+    let found_hdr = false
+    let expected_body = 0u64
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let f = std.os.from_raw(cfd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, 4096u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+                for i in 0u64..chunk.len() {
+                    out.push_byte(chunk.byte(i))
+                }
+                if !found_hdr && out.len() >= 4u64 {
+                    match find_header_end(out) {
+                        .Some(hend) => {
+                            found_hdr = true
+                            hdr_end = hend + 4u64
+                            let hdr_b = std.bytes.Bytes.with_capacity(hend)
+                            for i in 0u64..hend {
+                                hdr_b.push_byte(out.byte(i))
+                            }
+                            let hdr_s = hdr_b.into_str_lossy()
+                            if hdr_s.contains("Content-Length: ") {
+                                let needle = "Content-Length: "
+                                let pos = 0u64
+                                while pos + needle.len() <= hend {
+                                    let ok_m = for k in 0u64..needle.len() {
+                                        if hdr_s.byte(pos + k) != needle.byte(k) {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if ok_m {
+                                        let p = pos + needle.len()
+                                        let acc = 0u64
+                                        while p < hend && hdr_s.byte(p) >= 48u8 && hdr_s.byte(p) <= 57u8 {
+                                            acc = (acc * 10u64) + (hdr_s.byte(p) - 48u8).to_u64()
+                                            p += 1u64
+                                        }
+                                        expected_body = acc
+                                        break
+                                    }
+                                    pos += 1u64
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if found_hdr && (out.len() - hdr_end) >= expected_body {
+                    break
+                }
+            },
+            .Err(err) => {
+                if !is_retryable_io(err) || !poll_fd_until(cfd, false, deadline_ns) {
+                    break
+                }
+            },
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn t_wait_peer_eof(cfd: i32, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while poll_fd_until(cfd, false, deadline_ns) {
+        let sink = std.bytes.Bytes.with_capacity(64u64)
+        let f = std.os.from_raw(cfd)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut sink, 64u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(0u64) => break,
+            .Ok(_) => {},
+            .Err(err) => {
+                if !is_retryable_io(err) {
+                    break
+                }
+            },
+        }
+    }
+}
+
+priv fn t_send_str(cfd: i32, data: str, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_str(data)
+    let _ = send_all_deadline(cfd, b, deadline_ns)
+}
+
+priv fn t_make_http_200(body: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(96u64 + body.len())
+    b.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    b.into_str_lossy()
+}
+
+priv fn t_loopback_url(port: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(28u64)
+    b.push_str("http://127.0.0.1:")
+    b.push_u64(port.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn t_sample_pcm16() -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(16u64)
+    out.push(-32768i16)
+    out.push(-16384i16)
+    out.push(-1i16)
+    out.push(0i16)
+    out.push(1i16)
+    out.push(1024i16)
+    out.push(16384i16)
+    out.push(32767i16)
+    out
+}
+
+test "unit: model catalog covers INT4 Zipformer packs and auto tinylid router" {
+    let catalog = tinyasr_model_catalog()
+    assert catalog.len() == 7u64
+    assert is_supported_language("en")
+    assert is_supported_language("ES")
+    assert is_supported_language(" fr ")
+    assert is_supported_language("de")
+    assert is_supported_language("ja")
+    assert is_supported_language("zh")
+    assert is_supported_language("auto")
+    assert !is_supported_language("xx")
+    assert !is_supported_language("")
+    assert !is_supported_language("en;rm -rf /")
+
+    match lookup_model_spec("en") {
+        .Some(spec) => {
+            assert spec.model_id == "tinyasr-zipformer-en-int4"
+            assert spec.quantization == "int4"
+            assert spec.approx_mb >= 30u32 && spec.approx_mb <= 38u32
+            assert spec.ram_mb >= 110u32 && spec.ram_mb <= 135u32
+            assert spec.sample_rate_hz == 16000u32
+            assert spec.supports_vad
+            assert spec.supports_punctuation
+            assert spec.supports_context_bias
+            assert !spec.uses_tinylid
+        },
+        .None => assert false,
+    }
+    match lookup_model_spec("AUTO") {
+        .Some(spec) => {
+            assert spec.uses_tinylid
+            assert spec.sample_rate_hz == 16000u32
+        },
+        .None => assert false,
+    }
+}
+
+test "unit: context term sanitization strips injection, deduplicates, and caps 64 x 48" {
+    let raw: Vec<str> = [
+        "  front_porch  ",
+        "FedEx\r\n",
+        "fedex",
+        "porch\r\nX-Inject: evil",
+        "",
+        "   \t\r\n  ",
+        "Amazon\"\\`drop",
+        "a_very_long_camera_zone_name_exceeding_forty_eight_bytes_limit_1234567890",
+    ]
+    let clean = sanitize_context_terms(raw)
+    assert clean.len() == 5u64
+    assert clean[0u64] == "front_porch"
+    assert clean[1u64] == "FedEx"
+    assert clean[2u64] == "porch X-Inject: evil"
+    assert !clean[2u64].contains("\r")
+    assert !clean[2u64].contains("\n")
+    assert clean[3u64] == "Amazondrop"
+    assert clean[4u64].len() == MAX_CONTEXT_TERM_LEN
+
+    // Cap at 64 unique terms
+    let many: Vec<str> = Vec.with_capacity(80u64)
+    for i in 0u64..80u64 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("zone_")
+        b.push_u64(i)
+        many.push(b.into_str_lossy())
+    }
+    let capped = sanitize_context_terms(many)
+    assert capped.len() == MAX_CONTEXT_TERMS
+}
+
+test "unit: PCM16 LE <-> base64 roundtrip and strict bounded decoder guards" {
+    let pcm = t_sample_pcm16()
+    let b64 = match base64_encode_pcm16_le(pcm) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let roundtrip = match base64_decode_pcm16_le(b64, 64u64) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert roundtrip.len() == pcm.len()
+    for i in 0u64..pcm.len() {
+        assert roundtrip[i] == pcm[i]
+    }
+    // Bounds, malformed, and odd-byte checks
+    assert base64_decode_bounded(b64, 4u64).is_err()
+    assert base64_decode_bounded("!!!not_b64!!", 64u64).is_err()
+    assert base64_decode_bounded("ABC", 64u64).is_err()
+    // 3 bytes ("AAAA") -> odd byte length ("AQID" = 3 bytes) rejected by PCM16 decoder
+    assert base64_decode_pcm16_le("AQID", 64u64).is_err()
+}
+
+test "unit: request encoding, response/health parsing, and error secret/path redaction" {
+    let pcm = t_sample_pcm16()
+    let terms: Vec<str> = ["front_porch", "FedEx", "package"]
+    let req = match TinyAsrRequest.from_pcm16_samples("req-001", "EN", pcm, terms) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let enc = match encode_request_json(req) {
+        .Ok(j) => j,
+        .Err(_) => { assert false; return },
+    }
+    assert enc.contains("\"schema\":\"sn.tinyasr.v1\"")
+    assert enc.contains("\"request_id\":\"req-001\"")
+    assert enc.contains("\"language\":\"en\"")
+    assert enc.contains("\"sample_rate_hz\":16000")
+    assert enc.contains("\"context_terms\":[\"front_porch\",\"FedEx\",\"package\"]")
+
+    // Reject invalid sample rate and unsupported language
+    let bad_req = TinyAsrRequest.new("req-bad", "xx", req.pcm16_b64)
+    assert encode_request_json(bad_req).is_err()
+    let bad_sr = TinyAsrRequest.new("req-bad-sr", "en", req.pcm16_b64)
+    bad_sr.sample_rate_hz = 4000u32
+    assert encode_request_json(bad_sr).is_err()
+
+    // Error redaction strips host paths, tokens, and credentials from sidecar error strings
+    let dirty_json = "{\"ok\":false,\"engine\":\"tinyasr_zipformer_int4\",\"language\":\"en\",\"lang_confidence\":0.0,\"speech_detected\":false,\"vad_ratio\":0.0,\"text\":\"\",\"partial\":false,\"words\":[],\"audio_ms\":0,\"elapsed_ms\":2,\"rtf_x\":0.0,\"error\":\"failed loading /home/operator/models/en.bin http://admin:TopSecret9@127.0.0.1:8090 token=tok_live_123 /etc/shadow\"}"
+    let resp = match parse_response_json(dirty_json) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !resp.ok
+    assert !resp.error.contains("/home/operator")
+    assert !resp.error.contains("/etc/shadow")
+    assert !resp.error.contains("TopSecret9")
+    assert !resp.error.contains("tok_live_123")
+    assert resp.error.contains("[REDACTED_PATH]")
+    assert resp.error.contains("[REDACTED]")
+
+    // Reject duplicate keys, trailing garbage, out-of-range confidence, invalid engine/simd
+    assert parse_response_json("{\"ok\":true,\"ok\":false,\"engine\":\"tinyasr_zipformer_int4\"}").is_err()
+    assert parse_response_json("{\"ok\":true,\"engine\":\"tinyasr_zipformer_int4\"} trailing").is_err()
+    assert parse_response_json("{\"ok\":true,\"engine\":\"tinyasr_zipformer_int4\",\"lang_confidence\":1.5}").is_err()
+    assert parse_response_json("{\"ok\":true,\"engine\":\"unknown_cloud_asr\"}").is_err()
+    assert parse_health_json("{\"ok\":true,\"engine\":\"tinyasr_zipformer_int4\",\"version\":\"0.4.0\",\"model_loaded\":true,\"model_lang\":\"en\",\"tinylid_loaded\":true,\"vad_ready\":true,\"simd_arch\":\"bogus_isa\",\"active_requests\":0}").is_err()
+}
+
+test "unit: PartialAssembler reconciles streaming partials into finalized segments without duplicates" {
+    let asm = PartialAssembler.new()
+    assert PartialAssembler.push_partial(mut asm, "front") == "front"
+    assert PartialAssembler.push_partial(mut asm, "front porch FedEx") == "front porch FedEx"
+    let d1 = PartialAssembler.commit_final(mut asm, "Front porch FedEx package.")
+    assert d1 == "Front porch FedEx package."
+    assert asm.open_partial == ""
+    assert asm.finalized_count == 1u64
+    assert PartialAssembler.full_text(asm) == "Front porch FedEx package."
+
+    // Next partial overlaps tail words from previous committed segment
+    let full2 = PartialAssembler.push_partial(mut asm, "FedEx package. Someone is")
+    assert asm.open_partial == "Someone is"
+    assert full2 == "Front porch FedEx package. Someone is"
+
+    // Finalizing with overlapping tail commits only the new suffix
+    let d2 = PartialAssembler.commit_final(mut asm, "package. Someone is at the door.")
+    assert d2 == "Someone is at the door."
+    assert PartialAssembler.full_text(asm) == "Front porch FedEx package. Someone is at the door."
+    assert asm.finalized_count == 2u64
+
+    // Exact duplicate final commit emits empty delta and does not duplicate
+    let d_dup = PartialAssembler.commit_final(mut asm, "Someone is at the door.")
+    assert d_dup == ""
+    assert asm.finalized_count == 2u64
+
+    PartialAssembler.reset(mut asm)
+    assert PartialAssembler.full_text(asm) == ""
+    assert asm.revision == 0u64
+}
+
+test "unit: SSRF guard strictly allows loopback HTTP and rejects cloud, IMDS, creds, and traversal" {
+    match validate_sidecar_url("http://127.0.0.1:8090") {
+        .Ok(ep) => {
+            assert ep.host == "127.0.0.1"
+            assert ep.port == 8090u16
+            assert !ep.is_ipv6
+            assert ep.normalized_url == "http://127.0.0.1:8090"
+        },
+        .Err(_) => assert false,
+    }
+    match validate_sidecar_url("http://localhost:8091/") {
+        .Ok(ep) => {
+            assert ep.host == "localhost"
+            assert ep.port == 8091u16
+            assert !ep.is_ipv6
+        },
+        .Err(_) => assert false,
+    }
+    match validate_sidecar_url("http://[::1]:8092") {
+        .Ok(ep) => {
+            assert ep.host == "::1"
+            assert ep.port == 8092u16
+            assert ep.is_ipv6
+            assert ep.normalized_url == "http://[::1]:8092"
+        },
+        .Err(_) => assert false,
+    }
+
+    assert validate_sidecar_url("https://api.openai.com/v1/audio").is_err()
+    assert validate_sidecar_url("https://127.0.0.1:8090").is_err()
+    assert validate_sidecar_url("http://169.254.169.254:80").is_err()
+    assert validate_sidecar_url("http://169.254.169.254/latest/meta-data").is_err()
+    assert validate_sidecar_url("http://user:pass@127.0.0.1:8090").is_err()
+    assert validate_sidecar_url("http://127.0.0.1:8090/../etc/passwd").is_err()
+    assert validate_sidecar_url("http://127.0.0.1:8090/transcribe").is_err()
+    assert validate_sidecar_url("http://127.0.0.1.evil.com:8090").is_err()
+    assert validate_sidecar_url("http://0.0.0.0:8090").is_err()
+    assert validate_sidecar_url("http://127.0.0.1:0").is_err()
+    assert validate_sidecar_url("http://127.0.0.1").is_err()
+    assert validate_sidecar_url("http://127.0.0.1:8090?x=1").is_err()
+}
+
+test "unit: TinyAsrBreaker trips, fast-fails during cooldown, probes half-open, and heals" {
+    let br = TinyAsrBreaker.new(2u32, 5000u64)
+    assert br.state == .Closed
+    assert BreakerState.as_str(br.state) == "closed"
+    assert TinyAsrBreaker.allow_request(mut br, 1000u64)
+
+    TinyAsrBreaker.record_failure(mut br, 1000u64)
+    assert br.state == .Closed
+    TinyAsrBreaker.record_failure(mut br, 1100u64)
+    assert br.state == .Open
+    assert BreakerState.as_str(br.state) == "open"
+    assert br.total_trips == 1u64
+    assert TinyAsrBreaker.cooldown_remaining_ms(br, 2100u64) == 4000u64
+
+    // Fast-fail during cooldown
+    assert !TinyAsrBreaker.allow_request(mut br, 2100u64)
+    assert br.total_fast_fails == 1u64
+
+    // After cooldown expires, allows exactly one HalfOpen probe
+    assert TinyAsrBreaker.allow_request(mut br, 6100u64)
+    assert br.state == .HalfOpen
+    assert BreakerState.as_str(br.state) == "half_open"
+    assert !TinyAsrBreaker.allow_request(mut br, 6101u64)
+    assert br.total_fast_fails == 2u64
+
+    // Failed probe re-trips immediately
+    TinyAsrBreaker.record_failure(mut br, 6150u64)
+    assert br.state == .Open
+    assert br.total_trips == 2u64
+
+    // Next cooldown expiry + success heals back to Closed
+    assert TinyAsrBreaker.allow_request(mut br, 11150u64)
+    assert br.state == .HalfOpen
+    TinyAsrBreaker.record_success(mut br)
+    assert br.state == .Closed
+    assert br.total_recoveries == 1u64
+    assert br.consecutive_failures == 0u32
+
+    TinyAsrBreaker.reset(mut br)
+    assert br.state == .Closed
+}
+
+test "live loopback: GET /health parses tinyasr_zipformer_int4, tinylid_loaded, and simd_arch" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let main_tr = FdTracker.new()
+        let (lfd, port) = match t_listen_loopback(mut main_tr) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let saw_health_req = std.sync.Atomic.new(0u64)
+        let srv_leaked = std.sync.Atomic.new(99u64)
+
+        scope {
+            let srv = fork {
+                let tr = FdTracker.new()
+                let dl = std.sys.Clock.now() + 5_000_000_000u64
+                match t_accept_nb(mut tr, lfd, dl) {
+                    .Some(cfd) => {
+                        let req_raw = t_read_http_req(cfd, dl)
+                        if req_raw.starts_with("GET /health HTTP/1.1\r\n") {
+                            saw_health_req.store(1u64, .Release)
+                        }
+                        let body = "{\"ok\":true,\"engine\":\"tinyasr_zipformer_int4\",\"version\":\"0.4.2\",\"model_loaded\":true,\"model_lang\":\"en\",\"tinylid_loaded\":true,\"vad_ready\":true,\"simd_arch\":\"neon_i8mm\",\"active_requests\":2}"
+                        t_send_str(cfd, t_make_http_200(body), dl)
+                        t_close_fd(mut tr, cfd)
+                    },
+                    .None => {},
+                }
+                srv_leaked.store(FdTracker.open_count(tr), .Release)
+                0u64
+            }
+
+            let url = t_loopback_url(port)
+            let health = match probe_tinyasr_health(url, 2000u64) {
+                .Ok(h) => h,
+                .Err(_) => { assert false; return },
+            }
+            assert health.ok
+            assert health.engine == "tinyasr_zipformer_int4"
+            assert health.version == "0.4.2"
+            assert health.model_loaded
+            assert health.model_lang == "en"
+            assert health.tinylid_loaded
+            assert health.vad_ready
+            assert health.simd_arch == "neon_i8mm"
+            assert health.active_requests == 2u64
+
+            let _ = srv.join_ok()
+        }
+        t_close_fd(mut main_tr, lfd)
+        assert FdTracker.open_count(main_tr) == 0u64
+        assert saw_health_req.load(.Acquire) == 1u64
+        assert srv_leaked.load(.Acquire) == 0u64
+    }
+}
+
+test "live loopback: POST /transcribe roundtrip with PCM16 + context_terms and PartialAssembler" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let main_tr = FdTracker.new()
+        let (lfd, port) = match t_listen_loopback(mut main_tr) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let req_verified = std.sync.Atomic.new(0u64)
+        let srv_leaked = std.sync.Atomic.new(99u64)
+
+        scope {
+            let srv = fork {
+                let tr = FdTracker.new()
+                let dl = std.sys.Clock.now() + 5_000_000_000u64
+                match t_accept_nb(mut tr, lfd, dl) {
+                    .Some(cfd) => {
+                        let req_raw = t_read_http_req(cfd, dl)
+                        if req_raw.starts_with("POST /transcribe HTTP/1.1\r\n")
+                            && req_raw.contains("\"schema\":\"sn.tinyasr.v1\"")
+                            && req_raw.contains("\"front_porch\"")
+                            && req_raw.contains("\"FedEx\"")
+                            && req_raw.contains("\"package\"")
+                            && req_raw.contains("\"pcm16_b64\":\"")
+                        {
+                            req_verified.store(1u64, .Release)
+                        }
+                        let body = "{\"ok\":true,\"engine\":\"tinyasr_zipformer_int4\",\"language\":\"en\",\"lang_confidence\":0.98,\"speech_detected\":true,\"vad_ratio\":0.84,\"text\":\"FedEx package at front_porch.\",\"partial\":false,\"words\":[{\"word\":\"FedEx\",\"start_ms\":120,\"end_ms\":410,\"confidence\":0.99},{\"word\":\"package\",\"start_ms\":420,\"end_ms\":780,\"confidence\":0.97},{\"word\":\"at\",\"start_ms\":790,\"end_ms\":910,\"confidence\":0.95},{\"word\":\"front_porch.\",\"start_ms\":920,\"end_ms\":1480,\"confidence\":0.98}],\"audio_ms\":1600,\"elapsed_ms\":10,\"rtf_x\":160.0,\"error\":\"\"}"
+                        t_send_str(cfd, t_make_http_200(body), dl)
+                        t_close_fd(mut tr, cfd)
+                    },
+                    .None => {},
+                }
+                srv_leaked.store(FdTracker.open_count(tr), .Release)
+                0u64
+            }
+
+            let url = t_loopback_url(port)
+            let pcm = t_sample_pcm16()
+            let terms: Vec<str> = ["front_porch", "FedEx", "package"]
+            let req = match TinyAsrRequest.from_pcm16_samples("tx-live-1", "en", pcm, terms) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            let resp = match transcribe_via_tinyasr(url, req) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert resp.ok
+            assert resp.engine == "tinyasr_zipformer_int4"
+            assert resp.language == "en"
+            assert resp.lang_confidence > 0.97f64 && resp.lang_confidence < 0.99f64
+            assert resp.speech_detected
+            assert resp.vad_ratio > 0.83f64 && resp.vad_ratio < 0.85f64
+            assert resp.text == "FedEx package at front_porch."
+            assert !resp.partial
+            assert resp.words.len() == 4u64
+            assert resp.words[0u64].word == "FedEx"
+            assert resp.words[0u64].start_ms == 120u64
+            assert resp.words[0u64].end_ms == 410u64
+            assert resp.words[3u64].word == "front_porch."
+            assert resp.audio_ms == 1600u64
+            assert resp.elapsed_ms == 10u64
+            assert resp.rtf_x > 159.9f64 && resp.rtf_x < 160.1f64
+
+            let asm = PartialAssembler.new()
+            let _ = PartialAssembler.push_partial(mut asm, "FedEx package")
+            let assembled = PartialAssembler.apply_response(mut asm, resp)
+            assert assembled == "FedEx package at front_porch."
+            assert asm.finalized_count == 1u64
+
+            let _ = srv.join_ok()
+        }
+        t_close_fd(mut main_tr, lfd)
+        assert FdTracker.open_count(main_tr) == 0u64
+        assert req_verified.load(.Acquire) == 1u64
+        assert srv_leaked.load(.Acquire) == 0u64
+    }
+}
+
+test "live loopback: VAD silence short-circuit returns speech_detected false and empty text" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let main_tr = FdTracker.new()
+        let (lfd, port) = match t_listen_loopback(mut main_tr) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let srv_leaked = std.sync.Atomic.new(99u64)
+
+        scope {
+            let srv = fork {
+                let tr = FdTracker.new()
+                let dl = std.sys.Clock.now() + 5_000_000_000u64
+                match t_accept_nb(mut tr, lfd, dl) {
+                    .Some(cfd) => {
+                        let _ = t_read_http_req(cfd, dl)
+                        let body = "{\"ok\":true,\"engine\":\"tinyasr_zipformer_int4\",\"language\":\"en\",\"lang_confidence\":0.0,\"speech_detected\":false,\"vad_ratio\":0.0,\"text\":\"\",\"partial\":false,\"words\":[],\"audio_ms\":1000,\"elapsed_ms\":1,\"rtf_x\":1000.0,\"error\":\"\"}"
+                        t_send_str(cfd, t_make_http_200(body), dl)
+                        t_close_fd(mut tr, cfd)
+                    },
+                    .None => {},
+                }
+                srv_leaked.store(FdTracker.open_count(tr), .Release)
+                0u64
+            }
+
+            let silence: Vec<i16> = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+            let req = match TinyAsrRequest.from_pcm16_samples("tx-sil-1", "en", silence, []) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            let resp = match transcribe_via_tinyasr(t_loopback_url(port), req) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert resp.ok
+            assert !resp.speech_detected
+            assert resp.vad_ratio == 0.0f64
+            assert resp.text == ""
+            assert resp.words.len() == 0u64
+
+            let asm = PartialAssembler.new()
+            let _ = PartialAssembler.push_partial(mut asm, "stale partial")
+            let after = PartialAssembler.apply_response(mut asm, resp)
+            assert after == ""
+            assert asm.open_partial == ""
+
+            let _ = srv.join_ok()
+        }
+        t_close_fd(mut main_tr, lfd)
+        assert FdTracker.open_count(main_tr) == 0u64
+        assert srv_leaked.load(.Acquire) == 0u64
+    }
+}
+
+test "live loopback: malformed JSON, oversized body, dead-port, and timeout trip breaker cleanly" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let main_tr = FdTracker.new()
+        let (lfd, port) = match t_listen_loopback(mut main_tr) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        let srv_leaked = std.sync.Atomic.new(99u64)
+        let breaker = TinyAsrBreaker.new(3u32, 4000u64)
+
+        scope {
+            let srv = fork {
+                let tr = FdTracker.new()
+                let dl = std.sys.Clock.now() + 8_000_000_000u64
+
+                // Request 1: malformed JSON body
+                match t_accept_nb(mut tr, lfd, dl) {
+                    .Some(cfd) => {
+                        let _ = t_read_http_req(cfd, dl)
+                        t_send_str(cfd, t_make_http_200("{not_valid_json"), dl)
+                        t_close_fd(mut tr, cfd)
+                    },
+                    .None => {},
+                }
+                // Request 2: declared oversized Content-Length > 512 KiB
+                match t_accept_nb(mut tr, lfd, dl) {
+                    .Some(cfd) => {
+                        let _ = t_read_http_req(cfd, dl)
+                        t_send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n{}", dl)
+                        t_close_fd(mut tr, cfd)
+                    },
+                    .None => {},
+                }
+                // Request 3: silent hang until client times out and closes its socket
+                match t_accept_nb(mut tr, lfd, dl) {
+                    .Some(cfd) => {
+                        let _ = t_read_http_req(cfd, dl)
+                        t_wait_peer_eof(cfd, dl)
+                        t_close_fd(mut tr, cfd)
+                    },
+                    .None => {},
+                }
+                // Request 4: healthy response for half-open circuit recovery
+                match t_accept_nb(mut tr, lfd, dl) {
+                    .Some(cfd) => {
+                        let _ = t_read_http_req(cfd, dl)
+                        let ok_body = "{\"ok\":true,\"engine\":\"tinyasr_zipformer_int4\",\"language\":\"en\",\"lang_confidence\":0.95,\"speech_detected\":true,\"vad_ratio\":0.7,\"text\":\"recovered\",\"partial\":false,\"words\":[],\"audio_ms\":500,\"elapsed_ms\":4,\"rtf_x\":125.0,\"error\":\"\"}"
+                        t_send_str(cfd, t_make_http_200(ok_body), dl)
+                        t_close_fd(mut tr, cfd)
+                    },
+                    .None => {},
+                }
+                srv_leaked.store(FdTracker.open_count(tr), .Release)
+                0u64
+            }
+
+            let url = t_loopback_url(port)
+            let pcm = t_sample_pcm16()
+            let req = match TinyAsrRequest.from_pcm16_samples("tx-err-1", "en", pcm, []) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            req.timeout_ms = 80u64
+
+            // 1. Malformed JSON -> Err, breaker still Closed (1/3)
+            assert transcribe_with_breaker(mut breaker, url, req, 1000u64).is_err()
+            assert breaker.state == .Closed
+            assert breaker.consecutive_failures == 1u32
+
+            // 2. Oversized Content-Length -> Err("response_too_large"), breaker still Closed (2/3)
+            match transcribe_with_breaker(mut breaker, url, req, 1100u64) {
+                .Err(e) => assert e == "response_too_large",
+                .Ok(_) => assert false,
+            }
+            assert breaker.state == .Closed
+            assert breaker.consecutive_failures == 2u32
+
+            // 3. Silent hang -> read_timeout, trips breaker Open (3/3)
+            match transcribe_with_breaker(mut breaker, url, req, 1200u64) {
+                .Err(e) => assert e == "read_timeout",
+                .Ok(_) => assert false,
+            }
+            assert breaker.state == .Open
+            assert breaker.total_trips == 1u64
+
+            // 4. While Open, call fails fast with "circuit_open" without touching network
+            let t0 = std.sys.Clock.now()
+            let r_fast = transcribe_with_breaker(mut breaker, url, req, 2000u64)
+            let dt_ms = (std.sys.Clock.now() - t0) / 1000000u64
+            match r_fast {
+                .Err(e) => assert e == "circuit_open",
+                .Ok(_) => assert false,
+            }
+            assert dt_ms < 25u64
+            assert breaker.total_fast_fails == 1u64
+
+            // 5. After cooldown expires (1200 + 4000 = 5200), half-open probe succeeds and heals breaker
+            req.timeout_ms = 2000u64
+            let r_heal = match transcribe_with_breaker(mut breaker, url, req, 5200u64) {
+                .Ok(r) => r,
+                .Err(_) => { assert false; return },
+            }
+            assert r_heal.ok
+            assert r_heal.text == "recovered"
+            assert breaker.state == .Closed
+            assert breaker.total_recoveries == 1u64
+
+            let _ = srv.join_ok()
+        }
+        t_close_fd(mut main_tr, lfd)
+        assert FdTracker.open_count(main_tr) == 0u64
+        assert srv_leaked.load(.Acquire) == 0u64
+
+        // Dead-port refusal check (bind ephemeral port and close immediately)
+        let tr_dead = FdTracker.new()
+        let (dead_lfd, dead_port) = match t_listen_loopback(mut tr_dead) {
+            .Ok(p) => p,
+            .Err(_) => { assert false; return },
+        }
+        t_close_fd(mut tr_dead, dead_lfd)
+        assert FdTracker.open_count(tr_dead) == 0u64
+        let dead_res = probe_tinyasr_health(t_loopback_url(dead_port), 500u64)
+        assert dead_res.is_err()
+    }
+}

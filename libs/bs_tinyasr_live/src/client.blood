@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: MIT
+namespace bs_tinyasr_live
+
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 524288u64
+pub const MAX_HTTP_HEADER_BYTES: u64 = 16384u64
+pub const MAX_HTTP_REQUEST_BYTES: u64 = 6291456u64
+pub const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 1500u64
+pub const MIN_TIMEOUT_MS: u64 = 20u64
+pub const DEFAULT_BREAKER_THRESHOLD: u32 = 3u32
+pub const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 15000u64
+
+priv const NS_PER_MS: u64 = 1000000u64
+priv const POLL_TOKEN_ID: u64 = 1u64
+priv const MAX_URL_BYTES: u64 = 256u64
+priv const MAX_U64_VAL: u64 = 18446744073709551615u64
+
+pub struct SidecarEndpoint {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub is_ipv6: bool,
+    pub normalized_url: str,
+}
+
+@derive(Copy, Eq)
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+@derive(Copy)
+pub struct TinyAsrBreaker {
+    pub state: BreakerState,
+    pub failure_threshold: u32,
+    pub cooldown_ms: u64,
+    pub consecutive_failures: u32,
+    pub opened_at_ms: u64,
+    pub open_until_ms: u64,
+    pub half_open_in_flight: bool,
+    pub total_trips: u64,
+    pub total_fast_fails: u64,
+    pub total_recoveries: u64,
+}
+
+pub fn BreakerState.as_str(st: BreakerState) -> str {
+    match st {
+        .Closed => "closed",
+        .Open => "open",
+        .HalfOpen => "half_open",
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > MAX_U64_VAL - b { MAX_U64_VAL } else { a + b }
+}
+
+pub fn TinyAsrBreaker.new(failure_threshold: u32, cooldown_ms: u64) -> TinyAsrBreaker {
+    let thr = if failure_threshold == 0u32 { 1u32 } else { failure_threshold }
+    let cd = if cooldown_ms < 100u64 { 100u64 } else { cooldown_ms }
+    TinyAsrBreaker {
+        state: .Closed,
+        failure_threshold: thr,
+        cooldown_ms: cd,
+        consecutive_failures: 0u32,
+        opened_at_ms: 0u64,
+        open_until_ms: 0u64,
+        half_open_in_flight: false,
+        total_trips: 0u64,
+        total_fast_fails: 0u64,
+        total_recoveries: 0u64,
+    }
+}
+
+pub fn TinyAsrBreaker.defaults() -> TinyAsrBreaker {
+    TinyAsrBreaker.new(DEFAULT_BREAKER_THRESHOLD, DEFAULT_BREAKER_COOLDOWN_MS)
+}
+
+pub fn TinyAsrBreaker.allow_request(mut br: TinyAsrBreaker, now_ms: u64) -> bool {
+    match br.state {
+        .Closed => true,
+        .Open => {
+            if now_ms >= br.open_until_ms {
+                br.state = .HalfOpen
+                br.half_open_in_flight = true
+                true
+            } else {
+                br.total_fast_fails += 1u64
+                false
+            }
+        },
+        .HalfOpen => {
+            if br.half_open_in_flight {
+                br.total_fast_fails += 1u64
+                false
+            } else {
+                br.half_open_in_flight = true
+                true
+            }
+        },
+    }
+}
+
+pub fn TinyAsrBreaker.record_success(mut br: TinyAsrBreaker) {
+    if br.state == .HalfOpen || br.state == .Open {
+        br.total_recoveries += 1u64
+    }
+    br.state = .Closed
+    br.consecutive_failures = 0u32
+    br.opened_at_ms = 0u64
+    br.open_until_ms = 0u64
+    br.half_open_in_flight = false
+}
+
+pub fn TinyAsrBreaker.record_failure(mut br: TinyAsrBreaker, now_ms: u64) {
+    if br.consecutive_failures < 4294967295u32 {
+        br.consecutive_failures += 1u32
+    }
+    if br.state == .HalfOpen || br.consecutive_failures >= br.failure_threshold {
+        br.state = .Open
+        br.opened_at_ms = now_ms
+        br.open_until_ms = sat_add_u64(now_ms, br.cooldown_ms)
+        br.half_open_in_flight = false
+        br.total_trips += 1u64
+    }
+}
+
+pub fn TinyAsrBreaker.cooldown_remaining_ms(br: TinyAsrBreaker, now_ms: u64) -> u64 {
+    if br.state == .Open && br.open_until_ms > now_ms {
+        br.open_until_ms - now_ms
+    } else {
+        0u64
+    }
+}
+
+pub fn TinyAsrBreaker.reset(mut br: TinyAsrBreaker) {
+    br.state = .Closed
+    br.consecutive_failures = 0u32
+    br.opened_at_ms = 0u64
+    br.open_until_ms = 0u64
+    br.half_open_in_flight = false
+}
+
+priv fn c_parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 19u64 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = (acc * 10u64) + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn c_parse_port_strict(s: str) -> Result<u16, str> {
+    match c_parse_u64_strict(s) {
+        .Some(v) => {
+            if v == 0u64 || v > 65535u64 {
+                .Err("invalid_port")
+            } else {
+                .Ok(v.to_u16())
+            }
+        },
+        .None => .Err("invalid_port"),
+    }
+}
+
+pub fn validate_sidecar_url(base_url: str) -> Result<SidecarEndpoint, str> {
+    let n = base_url.len()
+    if n < 12u64 || n > MAX_URL_BYTES {
+        return .Err("invalid_sidecar_url")
+    }
+    for i in 0u64..n {
+        let b = base_url.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            return .Err("forbidden_url_char")
+        }
+    }
+    if slice_str(base_url, 0u64, 7u64) != "http://" {
+        return .Err("scheme_must_be_http")
+    }
+    let rest = slice_str(base_url, 7u64, n)
+    let slash_pos = rest.len()
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == 47u8 {
+            slash_pos = i
+            break
+        }
+    }
+    let authority = slice_str(rest, 0u64, slash_pos)
+    let path = slice_str(rest, slash_pos, rest.len())
+    if path.len() > 0u64 && path != "/" {
+        return .Err("url_path_not_allowed")
+    }
+    if authority.len() == 0u64 {
+        return .Err("empty_authority")
+    }
+
+    let host = ""
+    let port_str = ""
+    let is_ipv6 = false
+
+    if authority.byte(0u64) == 91u8 {
+        if authority.len() < 7u64 || slice_str(authority, 0u64, 6u64) != "[::1]:" {
+            return .Err("non_loopback_host_rejected")
+        }
+        host = "::1"
+        port_str = slice_str(authority, 6u64, authority.len())
+        is_ipv6 = true
+    } else {
+        let colon_pos = authority.len()
+        for i in 0u64..authority.len() {
+            if authority.byte(i) == 58u8 {
+                if colon_pos != authority.len() {
+                    return .Err("malformed_authority")
+                }
+                colon_pos = i
+            }
+        }
+        if colon_pos == authority.len() {
+            return .Err("explicit_port_required")
+        }
+        let raw_host = slice_str(authority, 0u64, colon_pos)
+        port_str = slice_str(authority, colon_pos + 1u64, authority.len())
+        if raw_host == "127.0.0.1" {
+            host = "127.0.0.1"
+        } else if str_eq_ci(raw_host, "localhost") {
+            host = "localhost"
+        } else {
+            return .Err("non_loopback_host_rejected")
+        }
+    }
+
+    let port = c_parse_port_strict(port_str)?
+    let norm = std.bytes.Bytes.with_capacity(32u64)
+    norm.push_str("http://")
+    if is_ipv6 {
+        norm.push_str("[::1]:")
+    } else {
+        norm.push_str(host)
+        norm.push_byte(58u8)
+    }
+    norm.push_u64(port.to_u64())
+    .Ok(SidecarEndpoint {
+        scheme: "http",
+        host,
+        port,
+        is_ipv6,
+        normalized_url: norm.into_str_lossy(),
+    })
+}
+
+priv fn endpoint_socket_addr(ep: SidecarEndpoint) -> Result<std.sys.SocketAddr, str> {
+    if !ep.is_ipv6 {
+        return .Ok(std.sys.SocketAddr.localhost(ep.port))
+    }
+    let ip6 = try {
+        std.sys.Ipv6Addr.parse("::1")?
+    } catch {
+        _ => return .Err("ipv6_loopback_unavailable"),
+    }
+    .Ok(std.sys.SocketAddr.v6(ip6, ep.port))
+}
+
+priv fn is_retryable_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn is_peer_closed_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .BrokenPipe => true,
+        .UnexpectedEof => true,
+        .Other(code) => code == 54i32 || code == 104i32 || code == 32i32,
+        _ => false,
+    }
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn poll_fd_until(raw: i32, want_write: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    if std.sys.Clock.now() >= deadline_ns {
+        return false
+    }
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let token = std.sys.Token { raw: POLL_TOKEN_ID }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut poll, raw, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let ready = loop {
+        events.clear()
+        let now = std.sys.Clock.now()
+        let rem = if now >= deadline_ns { 0u64 } else { deadline_ns - now }
+        let ok = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rem))?
+            true
+        } catch {
+            err => is_retryable_io(err),
+        }
+        if !ok {
+            break false
+        }
+        let matched = for i in 0u64..events.len() {
+            if events[i].token.raw == POLL_TOKEN_ID {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            break true
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break false
+        }
+    }
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    ready
+}
+
+priv fn connect_with_deadline(addr: std.sys.SocketAddr, deadline_ns: u64) -> Result<i32, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .Err("connect_failed"),
+    }
+    match started {
+        .Connected { fd } => {
+            let nb_ok = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb_ok {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("socket_config_failed")
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+        .InProgress { fd } => {
+            let raw = std.os.into_raw(move fd)
+            if !poll_fd_until(raw, true, deadline_ns) {
+                close_raw_fd(raw)
+                return .Err("connect_timeout")
+            }
+            let f = std.os.from_raw(raw)
+            let fin_ok = try {
+                std.sys.Net.connect_finish(f)?
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            let raw2 = std.os.into_raw(move f)
+            if !fin_ok {
+                close_raw_fd(raw2)
+                return .Err("connect_refused")
+            }
+            .Ok(raw2)
+        },
+    }
+}
+
+priv fn send_all_deadline(raw: i32, payload: std.bytes.Bytes, deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = payload.len()
+    let sent = 0u64
+    while sent < total {
+        let f = std.os.from_raw(raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(f, payload, sent)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err("peer_closed")
+                }
+                sent += n
+            },
+            .Err(err) => {
+                if !is_retryable_io(err) {
+                    return .Err("send_failed")
+                }
+                if !poll_fd_until(raw, true, deadline_ns) {
+                    return .Err("send_timeout")
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn find_header_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    let limit = n - 3u64
+    for i in 0u64..limit {
+        if buf.byte(i) == 13u8
+            && buf.byte(i + 1u64) == 10u8
+            && buf.byte(i + 2u64) == 13u8
+            && buf.byte(i + 3u64) == 10u8
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ParsedHttpHeaders {
+    status_code: u16,
+    has_content_length: bool,
+    content_length: u64,
+}
+
+priv fn parse_http_headers(header_block: str) -> Result<ParsedHttpHeaders, str> {
+    let n = header_block.len()
+    let line_end = n
+    for i in 0u64..n {
+        if header_block.byte(i) == 13u8 && (i + 1u64) < n && header_block.byte(i + 1u64) == 10u8 {
+            line_end = i
+            break
+        }
+    }
+    let status_line = slice_str(header_block, 0u64, line_end)
+    if status_line.len() < 12u64 {
+        return .Err("malformed_http_status")
+    }
+    let proto = slice_str(status_line, 0u64, 9u64)
+    if proto != "HTTP/1.1 " && proto != "HTTP/1.0 " {
+        return .Err("unsupported_http_version")
+    }
+    let code_str = slice_str(status_line, 9u64, 12u64)
+    let code_u64 = match c_parse_u64_strict(code_str) {
+        .Some(v) => v,
+        .None => return .Err("malformed_http_status"),
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        return .Err("malformed_http_status")
+    }
+    if status_line.len() > 12u64 && status_line.byte(12u64) != 32u8 {
+        return .Err("malformed_http_status")
+    }
+
+    let has_cl = false
+    let cl_val = 0u64
+    let pos = if line_end + 2u64 <= n { line_end + 2u64 } else { n }
+    while pos < n {
+        let next_end = n
+        for i in pos..n {
+            if header_block.byte(i) == 13u8 && (i + 1u64) < n && header_block.byte(i + 1u64) == 10u8 {
+                next_end = i
+                break
+            }
+        }
+        let line = slice_str(header_block, pos, next_end)
+        pos = if next_end + 2u64 <= n { next_end + 2u64 } else { n }
+        if line.len() == 0u64 {
+            continue
+        }
+        let colon = line.len()
+        for i in 0u64..line.len() {
+            if line.byte(i) == 58u8 {
+                colon = i
+                break
+            }
+        }
+        if colon == 0u64 || colon == line.len() {
+            return .Err("malformed_http_header")
+        }
+        let name = slice_str(line, 0u64, colon)
+        let v_start = colon + 1u64
+        while v_start < line.len() && (line.byte(v_start) == 32u8 || line.byte(v_start) == 9u8) {
+            v_start += 1u64
+        }
+        let v_end = line.len()
+        while v_end > v_start && (line.byte(v_end - 1u64) == 32u8 || line.byte(v_end - 1u64) == 9u8) {
+            v_end -= 1u64
+        }
+        let value = slice_str(line, v_start, v_end)
+        if str_eq_ci(name, "transfer-encoding") {
+            return .Err("chunked_transfer_not_allowed")
+        }
+        if str_eq_ci(name, "content-length") {
+            let parsed = match c_parse_u64_strict(value) {
+                .Some(v) => v,
+                .None => return .Err("invalid_content_length"),
+            }
+            if has_cl && parsed != cl_val {
+                return .Err("conflicting_content_length")
+            }
+            if parsed > MAX_HTTP_RESPONSE_BYTES {
+                return .Err("response_too_large")
+            }
+            has_cl = true
+            cl_val = parsed
+        }
+    }
+    .Ok(ParsedHttpHeaders {
+        status_code: code_u64.to_u16(),
+        has_content_length: has_cl,
+        content_length: cl_val,
+    })
+}
+
+priv fn recv_http_response_deadline(raw: i32, deadline_ns: u64) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_parsed = false
+    let hdr_body_offset = 0u64
+    let parsed_hdr = ParsedHttpHeaders {
+        status_code: 0u16,
+        has_content_length: false,
+        content_length: 0u64,
+    }
+
+    loop {
+        if hdr_parsed && parsed_hdr.has_content_length {
+            let have_body = buf.len() - hdr_body_offset
+            if have_body >= parsed_hdr.content_length {
+                break
+            }
+        }
+        let max_total = if hdr_parsed {
+            hdr_body_offset + MAX_HTTP_RESPONSE_BYTES + 1u64
+        } else {
+            MAX_HTTP_HEADER_BYTES + MAX_HTTP_RESPONSE_BYTES + 4u64
+        }
+        if buf.len() >= max_total {
+            return .Err("response_too_large")
+        }
+        let want = if hdr_parsed && parsed_hdr.has_content_length {
+            let rem = parsed_hdr.content_length - (buf.len() - hdr_body_offset)
+            if rem > 16384u64 { 16384u64 } else { rem }
+        } else {
+            let cap_rem = max_total - buf.len()
+            if cap_rem > 16384u64 { 16384u64 } else { cap_rem }
+        }
+        let chunk = std.bytes.Bytes.with_capacity(want)
+        let f = std.os.from_raw(raw)
+        let rres: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(f, mut chunk, want)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = std.os.into_raw(move f)
+        match rres {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                for i in 0u64..chunk.len() {
+                    buf.push_byte(chunk.byte(i))
+                }
+                if !hdr_parsed {
+                    match find_header_end(buf) {
+                        .Some(hend) => {
+                            if hend > MAX_HTTP_HEADER_BYTES {
+                                return .Err("http_headers_too_large")
+                            }
+                            let hbytes = std.bytes.Bytes.with_capacity(hend)
+                            for i in 0u64..hend {
+                                hbytes.push_byte(buf.byte(i))
+                            }
+                            parsed_hdr = parse_http_headers(hbytes.into_str_lossy())?
+                            hdr_body_offset = hend + 4u64
+                            hdr_parsed = true
+                            if (buf.len() - hdr_body_offset) > MAX_HTTP_RESPONSE_BYTES {
+                                return .Err("response_too_large")
+                            }
+                        },
+                        .None => {
+                            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                                return .Err("http_headers_too_large")
+                            }
+                        },
+                    }
+                } else if (buf.len() - hdr_body_offset) > MAX_HTTP_RESPONSE_BYTES {
+                    return .Err("response_too_large")
+                }
+            },
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    if !poll_fd_until(raw, false, deadline_ns) {
+                        return .Err("read_timeout")
+                    }
+                } else if is_peer_closed_io(err) {
+                    break
+                } else {
+                    return .Err("read_failed")
+                }
+            },
+        }
+    }
+
+    if !hdr_parsed {
+        return .Err("incomplete_http_headers")
+    }
+    let body_avail = buf.len() - hdr_body_offset
+    if parsed_hdr.has_content_length {
+        if body_avail < parsed_hdr.content_length {
+            return .Err("truncated_response")
+        }
+    }
+    if body_avail > MAX_HTTP_RESPONSE_BYTES {
+        return .Err("response_too_large")
+    }
+    if parsed_hdr.status_code != 200u16 {
+        let ebuf = std.bytes.Bytes.new()
+        ebuf.push_str("http_status_")
+        ebuf.push_u64(parsed_hdr.status_code.to_u64())
+        return .Err(ebuf.into_str_lossy())
+    }
+    let body_len = if parsed_hdr.has_content_length { parsed_hdr.content_length } else { body_avail }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    for i in 0u64..body_len {
+        body.push_byte(buf.byte(hdr_body_offset + i))
+    }
+    .Ok(body.into_str_lossy())
+}
+
+priv fn build_http_request(method: str, path: str, ep: SidecarEndpoint, body: str) -> Result<std.bytes.Bytes, str> {
+    let est = 160u64 + body.len()
+    if est > MAX_HTTP_REQUEST_BYTES {
+        return .Err("request_too_large")
+    }
+    let req = std.bytes.Bytes.with_capacity(est)
+    req.push_str(method)
+    req.push_byte(32u8)
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    if ep.is_ipv6 {
+        req.push_str("[::1]:")
+    } else {
+        req.push_str(ep.host)
+        req.push_byte(58u8)
+    }
+    req.push_u64(ep.port.to_u64())
+    req.push_str("\r\nAccept: application/json\r\nConnection: close\r\n")
+    if body.len() > 0u64 {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len() > 0u64 {
+        req.push_str(body)
+    }
+    .Ok(move req)
+}
+
+priv fn http_roundtrip_loopback(
+    ep: SidecarEndpoint,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let clamped_ms = if timeout_ms < MIN_TIMEOUT_MS {
+        MIN_TIMEOUT_MS
+    } else if timeout_ms > MAX_TIMEOUT_MS {
+        MAX_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+    let addr = endpoint_socket_addr(ep)?
+    let wire = build_http_request(method, path, ep, body)?
+    let deadline_ns = sat_add_u64(std.sys.Clock.now(), clamped_ms * NS_PER_MS)
+    let raw = connect_with_deadline(addr, deadline_ns)?
+    let send_res = send_all_deadline(raw, wire, deadline_ns)
+    match send_res {
+        .Err(e) => {
+            close_raw_fd(raw)
+            return .Err(e)
+        },
+        .Ok(()) => {},
+    }
+    let resp_res = recv_http_response_deadline(raw, deadline_ns)
+    close_raw_fd(raw)
+    resp_res
+}
+
+pub fn probe_tinyasr_health(base_url: str, timeout_ms: u64) -> Result<TinyAsrHealth, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ep = validate_sidecar_url(base_url)?
+    let eff_ms = if timeout_ms == 0u64 { DEFAULT_HEALTH_TIMEOUT_MS } else { timeout_ms }
+    let body = http_roundtrip_loopback(ep, "GET", "/health", "", eff_ms)?
+    parse_health_json(body)
+}
+
+pub fn transcribe_via_tinyasr(base_url: str, req: TinyAsrRequest) -> Result<TinyAsrResponse, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ep = validate_sidecar_url(base_url)?
+    let payload = encode_request_json(req)?
+    let body = http_roundtrip_loopback(ep, "POST", "/transcribe", payload, req.timeout_ms)?
+    parse_response_json(body)
+}
+
+pub fn transcribe_with_breaker(
+    mut breaker: TinyAsrBreaker,
+    base_url: str,
+    req: TinyAsrRequest,
+    now_ms: u64,
+) -> Result<TinyAsrResponse, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !TinyAsrBreaker.allow_request(mut breaker, now_ms) {
+        return .Err("circuit_open")
+    }
+    match transcribe_via_tinyasr(base_url, req) {
+        .Ok(resp) => {
+            if resp.ok {
+                TinyAsrBreaker.record_success(mut breaker)
+            } else {
+                TinyAsrBreaker.record_failure(mut breaker, now_ms)
+            }
+            .Ok(resp)
+        },
+        .Err(e) => {
+            TinyAsrBreaker.record_failure(mut breaker, now_ms)
+            .Err(e)
+        },
+    }
+}
